@@ -7359,6 +7359,14 @@ The setting has no effect on tables in a catalog that writes the metadata files 
     DECLARE(UInt64, iceberg_data_file_size_lower_threshold_compaction, 384_MiB, R"(
 Data files smaller than this are selected for compaction.
 
+More precisely, it applies to sorted runs: the files written by the pieces of one compaction merge, which cover
+consecutive ranges of the sort key. A file not written by compaction is a run of one file. The runs of a partition smaller
+than this are merged with each other within the limits of a merge (`iceberg_compaction_max_bytes_to_merge`,
+`iceberg_compaction_max_rows_to_merge` and `iceberg_max_number_datafiles_to_compact`). The bigger runs of a table with a
+sort order are merged with each other by the merge selector of `MergeTree`, which merges the runs of similar size, so that
+the number of runs grows logarithmically with the amount of data. In a table without a sort order the bigger runs are not
+merged.
+
 The default is `0.75` of the documented default of the Iceberg table property `write.target-file-size-bytes`
 (512 MiB), which is how the `rewrite_data_files` procedure derives its `min-file-size-bytes` option,
 see https://iceberg.apache.org/docs/1.5.2/configuration/.
@@ -7377,6 +7385,9 @@ The same as `max_bytes_to_merge_at_max_space_in_pool` for `MergeTree`: when the 
 `number_of_free_entries_in_pool_to_lower_max_size_of_merge`, the limit is lowered down to `max_bytes_to_merge_at_min_space_in_pool`
 (both from the `merge_tree` section of the config).
 The files of a partition that do not fit are merged by the next merges. Does not apply to a merge that applies position delete files.
+In a table with a sort order, it also limits the total size of the sorted runs merged together; such a merge is split into pieces by
+ranges of the sort key, of about twice `iceberg_data_file_size_lower_threshold_compaction` each, which write one file each, run in
+parallel and commit independently.
 )", 0, \
         {"26.11", 150_GiB, 150_GiB, "New setting. Limits the total size of the files of a compaction merge, the same way as `max_bytes_to_merge_at_max_space_in_pool` does for `MergeTree`."}) \
     DECLARE(UInt64, iceberg_compaction_max_rows_to_merge, std::numeric_limits<UInt64>::max(), R"(

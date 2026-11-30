@@ -147,7 +147,7 @@ Only takes effect when compaction or the cleanup of old data files is enabled fo
 Lease period, in seconds, of the lease a replica takes on an Iceberg snapshot its queries read. The replica renews the lease every
 third of this period while the snapshot is read, and a lease that has not been renewed for a whole period is ignored by the
 cleanup of old data files, so this bounds how long a replica that stopped reading or died keeps the snapshot. The cleanup also
-runs once per this period.
+runs once per this period, and retries a failed run after a minute, or after this period if it is shorter.
 )", 0) \
     DECLARE(UInt64, iceberg_outdated_snapshot_lifetime_seconds, 15 * 60, R"(
 Time, in seconds, after a snapshot was replaced by a newer one during which the cleanup of old data files does not expire it, similar
