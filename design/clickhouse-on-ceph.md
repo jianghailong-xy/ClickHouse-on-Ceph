@@ -1,6 +1,8 @@
 # ClickHouse on Ceph: native RADOS storage, elastic shards, and an external merge service
 
-Status: draft for review, 2026-12-01. Target: private fork (no upstream compatibility constraints).
+Status: draft, revision 2, 2026-12-01. Target: private fork (no upstream compatibility constraints).
+
+Revision 2 incorporates the review of revision 1 (see section 13 for the list of changes).
 
 ## 1. Goals and non-goals
 
@@ -8,138 +10,212 @@ Goals:
 
 1. **G1 — Native RADOS storage.** Part files are written to and read from Ceph through librados, without RGW.
 2. **G2 — Elastic shards.** The number of shards can be increased or decreased online, without copying table data.
-3. **G3 — Compaction as a service.** Merges (and later mutations) run in a separate, independently scalable
-   process instead of inside the query-serving `clickhouse-server`.
+3. **G3 — Compaction as a service.** Merges and mutations run on dedicated nodes, independently scalable, instead
+   of inside the query-serving nodes.
 
-Non-goals (for the first iterations): cross-datacenter Ceph, transactions (`MergeTreeTransaction`),
-upstream mergeability, compatibility with zero-copy replication.
+Non-goals for the first iterations: cross-datacenter Ceph, `MergeTreeTransaction`, upstream mergeability,
+compatibility with zero-copy replication, storage policies with several volumes, `ALTER ... FREEZE`,
+`MOVE PART TO SHARD`.
 
 ## 2. Key observation: the three goals are one architecture
 
-Implementing the three goals independently on top of `ReplicatedMergeTree` leads to three hard problems:
+Implementing the goals independently on top of `ReplicatedMergeTree` leads to three hard problems:
 
 - Every replica of `ReplicatedMergeTree` owns its own copy of every part. On shared storage this requires
   zero-copy replication (`allow_remote_fs_zero_copy_replication`), which is documented as not production-ready
-  and is a long-standing source of data loss bugs (reference counting of shared blobs across replicas).
+  (`src/Storages/MergeTree/MergeTreeSettings.cpp`, the description of `remote_fs_execute_merges_on_single_replica_time_threshold`).
 - Resharding with per-shard data ownership means moving rows between shards. Parts mix rows of all sharding-key
   values, so this requires rewriting data. The existing `PartMovesBetweenShardsOrchestrator`
-  (`part_moves_between_shards_enable`) moves whole parts, which only helps if parts are already split by
-  destination shard, and is experimental and limited to one move at a time.
+  (`part_moves_between_shards_enable`) moves whole parts, is experimental, and coordinates one movement at a
+  time (see the `TODO` in `src/Storages/MergeTree/PartMovesBetweenShardsOrchestrator.h`).
 - An external merger must commit its result into the replication log of every replica of the shard, and race
   with `DROP PARTITION`, `REPLACE PARTITION`, mutations, and the replicas' own merge selection.
 
-All three become simple if **data and its part catalog live in shared storage, and ClickHouse nodes are
-stateless compute over that catalog**:
+All three become tractable if **data and its part catalog live in shared storage, and query nodes are stateless
+compute over that catalog**:
 
-- G1 gives the shared data plane (RADOS).
-- A **shared part catalog** in Keeper (the control plane) is the single source of truth for which parts exist.
-  There is no per-replica part set, so no zero-copy reference counting.
-- Data is split into a fixed number of **buckets**. A shard is only "the set of nodes that serves a subset of
-  buckets for reads". Changing the number of shards changes a small bucket → shard map; no data moves (G2).
-- A merge is a catalog transaction "replace parts A, B, C by part D". Any process with access to RADOS and Keeper
-  can perform it, including a dedicated merge service (G3).
+- An object storage (S3/MinIO today, RADOS with G1) is the data plane.
+- A **shared part catalog** in Keeper is the single source of truth for which parts exist, ordered by a
+  **catalog log**. There is no per-replica part set and no zero-copy.
+- Data can be split into **buckets**. A shard is only "the set of nodes that serves a subset of buckets for
+  reads". Changing the number of shards changes a small bucket → shard map; no data moves (G2).
+- A merge is a catalog commit "replace parts A, B, C by part D". Any node with access to the object storage and
+  Keeper can perform it, including dedicated merge nodes (G3).
 
-This is the same direction as the "shared-storage MergeTree" designs used by cloud ClickHouse deployments. The
-rest of this document describes it in terms of the code that exists in this repository.
+**The catalog does not depend on RADOS.** It is built and tested on the existing `s3` (MinIO) and
+`local_blob_storage` object storages, which stateless tests already have. The RADOS backend is a parallel track
+that only has to pass an object-storage conformance suite. This puts the riskiest work (the commit and garbage
+collection protocols) first, and keeps Ceph off the critical path.
 
 ```
                  ┌──────────── query / insert nodes (stateless) ────────────┐
-   clients ──►   │  node-1 (buckets 0..127)   node-2 (128..255)   node-3 ... │
+   clients ──►   │  node-1 (buckets 0..7)     node-2 (8..15)     node-3 ...  │
                  └──────┬──────────────────────────┬──────────────────────────┘
-                        │ catalog reads / commits  │  part data (librados, local FS cache)
+                        │ catalog log / commits    │ part data (object storage, local FS cache)
                         ▼                          ▼
-                 ┌──────────────┐          ┌────────────────────┐
-                 │ ClickHouse   │◄────────►│ Ceph RADOS pool    │
-                 │ Keeper       │          │ (replicated / EC)  │
-                 │ - catalog    │          └────────────────────┘
-                 │ - bucket map │                    ▲
-                 │ - merge queue│                    │
+                 ┌──────────────┐          ┌─────────────────────────────────┐
+                 │ ClickHouse   │◄────────►│ object storage                  │
+                 │ Keeper       │          │ RADOS: meta pool (replicated) + │
+                 │ - catalog log│          │        data pool (repl. or EC)  │
+                 │ - blobsets   │          │ or S3 / MinIO                   │
+                 │ - bucket map │          └─────────────────────────────────┘
+                 │ - merge queue│                    ▲
                  └──────▲───────┘                    │
                         │ assignments / commits      │ read sources, write result
                  ┌──────┴────────────────────────────┴───┐
-                 │ merge service: scheduler + N workers  │
-                 │ (`clickhouse merger`)                  │
+                 │ merge nodes: `clickhouse-server` with  │
+                 │ role `merge_worker` (no query serving) │
                  └───────────────────────────────────────┘
 ```
 
-## 3. G1 — `RadosObjectStorage`
+## 3. Existing code to build on
 
-### 3.1 Where it plugs in
+The tree already contains extension points for a shared-storage `MergeTree`. The design uses them instead of
+parallel implementations:
 
-Disks are built from an `IObjectStorage` plus an `IMetadataStorage`
-(`src/Disks/DiskObjectStorage/`). Add:
+- `MetadataStorageType::Keeper` (`src/Disks/DiskType.h`) and `MetadataStorageFromKeeper`, registered only under
+  `#if CLICKHOUSE_CLOUD` in `MetadataStorageFactory.cpp`. To be evaluated as a reference; the catalog itself does
+  not go through `IMetadataStorage` (section 5.3).
+- `src/Disks/DiskObjectStorage/Replication/` (`BlobKillerThread`, `BlobCopierThread`, `ObjectStorageRouter`):
+  candidates for the blob deletion worker of garbage collection.
+- `src/Storages/MergeTree/Compaction/`: merge selectors operating on `PartProperties`, parts collectors, and merge
+  predicates, including `DistributedMergePredicate`. The merge scheduler (section 8) is another
+  `IPartsCollector` + `IMergePredicate` pair over the catalog.
+- `tests/clickhouse-test` options `--replace-replicated-with-shared` and `--replace-non-replicated-with-shared`,
+  and the `shared_merge_tree` / shared-catalog test tags: the harness for running the existing stateless tests
+  against the new engine.
+- Parallel replicas with `parallel_replicas_custom_key` (including the `range` filter type and
+  `parallel_replicas_custom_key_range_lower` / `_upper`): the query-plan pieces for splitting work by key range
+  (section 7).
+
+## 4. G1 — `RadosObjectStorage`
+
+### 4.1 Where it plugs in
 
 - `src/Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.{h,cpp}` implementing `IObjectStorage`.
 - `ObjectStorageType::Rados` in `src/Disks/DiskType.h`.
-- `registerRadosObjectStorage` in `ObjectStorageFactory.cpp`, registering types `rados` and `rados_plain`.
+- `registerRadosObjectStorage` in `ObjectStorageFactory.cpp`, registering type `rados` only. There is no
+  `rados_plain` / `rados_plain_rewritable`: those metadata types rely on prefix listing (section 4.6).
 - `ReadBufferFromRados` (seekable, `supportsReadAt` for parallel ranged reads through `readBigAt`) and
   `WriteBufferFromRados` (asynchronous, bounded in-flight window).
 
-Because it is an ordinary object storage, the filesystem cache (`type=cache` disk), the prefetch thread pool,
-`ReadBufferFromRemoteFSGather`, and the background-I/O scheduling settings work unchanged.
+The filesystem cache (`type=cache` disk), the prefetch thread pool, `ReadBufferFromRemoteFSGather`, and the
+background-I/O scheduling settings work unchanged.
 
-### 3.2 Linking librados: use the C API, loaded with `dlopen`
+### 4.2 Linking librados
 
-ClickHouse is built hermetically with its own libc++ and a static binary. The librados **C++** API
-(`librados::bufferlist`, `std::string` in signatures) is compiled against libstdc++ and is ABI-incompatible with
-libc++. Building Ceph from source in `contrib/` would pull in most of Ceph's build (Boost, its own CMake, many
-dependencies) and is not reasonable to maintain.
+The glibc build of ClickHouse links glibc dynamically (`-lc -lm -lrt -lpthread -ldl`) but everything else
+statically, with its own libc++ and jemalloc; the `USE_MUSL` build is fully static (`-static-pie`,
+`cmake/linux/default_libs.cmake`). The librados **C++** API uses libstdc++ types and is ABI-incompatible with
+libc++, and building Ceph in `contrib/` is not maintainable.
 
-Decision: use the stable **C API** (`rados/librados.h`) and load `librados.so.2` at runtime with `dlopen`,
-resolving the symbols we need into a function table (`RadosAPI`). Consequences:
+Decision D1: use the stable **C API** (`rados/librados.h`), loaded at runtime with `dlopen("librados.so.2")`
+into a function table `RadosAPI`. Only the C header is vendored (`contrib/librados-headers/`).
 
-- The ClickHouse binary keeps building without Ceph present; a `rados` disk fails at startup with a clear
-  exception if `librados.so.2` cannot be loaded.
-- Only the C header is vendored (`contrib/librados-headers/`, LGPL-2.1 headers; dynamic loading keeps the
-  binary free of LGPL code).
-- The C API covers everything needed: `rados_aio_write`, `rados_aio_read`, `rados_aio_remove`, compound
-  `rados_write_op_*` / `rados_read_op_*`, xattrs, omap, and object versions.
-- `copyObject` is implemented as streaming read + write. Copies are rare (`ALTER ... FREEZE`, backups,
-  `MOVE PARTITION`), so a server-side copy is not needed in phase 1.
+Supported build matrix:
 
-### 3.3 Object layout and striping
+| Build | `rados` disk |
+|-------|--------------|
+| glibc release, debug, ASan, UBSan (x86_64, aarch64) | supported |
+| MSan, TSan | not supported (uninstrumented `.so` produces false positives / missed races); RADOS code is tested in ASan |
+| `USE_MUSL` (static-pie) | not supported: cannot load a glibc shared library |
+| macOS, FreeBSD | not supported |
 
-RADOS objects have a size limit (`osd_max_object_size`, 128 MiB by default) and perform best at a few MiB.
-Part files can be much larger, so `RadosObjectStorage` stripes one logical object (one `StoredObject`) over
-several RADOS objects:
+In unsupported builds the disk type is registered but throws `SUPPORT_IS_DISABLED` at creation. Those builds can
+still use Ceph through RGW with `type=s3`.
 
-- `<key>` — the head object. Holds stripe 0 and xattrs: `ch.size` (logical size), `ch.stripe` (stripe size,
-  default 4 MiB, configurable), `ch.count` (number of stripes).
-- `<key>.<n>` for `n >= 1` — the following stripes.
+Rules that follow from loading a foreign shared library into the process:
 
-The head xattrs are written last, in `finalize` of the write buffer. A head without `ch.size` is an incomplete
-object and is treated as non-existent by `exists` and `getObjectMetadata`. Atomicity of a part is still provided
-by the metadata layer (local metadata or the catalog), not by the object storage.
+- **Allocators.** The binary is linked with `--no-export-dynamic` (`CMakeLists.txt`), so `librados.so` uses glibc
+  `malloc`, not jemalloc. Memory crosses the boundary only as caller-owned buffers (we pass our buffers to
+  `rados_aio_write` / `rados_aio_read`). Every buffer returned by librados (`rados_getxattrs` iterators,
+  operation outputs) is released with the matching librados function (`rados_getxattrs_end`, `rados_buffer_free`),
+  never with `free`. Memory allocated inside librados is not counted by `MemoryTracker`; this is documented and
+  bounded by the in-flight operation window.
+- **Threads and callbacks.** librados completion callbacks run on librados' own finisher threads, which have no
+  `ThreadStatus` and no `MemoryTracker`. Callbacks only store the result and signal a `std::promise` / eventfd;
+  they never allocate through ClickHouse code, throw, or block. All further processing happens on ClickHouse
+  threads.
+- **Buffer lifetime and cancellation.** An aio operation may complete after the query that issued it was
+  cancelled. Each in-flight operation owns its buffer through a shared state that the callback releases;
+  cancellation never frees buffers of in-flight operations. `rados_aio_cancel` is used where the linked Ceph
+  version provides it (checked at load time).
+- **`CMakeLists.txt`.** The comment "The main clickhouse binary does not use dlopen" is updated; the
+  `--no-export-dynamic` flag stays, which is what keeps librados on its own allocator.
+- **Version skew.** A minimum tested Ceph release is fixed in P1 (initially Reef, 18.2). At load time, the
+  presence of every required symbol is checked, and the disk fails to start with a clear exception listing missing
+  ones.
 
-Reads map an offset range to stripes and issue parallel `rados_aio_read` calls. Removal deletes all stripes.
+Alternative considered: an out-of-process RADOS sidecar (local RPC over a Unix socket or shared memory). It
+removes every in-process concern above and works with all builds, at the cost of one extra copy and a daemon to
+operate. It is the fallback if P1 shows the in-process integration to be unstable; RGW S3 remains available
+for unsupported builds in any case.
 
-We do not use `libradosstriper`: it is effectively unmaintained, and its locking per object adds round trips
-we do not need, because our objects are immutable once written.
+### 4.3 Pools
 
-### 3.4 Small files
+Two pools, as is standard for Ceph services:
+
+- **meta pool** (replicated, never erasure-coded): part manifests, blobset journals (section 5.6), catalog
+  snapshots. Small objects; manifests and journals use omap, which replicated pools support.
+- **data pool** (replicated or erasure-coded): part file data. Every object is written once with
+  `rados_write_full`, never partially overwritten or appended, so erasure-coded pools work without
+  `allow_ec_overwrites`. The data pool does not use omap.
+
+### 4.4 Object layout and striping
+
+RADOS objects have a size limit (`osd_max_object_size`, 128 MiB by default), a per-write limit
+(`osd_max_write_size`, 90 MiB by default), and perform best at a few MiB. One logical object (one `StoredObject`)
+is striped over several RADOS objects:
+
+- `<key>.<n>` for `n >= 1` — stripes 1..N-1, each written with one `rados_write_full` of at most `stripe_size`
+  (default 4 MiB, must be below `osd_max_write_size`).
+- `<key>` — the head object: stripe 0 plus xattrs `ch.size`, `ch.stripe`, `ch.count`.
+
+The head is written last, after all other stripes completed, as one compound `rados_write_op`:
+`rados_write_op_create` (`LIBRADOS_CREATE_EXCLUSIVE`), `rados_write_op_write_full`,
+`rados_write_op_setxattr` × 3. An object either has a complete head or no head, so there is no "incomplete
+object" state. Stripes without a head are orphans and are removed by garbage collection (section 5.6).
+
+Reads map an offset range to stripes and issue parallel `rados_aio_read` calls. Removal deletes all stripes
+(head last). `libradosstriper` is not used: it is effectively unmaintained and its per-object locking adds round
+trips not needed for immutable objects.
+
+### 4.5 Small files
 
 A wide part has 2–3 files per column plus `checksums.txt`, `columns.txt`, `count.txt`, marks, and indices.
-Thousands of tiny RADOS objects per part are slow to write and expensive for the OSDs (per-object metadata in
-BlueStore/RocksDB). Mitigations, in order of preference:
+Mitigations, in order of preference:
 
-1. Use the existing packed part storage (`DataPartStorageOnDiskPacked`, one `data.packed` archive per part,
-   `max_bytes_to_buffer_for_packed_part`) for small and medium parts.
-2. Prefer compact parts for fresh inserts (`min_bytes_for_wide_part`, `min_rows_for_wide_part`).
+1. Packed part storage (`DataPartStorageOnDiskPacked`, one `data.packed` archive per part,
+   `max_bytes_to_buffer_for_packed_part`) for small and medium parts. Projections are stored outside the
+   archive, so a part with projections has more objects.
+2. Compact parts for fresh inserts (`min_bytes_for_wide_part`, `min_rows_for_wide_part`).
 3. Large wide parts keep one object per file; those files are large, so striping applies.
 
-### 3.5 Listing
+Packed parts buffer the whole part in memory; the number of parts written concurrently by one insert is bounded
+by the number of partitions × buckets touched (section 7.1), which is why the default `bucket_count` is low.
 
-RADOS has no ordered prefix listing: `rados_nobjects_list_*` enumerates a whole pool (or namespace) in placement
-group order. Therefore:
+### 4.6 Listing
 
-- `supportsPrefixListing`, `supportsDelimitedListing` return `false`; `listObjects` / `iterate` are implemented
-  only for the whole namespace and used only by garbage collection and `clickhouse disks`.
-- Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`.
-  Supported: `local` (phase 1) and the shared catalog (phase 2 onwards).
-- Each table uses its own RADOS namespace (`rados_ioctx_set_namespace`), so garbage collection lists only that
-  table's objects.
+RADOS has no ordered prefix listing. Listing enumerates placement groups; a namespace is a filter, not a
+partition, so listing one namespace still walks every PG of the pool. Therefore:
 
-### 3.6 Configuration
+- `supportsPrefixListing` and `supportsDelimitedListing` keep their default `false`. `listObjects` / `iterate` are
+  only used by the pool-wide orphan scan (section 5.6) and `clickhouse disks`.
+- The orphan scan is one pool-wide scan for all tables (`LIBRADOS_ALL_NSPACES`), parallelized over PG slices with
+  `rados_object_list_slice`, not a scan per table.
+- Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`. Supported:
+  `local` (for plain `MergeTree` / `ReplicatedMergeTree` on RADOS) and the shared catalog.
+
+### 4.7 Timeouts, errors, full pool
+
+- librados blocks indefinitely on an inactive PG or a full pool unless timeouts are set. The disk setting
+  `op_timeout_ms` is applied through `rados_conf_set` as `rados_osd_op_timeout` and `rados_mon_op_timeout`; a timed
+  out operation raises a retryable network exception.
+- `-ENOSPC` / `-EDQUOT` map to `NOT_ENOUGH_SPACE`. A pool quota is the way to cap a cluster's usage.
+- Inserts are rejected early when the pool's used ratio (`rados_ioctx_pool_stat`, polled in the background)
+  exceeds a disk setting `max_pool_used_ratio`, so that merges, which need temporary headroom, can still finish.
+
+### 4.8 Configuration
 
 ```xml
 <storage_configuration>
@@ -149,13 +225,15 @@ group order. Therefore:
             <object_storage_type>rados</object_storage_type>
             <metadata_type>local</metadata_type>
             <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>  <!-- or <mon_host> -->
-            <client_name>client.clickhouse</client_name>
-            <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
-            <pool>clickhouse</pool>
+            <client_name>client.clickhouse-query</client_name>
+            <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+            <data_pool>clickhouse-data</data_pool>
+            <meta_pool>clickhouse-meta</meta_pool>
             <namespace_prefix>prod</namespace_prefix>
             <stripe_size>4194304</stripe_size>
             <max_inflight_ops>64</max_inflight_ops>
             <op_timeout_ms>30000</op_timeout_ms>
+            <max_pool_used_ratio>0.85</max_pool_used_ratio>
         </ceph>
         <ceph_cache>
             <type>cache</type>
@@ -167,283 +245,507 @@ group order. Therefore:
 </storage_configuration>
 ```
 
-One `rados_t` cluster handle per disk (it is thread-safe and multiplexes connections); one `rados_ioctx_t` per
-namespace.
+One `rados_t` cluster handle per disk (thread-safe, multiplexes connections); one `rados_ioctx_t` per
+(pool, namespace).
 
-### 3.7 Other `IObjectStorage` details
+### 4.9 Other `IObjectStorage` details
 
 - `getType` → `Rados`; `isRemote` → `true`; `supportsCache` → `true`.
-- `getObjectMetadata`: `ch.size` xattr plus the object version (`rados_get_last_version`) as the etag;
-  `supportsObjectGenerationComparison` → `true`.
-- `createKeyGenerator`: random keys (as for S3: `<prefix>/<random 32 chars>`) to spread objects over PGs.
-- Throttling: reuse the existing remote read/write throttlers and `IOSchedulingSettings`.
+- `getObjectMetadata`: `ch.size` xattr; the etag is the object version taken from the completion of the read
+  (`rados_aio_get_version`), not from `rados_get_last_version`, which is per-`ioctx` state and is racy with a
+  shared `ioctx`. `supportsObjectGenerationComparison` keeps its default (`true`).
+- `createKeyGenerator`: random keys, to spread objects over PGs. For catalog tables, keys are
+  `<blobset_uuid>/<random>` (section 5.6).
+- Throttling: the existing remote read/write throttlers and `IOSchedulingSettings`.
 - Profile events: `RadosReadRequests`, `RadosWriteRequests`, `RadosRemoveRequests`, `RadosReadBytes`,
-  `RadosWriteBytes`, `RadosRequestErrors`, `RadosRequestMicroseconds`.
+  `RadosWriteBytes`, `RadosRequestErrors`, `RadosRequestMicroseconds`, `RadosTimeouts`.
 
-### 3.8 What G1 alone delivers
+### 4.10 Security
+
+cephx users per role, with capabilities restricted to the ClickHouse pools:
+
+| Role | data pool | meta pool | Notes |
+|------|-----------|-----------|-------|
+| query/insert node | read, write | read, write | writes new blobs, manifests, journals; never deletes |
+| merge node | read, write | read, write | same as query node |
+| GC leader (on merge nodes) | read, write, delete | read, write, delete | the only role that deletes |
+
+RADOS caps cannot separate "write" from "delete" for an object (`w` covers both), so the separation is
+enforced by using a distinct cephx user (and keyring) for the GC process, and by the code never deleting
+outside garbage collection. Namespaces are per table (`<namespace_prefix>/<table_uuid>`), which allows
+per-tenant caps (`namespace=` in `osd` caps) when tables belong to different tenants.
+
+### 4.11 What G1 alone delivers
 
 A `rados` disk usable by plain `MergeTree` and by `ReplicatedMergeTree` with full copies per replica (no
-zero-copy). This is useful on its own and is the foundation for the rest.
+zero-copy). Useful on its own, and the RADOS backend of the catalog engine.
 
-## 4. Shared part catalog and the `SharedCatalogMergeTree` engine
+## 5. Shared part catalog and the `SharedCatalogMergeTree` engine
 
-This is the foundation of G2 and G3.
+### 5.1 Engine
 
-### 4.1 Engine
+A new engine family `SharedCatalogMergeTree` (`Replacing`, `Aggregating`, `Summing`, `Collapsing`,
+`VersionedCollapsing` variants via the same `MergingParams`), derived from `MergeTreeData`. It reuses everything
+below the part level (readers, writers, `MergeTask`, `MutateTask`, indices, projections) and replaces the
+part-set management of `ReplicatedMergeTree`:
 
-A new engine family `SharedCatalogMergeTree` (with `Replacing`, `Aggregating`, `Summing`, `Collapsing`,
-`VersionedCollapsing` variants via the same `MergingParams` as other `MergeTree` engines), derived from
-`MergeTreeData`. It reuses everything below the part level (readers, writers, `MergeTask`, indices, projections)
-and replaces the part-set management of `ReplicatedMergeTree`:
+| Concern            | `ReplicatedMergeTree`                    | `SharedCatalogMergeTree`                       |
+|--------------------|-------------------------------------------|------------------------------------------------|
+| Set of parts       | per replica, in local metadata + Keeper   | one global catalog, ordered by a catalog log   |
+| Data copies        | one per replica (or zero-copy)            | exactly one, in object storage                 |
+| Replication        | replication log + fetches                 | none: nodes apply the catalog log              |
+| Merges, mutations  | each replica executes log entries         | executed once, committed atomically            |
+| Durability         | number of replicas                        | object storage (Ceph replication or EC)        |
 
-| Concern            | `ReplicatedMergeTree`                    | `SharedCatalogMergeTree`                      |
-|--------------------|-------------------------------------------|-----------------------------------------------|
-| Set of parts       | per replica, in local metadata + Keeper   | one global catalog in Keeper                  |
-| Data copies        | one per replica (or zero-copy)            | exactly one, in RADOS                         |
-| Replication        | replication log + fetches                 | none: nodes watch the catalog                 |
-| Merges             | each replica executes log entries         | executed once, by anyone, committed atomically |
-| Durability         | number of replicas                        | Ceph pool (replication or erasure coding)     |
+Databases containing such tables must be `Replicated` (section 5.10).
 
-### 4.2 Keeper layout
+### 5.2 Keeper layout
 
 ```
-/clickhouse/scmt/<table_uuid>/
-    metadata              -- CREATE query + metadata version (for ALTER)
-    bucket_count          -- fixed at CREATE time
-    block_numbers/<partition_id>      -- sequential nodes, as in ReplicatedMergeTree
-    dedup/<partition_id>/<hash>       -- insert deduplication
-    parts/<bucket>/<partition_id>     -- "partition-bucket" node (its version is the fence, see 4.4)
-    parts/<bucket>/<partition_id>/<part_name> -- part record
-    removed/<seq>         -- parts removed from the catalog, waiting for GC
-    readers/<node_id>     -- ephemeral: oldest catalog version still in use by the node
-    bucket_map            -- see section 5
-    merges/...            -- see section 6
+/clickhouse/scmt/tables/<table_uuid>/
+    metadata              -- CREATE query; version bumped by every ALTER
+    layout_version        -- bumped only by ALTERs that require data conversion (section 9.2)
+    log/<epoch>/entry-<seq>    -- the catalog log (section 5.4)
+    log_epoch             -- current log epoch
+    snapshot              -- pointer to the latest catalog snapshot object in the meta pool and its log position
+    parts/<part_uuid>     -- existence record of each active part (for commit checks), small
+    fences/<partition_id> -- bumped by DROP/REPLACE PARTITION of that partition (section 5.5)
+    truncate_fence        -- bumped by TRUNCATE and table-wide drops
+    dedup/<partition_id>/<hash>  -- insert deduplication (section 5.9)
+    readers/<node_id>     -- reader positions (section 5.7)
+    bucket_map            -- see section 7
+    merges/queue/<id>, merges/workers/<node_id>  -- see section 8
+/clickhouse/scmt/blobsets/<blobset_uuid>   -- cluster-wide, see section 5.6
+    owner, state, refs/<part_uuid>
 ```
 
-A part record is small: part name, bucket, row count, bytes, a manifest key, and the checksum of the manifest.
-The **part manifest** is a RADOS object (`<namespace>/manifests/<part_name>-<uuid>`) whose omap maps each file
-name of the part to its blob key and size, which is what `DiskObjectStorageMetadata` stores per file today. This
-keeps Keeper memory proportional to the number of parts, not files.
+### 5.3 Parts, manifests, and part storage
 
-Keeper keeps all data in memory. With ~200 bytes per part record, 1 million active parts take ~200 MB, which is
-acceptable; the merge policy (section 6) must keep the number of active parts per partition-bucket bounded.
+A **part manifest** is immutable once committed and contains everything needed to load a part with one read
+operation: the file list with blob keys and sizes (what `DiskObjectStorageMetadata` stores per file today), the
+contents of `columns.txt`, `checksums.txt`, `count.txt`, the minmax index, `ttl.txt`, `serialization.json`,
+`metadata_version.txt`, the default compression codec, and the list of projections with their own file lists. It
+does not contain the part name, so a part can be committed under a name decided at commit time (section 5.4).
 
-### 4.3 Metadata storage
+The manifest is accessed through an interface `IPartManifestStore` with two layouts:
 
-A new `IMetadataStorage` implementation, `MetadataStorageFromPartManifest`, resolves the files of a part through
-its manifest (cached in memory; manifests are immutable). Each node keeps the catalog in memory and receives
-updates through Keeper watches on `parts/` (batched: one watch per partition-bucket node with
-`ListRequest`, plus a version counter node to detect changes cheaply).
+- **RADOS (meta pool, omap):** object `manifests/<part_uuid>`. The omap holds one key per file
+  (`f/<file name>` → blob key, size) and one key per projection file (`p/<projection>/<file name>`); the small part
+  files (`columns.txt`, `checksums.txt`, …) are stored as omap values `s/<file name>`, and the omap header holds the
+  format version and checksum. The writer builds it with one `rados_write_op` (`rados_write_op_create`
+  exclusive + `rados_write_op_omap_set2` + `rados_write_op_omap_set_header`), and a reader loads it with one
+  `rados_read_op_omap_get_vals2` (paginated for parts with very many files). Omap also allows reading a single
+  entry (`rados_read_op_omap_get_vals_by_keys2`), useful for loading only `columns.txt` and `checksums.txt` of parts
+  in buckets the node does not serve. The meta pool is replicated, so omap is available; the data pool, which may be
+  erasure-coded, never uses omap.
+- **S3 / MinIO / `local_blob_storage`:** one plain object `manifests/<part_uuid>` with the same content serialized
+  as a single binary document. This is the layout used in P1, before the RADOS track lands.
 
-### 4.4 Write path (`INSERT`)
+The catalog log entry for an added part carries what the merge scheduler and query planning need without reading
+the manifest: part UUID, partition ID, bucket, block range, level, data version, metadata version, rows, bytes,
+TTL min/max infos, projection names, creation time, and the manifest checksum. This is about 400–500 bytes per
+part.
 
-1. Split the block by partition and by bucket (`bucket = sipHash64(sharding_key) % bucket_count`). Bucket
-   splitting is the same mechanism as partition splitting in `MergeTreeDataWriter::splitBlockIntoParts`.
-2. Write each part to RADOS (packed or compact for small inserts) and write its manifest.
-3. Commit with one Keeper `multi`:
-   - allocate the block number (as `ReplicatedMergeTree` does);
-   - create the dedup node (fails if it exists → the insert is a duplicate, delete the written blobs);
-   - create the part record;
-   - `set` the partition-bucket node (bumps its version).
-4. If the commit fails for a non-duplicate reason, the written blobs are garbage-collected (section 4.6).
+Part storage is implemented at the `IDataPartStorage` level, not as an `IMetadataStorage`:
+`IMetadataStorage` models a filesystem (directories, `moveDirectory`, `createHardLink`, `replaceFile`; about 85
+virtual methods in `IMetadataStorage.h`), and `MergeTreeData` discovers parts by scanning disks (`loadDataParts`)
+and deletes outdated parts itself (`grabOldParts`). The new pieces:
 
-Any node can insert into any bucket: bucket ownership (section 5) is for reads only.
+- `DataPartStorageFromManifest` (a new `MergeTreeDataPartStorageType`): reads part files through the manifest and
+  the object storage directly. A writer variant accumulates the manifest while writing blobs into the attempt's
+  blobset; "renaming" a temporary part to its final name is a no-op because nothing in storage depends on the name.
+- `SharedCatalogMergeTree::loadDataParts` builds the part set from the catalog (snapshot + log), not from disks.
+- Local cleanup of outdated parts (`grabOldParts`, `clearOldPartsFromFilesystem`) and of temporary directories is
+  disabled for the engine; garbage collection (section 5.6) replaces it.
+- `format_version.txt` moves into the `metadata` node.
+- `DETACH PART` / `ATTACH PART` become catalog operations: a detached part is a catalog record in state
+  `detached` that still references its blobset, so it is not garbage-collected.
 
-### 4.5 Read path
+This is the largest piece of work in the catalog phase (P1).
 
-A node reads the parts of the buckets it serves, from its in-memory catalog snapshot. Primary key analysis,
-skip indices, and the filesystem cache work as today. A query pins the snapshot it started with, and parts
-removed from the catalog after the snapshot remain readable until the query ends (section 4.6).
+### 5.4 Catalog log and block numbers
 
-### 4.6 Garbage collection and safe deletion
+All changes to the catalog are entries of a totally ordered **catalog log**: sequential Keeper nodes
+`log/<epoch>/entry-<seq>`, appended in the same `multi` as the commit checks. Entry types: `ADD_PARTS`,
+`REPLACE_PARTS` (merge or mutation result), `DROP_RANGE` (tombstone), `MUTATION`, `ALTER_METADATA`,
+`DETACH`, `ATTACH`.
 
-A part removed from the catalog (by a merge, `DROP PARTITION`, `TRUNCATE`, TTL) cannot be deleted immediately,
-because other nodes may still be reading it. Epoch-based reclamation:
+The **catalog version** of a node is the position `(epoch, seq)` of the last applied entry. Every node applies the
+same entries in the same order, so all views are prefixes of one history. Nodes learn about new entries through a
+watch on `log/<epoch>`. Catalog snapshots (state at a position, written by the GC leader to the meta pool, pointed
+to by `snapshot`) bound startup time: a node loads the snapshot, then applies the log from the snapshot position.
+Log entries older than both the latest snapshot and the minimum reader position (section 5.7) are deleted.
 
-- Every catalog commit that removes parts appends `removed/<seq>` with the removed part records.
-- Each node publishes in `readers/<node_id>` (ephemeral) the oldest catalog `seq` used by any running query.
-- A GC leader (Keeper leader election, in the merge service) deletes blobs and manifests of `removed/<seq>`
-  entries with `seq` lower than the minimum over all `readers/*`, plus a safety delay
-  (`old_parts_lifetime`), then deletes the entries.
-- Blobs written by failed inserts or failed merges are never referenced by the catalog. They are found by a
-  slow periodic scan of the table namespace (section 3.5) that deletes unreferenced objects older than a
-  threshold (for example 24 hours).
+**Block numbers are commit positions.** A part's block number is `epoch << 32 | seq` of the log entry that added
+it, which Keeper assigns atomically when the `multi` succeeds. The committing node learns it from the `multi`
+response; other nodes from the log. Consequences:
 
-Blobs are deleted only by GC and only once they are unreachable, so there is no reference counting.
+- There are no in-flight block numbers, so an insert can never land inside a range that was already merged, and
+  merge selection needs no committing-blocks check (unlike `ReplicatedMergeTree`, which allocates numbers through
+  `EphemeralLockInZooKeeper` before commit and must avoid in-flight numbers in its merge predicate).
+- There is no shared counter to compare-and-set, so concurrent inserts from many nodes do not retry against each
+  other.
+- A mutation's version is the position of its `MUTATION` entry: it applies to every part whose data version is
+  lower, in every partition, without allocating per-partition numbers.
 
-## 5. G2 — Elastic shards
+The sequence counter of a Keeper parent is 32-bit. When it passes 2^31 − 2^20, the next commit creates
+`log/<epoch + 1>` and updates `log_epoch`; block numbers keep increasing because the epoch is their high part.
 
-### 5.1 Buckets
+### 5.5 Commit protocols
 
-`bucket_count` is fixed at `CREATE TABLE` (default 256, power of two). A part belongs to exactly one
-`(partition, bucket)`. Merges never cross buckets. The bucket is exposed as a virtual column `_bucket`, and
-partition pruning also prunes by bucket, so a filter on the sharding key reads only one bucket.
+All commits are one Keeper `multi`. "Fences" are the only cross-operation conflict checks; inserts never bump
+anything that merges check, so continuous inserts do not abort merges.
 
-Trade-off: more buckets give finer rebalancing but more parts (each insert creates up to
-`min(bucket_count, distinct keys in block)` parts per partition). To limit this, inserts can use
-**insert-side bucket grouping**: an insert writes one part per *bucket group* of the current shard layout
-(buckets owned by the same shard), and the background merges split it later. **Phase 1 does not do this**;
-`bucket_count` is chosen so that `bucket_count × partitions` stays reasonable, and async inserts are recommended.
+**Insert.** All parts produced by one `INSERT` (one per partition, where the partition includes the bucket,
+section 7.1) are committed in one `multi`, so an insert is atomic:
 
-### 5.2 Bucket map
+1. `create` the dedup node(s) (fails → duplicate insert; the attempt's blobset is abandoned);
+2. `check` `layout_version` equals the version the parts were written with (fails → rewrite the parts with the
+   new structure and retry; rare);
+3. `create parts/<part_uuid>` for every part;
+4. for the attempt's blobset: `set state = committed` with the version read at attempt start, and `create
+   refs/<part_uuid>` (section 5.6);
+5. `create` the `ADD_PARTS` log entry.
 
-`/clickhouse/scmt/<table_uuid>/bucket_map` (or a cluster-wide map shared by tables with the same
-`bucket_count`) contains `epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas
-inside a shard serve the same buckets (for availability and load balancing), and they all read the same parts
-from the catalog.
+A Keeper `multi` has a request size limit (`max_request_size`); an insert touching very many partitions is split
+into several commits, and is then not atomic. A setting `max_partitions_per_insert_block` already bounds this.
 
-### 5.3 Distributed queries
+**Merge / mutation result.**
 
-The initiator (a `Distributed` table over `SharedCatalogMergeTree`, or the engine itself with a cluster
-setting) reads the bucket map snapshot (`epoch`), and sends to each shard the explicit list of buckets to read.
-Each shard applies `_bucket IN (...)` with bucket pruning. Because the list comes from one map snapshot and
-every node reads the same catalog, **each bucket is read exactly once, even if the map changes during the
-query**; the map only affects which node does the work (and has the warm cache).
+1. `remove parts/<uuid>` of every source part (fails if another merge or a drop already removed it);
+2. `check fences/<partition_id>` and `truncate_fence` versions recorded in the assignment;
+3. `check layout_version` recorded in the assignment;
+4. blobset `state = committed` + `refs/<new_part_uuid>`; for mutations, also `create refs/<new_part_uuid>` on every
+   source blobset whose files the new part reuses (section 5.6);
+5. `remove` the assignment;
+6. `create` the `REPLACE_PARTS` log entry.
 
-The same mechanism lets an initiator re-route the buckets of an unavailable shard to another one, at the cost of
-cold cache reads.
+**Drop / replace / truncate.** `DROP PARTITION`, `REPLACE PARTITION`, `TRUNCATE`, and TTL drops of whole parts
+commit a `DROP_RANGE` tombstone, bump the affected `fences/<partition_id>` (or `truncate_fence`), and do **not**
+remove the `parts/` records in the same `multi`: a table-wide drop would otherwise be a multi-megabyte request.
+Records and blobset references are removed asynchronously by the GC leader in small batches. Because a merge
+checks the fence, it cannot commit sources that a tombstone already dropped, even while their records still exist.
 
-This is similar to parallel replicas with `parallel_replicas_custom_key`; the implementation should reuse its
-query plan pieces where possible.
+**Defense in depth.** When applying a `REPLACE_PARTS` entry, every node verifies that all source parts are active
+in its view; a violation is a `LOGICAL_ERROR` exception and the entry is skipped identically on all nodes.
 
-### 5.4 Changing the number of shards
+### 5.6 Blobsets: shared blobs and garbage collection
+
+Blobs are shared between parts: `MutateTask` hardlinks files of columns it does not change
+(`src/Storages/MergeTree/MutateTask.cpp`), `ATTACH PARTITION FROM` / `REPLACE PARTITION FROM` share parts across
+tables, and `DETACH` keeps blobs alive. So blob lifetime needs reachability, tracked at the granularity of a
+**blobset**: the set of blobs written by one write attempt (one insert, merge, or mutation execution).
+
+- An attempt starts by creating `/clickhouse/scmt/blobsets/<uuid>` with `owner = <node_id, attempt id>`,
+  `state = writing`, and a heartbeat (the node's `mtime`, refreshed while writing). This is the **intent**: it
+  exists before any blob of the attempt is written.
+- Every blob key of the attempt is `<blobset_uuid>/<random>`. Before writing a blob, the writer records its key in
+  the blobset journal `journals/<blobset_uuid>` in the meta pool: on RADOS, one omap key per blob
+  (`rados_write_op_omap_set2`, batched per in-flight window), which needs no read-modify-write and tolerates
+  concurrent writers of the same attempt; on S3, a journal object rewritten on each part finalization.
+- A part references every blobset holding one of its files: `blobsets/<uuid>/refs/<part_uuid>`, created in the
+  part's commit (section 5.5).
+- A blobset is deleted when it is `committed` and has no `refs`, or when it is `abandoned`.
+
+**Garbage collection** is done by the GC leader (leader election among merge nodes):
+
+1. **Removed parts.** For each `REPLACE_PARTS` / `DROP_RANGE` entry older than the minimum reader position
+   (section 5.7) and older than `old_parts_lifetime` measured with Keeper time (the `ctime` of the log entry
+   compared to the `ctime` of a node the GC leader creates for the purpose, never the local clock): remove the
+   parts' `parts/` records (if still present) and their `refs` in all blobsets, then delete their manifests.
+2. **Unreferenced blobsets.** A `committed` blobset with no `refs`: `set state = deleting` (versioned), delete its
+   blobs from the journal, the journal, then the node.
+3. **Abandoned attempts.** A `writing` blobset whose owner node is not live (no `readers/<node_id>`) or whose
+   heartbeat is older than `blobset_heartbeat_timeout`: `set state = abandoned` **with the version last read**.
+   The owner's commit sets `state = committed` with the version it read at start, so exactly one of the two
+   succeeds. If GC wins, the attempt can never commit, and GC deletes its blobs. No time reasoning is needed for
+   safety; the heartbeat only bounds how long garbage lives.
+4. **Orphan scan (backstop).** A periodic pool-wide scan (section 4.6) deletes any blob whose key prefix names a
+   blobset that no longer exists in Keeper. This is safe without timestamps: the blobset node is created before
+   its first blob, and UUIDs are never reused, so a blob whose blobset node is gone can never be committed. It
+   catches blobs written by a paused "zombie" writer after GC abandoned its attempt.
+
+Trade-off of blobset granularity: a mutated part keeps its source blobset alive, including files of columns it
+rewrote, until no part references that blobset. Merges eventually rewrite all data into new blobsets, so this space
+overhead is temporary; `system.scmt_blobsets` shows it.
+
+### 5.7 Reader positions and safe deletion
+
+`readers/<node_id>` (ephemeral) contains the oldest catalog position and the oldest bucket-map epoch still used by
+any running query on the node.
+
+- A node creates `readers/<node_id>` **before** loading the catalog, with the position it will start from (the
+  snapshot position), so a starting node is always counted.
+- A query pins the node's current catalog version, which is never lower than the published position. The published
+  position advances as old queries finish.
+- If the Keeper session is lost, the ephemeral node disappears and GC may proceed without this node. Therefore, on
+  session loss the node stops accepting queries for the table, and cancels its running queries after
+  `session_loss_query_grace` (which must be well below `old_parts_lifetime`). It rejoins by recreating
+  `readers/<node_id>` and reloading the catalog.
+- A blob not found on read raises a retryable exception (`ABORTED`-like), never marks the part broken.
+
+### 5.8 Read path and consistency
+
+A query uses the catalog version pinned at its start. Primary key analysis, skip indices, and the filesystem
+cache work as today. Every node keeps the whole catalog **index** (log entries: names, ranges, sizes) of every
+table in memory, but loads manifests (and marks, primary indexes) only for the buckets it serves, lazily.
+
+Read-your-writes across nodes: the client may pass the catalog version returned by an insert (a new setting
+`scmt_min_catalog_version`, also forwarded by the initiator to shards); a node waits until it has applied that
+version before reading.
+
+### 5.9 Deduplication
+
+- Path: `dedup/<partition_id>/<hash>`; the partition ID includes the bucket.
+- Window: the GC leader keeps the last `replicated_deduplication_window` hashes per partition and the hashes
+  younger than `replicated_deduplication_window_seconds`, like `ReplicatedMergeTree`.
+- Async inserts: each flushed part carries the hashes of its sub-inserts; the commit creates one dedup node per
+  hash. On conflict, the duplicated sub-inserts are filtered out and the part is rewritten and retried, as in the
+  existing async insert deduplication of `ReplicatedMergeTree`.
+
+### 5.10 DDL, dictionaries, functions
+
+Stateless query nodes and merge nodes need the same table definitions, user-defined functions, dictionaries used
+in `DEFAULT` / `TTL` expressions, and named collections.
+
+- Databases with `SharedCatalogMergeTree` tables must be `Replicated`; the table UUID is stable across nodes.
+  Merge nodes are replicas of these databases (section 8.1).
+- UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
+  dictionaries are created by DDL in `Replicated` databases.
+- `DROP TABLE` marks the table dropped in Keeper; after `database_atomic_delay_before_drop_table_sec` the GC
+  leader removes all `refs` of its parts, which frees blobsets not shared with other tables, then the table's
+  Keeper subtree. `UNDROP` works until then.
+
+### 5.11 System tables and logs
+
+- `system.parts` shows catalog parts of the buckets the node serves, plus a column `bucket`; a setting shows all.
+- `system.part_log` entries are written by the node that performed the operation (a merge node for merges).
+- New: `system.scmt_catalog` (log position, snapshot, lag), `system.scmt_blobsets`, `system.merge_assignments`,
+  `system.bucket_map`.
+
+### 5.12 Backup
+
+`BACKUP TABLE` records the catalog at a position, and creates a `refs/backup-<id>` on every blobset referenced at
+that position, so GC keeps them while the backup copies blobs (or, for an "in-place" backup within the same Ceph
+cluster, permanently until the backup is deleted). `RESTORE` creates new parts in a new table referencing either
+copied blobsets or, in place, the same blobsets.
+
+## 6. Keeper sizing
+
+- Catalog index entries are ~400–500 bytes; with packed small parts and the merge policy keeping parts per
+  partition bounded, 1 million active parts per Keeper cluster is ~500 MB of log/snapshot data in Keeper memory
+  plus `parts/` records (~150 bytes each).
+- Commit rate = inserts (one per `INSERT`, independent of the bucket count because all parts of an insert are one
+  `multi`) + merges + mutations. Each commit is several Keeper operations, so this is measured in P1: Keeper
+  operations per second and memory at the target part count and insert rate.
+- Fallback if one Keeper cluster is not enough: assign tables to several Keeper clusters (the table's Keeper path
+  can already name an auxiliary ZooKeeper).
+
+## 7. G2 — Elastic shards
+
+### 7.1 Buckets as part of the partition key
+
+`bucket_count` is set at `CREATE TABLE` (default **16**; 1 for small tables; a power of two). The engine appends
+an implicit last component `_bucket = sipHash64(<sharding key>) % bucket_count` to the partition key. For a tuple
+partition key the partition ID is the components joined by `-` (for example `202612-5`), so:
+
+- block numbers, part naming, `ActiveDataPartSet`, and "merges never cross buckets" work with existing code, because
+  every bucket is a distinct partition;
+- partition pruning prunes buckets: a filter on the sharding key with a constant or `IN` list reads only the
+  matching buckets (the evaluation is shared with `optimize_skip_unused_shards`);
+- `parts_to_delay_insert` / `parts_to_throw_insert` apply per bucket.
+
+User-level partition commands (`DROP PARTITION 202612`, `system.parts.partition`) refer to the user partition
+value; the engine expands them to all bucket partitions and commits one tombstone with one fence bump per bucket
+partition.
+
+Cost: an insert produces up to `min(bucket_count, distinct sharding-key hashes)` parts per user partition, and the
+minimum part count is `bucket_count × partitions`. The default 16 keeps this moderate; 256 would be too expensive
+for objects, Keeper, and the packed-part memory buffer.
+
+### 7.2 Alternative to benchmark first: logical key ranges
+
+Before implementing physical buckets, P4 benchmarks a baseline: `bucket_count = 1`, the sharding hash as the
+primary-key prefix, and each shard reading a hash range with the `range` filter of `parallel_replicas_custom_key`.
+It has no part multiplication and no fixed bucket count, but loses sort-order locality for the rest of the key.
+Physical buckets are kept only if they win on the target workloads. The catalog design supports both (a table with
+`bucket_count = 1` is the logical variant).
+
+### 7.3 Bucket map
+
+`bucket_map` (per table, or shared by tables with the same `bucket_count` so that co-located joins work) contains
+`epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas in a shard serve the same
+buckets. Every node knows the whole map.
+
+### 7.4 Distributed queries
+
+The initiator reads the map at `epoch`, sends to each shard the explicit list of buckets to read and its pinned
+catalog version, and each shard applies the bucket list as a partition filter. Because the bucket list comes from
+one map snapshot and every node applies the same catalog log, **each bucket is read exactly once, even if the map
+changes during the query**. The map decides only which node does the work and whose cache is warm. The initiator
+can re-route the buckets of an unavailable shard to another one, with cold cache reads.
+
+### 7.5 Rebalancing
 
 `SYSTEM REBALANCE TABLE t` / `SYSTEM REBALANCE CLUSTER c` with a target list of shards:
 
-1. Compute a new map that moves the minimal number of buckets (consistent assignment: each shard gets
-   `bucket_count / shards` ±1).
-2. **Warm-up** (optional, `rebalance_warmup = 1`): destination nodes load the marks, primary index, and hot
-   columns of the moved buckets into their caches.
-3. Commit the new map with `epoch + 1`.
-4. Old owners drop caches for the buckets they no longer serve.
+1. Compute a new map moving the minimal number of buckets (each shard gets `bucket_count / shards` ± 1).
+2. **Prepare (mandatory):** destination nodes load manifests, marks, and primary indexes of the moved buckets, and
+   report readiness in Keeper.
+3. **Warm-up (optional, `rebalance_warmup = 1`):** destination nodes load hot columns into the filesystem cache.
+4. Commit the new map with `epoch + 1`.
+5. Old owners drop the in-memory state and caches of buckets they no longer serve once their published bucket-map
+   epoch (section 5.7) passes `epoch + 1`.
 
-No data is copied or rewritten. Adding a shard = start new nodes, then rebalance. Removing a shard =
-rebalance away from it, wait until no running query uses the old epoch, then stop the nodes.
-
+No data is copied or rewritten. Adding a shard: start the nodes, then rebalance. Removing a shard: rebalance away
+from it, wait until the minimum bucket-map epoch over `readers/*` is at least the new epoch, then stop the nodes.
 Inserts are unaffected because any node may insert into any bucket.
 
-### 5.5 What does not change
+Changing `bucket_count` requires rewriting the table. A future option is bucket splitting (`b` of `2^k` becomes
+`b` and `b + 2^k`) by a splitting merge that produces two output parts, which `MergeTask` does not support today;
+out of scope.
 
-Joins and `GLOBAL IN` work as with `Distributed` today. Co-located joins on the sharding key work when both
-tables use the same `bucket_count` and the same bucket map.
+## 8. G3 — Merge service
 
-## 6. G3 — Merge service
+### 8.1 Merge nodes are a server role
 
-### 6.1 Components
+A merge node is a regular `clickhouse-server` with `<merge_worker>1</merge_worker>`:
 
-- **Merge scheduler** (one active instance, elected via Keeper). For every partition-bucket, it runs the existing
-  `MergeSelector`s (`SimpleMergeSelector`, TTL selectors, `MergeTreeDataMergerMutator` part-selection logic)
-  over the catalog. It writes **assignments**:
-  `/clickhouse/scmt/<uuid>/merges/queue/<id>` = source part names, future part name, partition-bucket node
-  version, table metadata version, priority, estimated size.
-- **Merge workers** (`clickhouse merger`, N stateless processes). Each claims an assignment (create
-  `merges/leases/<id>` ephemeral), executes it, commits, and deletes the assignment.
-- **GC leader** (section 4.6), co-located with the scheduler.
+- no client query endpoints (only the interserver port and health checks), not part of any bucket map;
+- a replica of the `Replicated` databases, so it gets DDL, dictionaries, UDFs, named collections, and
+  configuration through the normal paths, and has the full table objects needed by `MergeTask` / `MutateTask`
+  (settings, `MergingParams`, codecs, TTL and skip-index expressions, projections);
+- reads source parts without the filesystem cache, writes results through the same part storage as inserts.
 
-`SharedCatalogMergeTree` gets a setting `merges_executor = 'local' | 'service'`. In `service` mode the server
-never selects or runs merges; in `local` mode the server runs the same scheduler and worker code in-process
-(useful for single-node tests and small deployments).
+Query nodes run tables with `merges_executor = 'service'` and never select or execute merges. With
+`merges_executor = 'local'` (single-node and test deployments) the same scheduler and worker code runs inside the
+server. A separate lightweight binary can be considered later if the server role proves too heavy.
 
-### 6.2 Why the worker is the `clickhouse` binary
+### 8.2 Scheduler
 
-`MergeTask` depends on `MergeTreeData` (settings, `MergingParams`, storage metadata, codecs, TTL and skip-index
-expressions, projections, functions, dictionaries in default expressions). Reimplementing this in a separate
-small binary is not realistic. The worker is a new tool `clickhouse merger` (`programs/merger/`), like
-`clickhouse keeper` and `clickhouse local`: it creates a global `Context`, connects to Keeper and RADOS, and for
-each table it works on, attaches a **headless** `SharedCatalogMergeTree` (catalog read-only except merge commits,
-no query serving, no inserts), then runs the regular `MergeTask` writing into the `rados` disk. Workers have no
-local state other than a scratch directory for temporary data (vertical merge column files, external sort if
-any).
+One active scheduler (leader election among merge nodes). For every partition (including bucket) it runs the
+existing selectors from `src/Storages/MergeTree/Compaction/` over `PartProperties` built from the catalog index, with
+a parts collector and merge predicate for the catalog. The predicate forbids merging parts across a pending
+mutation version, as `ReplicatedMergeTree` does. It writes assignments to `merges/queue/<id>`: type (`MERGE`,
+`MUTATE`, `TTL`), source part UUIDs, the fence and `layout_version` versions observed, priority, estimated size.
 
-### 6.3 Commit protocol
+### 8.3 Leases
 
-A worker commits with one Keeper `multi`:
+A worker claims an assignment by writing `owner = <node_id, attempt uuid>` into it (versioned `set`) and heartbeats
+in `merges/workers/<node_id>` (persistent node, `mtime` refreshed). Leases are not ephemeral nodes: a brief Keeper
+session loss must not invalidate hours of merge work. The scheduler reassigns an assignment whose owner's
+heartbeat is older than `merge_lease_timeout`. Reassignment does not need to stop the old owner: the commit
+protocol (section 5.5) lets at most one of the attempts commit, because each removes the same source records; the
+loser's blobset is abandoned and collected.
 
-- `check` the partition-bucket node version recorded in the assignment's *current* catalog state, **and** that
-  every source part record still exists;
-- `remove` the source part records, `create` the new part record, append `removed/<seq>`;
-- `set` the partition-bucket node (bump version);
-- `remove` the assignment and its lease.
+### 8.4 Failure handling
 
-If any check fails (the partition was dropped, replaced, or a conflicting operation committed), the merge is
-aborted and its blobs are left for GC. Because the source parts are only removed from the catalog at commit,
-readers always see either the old parts or the new part, never both and never neither.
-
-`DROP PARTITION`, `REPLACE PARTITION`, `TRUNCATE`, and lightweight-delete/patch operations bump the
-partition-bucket version, so they always win over concurrent merges, without coordinating with the merge
-service.
-
-### 6.4 Failure handling
-
-- Worker crash: its ephemeral lease disappears; the scheduler reassigns after `merge_lease_timeout`. A new
-  attempt writes to new blob keys (keys contain the attempt UUID), so attempts never overwrite each other.
-- Duplicate execution (network partition: old lease expired but the worker continues): both attempts try to
-  commit; the `check` on source parts guarantees only one succeeds.
+- Worker crash: heartbeat stops; reassignment after `merge_lease_timeout`; the crashed attempt's blobset is
+  abandoned by GC (section 5.6).
 - Scheduler failover: assignments are durable in Keeper; the new leader resumes.
-- Poison assignments (repeated failures): exponential backoff per assignment, `system.merge_assignments`
-  shows the last exception, and the partition-bucket is excluded after `max_merge_attempts`.
+- Poison assignments: exponential backoff per assignment; `system.merge_assignments` shows the last exception; the
+  partition is excluded after `max_merge_attempts`.
 
-### 6.5 Scheduling and scaling
+### 8.5 Scheduling and scaling
 
-- Priority: small merges first per partition-bucket (they reduce part count fastest), large merges limited by a
-  per-worker memory and size budget.
-- Back-pressure: if the number of active parts in a partition-bucket exceeds `parts_to_delay_insert` /
-  `parts_to_throw_insert`, inserts are delayed/rejected exactly as today; the metric
-  `MergeQueueDepth` is the autoscaling signal for workers (e.g. a Kubernetes HPA).
-- Isolation: workers run on separate machines/containers, so merges never compete with queries for CPU, memory,
-  or the local cache. Workers read source parts without the filesystem cache (sequential reads from RADOS).
+- Small merges first per partition (they reduce part count fastest); large merges limited by per-worker memory and
+  size budgets.
+- `parts_to_delay_insert` / `parts_to_throw_insert` are evaluated on the catalog index, which every node has
+  (section 5.8).
+- The metric `MergeQueueDepth` (and the bytes of pending merges) is the autoscaling signal for merge nodes.
 
-### 6.6 Mutations, TTL, `ALTER`
+## 9. Mutations and `ALTER`
 
-Phase 4 handles `MERGE_PARTS` only. Then:
+These are designed now because they shape the catalog schema and commit checks; they ship in the same phase as the
+merge service (P2), since a merge service that cannot coexist with `ALTER` is not deployable.
 
-- mutations (`ALTER ... UPDATE/DELETE`, `MATERIALIZE ...`) as assignments of type `MUTATE`, using
-  `MutateTask` the same way;
-- TTL deletes as merges (TTL selectors in the scheduler); TTL moves to another volume are out of scope (data is
-  already in one place);
-- `ALTER` metadata: the table metadata version is stored in `metadata`; nodes and workers reload the table
-  definition when it changes; an assignment created for an older metadata version is still valid for metadata-only
-  `ALTER`s, and is cancelled by `ALTER`s that require data conversion.
+### 9.1 Mutations
 
-## 7. Phased plan
+`ALTER ... UPDATE/DELETE`, `MATERIALIZE ...`: commit a `MUTATION` log entry; its position is the mutation version.
+The scheduler creates `MUTATE` assignments for parts with a lower data version, executed with `MutateTask`. The
+result reuses unchanged files of the source part (references to its blobsets, section 5.6). Lightweight deletes and
+patch parts are applied by merges as today.
 
-Each phase ends with something usable and tested.
+### 9.2 `ALTER`
+
+- Every `ALTER` sets `metadata` (new version) and commits an `ALTER_METADATA` entry; part records carry the
+  metadata version they were written with.
+- `ALTER`s that need data conversion (type changes, dropping/adding columns with materialization) also bump
+  `layout_version` and commit a `MUTATION` entry for the conversion.
+- Insert and merge commits check `layout_version` (section 5.5): a part written with an older layout cannot be
+  committed after a converting `ALTER`, because it would have a higher block number than the conversion mutation
+  and would never be converted.
+- Metadata-only `ALTER`s (comments, `MODIFY TTL` without materialization, settings) do not bump `layout_version`
+  and do not abort inserts or merges.
+
+## 10. Verification strategy
+
+- **Protocol model.** Before code (P0), a model of the catalog log, commits, fences, blobsets, reader positions,
+  and GC (TLA+ or P), checked for: no lost rows, no duplicated rows, no blob deleted while reachable or readable, no
+  commit after abandonment.
+- **Fault injection.** `ZooKeeperWithFaultInjection` on all catalog paths; failpoints between blob writes,
+  manifest write, and commit; Keeper session expiry during commit (the `multi` may have succeeded: commits are
+  idempotent by blobset state and part UUID, and the node resolves the outcome by reading the log).
+- **Stateless tests.** The existing suite through `--replace-replicated-with-shared` /
+  `--replace-non-replicated-with-shared`, with an allow-list of unsupported features.
+- **Object storage conformance suite.** One gtest-free functional suite (`clickhouse disks` + `.sh` tests) run
+  against `s3` (MinIO), `local_blob_storage`, and `rados`.
+- **Integration tests** (few, module-scoped clusters): multi-node correctness under kill -9, Keeper session loss,
+  rebalancing under load, merge service failover. Ceph tests use MicroCeph or a `cephadm` single-host cluster
+  (the `quay.io/ceph/demo` image is to be verified as maintained before use).
+
+## 11. Phased plan
 
 | Phase | Content | Depends on | Exit criteria |
 |-------|---------|------------|---------------|
-| P1 | `RadosObjectStorage`: `dlopen` C API, striping, read/write buffers, disk registration, profile events | — | `MergeTree` and `ReplicatedMergeTree` (full copies) on a `rados` disk pass a smoke suite against a real Ceph cluster (single-node MicroCeph / `quay.io/ceph/demo` container); throughput benchmark vs RGW S3 |
-| P2 | Part manifests, `MetadataStorageFromPartManifest`, catalog in Keeper, `SharedCatalogMergeTree` on one node with in-process merges and GC | P1 | stateless tests of `MergeTree` pass with the engine substituted (allow-list of skipped features) |
-| P3 | Multiple nodes per table: catalog watches, snapshot pinning, `readers/` epochs, insert dedup across nodes | P2 | multi-node integration test: concurrent inserts/selects/merges on 3 nodes, no lost or duplicated rows |
-| P4 | Buckets, `_bucket` virtual column and pruning, bucket map, distributed read with bucket lists, `SYSTEM REBALANCE` | P3 | rebalance 2 → 4 → 3 shards during a continuous insert+select load; query results stay exact |
-| P5 | Merge service: scheduler, assignments, `clickhouse merger`, commit protocol, leases, `merges_executor = 'service'` | P3 (P4 not required) | kill -9 workers and scheduler during load; part count stays bounded; no lost/duplicated rows |
-| P6 | Mutations, TTL, `ALTER`, projections, lightweight deletes / patch parts in the service | P5 | corresponding stateless tests pass |
-| P7 | Operations: `system.merge_assignments`, `system.bucket_map`, `system.scmt_catalog`, metrics, backup/restore of catalog + RADOS namespace | P5 | runbook |
+| P0 | Protocol specification and model: catalog log, block numbers, commits, fences, blobsets, reader positions, GC, mutation and `ALTER` fences; catalog schema final for mutations/`ALTER` | — | model checked for the invariants in section 10; fault-injection test plan written; decisions D1–D5 signed off |
+| P1 | `SharedCatalogMergeTree` on S3/MinIO and `local_blob_storage`, multi-node from the start: catalog log + snapshots, `DataPartStorageFromManifest`, inserts with dedup, reads with pinned versions, blobsets and GC, in-process merges (`merges_executor = 'local'`), `Replicated` database integration | P0 | stateless suite passes through `--replace-*-with-shared` (allow-list); 3-node test with concurrent inserts/selects/merges, kill -9 and Keeper session loss: no lost/duplicated rows; GC under a query longer than `old_parts_lifetime` does not break it; Keeper ops/s and memory measured at the target part count |
+| P1R (parallel) | `RadosObjectStorage`: `dlopen` C API, striping, two pools, timeouts, full-pool handling, cephx roles | — | conformance suite passes on `rados`; `MergeTree` / `ReplicatedMergeTree` (full copies) smoke tests on a `rados` disk; full-pool and OSD-timeout tests; erasure-coded data pool test; throughput vs RGW S3 benchmark |
+| P2 | Merge service: `merge_worker` role, scheduler, assignments, persistent leases, merge and mutation commits, mutation and `ALTER` support including `layout_version` | P1 | kill -9 of workers and scheduler under load: part count stays bounded, no lost/duplicated rows; **continuous inserts into one partition while a merge longer than 10 minutes commits**; `ALTER` (converting and metadata-only) during merges; mutation stateless tests pass |
+| P3 | Catalog on RADOS: run P1/P2 test suites with `rados` | P1, P1R | the same exit criteria as P1/P2 on Ceph |
+| P4 | G2: benchmark logical key ranges vs physical buckets (section 7.2); then implicit `_bucket` partition component, bucket map, distributed reads with bucket lists, `SYSTEM REBALANCE` | P1 | benchmark report and decision; rebalance 2 → 4 → 3 shards under continuous insert+select load with exact results; shard removal waits for old-epoch queries |
+| P5 | Remaining features: projections, TTL, lightweight deletes / patch parts in the service, `DETACH`/`ATTACH`, `REPLACE PARTITION FROM`, backup/restore | P2 | corresponding stateless tests pass |
+| P6 | Operations: system tables, metrics, runbook, autoscaling signal | P2 | runbook reviewed |
 
-P4 and P5 are independent once P3 is done and can be developed in parallel.
+P1R runs in parallel with P0–P2. P4 and P2 are independent once P1 is done.
 
-## 8. Risks and open questions
+## 12. Decisions requested from reviewers
 
-1. **Keeper as the catalog.** All commits of all tables go through Keeper. Write rate = inserts (after
-   batching/async inserts) + merges; this is the same order as `ReplicatedMergeTree` today, without replication
-   log fan-out, so it should be lower. Must be measured in P3. Fallback: shard the catalog over several Keeper
-   clusters by table.
-2. **Small-object performance of RADOS.** Inserts with many buckets produce many small parts. Packed parts and
-   async inserts are essential; measure in P1 (objects/s per OSD).
-3. **librados availability on hosts.** Requires `librados2` from the same major Ceph version family on every
-   node; version skew is tolerated by the C API.
-4. **Consistency of the catalog view across nodes.** A node may lag behind Keeper by the watch latency. For
-   read-your-writes after an insert on another node, add a setting
-   `select_sequential_consistency`-like behavior: the initiator passes the catalog version, and nodes wait until
-   they reach it.
-5. **Bucket count is fixed.** Changing it requires rewriting the table (`INSERT SELECT` into a new table). A
-   future option is bucket splitting (bucket `b` of `2^k` becomes `b` and `b + 2^k`) performed by the merge
-   service; not in scope.
-6. **Feature coverage.** Transactions, zero-copy, `MOVE PART TO SHARD`, storage policies with multiple volumes,
-   and `FREEZE` are out of scope for `SharedCatalogMergeTree`.
+- D1: librados C API loaded with `dlopen` for glibc builds (section 4.2); out-of-process sidecar as the fallback
+  if P1R shows instability.
+- D2: a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
+- D3: buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
+  against logical key ranges (section 7).
+- D4: merge nodes as a `clickhouse-server` role (section 8.1).
+- D5: blob sharing tracked by blobset references (section 5.6), instead of forbidding sharing (which would make
+  every mutation copy the whole part).
 
-## 9. Decisions requested from reviewers
+## 13. Changes from revision 1
 
-- D1: C API + `dlopen` for librados (3.2), instead of linking librados statically or dynamically.
-- D2: A new engine with a shared catalog (section 4) instead of extending `ReplicatedMergeTree` + zero-copy.
-- D3: Fixed `bucket_count` per table, default 256 (5.1).
-- D4: Merge workers as a `clickhouse merger` mode of the same binary (6.2).
+- Merge commits no longer check a version that inserts bump; fences are bumped only by drop/replace/truncate and
+  converting `ALTER`s (5.5).
+- Block numbers are catalog log positions, assigned at commit; no in-flight numbers (5.4).
+- The bucket is part of the partition ID, so `MergeTreeData` part-set logic works unchanged (7.1).
+- Time-based orphan deletion replaced by blobset intents with versioned state transitions (5.6).
+- Blob sharing (mutations, `REPLACE PARTITION FROM`, detached parts) handled by blobset references (5.6).
+- A totally ordered catalog log defines catalog versions; reader positions are published before loading; session
+  loss and missing blobs are specified (5.4, 5.7).
+- `dlopen` build matrix, allocator, thread, and cancellation rules (4.2).
+- Default `bucket_count` lowered from 256 to 16; all parts of an insert committed in one `multi`; insert-side bucket
+  grouping removed (5.5, 7.1).
+- Manifests carry all small part files; catalog entries carry `PartProperties` fields; part storage implemented at
+  `IDataPartStorage` level (5.3).
+- Manifests and blobset journals live in a separate replicated meta pool and use omap there (the meta pool is never
+  erasure-coded); a plain-object manifest layout exists for S3. The data pool uses no omap, and data is written only
+  with `rados_write_full`, so the data pool can be erasure-coded (4.3, 4.4, 5.3).
+- Tombstones for drops; asynchronous record deletion (5.5).
+- Metadata and layout versions in all commits (5.5, 9).
+- DDL distribution through `Replicated` databases (5.10); pool-wide sliced orphan scan (4.6); explicit librados
+  timeouts and buffer lifetime (4.2, 4.7); mandatory rebalance preparation and epoch tracking (7.5); persistent
+  leases (8.3); dedup path, window, and async inserts (5.9); security, quotas, backup, system tables, verification
+  (4.10, 4.7, 5.11, 5.12, 10).
+- Wrong claims fixed: no `rados_plain`; object versions from completions, not `rados_get_last_version`;
+  `supportsObjectGenerationComparison` default; static-linking description; namespace listing cost.
+- Phase plan: protocol P0 first; catalog developed on S3/MinIO with RADOS as a parallel track; P2/P3 of revision 1
+  merged into P1; merge nodes as a server role; mutation and `ALTER` fences moved into the merge-service phase;
+  logical-range baseline before physical buckets; tightened exit criteria.
