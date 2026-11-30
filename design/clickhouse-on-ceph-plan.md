@@ -1,6 +1,6 @@
 # ClickHouse on Ceph: project plan
 
-Status: draft 2, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6. Section references ("§5.7")
+Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6. Section references ("§5.7")
 point into that document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
 
 ## 1. Goal and scope
@@ -45,6 +45,7 @@ Exit:
 - [ ] Fault-injection test plan (list of failpoints and `ZooKeeperWithFaultInjection` paths) reviewed.
 - [ ] Synthetic Keeper capacity estimate available (first data point for §6).
 - [ ] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan).
+- [ ] Performance baseline (`P0.11`) published and performance targets (`P0.12`) recorded.
 
 ### P1 — `SharedCatalogMergeTree` on S3/MinIO and `local_blob_storage` (62 ew)
 
@@ -180,7 +181,9 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P0.7 | `readers/*` write rate: batching interval for pinned and applied positions with many tables; decide per-table or per-node aggregation (§13) | P0.1 document | P0.1 | S, 0.5 | analysis + `P0.9` numbers |
 | P0.8 | Fault-injection test plan: failpoints between blob write, manifest write, and commit; unknown-outcome `multi` | P0.1 document, `src/Common/FailPoint.cpp` (list only) | P0.1 | S, 1 | review |
 | P0.9 | Keeper capacity prototype: synthetic catalog workload (§6 node sizes, 5–10 operations per commit) | `utils/keeper-bench` configuration | P0.1 | S, 1 | bench |
-| P0.10 | Decision record for D1–D10 | this plan, section 7 | P0.4, P0.5, P0.6 | S, 0.5 | sign-off |
+| P0.10 | Decision record for D1–D10 | this plan, section 7 | P0.4, P0.5, P0.6, P0.12 | S, 0.5 | sign-off |
+| P0.11 | Performance baseline before any engine code lands: ClickBench (`hits`), a TPC-H subset, insert throughput (sync and async), merge throughput, and startup time with many parts, on `MergeTree` (local NVMe) and `ReplicatedMergeTree` on `s3` (MinIO) with the filesystem cache; later re-run on Ceph through RGW. Fixed hardware, pinned commit, results stored with the plan | `tests/performance/scripts/perf.py`, `clickhouse-benchmark`, new `design/perf-baseline/` report | — | M, 2 | bench |
+| P0.12 | Performance targets for the new engine against `P0.11`, recorded in section 7 with the decisions. Defaults to adjust: warm-cache `SELECT` within 10% of `ReplicatedMergeTree` on `s3`; cold reads on `rados` no slower than `s3` through RGW; insert p99 latency bounded by one Keeper round trip plus the object write; merge throughput on merge nodes at least that of `ReplicatedMergeTree` | this plan, section 7 | P0.11 | S, 0.5 | review |
 
 ### P1
 
@@ -211,6 +214,8 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P1.23 | Stateless suite on the engine: CI job, allow-list, burn-down of failures | `tests/clickhouse-test`, `ci/jobs/functional_tests.py`, `tests/config/` | P1.2, P1.13, P1.18, P1.19 | L, 3 | suite run |
 | P1.24 | 3-node correctness test: inserts, selects, merges, `kill -9`, Keeper session loss, long query under GC; one module-scoped cluster | `tests/integration/test_shared_catalog/` | P1.15, P1.17, P1.18 | M, 2 | `integration` |
 | P1.25 | Keeper sizing measurement at 500 thousand parts (§6) | `utils/keeper-bench`, report | P1.15, P1.17 | M, 1.5 | bench |
+| P1.26 | Performance regression guard: a CI job that runs the `tests/performance` comparison of fork PRs against the `P0.11` baseline commit, for the shared code the fork changes (`MergeTreePartInfo`, `MergeTreeData`, `DatabaseReplicated`, part storage) | `tests/performance/scripts/perf.py`, `compare_perf_tsv.py`, `ci/` | P0.11 | M, 1.5 | CI job run |
+| P1.27 | New performance tests for the engine's hot paths. As `tests/performance/*.xml`: queries over many small parts (manifest-based part storage against normal parts), catalog log apply rate, part loading at startup from a snapshot. As benchmark reports (several nodes, Keeper, or Ceph): insert commit latency under concurrency, GC and orphan-scan throughput | `tests/performance/`, report | P1.4, P1.8, P1.9, P1.13, P1.16, P1.17 | M, 2.5 | `tests/performance`, bench |
 
 ### P1R
 
@@ -291,23 +296,24 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
 | P6.3 | Runbook: GC latch, Keeper restore, full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
 | P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
-| P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit | M, 2 | soak report |
+| P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit, P6.6 | M, 2 | soak report |
+| P6.6 | Final performance comparison: every `P0.12` target with baseline, measured value, and pass/fail on the pinned hardware (including rebalance time from `P4.7`); `tests/performance` comparison of the final fork commit against the baseline commit with no unexplained regressions | report | P0.12, P1.26, P1.27, P3.4, P4.7, P5.7 | M, 1.5 | bench |
 
 ### Totals
 
 | Phase | Items | Engineer-weeks |
 |-------|-------|----------------|
-| P0 | 10 | 17 |
-| P1 | 25 | 62 |
+| P0 | 12 | 19.5 |
+| P1 | 27 | 66 |
 | P1R | 15 | 30 |
 | P2 | 11 | 27 |
 | P3 | 5 | 11 |
 | P4 | 8 | 19 |
 | P5 | 7 | 16 |
-| P6 | 5 | 8 |
-| **Sum** | **86** | **190** |
-| Contingency (about 15%) | | 28 |
-| **Planned** | | **about 218** |
+| P6 | 6 | 9.5 |
+| **Sum** | **91** | **198** |
+| Contingency (about 15%) | | 30 |
+| **Planned** | | **about 228** |
 
 ## 4. Dependency graph
 
@@ -334,7 +340,9 @@ exists only for the multi-shard test of `P5.6`.
 ### Critical path
 
 `P0.1` → `P0.2` → `P0.3` → `P0.4` → `P1.3` → `P1.4` → `P1.9` → `P1.14` → `P1.15` → `P1.17` → `P1.16` → `P1.24` →
-`P2.2` → `P2.3` → `P2.6` → `P2.7` → `P2.10` → `P3.4` → `P6.5`.
+`P2.2` → `P2.3` → `P2.6` → `P2.7` → `P2.10` → `P3.4` → `P6.6` → `P6.5`.
+
+`P0.11` (baseline) runs in Weeks 1–3 in parallel with the model, on track C; `P0.12` must finish before the P0 exit.
 
 The longest single chain inside P1 is the part storage chain `P1.5` → `P1.6` → `P1.7` → `P1.9`; it joins the
 catalog chain at `P1.9`, so `P1.5` and `P1.6` must start no later than `P1.3`.
@@ -390,7 +398,7 @@ counted, 15% contingency placed at the end of P1 and before the final soak. **Bo
 | 52 | **Project exit** | | |
 
 Summary: P0 ends Week 7, P1 Week 28, P1R Week 30, P2 Week 42, P3 Week 46, P4 Week 47, P5 Week 50, P6 Week 52.
-Capacity is 208 ew against 190 ew estimated; the remaining contingency is therefore about 9%, less than planned.
+Capacity is 208 ew against 198 ew estimated (190 plus 8 for the performance items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`); the remaining contingency is therefore about 5%, well below plan.
 If P1 slips by more than 4 weeks, the first things to move out are `P5.6` (global snapshot reads), in-place backup
 in `P5.5`, and the optional warm-up in `P4.6`.
 

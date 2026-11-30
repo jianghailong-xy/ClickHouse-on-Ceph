@@ -1229,6 +1229,10 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   `--replace-non-replicated-with-shared`, with an allow-list of unsupported features.
 - **Conformance suites.** An object storage conformance suite (`clickhouse disks` + `.sh` tests) run against `s3`
   (MinIO), `local_blob_storage`, and `rados`; a manifest conformance suite for both manifest layouts.
+- **Performance.** A baseline before engine code lands (ClickBench, a TPC-H subset, insert, merge, and startup
+  throughput on `MergeTree` and `ReplicatedMergeTree` on `s3`), targets for the new engine recorded against it, a CI
+  comparison of `tests/performance` for the shared code the fork changes, new performance tests for the engine's
+  hot paths, and a final comparison before the soak (plan items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`).
 - **Integration tests** (few, module-scoped clusters): multi-node correctness under kill -9, Keeper session loss,
   rebalancing under load, merge service failover. Ceph tests use MicroCeph or a `cephadm` single-host cluster
   (the `quay.io/ceph/demo` image is to be verified as maintained before use).
