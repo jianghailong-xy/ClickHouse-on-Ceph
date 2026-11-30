@@ -1,8 +1,8 @@
 # ClickHouse on Ceph: native RADOS storage, elastic shards, and an external merge service
 
-Status: draft, revision 4, 2026-12-01. Target: private fork (no upstream compatibility constraints).
+Status: draft, revision 5, 2026-12-01. Target: private fork (no upstream compatibility constraints).
 
-Revisions 2, 3, and 4 incorporate the reviews of revisions 1, 2, and 3 (see section 13 for the lists of changes and
+Revisions 2, 3, 4, and 5 incorporate the reviews of revisions 1, 2, 3, and 4 (see section 13 for the lists of changes and
 the open items left for P0).
 
 ## 1. Goals and non-goals
@@ -83,7 +83,10 @@ parallel implementations:
   predicates, including `DistributedMergePredicate`. The merge scheduler (section 8) is another
   `IPartsCollector` + `IMergePredicate` pair over the catalog.
 - `tests/clickhouse-test` options `--replace-replicated-with-shared` and `--replace-non-replicated-with-shared`,
-  and the `shared_merge_tree` / shared-catalog test tags: the harness for running the existing stateless tests
+  and the `shared_merge_tree` / shared-catalog test tags. These options rewrite engine names to `SharedMergeTree`
+  (the Cloud engine), not to this engine; P1 adds an option that selects the replacement engine name
+  (`SharedCatalogMergeTree`), and the tags are re-checked for what they actually exclude. With that change, this is
+  the harness for running the existing stateless tests
   against the new engine.
 - Parallel replicas with `parallel_replicas_custom_key` (including the `range` filter type and
   `parallel_replicas_custom_key_range_lower` / `_upper`): the query-plan pieces for splitting work by key range
@@ -138,11 +141,25 @@ Rules that follow from loading a foreign shared library into the process:
   they never allocate through ClickHouse code, throw, or block. All further processing happens on ClickHouse
   threads.
 - **Buffer lifetime and cancellation.** An aio operation may complete after the query that issued it was
-  cancelled. Each in-flight operation owns its buffer through a shared state that the callback releases;
-  cancellation never frees buffers of in-flight operations. `rados_aio_cancel` is used where the linked Ceph
-  version provides it (checked at load time).
-- **`CMakeLists.txt`.** The comment "The main clickhouse binary does not use dlopen" is updated; the
+  cancelled. Each in-flight operation's buffer is owned by an operation record on the ClickHouse side. The librados
+  callback never releases it (that would free ClickHouse memory on a librados thread); it only marks the record
+  complete and signals. The record is released on a ClickHouse thread: by the waiter, or, if the query was
+  cancelled, by a reaper task that drains completed records of cancelled operations. Cancellation never frees
+  buffers of in-flight operations. `rados_aio_cancel` is used where the linked Ceph version provides it (checked at
+  load time).
+- **Unwinder cache.** ClickHouse caches program headers and replaces `dl_iterate_phdr` with a cached version
+  (`base/base/phdr_cache.h`). Its header warns that, unless `updatePHDRCache` is called after loading a shared
+  library, exception handling from that library does not work (`std::terminate`), and ClickHouse's own unwinding
+  (stack traces, the query profiler interrupting a thread inside a librados call, the fatal-signal handler) does
+  not see its frames. Therefore `updatePHDRCache` is called right after `dlopen`, and librados is never `dlclose`d
+  (the cache does not support unloading).
+- **Comments to update.** "The main clickhouse binary does not use dlopen" in `CMakeLists.txt` and "dlopen is
+  forbidden in our code" in `base/base/phdr_cache.h` are amended to name this single exception. The
   `--no-export-dynamic` flag stays, which is what keeps librados on its own allocator.
+- **Load-time risks, tested first in P1R** (unverified): whether the distribution's `librados.so.2` and
+  `libceph-common` load into this binary at all (static TLS exhaustion is a classic `dlopen` failure); whether they
+  pull in tcmalloc; and, with `nm -D`, that the binary exports no `malloc` (jemalloc here is built with the `je_`
+  prefix, so it should not). If any of these fails, the out-of-process sidecar below becomes the plan.
 - **Version skew.** A minimum tested Ceph release is fixed in P1 (initially Reef, 18.2). At load time, the
   presence of every required symbol is checked, and the disk fails to start with a clear exception listing missing
   ones.
@@ -174,11 +191,22 @@ is striped over several RADOS objects:
 
 The head is written last, after all other stripes completed, as one compound `rados_write_op`:
 `rados_write_op_create` (`LIBRADOS_CREATE_EXCLUSIVE`), `rados_write_op_write_full`,
-`rados_write_op_setxattr` × 4 (including `ch.id`). An object either has a complete head or no head, so there is no "incomplete
-object" state. Stripes without a head are orphans and are removed by garbage collection (section 5.6).
+`rados_write_op_setxattr` × 4 (including `ch.id`). An object either has a complete head or no head, so there is no
+"incomplete object" state.
 
-Reads map an offset range to stripes and issue parallel `rados_aio_read` calls. Removal deletes all stripes
-(head last). `libradosstriper` is not used: it is effectively unmaintained and its per-object locking adds round
+- **Retried writes.** A client-side timeout does not mean the OSD did not apply the write. If a retry of the
+  exclusive head creation returns `-EEXIST`, the writer reads `ch.id`; if it equals the ID it generated, the earlier
+  attempt succeeded and the write is complete; otherwise it is an exception (key collision, never expected with
+  random keys).
+- **Reads** take the logical size from the caller (the `StoredObject` size from the disk metadata, or the manifest),
+  so mapping an offset range to stripes needs no xattr round trip. They issue parallel `rados_aio_read` calls.
+- **Removal** computes the stripe count from the logical size given by the caller, deletes stripes `1..N-1`, then the
+  head. It needs no probing, and works for objects whose head is missing.
+- **Stripes of failed writes.** With the shared catalog, every stripe key is journaled in its blobset, so stripes of
+  failed writes are removed by garbage collection (section 5.6). With `metadata_type = local` (plain `MergeTree` /
+  `ReplicatedMergeTree` on a `rados` disk) there is no journal: stripes of writes that failed before their metadata
+  was committed are leaked. This is accepted for that mode and documented; `clickhouse disks` gets a command that
+  lists objects in the namespace not referenced by any local metadata, for manual cleanup. `libradosstriper` is not used: it is effectively unmaintained and its per-object locking adds round
 trips not needed for immutable objects.
 
 ### 4.5 Small files
@@ -216,8 +244,9 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
   raises a retryable network exception.
 - On a full pool or an exceeded quota, write operations block by default. Write operations are therefore issued
   with `LIBRADOS_OPERATION_FULL_TRY`, so that they fail with `-ENOSPC` / `-EDQUOT`, which map to
-  `NOT_ENOUGH_SPACE`. (To be verified in P1R; without the flag the result is the timeout above.) A pool quota is the
-  way to cap a cluster's usage.
+  `NOT_ENOUGH_SPACE`. Removals are issued with the same flag, otherwise garbage collection could not free a full
+  pool. (Both to be verified in P1R; without the flag the result is the timeout above.) A pool quota is the way to
+  cap a cluster's usage.
 - Inserts are rejected early when the pool's used ratio exceeds a disk setting `max_pool_used_ratio`, so that
   merges, which need temporary headroom, can still finish. `rados_ioctx_pool_stat` returns usage but not capacity
   or quota; the ratio is computed from usage and the pool quota (mon command `osd pool get-quota`) or, without a
@@ -266,6 +295,9 @@ One `rados_t` cluster handle per disk (thread-safe, multiplexes connections); on
   be racy with a shared `ioctx`). `supportsObjectGenerationComparison` keeps its default (`true`).
 - `createKeyGenerator`: random keys, to spread objects over PGs. For catalog tables, keys are
   `<blobset_uuid>/<random>` (section 5.6).
+- `copyObject` (pure virtual in `IObjectStorage`): a streaming read and write into a new key. Copies are rare
+  (`ALTER ... FREEZE`, backups, `MOVE PARTITION`, cross-tenant or cross-Keeper `ATTACH PARTITION FROM`), so no
+  server-side copy is needed.
 - Throttling: the existing remote read/write throttlers and `IOSchedulingSettings`.
 - Profile events: `RadosReadRequests`, `RadosWriteRequests`, `RadosRemoveRequests`, `RadosReadBytes`,
   `RadosWriteBytes`, `RadosRequestErrors`, `RadosRequestMicroseconds`, `RadosTimeouts`.
@@ -282,7 +314,9 @@ cephx users per role, with capabilities restricted to the ClickHouse pools:
 
 RADOS caps cannot separate "write" from "delete" for an object (`w` covers both), so the separation is
 enforced by using a distinct cephx user (and keyring) for the GC process, and by the code never deleting
-outside garbage collection. Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
+outside garbage collection. Any merge node can become GC leader, so the GC keyring is present on every merge node;
+the separation between merge work and deletion is therefore by code path only, not by credentials. Query nodes do
+not have the GC keyring. Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
 not per table, which allows per-tenant caps (`namespace=` in `osd` caps). Blobs shared between tables
 (`ATTACH PARTITION FROM`, `REPLACE PARTITION FROM`) stay in their tenant's namespace; sharing across tenants is not
 allowed and copies the data instead (section 5.6). Every blob reference in a manifest carries its namespace.
@@ -332,10 +366,12 @@ Databases containing such tables must be `Replicated` (section 5.12).
         fences/<partition_id>  -- created by the first range drop of that partition, bumped by later ones,
                                   never deleted (section 5.5)
         table_fence       -- bumped by TRUNCATE and other table-wide range drops
-        patch_fences/<partition_id>  -- bumped by lightweight updates (section 9.3)
+        patch_fences/<partition_id>  -- created by the first lightweight update of that partition, bumped by later
+                                        ones, never deleted (section 9.3)
         dedup/<partition_id>/<hash>  -- insert deduplication (section 5.11)
-        readers/<reader_id>    -- ephemeral: pinned position, applied position, bucket-map epoch (section 5.9)
-        ops/<op_id>       -- multi-step operations in progress: owner, state (section 5.7)
+        readers/<reader_id>    -- ephemeral, query nodes: pinned position, applied position, bucket-map
+                                  epoch (section 5.9)
+        ops/<op_id>       -- persistent: multi-step operation: owner, state, pinned position (section 5.7)
         bucket_map        -- see section 7
         merges/queue/<id> -- see section 8
 ```
@@ -355,7 +391,14 @@ projections with their own file lists. It does not contain the part name, so a p
 The manifest is accessed through an interface `IPartManifestStore` with two layouts. Both are covered by one
 manifest conformance test suite that runs against each layout.
 
-- **RADOS (meta pool, omap)** — decision D6. Object `manifests/<part_uuid>`:
+**Manifests belong to blobsets.** A manifest is written by the attempt that creates the part, under the key
+`manifests/<blobset_uuid>/<part_uuid>`, is journaled like a blob, and is deleted only together with its blobset
+(section 5.6), never when its part is collected. A part always references the blobset holding its manifest (for a
+mutated part that reuses every file, that blobset contains only the manifest). Consequently, whatever keeps a part's
+blobsets alive — the part itself, a backup, an operation — also keeps its manifest alive, and the orphan scan can
+attribute every manifest to a blobset by its key.
+
+- **RADOS (meta pool, omap)** — decision D6. Object `manifests/<blobset_uuid>/<part_uuid>`:
   - omap key `f/<file name>` → blob key, namespace, size, for every file; `p/<projection>/<file name>` for
     projection files;
   - omap key `s/<file name>` → contents of each small part file up to `manifest_inline_value_max_bytes`
@@ -377,7 +420,7 @@ manifest conformance test suite that runs against each layout.
   wide part), and the same mechanism as the blobset journals. Accepted costs: two layouts to test (one conformance
   suite), and an omap-heavy meta pool, which should be on SSD/NVMe OSDs; its usage appears in `ceph df` as omap
   bytes, which operators must watch.
-- **S3 / MinIO / `local_blob_storage`:** one plain object `manifests/<part_uuid>` with the same content as a binary
+- **S3 / MinIO / `local_blob_storage`:** one plain object `manifests/<blobset_uuid>/<part_uuid>` with the same content as a binary
   document with a footer index. This is the layout used in P1, before the RADOS track lands.
 
 The catalog log entry for an added part carries what the merge scheduler and query planning need without reading
@@ -415,11 +458,13 @@ A commit is a **group** of consecutive log nodes:
   range, new fence versions, mutation commands, new metadata, ...);
 - one **part node** per part added by the operation, with the part's catalog record (section 5.3).
 
-**Block numbers are log positions.** The block number of an inserted part is the sequence number of its own part
+**Block numbers are derived from log positions.** The block number of an inserted part is `2 · seq` of its own part
 node. Parts added by one commit, including several parts in the same partition (for example
 `ATTACH PARTITION FROM`), get distinct numbers. A merged part is named from its sources as today
-(`min_block` of the first, `max_block` of the last, level + 1). A mutation's version is the sequence number of its
-header: it applies to all parts whose data version is lower, in every partition.
+(`min_block` of the first, `max_block` of the last, level + 1). A mutation's version is `2 · seq` of its header: it
+applies to all parts whose data version is lower, in every partition. **Odd numbers are reserved for patch parts**
+(section 9.3): a lightweight update linearized at position `P` uses version `2P + 1`, which is above every number
+visible at `P` and below every number committed after `P`, and is known before commit.
 
 Consequences:
 
@@ -527,8 +572,8 @@ but large `multi`s hurt Keeper latency, so the engine caps a commit at `max_part
 **Range drops: `DROP PARTITION`, `REPLACE PARTITION`, `TRUNCATE`.** Commit a `DROP_RANGE` header, bump the affected
 fences (or `table_fence`) with versioned `set`, and do **not** remove the `parts/` records in the same `multi`: a
 table-wide drop would otherwise be a huge request. Records and references are removed asynchronously by GC.
-`REPLACE PARTITION` is one group: the `DROP_RANGE` header (range: everything below the header's sequence number in
-the target partitions) followed by the part nodes of the new parts, which are therefore numbered above the dropped
+`REPLACE PARTITION` is one group: the `DROP_RANGE` header (range: every block number below `2 · seq` of the header in
+the target partitions, including patch versions) followed by the part nodes of the new parts, which are therefore numbered above the dropped
 range. A range drop is never starved: it checks nothing that merges or inserts modify.
 
 **Part-level drops and detaches: TTL drop of whole parts, `DROP PART`, `DETACH PART`.** These remove specific parts,
@@ -574,14 +619,17 @@ Keeper data version is the state version.
   manifest of the attempt is written. Nothing else writes to the blobset node while it is `writing`, so the version
   the owner read at creation stays valid until either its commit or GC's abandonment changes it. Exactly one of the
   two versioned `set`s succeeds.
-- **Journal.** Every blob key of the attempt is `<blobset_uuid>/<random>`. Before writing a blob or a manifest, the
-  writer records its key in the blobset journal `journals/<blobset_uuid>` in the meta pool: on RADOS, one omap key
-  per object (`rados_write_op_omap_set2`, batched per in-flight window; no read-modify-write, concurrent writers of
-  one attempt are fine); on S3, a journal object rewritten at each part finalization. Manifests are journaled too,
-  so failed attempts leave no manifests behind.
+- **Journal.** Every blob key of the attempt is `<blobset_uuid>/<random>`; manifests are
+  `manifests/<blobset_uuid>/<part_uuid>` (section 5.3). Before writing a blob or a manifest, the writer records its
+  key in the blobset journal `journals/<blobset_uuid>` in the meta pool: on RADOS, one omap key per object
+  (`rados_write_op_omap_set2`, batched per in-flight window; no read-modify-write, concurrent writers of one attempt
+  are fine); on S3, a journal object rewritten at each part finalization. Every object of an attempt — blobs,
+  manifests, the journal — is therefore attributable to its blobset by its key.
 - **Owner liveness.** Each node has a persistent `nodes/<node_id>` with an incarnation number (incremented at every
   start) and a heartbeat (its `mtime`, refreshed every few seconds). An attempt's owner is dead if the heartbeat is
-  older than `blobset_owner_timeout`, or if the node's incarnation differs from the one recorded in the blobset
+  older than `blobset_owner_timeout` — measured with Keeper time (the heartbeat's `mtime` against the `ctime` of a
+  node GC creates for the purpose), not with GC's local clock — or if the node's incarnation differs from the one
+  recorded in the blobset
   (the node restarted and cannot continue the attempt). A Keeper session loss does **not** abandon attempts: merges
   that run for hours survive a brief disconnect.
 
@@ -608,16 +656,17 @@ Keeper data version is the state version.
 
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
-   `gc_horizon` (section 5.9). GC removes its record (if still present) and references together (R2), then deletes
-   the part's manifest.
+   `gc_horizon` (section 5.9). GC removes its record (if still present) and references together (R2). It does not
+   delete the part's manifest: the manifest belongs to its blobset and goes with it in step 2.
 2. **Unreferenced blobsets.** A `committed` blobset with no references: one `multi` with a versioned `set` to
    `deleting` and `remove refs` (R1; fails if a reference appeared in the meantime), then delete the objects listed in
-   the journal, the journal, then the node.
+   the journal (blobs and manifests), the journal, then the node.
 3. **Abandoned attempts.** A `writing` blobset whose owner is dead: one `multi` with a versioned `set` to
    `abandoned` (with the version read when it was found `writing`) and `remove refs`, then delete as in step 2.
 4. **Orphan scan (backstop).** Catches objects whose blobset node no longer exists: zombie writers that kept writing
-   after their attempt was abandoned, and journal writes lost in crashes. A blob key names its blobset, the blobset
-   node is created before the first blob, and UUIDs are never reused; so a blob whose blobset node is gone can never
+   after their attempt was abandoned (including a zombie's omap write that recreates a deleted journal object), and
+   journal writes lost in crashes. Every blob, manifest, and journal key names its blobset, the blobset node is
+   created before the first object, and UUIDs are never reused; so an object whose blobset node is gone can never
    become referenced. Rules, because the scan deletes based on the *absence* of Keeper state:
    - **Linearizable checks.** The scanner calls `sync` on its Keeper session after listing each batch and before
      the existence checks, so a blobset created just before the blob was listed is visible.
@@ -626,10 +675,14 @@ Keeper data version is the state version.
    - **Fail-closed latch.** If candidates exceed `orphan_max_fraction` of the scanned objects (default 1%) or
      `orphan_max_count`, the scan deletes nothing, sets a latch in Keeper and alerts; an operator clears it.
    - **Keeper regression detection.** `cluster_id` and `gc_generation` exist in both Keeper and the meta pool
-     (`gc_state` object). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool,
-     before every GC round. If Keeper's `cluster_id` differs, or its `gc_generation` is lower than the meta pool's,
-     Keeper was restored from an older state or replaced: **all** deletion (steps 1–4) stops until an operator
-     decides. Data written after the Keeper restore point is then recoverable from the object storage.
+     (`gc_state` object). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool with a
+     compare-and-write that only ever raises it (`rados_write_op_omap_cmp` on RADOS, a conditional put on S3), so a
+     zombie GC leader cannot lower it. Before every GC round it checks: Keeper's `cluster_id` equals the meta pool's;
+     Keeper's `gc_generation` is not lower than the meta pool's; and, for every table, the position of the latest
+     snapshot object in the meta pool is not above Keeper's log tail (this catches a restore point taken after the
+     last GC round, when the generations are equal). If any check fails, Keeper was restored from an older state or
+     replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore
+     point is then recoverable from the object storage.
 
 **Safety argument, in one place.**
 
@@ -637,8 +690,10 @@ Keeper data version is the state version.
   get one, or (b) by the orphan scan, whose blobset is gone forever.
 - A part's references are removed only by GC (step 1), and only for parts removed from the catalog below
   `gc_horizon`. The GC horizon protocol (section 5.9) guarantees that no registered reader — query node or
-  multi-step operation — is pinned below `gc_horizon`. So readers and multi-step operations are protected by a
-  Keeper-ordered protocol, not by timing.
+  multi-step operation — is pinned below `gc_horizon`, and that a reader serves nothing until it has applied the log
+  up to its pin. So readers and multi-step operations are protected by a Keeper-ordered protocol, not by timing.
+- Manifests are deleted only with their blobset, so a part, backup, or operation that keeps a blobset alive keeps
+  the manifests in it alive.
 - Time-based parameters (`old_parts_lifetime`, `orphan_grace`, `blobset_owner_timeout`,
   `session_loss_query_grace`) only bound how long garbage lives or protect against operational accidents; none is
   needed for safety in the protocol model.
@@ -655,29 +710,38 @@ temporary; `system.scmt_blobsets` shows it.
 ### 5.7 Multi-step operations
 
 Operations that cannot be one `multi` of bounded size — `ATTACH PARTITION FROM` / `REPLACE PARTITION FROM` with many
-parts, `BACKUP` — use an operation record `ops/<op_id>` with `owner = (node_id, incarnation)` and `state`. Its Keeper
-data version is the **operation version**; GC abandons an operation of a dead owner by a versioned `set` of its state,
-which changes that version.
+parts, `BACKUP` — use a **persistent** operation record `ops/<op_id>` with `owner = (node_id, incarnation)`, `state`,
+and the operation's **pinned position**. Its Keeper data version is the **operation version**; GC abandons an
+operation of a dead owner (section 5.6, owner liveness) by a versioned `set` of its state, which changes that
+version. Because the record is persistent and liveness is the owner node's heartbeat, a brief Keeper session loss
+does not affect a multi-hour operation.
 
-1. **Pin.** Register a reader position `P` for the source table with the GC horizon protocol (section 5.9), so that
-   `P >= gc_horizon` is guaranteed. The source parts are the parts visible at `P` in the operation's applied state.
-2. **Reference, in batches** of at most `max_parts_per_commit`. Each `multi`: `check ops/<op_id>` (operation
-   version) and `create blobsets/<b>/refs/op-<op_id>` for every blobset `b` used by a source part of the batch.
-   There is **no** check of `parts/<source_uuid>`: a source part may be merged away concurrently, which is fine. It
-   is visible at `P`, so its removal position is above `P >= gc_horizon`; it is not collectable; by R2 its references
-   exist; so by R1 the creation succeeds (this is R3 for operations). If a creation nevertheless fails with
-   `ZNONODE`, the protocol was violated: the operation aborts with an exception (fail-closed).
+1. **Pin.** Create `ops/<op_id>` with its pinned position `P` through the GC horizon protocol (section 5.9): in one
+   `multi` with the versioned same-value `set` of `gc_horizon`, with `P = max(applied position, gc_horizon)`. If
+   `P` is above the node's applied position, the operation first applies the log up to `P`. The source parts are the
+   parts visible at `P`.
+2. **Reference, in batches** of at most `max_parts_per_commit`. The operation keeps the set of blobsets it has
+   already referenced and references each blobset once, even if several source parts in different batches use it.
+   Each `multi`: `check ops/<op_id>` (operation version) and `create blobsets/<b>/refs/op-<op_id>` for every new
+   blobset `b` of the batch. After a `multi` with unknown outcome (session loss during the request), the retry uses
+   `CREATE_IF_NOT_EXISTS` for these references. There is **no** check of `parts/<source_uuid>`: a source part may be
+   merged away concurrently, which is fine. It is visible at `P`, so its removal position is above `P`; the
+   persistent pin keeps `gc_horizon <= P`, so it is not collectable; by R2 its references exist; so by R1 the creation
+   succeeds (this is R3 for operations). A `ZNONODE` without a failed operation-version check is a protocol
+   violation: the operation aborts with an exception (fail-closed).
 3. **Final commit.**
    - `ATTACH`/`REPLACE PARTITION FROM`: one `multi`: `check ops/<op_id>`, fence and `layout_version` checks of the
      target table, the target's `DROP_RANGE` (for `REPLACE`), records and part references of the new parts (R3: the
-     operation's own references keep those blobsets alive), and the group. Then the `op-<op_id>` references and the
-     reader position are removed in batches, and the operation record last.
+     operation's own references keep those blobsets alive, including the blobsets holding the source manifests), and
+     the group. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
+     releases the pin).
    - `BACKUP`: in-place backups convert the `op-<op_id>` references to `backup-<id>` references (each batch checks
-     the operation version); copying backups copy the blobs, then remove the references.
+     the operation version); copying backups copy the blobs and manifests, then remove the references. The operation
+     record is removed last.
 4. **Zombie owner.** If the owner is declared dead, GC sets the operation `abandoned` (changing its version), then
-   removes its references and reader position. A partitioned owner that is still running fails at its next
-   `multi`, because every `multi` of the operation checks the operation version. The final commit can therefore never
-   apply after abandonment.
+   removes its references and finally the record (an `abandoned` record no longer pins). A partitioned owner that is
+   still running fails at its next `multi`, because every `multi` of the operation checks the operation version. The
+   final commit can therefore never apply after abandonment.
 
 ### 5.8 Durable truth and snapshots
 
@@ -694,32 +758,43 @@ validated snapshot plus the log after it.
 - **Validation.** The snapshotter (on the GC leader) builds snapshot `S2` from snapshot `S1` plus the log. Before
   publishing, it loads `S2` back and compares its state checksum with the state it computed by replay. Only then is
   the `snapshot` pointer updated (versioned `set`). The last `snapshot_retention` (default 3) snapshots are kept.
-- **Log retention.** Log nodes are deleted below `T = min(latest validated snapshot position, minimum applied
-  position over readers/*)`. Query pins do not hold the log: removed parts are carried in the pending-removal list.
-  Before deleting, GC sets `truncated_below = T` in the `snapshot` pointer (versioned `set`), so tailing nodes detect
-  truncation (section 5.4).
-- **Starting node.** A node reads the `snapshot` pointer (position `S`, version `w`), then registers its reader
-  position with applied position `S` through the GC horizon protocol, in a `multi` that also `check`s the `snapshot`
-  pointer at version `w`. If a newer snapshot and truncation happened in between, the registration fails and the node
-  starts over from the new snapshot. Once registered, the log above `S` cannot be truncated.
+- **Log retention.** GC reads the `snapshot` pointer (version `w`), calls `sync`, lists `readers/*` and `ops/*`, and
+  computes `T = min(latest validated snapshot position, minimum applied position over readers/*, minimum pinned
+  position over live ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
+  `w`**, and only after that deletes log nodes below `T`. Query pins do not hold the log: removed parts are carried in
+  the pending-removal list.
+- **Starting node.** A node reads the `snapshot` pointer (position `S`, version `w`) and `gc_horizon` (value `H`,
+  version `u`), then registers in one `multi`: `create readers/<reader_id>` with applied position `S` and pinned
+  position `max(S, H)`, a same-value `set` of `gc_horizon` with expected version `u`, and a same-value `set` of the
+  `snapshot` pointer with expected version `w`. Registration and truncation thus both do versioned `set`s of the
+  `snapshot` pointer and are serialized: either GC's truncation sees the new reader, or the registration fails and the
+  node starts over from the new snapshot. Once registered, the log above `S` cannot be truncated. Detection
+  (section 5.4) remains as a second line of defense.
+- **Serving gate.** The node loads snapshot `S`, applies the log, and starts serving the table only when its applied
+  position is at least its pinned position. Parts removed between `S` and `H` may already have been collected, but
+  the node never reads them: by the time it serves, it has applied their removal.
 
 ### 5.9 Reader positions and the GC horizon
 
-`readers/<reader_id>` (ephemeral, one per node and table, and one per multi-step operation) contains the reader's
-**pinned position** (the oldest catalog position used by any of its running queries or by the operation), its
-**applied position** (for log retention, section 5.8), and its oldest bucket-map epoch. Merge nodes need no reader
+`readers/<reader_id>` (ephemeral, one per query node and table) contains the reader's **pinned position** (the
+oldest catalog position used by any of its running queries), its **applied position** (for log retention,
+section 5.8), and its oldest bucket-map epoch. Multi-step operations pin through their persistent `ops/<op_id>`
+record instead (section 5.7). Merge nodes need no reader
 position: their source parts stay in the catalog until their own commit, and if a range drop removes them, a read
 fails with a retryable exception and the merge commit would fail anyway.
 
 **GC horizon protocol.** `gc_horizon` holds a position `H`; GC collects only parts removed below `H`.
 
-- **Advancing (GC).** Read `gc_horizon` (value `H`, version `u`); `sync`; list `readers/*` and compute the minimum
-  pinned position `M`; then `set gc_horizon = M` **with expected version `u`**. Only after that `set` succeeds does GC
-  collect below `M`.
-- **Registering (reader).** Read `gc_horizon` (value `H`, version `u`); choose a pinned position `P >= H` (a starting
-  node uses its snapshot position, which is never below `H` because snapshots are taken above the horizon; an
-  operation uses its applied position); then, in one `multi`: `create readers/<reader_id>` with `P` and `set
-  gc_horizon = H` **with expected version `u`** (same value, new version). If the `multi` fails, re-read and retry.
+- **Advancing (GC).** Read `gc_horizon` (value `H`, version `u`); `sync`; list `readers/*` and `ops/*` and compute the
+  minimum pinned position `M` over readers and non-abandoned operations (`M` is the log tip if there are none). GC
+  asserts `M >= H` (a lower value is a `LOGICAL_ERROR` exception and stops GC). Then `set gc_horizon = M` **with
+  expected version `u`**. Only after that `set` succeeds does GC collect below `M`.
+- **Registering (reader or operation).** Read `gc_horizon` (value `H`, version `u`); choose the pinned position
+  `P = max(own applied position, H)`; then, in one `multi`: `create readers/<reader_id>` (or `ops/<op_id>`) with `P`,
+  and `set gc_horizon = H` **with expected version `u`** (same value, new version). If the `multi` fails, re-read and
+  retry with random jitter (many nodes registering at cluster start conflict with each other on `gc_horizon`). The
+  reader serves nothing (the operation selects no source parts) until it has applied the log up to `P`
+  (section 5.8, serving gate).
 - **Why this is safe.** Both sides do a versioned `set` of the same node, so they are serialized. If a reader
   registers after GC read version `u`, GC's `set` fails and GC recomputes with the new reader included. If GC's `set`
   happens first, the reader's `set` fails and it re-reads the new horizon and pins at or above it. A reader is never
@@ -728,7 +803,8 @@ fails with a retryable exception and the merge commit would fail anyway.
   current applied position, which is above the old pin), which needs no coordination. Lowering is never allowed.
 - **Session loss.** The ephemeral node disappears, and GC may advance past this reader. The node therefore stops
   starting queries on the table, cancels running ones after `session_loss_query_grace`, and re-registers (as a new
-  reader, through the protocol above) before serving again. Queries that still read a collected blob get a retryable
+  reader, through the protocol above, with pinned position `max(applied, H)` and the serving gate) before serving
+  again. Queries that still read a collected blob get a retryable
   exception. The grace period and `old_parts_lifetime` are hygiene; `old_parts_lifetime` is measured with Keeper time
   (the `ctime` of log nodes against the `ctime` of a node GC creates for the purpose).
 
@@ -779,12 +855,36 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   `commitAlterTable` and verified through the replica digest (`checkDigestValid`). For `SharedCatalogMergeTree`
   tables this copy is a **stub** that never changes after `CREATE`: `CREATE TABLE <name> UUID '<uuid>' ENGINE =
   SharedCatalogMergeTree(...)` without the column list, indices, projections, TTL, or settings that the catalog owns.
-  - On table load, the engine builds its `StorageInMemoryMetadata` from the catalog (snapshot and log), not from the
-    statement.
+  - **Attaching a columnless statement.** `DatabaseOnDisk` already accepts a stored statement without a column list
+    when the engine declares the `supports_schema_inference` storage feature (`DatabaseOnDisk.cpp`). The engine
+    declares it.
+  - **Local metadata cache.** Each node keeps a non-authoritative copy of the last applied full metadata of the table
+    (a file next to the table's local metadata, rewritten after every applied `ALTER_METADATA`). It is used only
+    until the catalog is loaded; the catalog always wins.
+  - **Loading order and dependencies.** `TablesLoader` and the databases compute loading order and referential
+    dependencies from stored statements (`getLoadingDependenciesFromCreateQuery`). A stub has no `DEFAULT`, `TTL`, or
+    index expressions, so a table using `dictGet` could load before its dictionary, and `DROP DICTIONARY` dependency
+    checks would miss it. Therefore, when the database reads a stub of this engine at startup, it substitutes the full
+    statement composed from the local metadata cache for dependency analysis. After the catalog is loaded, and after
+    every applied `ALTER_METADATA`, the engine re-registers its loading and referential dependencies in
+    `DatabaseCatalog` from the catalog metadata.
+  - **Startup without Keeper.** The table is attached with the structure from the local metadata cache, so dependent
+    views, `Distributed` tables, and `system.columns` work. Queries that read data fail with a retryable exception
+    until the catalog is loaded (there is no part set without it). A node without a cache (a new replica) waits for
+    Keeper.
+  - **`CREATE` replay.** The `Replicated` database DDL entry carries the full statement; the stored copy is the stub.
+    Executing the entry is keyed by the table UUID: if `tables/<uuid>` does not exist, the first executing node
+    initializes the catalog from the statement (`create` fails if a concurrent node did it first); otherwise the node
+    attaches to the existing catalog and never initializes it again. In both cases the database stores the stub
+    (a change in `DatabaseReplicated::commitCreateTable` for this engine).
   - Because the stub never changes, `commitAlterTable` is never called for these tables, digests never diverge, and a
-    new or recovering replica creates the table from the stub and then loads the real metadata from the catalog.
+    new or recovering replica (`recoverLostReplica`) creates the table from the stub and then loads the real metadata
+    from the catalog.
   - `SHOW CREATE TABLE` and `system.tables.create_table_query` are composed from the storage's current metadata,
-    not from the stored statement (a small change in `DatabaseReplicated` / `DatabaseOnDisk` for this engine).
+    not from the stored statement (a change in `DatabaseReplicated` / `DatabaseOnDisk` for this engine).
+  - **`BACKUP` / `RESTORE` of the database.** The backup entry of the table contains the composed full statement, not
+    the stub. `RESTORE` into a `Replicated` database creates the table from the full statement (initializing a new
+    catalog, section 5.14) and stores the stub.
   - Since the database never stores catalog-owned metadata, it does not matter whether the table's catalog is on the
     database's Keeper cluster or on an auxiliary one (section 6).
 - UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
@@ -952,8 +1052,8 @@ a merge service that cannot coexist with `ALTER` is not deployable.
 
 ### 9.1 Mutations
 
-`ALTER ... UPDATE/DELETE`, `MATERIALIZE ...`: commit a `MUTATION` group; its header's sequence number is the
-mutation version. The scheduler creates `MUTATE` assignments for parts with a lower data version, executed with
+`ALTER ... UPDATE/DELETE`, `MATERIALIZE ...`: commit a `MUTATION` group; `2 · seq` of its header is the
+mutation version (section 5.4). The scheduler creates `MUTATE` assignments for parts with a lower data version, executed with
 `MutateTask`. The result reuses unchanged files of the source part (references to its blobsets, section 5.6).
 
 ### 9.2 `ALTER`
@@ -973,11 +1073,15 @@ mutation version. The scheduler creates `MUTATE` assignments for parts with a lo
   statement is a stub that `ALTER` never touches (section 5.12).
 - `ALTER ... ON CLUSTER` on such a table is rejected with an exception that explains the `ALTER` is already
   cluster-wide.
+- `ALTER` returns after the local commit; other nodes apply it with their log lag. With `alter_sync = 2`, the query
+  waits until the applied position in every `readers/*` node of the table is at least the `ALTER`'s position (with a
+  timeout).
 - Layout-changing `ALTER`s bump `layout_version` (versioned `set`, new version recorded in the header) and
   `mutation_fence` (section 9.3) in the same `multi`.
 - **Fail-closed classification.** Only an explicit allow-list of `ALTER` kinds is metadata-only: `COMMENT`,
   `MODIFY COMMENT`, `MODIFY SETTING` of settings marked safe, `MODIFY TTL` without materialization,
-  `ADD INDEX` / `ADD PROJECTION` / `ADD STATISTICS` without materialization, `DROP INDEX` / `DROP PROJECTION`.
+  `ADD INDEX` / `ADD PROJECTION` / `ADD STATISTICS` without materialization, `DROP INDEX` / `DROP PROJECTION`,
+  `ADD CONSTRAINT` / `DROP CONSTRAINT`.
   Every other kind — including `ADD COLUMN`, `DROP COLUMN`, `MODIFY COLUMN`, `RENAME COLUMN`, `MODIFY ORDER BY`,
   `MODIFY SAMPLE BY`, and any kind added in the future — bumps `layout_version`, and those that need data
   conversion also commit a `MUTATION` group.
@@ -992,9 +1096,19 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 
 - The patch is **linearized at `P`**: it applies to rows of parts committed at or before `P`. Rows inserted
   between `P` and `Q` are ordered after the update and are not affected, which is a serializable outcome.
+- **Patch version.** A patch part stores its data version physically: `buildPatchPartIndex` writes the version into
+  the `_data_version` column before the part is committed (`PatchPartIndex.h`, `PatchPartIndex.cpp`), and merged
+  patch parts keep per-row versions with a min/max index. The version must therefore be known **before** commit,
+  which the numbering of section 5.4 allows: the patch uses version `2P + 1`. It is above every block number and
+  mutation version visible at `P` (all of the form `2 · seq` with `seq <= P`) and below every number committed after
+  `P`. No number is reserved in advance, so merges need no in-flight check, and the read path is unchanged. Two
+  patches with the same `P` in the same partition cannot both commit (patch fence below); in different partitions
+  they are distinct parts. The patch part's block range is `[2P + 1, 2P + 1]`.
 - The commit of a lightweight update, in one `multi`:
   - `check`s and bumps `patch_fences/<partition_id>` of every touched partition against the versions in the updater's
-    applied state at `P` (conflict with concurrent lightweight updates);
+    applied state at `P` (conflict with concurrent lightweight updates). Patch fences follow the same lifecycle as
+    range fences (section 5.5): absent until the first lightweight update of the partition `create`s it, checked with
+    `CHECK_NOT_EXISTS` while absent, never deleted;
   - `check`s `mutation_fence` against the version at `P`: every `MUTATION` group and every layout-changing `ALTER`
     bumps `mutation_fence` (versioned `set`, version recorded in the header). A patch computed from pre-mutation values
     and ordered after the mutation would otherwise undo the mutation's effect on the patched rows;
@@ -1006,7 +1120,8 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 - Short updates can starve a long one on the same partition through the patch fence; accepted, and visible in
   `system.mutations`.
 - Range drops cover patch parts too: a `DROP_RANGE` on partition `p` also covers the patch partitions of `p`
-  (`patch-<hash>-...` partition IDs), and bumps the same fence.
+  (`patch-<hash>-<partition_id>` partition IDs, `MergeTreePartInfo.h`), and bumps the same fence. Patch partitions
+  have no range fences of their own: merges of patch parts check the fence of their base partition.
 - Lightweight deletes are mutations of a special kind and follow section 9.1. Patch parts are applied by merges as
   today.
 
@@ -1021,7 +1136,9 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   (reads without `sync`); a zombie writer that continues after abandonment; Keeper session loss during a `multi`
   whose outcome is unknown; Keeper restored from an older snapshot; node restart during an attempt; a GC round that
   listed `readers/*` before a reader registered; a zombie owner of a multi-step operation; a node whose reader node
-  vanished while it keeps tailing the log; a mutation committed between a lightweight update's `P` and `Q`.
+  vanished while it keeps tailing the log; a mutation committed between a lightweight update's `P` and `Q`; an
+  operation whose owner's Keeper session blipped; a starting node whose snapshot is older than `gc_horizon`; GC
+  truncating the log concurrently with a node registration.
 - **Fault injection.** `ZooKeeperWithFaultInjection` on all catalog paths; failpoints between blob writes,
   manifest write, and commit; Keeper session expiry during commit (the `multi` may have succeeded: commits are
   idempotent by blobset state and part UUID, and the node resolves the outcome by reading the log).
@@ -1037,9 +1154,9 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 
 | Phase | Content | Depends on | Exit criteria |
 |-------|---------|------------|---------------|
-| P0 | Protocol specification and model (section 10); `MAX_BLOCK_NUMBER` audit; catalog schema final for mutations, `ALTER`, patches | — | model checked for the invariants with the listed adversaries; fault-injection test plan; decisions D1–D6 signed off |
+| P0 | Protocol specification and model (section 10); `MAX_BLOCK_NUMBER` audit; catalog schema final for mutations, `ALTER`, patches | — | model checked for the invariants with the listed adversaries; fault-injection test plan; decisions D1–D10 signed off |
 | P1 | `SharedCatalogMergeTree` on S3/MinIO and `local_blob_storage`, multi-node from the start: catalog log with groups, snapshots with validation, `DataPartStorageFromManifest`, inserts with dedup, per-bucket-snapshot reads, blobsets and GC (including orphan scan rules and Keeper regression latch), multi-step operations, in-process merges (`merges_executor = 'local'`), `Replicated` database integration | P0 | stateless suite passes through `--replace-*-with-shared` (allow-list); 3-node test with concurrent inserts/selects/merges, kill -9, and Keeper session loss: no lost/duplicated rows; GC under a query longer than `old_parts_lifetime` does not break it; Keeper ops/s and memory measured at the target part count |
-| P1R (parallel) | `RadosObjectStorage`: `dlopen` C API, striping, two pools, timeouts, full-pool handling, cephx roles; omap manifest layout and omap journals; verification of the librados items marked "to be verified" | — | object storage and manifest conformance suites pass on `rados`; `MergeTree` / `ReplicatedMergeTree` (full copies) smoke tests on a `rados` disk; full-pool and OSD-timeout tests; erasure-coded data pool test; throughput vs RGW S3 benchmark |
+| P1R (parallel) | `RadosObjectStorage`: first the load-time checks of section 4.2 (`dlopen`, static TLS, tcmalloc, exported symbols, `updatePHDRCache`); then the C API integration, striping, two pools, timeouts, full-pool handling, cephx roles; omap manifest layout and omap journals; verification of the librados items marked "to be verified" | — | load-time checks pass on the minimum Ceph release (otherwise switch to the sidecar); object storage and manifest conformance suites pass on `rados`; `MergeTree` / `ReplicatedMergeTree` (full copies) smoke tests on a `rados` disk; full-pool and OSD-timeout tests; erasure-coded data pool test; throughput vs RGW S3 benchmark |
 | P2 | Merge service: `merge_worker` role, scheduler, assignments, node-heartbeat leases, merge and mutation commits; mutations, catalog-authoritative `ALTER` with fail-closed classification, lightweight updates | P1 | kill -9 of workers and scheduler under load: part count stays bounded, no lost/duplicated rows; **continuous inserts into one partition while a merge longer than 10 minutes commits**; `ALTER` (layout-changing and metadata-only) during merges; mutation and lightweight update stateless tests pass |
 | P3 | Catalog on RADOS: run P1/P2 test suites with `rados` | P1, P1R | the same exit criteria as P1/P2 on Ceph |
 | P4 | G2: benchmark logical key ranges vs physical buckets (section 7.2); then implicit `_bucket` partition component, bucket map, distributed reads with bucket lists, `SYSTEM REBALANCE` | P1 | benchmark report and decision; rebalance 2 → 4 → 3 shards under continuous insert+select load with exact results; shard removal waits for old-epoch queries |
@@ -1066,8 +1183,37 @@ P1R runs in parallel with P0–P2. P4 and P2 are independent once P1 is done.
   statement (sections 5.12, 9.2).
 - D9: the catalog requires ClickHouse Keeper (not Apache ZooKeeper), because it relies on its sequence-number and
   `multi` semantics (section 5.4).
+- D10: block numbers and mutation versions are `2 · seq`; odd numbers `2P + 1` are patch versions, known before
+  commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes from revision 4
+
+- Starting and re-registering nodes and operations pin at `max(applied, gc_horizon)` and serve nothing until they
+  have applied the log up to the pin; the false claim that snapshots are above the horizon is removed (5.8, 5.9).
+- Registration and log truncation both do versioned `set`s of the `snapshot` pointer, so "the log above `S` cannot be
+  truncated" now holds; GC calls `sync` before listing readers for truncation (5.8).
+- Multi-step operations pin through persistent `ops/<op_id>` records included in the horizon computation, so a
+  session blip no longer kills them; blobsets are referenced once per operation, with `CREATE_IF_NOT_EXISTS` on
+  retries (5.7, 5.9).
+- Manifests belong to their blobset (`manifests/<blobset_uuid>/<part_uuid>`), are journaled, and are deleted only
+  with it, so backups and operations keep their manifests; this also makes manifests and journals attributable in
+  the orphan scan (5.3, 5.6).
+- Patch versions: block numbers and mutation versions are `2 · seq`, and a lightweight update at `P` writes version
+  `2P + 1`, known before commit, matching how `buildPatchPartIndex` writes `_data_version`; patch fence lifecycle;
+  patch merges check the base partition's fence (5.4, 9.3, D10).
+- Stub statement: `supports_schema_inference`, local metadata cache, dependency substitution at startup and
+  re-registration after `ALTER`, startup without Keeper, `CREATE` replay keyed by UUID, `BACKUP` / `RESTORE` of the
+  database (5.12).
+- Sections 1–4: `updatePHDRCache` after `dlopen` and no `dlclose`; buffers released on ClickHouse threads; load-time
+  risks tested first in P1R; `-EEXIST` with matching `ch.id` on retried head writes; removals with
+  `LIBRADOS_OPERATION_FULL_TRY`; stripe count from the caller's size; leak of failed-write stripes accepted for
+  `local` metadata; `copyObject`; GC keyring present on all merge nodes; test harness substitutes `SharedMergeTree`
+  today (3, 4.2, 4.4, 4.7, 4.9, 4.10).
+- Minor: jitter on registration; GC asserts a monotonic horizon; `alter_sync = 2` waits on applied positions;
+  constraints allow-listed as metadata-only; heartbeat age in Keeper time; monotonic `gc_generation` write and
+  snapshot-position check for Keeper regression; P0 exit criteria name all decisions.
 
 ### Changes from revision 3
 
@@ -1093,16 +1239,12 @@ P1R runs in parallel with P0–P2. P4 and P2 are independent once P1 is done.
 - Also: per-bucket snapshot caveats (no parallel replicas inside a bucket, read-your-writes through the initiator,
   partly visible multi-bucket blocks) (5.10); ClickHouse Keeper dependency of log groups stated (5.4).
 
-### Open items for P0 (minor, from the revision 3 review)
+### Open items for P0
 
-- Orphan-scan attribution of manifests and journals: key manifests by blobset (`manifests/<blobset_uuid>/<part_uuid>`)
-  and let the scan recognize journals of vanished blobsets, including journals recreated by a zombie's omap write.
-- Keeper regression detection when the restore point is after the last GC round (equal `gc_generation`): also
-  compare snapshot positions in the meta pool with Keeper's log tail; write the meta-pool value monotonically
-  (compare-and-write), so a zombie GC leader cannot lower it.
-- Owner heartbeat age measured with Keeper time, like `old_parts_lifetime`.
 - Write rate of `readers/*` updates on deployments with many tables (batching interval).
 - Confirm that Keeper `sync` is linearizable (it appears to go through Raft in `KeeperStateMachine.cpp`).
+- Confirm in the code that nothing outside the patch-part paths assumes block numbers are consecutive or that every
+  number is an inserted block, now that odd numbers are patch versions (part of the `MAX_BLOCK_NUMBER` audit).
 
 ### Changes from revision 2
 
