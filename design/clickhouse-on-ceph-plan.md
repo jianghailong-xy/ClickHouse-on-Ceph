@@ -1,6 +1,6 @@
 # ClickHouse on Ceph: project plan
 
-Status: draft 1, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 5. Section references ("§5.7")
+Status: draft 2, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6. Section references ("§5.7")
 point into that document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
 
 ## 1. Goal and scope
@@ -187,7 +187,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
 | P1.1 | Engine skeleton: `StorageSharedCatalogMergeTree` derived from `MergeTreeData`, all `MergingParams` variants registered, `supports_schema_inference`, engine settings, rejection of unsupported features (several volumes, `FREEZE`, transactions) | `src/Storages/MergeTree/registerStorageMergeTree.cpp`, `src/Storages/StorageFactory.h`, `MergeTreeSettings.cpp`, new `StorageSharedCatalogMergeTree.{h,cpp}` | — | M, 2 | `sql` |
-| P1.2 | Test harness: option that selects the replacement engine name; re-check what the `shared_merge_tree`, `no-shared-catalog`, and `no-shared-or-replicated-merge-tree` tags exclude (§3) | `tests/clickhouse-test` (`_replace_data_engines`, `--replace-replicated-with-shared`) | — | S, 1 | run of the suite |
+| P1.2 | Test harness: `--replace-merge-tree-engine` option and `no-scmt` tag; leave Cloud's `--shared-catalog` options and `no-shared-catalog` tag untouched; re-check what the `shared_merge_tree` and `no-shared-or-replicated-merge-tree` tags exclude (§3) | `tests/clickhouse-test` (`_replace_data_engines`, `--replace-replicated-with-shared`) | — | S, 1 | run of the suite |
 | P1.3 | Catalog schema library: Keeper paths, serialization of group headers and part nodes, sequence-number parsing (never string order), versioned formats | new `SharedCatalog/CatalogLogEntry.*`, `CatalogPaths.*` | P0.1 | M, 2 | `sql` through a debug system table; round-trip covered by `P1.9` tests |
 | P1.4 | Catalog log applier: applied state (parts, fences, layout version, metadata), tailing with an `exists` watch on the next node, whole-group application, truncation detection through the `snapshot` pointer, defense-in-depth check on `REPLACE_PARTS` | new `SharedCatalog/CatalogState.*`, `CatalogLogTailer.*` | P1.3 | L, 3 | `sh`, fault injection |
 | P1.5 | `IPartManifestStore`, the plain-object layout with a footer index, and the manifest conformance suite | new `SharedCatalog/PartManifest.*`, `PartManifestStorePlain.*` | — | M, 2 | `sh` conformance suite |
@@ -200,7 +200,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P1.12 | Reader registration and GC horizon protocol: `readers/<reader_id>`, pin `max(applied, H)`, serving gate, jitter, session-loss handling with `session_loss_query_grace`, position batching from `P0.7` | new `SharedCatalog/ReaderRegistration.*` | P1.4 | L, 3 | `sh`, fault injection, `integration` (`P1.24`) |
 | P1.13 | Read path, per-bucket snapshot with `bucket_count = 1`: per-query pin, `scmt_min_catalog_version`, retryable exception for a missing blob (never a broken part) | `StorageSharedCatalogMergeTree.cpp`, `MergeTreeDataSelectExecutor.cpp`, `src/Core/Settings.cpp` | P1.8, P1.12 | M, 2 | `sql` |
 | P1.14 | Range drops and part-level drops: `DROP PARTITION`, `TRUNCATE`, `DROP PART`; fence lifecycle (`CHECK_NOT_EXISTS`, versioned `check`), `table_fence` | `StorageSharedCatalogMergeTree.cpp`, `CatalogState.*` | P1.9 | M, 2.5 | `sql`, fault injection |
-| P1.15 | GC leader, steps 1–3: leader election, removed parts below `gc_horizon`, unreferenced blobsets, abandoned attempts, horizon advance with `sync`, `DROP TABLE` cleanup and `UNDROP` | new `SharedCatalog/GarbageCollector.*`; evaluate `src/Disks/DiskObjectStorage/Replication/BlobKillerThread.*` for the deletion worker; `LeaderElection.h` | P1.9, P1.12, P1.14 | L, 4 | `sh`, failpoints |
+| P1.15 | GC leader, steps 1–3: leader election, removed parts below `gc_horizon`, unreferenced blobsets, abandoned attempts, horizon advance with `sync`, `DROP TABLE` cleanup and `UNDROP` | new `SharedCatalog/GarbageCollector.*`; evaluate `src/Disks/DiskObjectStorage/Replication/BlobKillerThread.*` for the deletion worker; new `SharedCatalog/LeaderElection.*` with fenced `multi`s (§5.16; the existing `LeaderElection.h` only cleans up legacy nodes) | P1.9, P1.12, P1.14 | L, 4 | `sh`, failpoints |
 | P1.16 | Orphan scan and Keeper regression detection: two-phase deletion, `orphan_grace`, fail-closed latch, `cluster_id`, `gc_generation`, snapshot-position check; all deletion stops on a failed check | `GarbageCollector.*`, new `OrphanScanner.*` | P1.15, P1.17 | L, 3 | `sh` with shortened grace, `integration` for the Keeper restore case |
 | P1.17 | Snapshots: per-partition objects and root, pending-removal list, validation by reload, `snapshot` pointer, `snapshot_retention`, log truncation with `truncated_below`, node start from a snapshot | new `SharedCatalog/CatalogSnapshot.*` | P1.4, P1.12 | L, 4 | `sh`, fault injection |
 | P1.18 | In-process merges: `IPartsCollector` and `IMergePredicate` over the catalog, `REPLACE_PARTS` commit, `OPTIMIZE`, `parts_to_delay_insert` / `parts_to_throw_insert` on the catalog index | `src/Storages/MergeTree/Compaction/PartsCollectors/`, `Compaction/MergePredicates/`, `MergeTask.cpp`, `StorageSharedCatalogMergeTree.cpp` | P1.9, P1.14 | L, 3 | `sql` |
@@ -344,7 +344,7 @@ catalog chain at `P1.9`, so `P1.5` and `P1.6` must start no later than `P1.3`.
 | From | To | Why |
 |------|----|-----|
 | `P1.5` | `P1R.13` | the omap layout implements `IPartManifestStore`; the interface must be stable before the RADOS engineer starts |
-| `P1.7`, `P1.16`, `P1.17` | `P1R.14` | journals, `gc_state`, orphan candidates, and snapshots need a meta-store interface with omap and conditional writes, which `IObjectStorage` does not have and the design does not name; define it in `P1.7` |
+| `P1.7`, `P1.16`, `P1.17` | `P1R.14` | journals, `gc_state`, orphan candidates, and snapshots go through `ICatalogMetaStore` (§5.15); define the interface and the S3 / `local_blob_storage` implementations in `P1.7`, so the RADOS one in `P1R.14` implements a stable interface |
 | `P0.5` | `P1.9` | block numbers `2 · seq` exceed `Int32` quickly |
 | `P0.6` | `P1.3`, `P1.14` | the log numbering and the fence checks rely on Keeper semantics and feature flags |
 | `P0.7` | `P1.12` | the batching interval shapes the reader node format |
