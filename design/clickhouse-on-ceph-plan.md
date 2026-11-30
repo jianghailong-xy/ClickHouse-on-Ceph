@@ -1,0 +1,473 @@
+# ClickHouse on Ceph: project plan
+
+Status: draft 1, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 5. Section references ("§5.7")
+point into that document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
+
+## 1. Goal and scope
+
+Deliver, in a private fork, a ClickHouse deployment whose data lives in Ceph and whose compute is stateless:
+
+- **G1** — `RadosObjectStorage`: an `IObjectStorage` backend over the librados C API, loaded with `dlopen` (§4).
+- **Catalog** — a new engine family `SharedCatalogMergeTree` whose part set is a shared catalog log in ClickHouse
+  Keeper, with exactly one copy of the data in object storage, blobset-based garbage collection, and validated
+  snapshots (§5).
+- **G2** — elastic shards: buckets and a bucket → shard map; changing the shard count moves no data (§7).
+- **G3** — merges, mutations, and GC executed by `clickhouse-server` nodes with the role `merge_worker` (§8, §9).
+
+The catalog is built and tested first on `s3` (MinIO) and `local_blob_storage`; RADOS is a parallel track that
+joins in P3 (§2). The protocol is specified and model-checked before the engine is written (§10).
+
+Out of scope (§1, §7.5, §8.1): cross-datacenter Ceph; `MergeTreeTransaction`; upstream mergeability; zero-copy
+replication compatibility; storage policies with several volumes; `ALTER ... FREEZE`; `MOVE PART TO SHARD`; Apache
+ZooKeeper (D9); `rados_plain` / `rados_plain_rewritable` metadata types (§4.6); MSan, TSan, `USE_MUSL`, macOS, and
+FreeBSD builds of the `rados` disk (§4.2); changing `bucket_count` of an existing table and bucket splitting (§7.5);
+a separate lightweight merge binary (§8.1); the out-of-process RADOS sidecar unless the D1 gate fails.
+
+## 2. Milestones
+
+Sizes are in engineer-weeks (ew). Totals come from section 3.
+
+### P0 — Protocol specification and model (17 ew)
+
+Purpose: prove the commit, GC, and snapshot protocols before writing them in C++, and remove the known code-level
+unknowns.
+
+Entry: design revision 5 accepted as the baseline; D2 and D9 agreed in principle (the model assumes them).
+
+Exit:
+
+- [ ] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
+- [ ] Model checked with zero violations for all invariants of §10, with each of the 13 listed adversaries enabled.
+- [ ] Model sources and the check configuration committed; the run is reproducible with one command.
+- [ ] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done.
+- [ ] Keeper semantics confirmed by tests: consecutive sequence numbers in a `multi`, no numbers consumed by a
+      failed `multi`, linearizable `sync`.
+- [ ] Fault-injection test plan (list of failpoints and `ZooKeeperWithFaultInjection` paths) reviewed.
+- [ ] Synthetic Keeper capacity estimate available (first data point for §6).
+- [ ] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan).
+
+### P1 — `SharedCatalogMergeTree` on S3/MinIO and `local_blob_storage` (62 ew)
+
+Purpose: a correct multi-node engine with in-process merges; the bulk of the project and of its risk.
+
+Entry: P0 exit, except that `P1.1`, `P1.2`, `P1.5`, and `P1.11` may start earlier (they do not depend on the model).
+
+Exit:
+
+- [ ] Stateless suite passes through the new engine-replacement option, with a reviewed allow-list of unsupported
+      features; the allow-list has an owner and a count that is tracked per week.
+- [ ] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
+      checksums exact (no lost or duplicated rows).
+- [ ] A query longer than `old_parts_lifetime` completes while GC collects around it.
+- [ ] GC: removed parts, unreferenced blobsets, abandoned attempts, orphan scan (two-phase, latch), Keeper
+      regression detection all exercised by tests; no object remains after `DROP TABLE` plus GC.
+- [ ] Snapshot validation and log truncation exercised; a node restarted from a snapshot converges.
+- [ ] Manifest conformance suite passes on the plain-object layout.
+- [ ] Keeper operations per second, latency, and memory measured at 500 thousand active parts and the target
+      insert rate (§6); report published.
+
+### P1R — `RadosObjectStorage` (30 ew, parallel)
+
+Purpose: G1, and the RADOS layouts of manifests and journals.
+
+Entry: none. A Ceph test cluster of the minimum release (Reef, 18.2) is available.
+
+Exit:
+
+- [ ] Load-time checks pass on the minimum Ceph release on x86_64 and aarch64 (`dlopen`, static TLS, no tcmalloc,
+      no exported `malloc`, exceptions and stack traces through librados frames after `updatePHDRCache`). Otherwise
+      the sidecar decision is taken (gate D1).
+- [ ] Every "to be verified" librados item of §4 has a written result (`P1R.4`).
+- [ ] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados`.
+- [ ] Manifest conformance suite passes on the omap layout.
+- [ ] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
+      erasure-coded data pool without `allow_ec_overwrites`.
+- [ ] Full-pool test returns `NOT_ENOUGH_SPACE`; OSD-timeout test returns a retryable exception; neither hangs.
+- [ ] Throughput benchmark against RGW S3 published.
+- [ ] ASan run of the RADOS tests is clean.
+
+### P2 — Merge service, mutations, `ALTER`, lightweight updates (27 ew)
+
+Purpose: G3, and the features without which a merge service is not deployable (§9).
+
+Entry: P1 exit. `P2.1` may start during P1.
+
+Exit:
+
+- [ ] `kill -9` of workers and of the scheduler under load: part count stays bounded, results exact.
+- [ ] Continuous inserts into one partition while a merge longer than 10 minutes commits (§5.5: inserts do not
+      abort merges).
+- [ ] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
+      exception; `alter_sync = 2` waits on applied positions.
+- [ ] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list).
+- [ ] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
+- [ ] Any protocol deviation from P0 is reflected in the model and re-checked.
+
+### P3 — Catalog on RADOS (11 ew)
+
+Purpose: run the catalog engine on Ceph.
+
+Entry: P1 exit and P1R exit. Final exit also needs P2 exit.
+
+Exit:
+
+- [ ] P1 exit criteria hold on `rados` (stateless suite, 3-node test, GC tests).
+- [ ] P2 exit criteria hold on `rados`.
+- [ ] GC runs with its own cephx user; query nodes cannot delete with their keyring configuration (§4.10).
+- [ ] Pool-wide orphan scan with PG slices completes on a pool with at least 10 million objects within a recorded
+      time.
+- [ ] Meta pool omap usage per part measured.
+
+### P4 — Elastic shards (19 ew)
+
+Purpose: G2.
+
+Entry: P1 exit. Independent of P2.
+
+Exit:
+
+- [ ] Benchmark report: logical key ranges against physical buckets on the target workloads; D3 decided.
+- [ ] Rebalance 2 → 4 → 3 shards under continuous insert and select load: every result exact.
+- [ ] Each bucket is read exactly once when the map changes during a query.
+- [ ] Shard removal waits until the minimum bucket-map epoch over `readers/*` reaches the new epoch.
+- [ ] Partition commands (`DROP PARTITION`, `system.parts.partition`) work on user partition values.
+
+### P5 — Remaining features (16 ew)
+
+Purpose: feature completeness.
+
+Entry: P2 exit.
+
+Exit:
+
+- [ ] Stateless tests for projections, TTL, `DETACH` / `ATTACH`, `ATTACH` / `REPLACE PARTITION FROM`, and
+      `BACKUP` / `RESTORE` pass and are removed from the allow-list.
+- [ ] Global snapshot reads (`scmt_snapshot_reads = 1`): a multi-bucket insert block is visible entirely or not at
+      all.
+- [ ] A multi-step operation survives a Keeper session blip; a zombie owner cannot commit after abandonment.
+
+### P6 — Operations (8 ew)
+
+Purpose: make the system operable.
+
+Entry: P2 exit. System tables that P1 needs for debugging are delivered in `P1.22`.
+
+Exit:
+
+- [ ] All system tables of §5.13 and the metrics of §4.9 and §8.5 exist.
+- [ ] Runbook reviewed, including the GC latch and the Keeper restore procedure; the Keeper restore drill was
+      executed once on a test cluster.
+- [ ] User documentation for the engine and the `rados` disk merged under `docs/`.
+- [ ] Soak test of at least 7 days passed.
+
+## 3. Work breakdown
+
+Columns: **Size** is S (up to 1 ew), M (1–2.5 ew), L (3–4 ew), XL (more than 4 ew; none remain, all were split).
+**Verified by**: `sql`/`sh` = stateless test in `tests/queries/0_stateless/`; `integration` = `tests/integration/`
+(only where several servers, restarts, or Ceph are needed); `model` = model check; `bench` = benchmark report.
+New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the design does not name a directory).
+
+### P0
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P0.1 | Protocol specification: every `multi` of §5.5–§5.9 and §9 as an operation list with checks; Keeper layout of §5.2 frozen | new `design/` document | — | M, 2 | review |
+| P0.2 | Model, part 1: catalog log with groups, block numbers `2 · seq` and `2P + 1`, insert / merge / range-drop / part-drop commits, fences from applied state, `layout_version`, `mutation_fence`, patch fences | new `utils/scmt-model/` (TLA+ or P) | P0.1 | L, 3 | model |
+| P0.3 | Model, part 2: blobset state machine and R1–R3, GC steps 1–4, GC horizon protocol, snapshots and truncation, reader registration and serving gate, multi-step operations | same | P0.2 | L, 4 | model |
+| P0.4 | Adversaries and invariants of §10: all 13 adversaries, all invariants, bounded configurations documented | same | P0.3 | M, 2 | model |
+| P0.5 | `MAX_BLOCK_NUMBER` audit and 64-bit range: list the uses (`MergeTreePartInfo.h`, `MergeTreeData.cpp`, `StorageReplicatedMergeTree.cpp`, `ReplicatedMergeTreeQueue.cpp`, `Compaction/MergePredicates/DistributedMergePredicate.h`), raise the limit for the engine; audit assumptions that block numbers are consecutive or always inserted blocks (§13) | `src/Storages/MergeTree/MergeTreePartInfo.{h,cpp}`, `MergeTreeData.cpp`, `PatchParts/` | — | M, 2 | `sql` (part names with large block numbers), existing suite |
+| P0.6 | Keeper semantics: tests that a `multi` creates consecutive sequential nodes, a failed `multi` consumes none, the counter survives 10^10 (name width), `sync` is linearizable (§13); confirm `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` feature flags | `src/Coordination/KeeperStorageImpl.cpp`, `KeeperStateMachine.cpp`, `src/Common/ZooKeeper/KeeperFeatureFlags.h`, `src/Coordination/tests/` | — | S, 1 | `sh` with `keeper-client`; gtest in `src/Coordination/tests/` only where a `.sh` test cannot reach |
+| P0.7 | `readers/*` write rate: batching interval for pinned and applied positions with many tables; decide per-table or per-node aggregation (§13) | P0.1 document | P0.1 | S, 0.5 | analysis + `P0.9` numbers |
+| P0.8 | Fault-injection test plan: failpoints between blob write, manifest write, and commit; unknown-outcome `multi` | P0.1 document, `src/Common/FailPoint.cpp` (list only) | P0.1 | S, 1 | review |
+| P0.9 | Keeper capacity prototype: synthetic catalog workload (§6 node sizes, 5–10 operations per commit) | `utils/keeper-bench` configuration | P0.1 | S, 1 | bench |
+| P0.10 | Decision record for D1–D10 | this plan, section 7 | P0.4, P0.5, P0.6 | S, 0.5 | sign-off |
+
+### P1
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P1.1 | Engine skeleton: `StorageSharedCatalogMergeTree` derived from `MergeTreeData`, all `MergingParams` variants registered, `supports_schema_inference`, engine settings, rejection of unsupported features (several volumes, `FREEZE`, transactions) | `src/Storages/MergeTree/registerStorageMergeTree.cpp`, `src/Storages/StorageFactory.h`, `MergeTreeSettings.cpp`, new `StorageSharedCatalogMergeTree.{h,cpp}` | — | M, 2 | `sql` |
+| P1.2 | Test harness: option that selects the replacement engine name; re-check what the `shared_merge_tree`, `no-shared-catalog`, and `no-shared-or-replicated-merge-tree` tags exclude (§3) | `tests/clickhouse-test` (`_replace_data_engines`, `--replace-replicated-with-shared`) | — | S, 1 | run of the suite |
+| P1.3 | Catalog schema library: Keeper paths, serialization of group headers and part nodes, sequence-number parsing (never string order), versioned formats | new `SharedCatalog/CatalogLogEntry.*`, `CatalogPaths.*` | P0.1 | M, 2 | `sql` through a debug system table; round-trip covered by `P1.9` tests |
+| P1.4 | Catalog log applier: applied state (parts, fences, layout version, metadata), tailing with an `exists` watch on the next node, whole-group application, truncation detection through the `snapshot` pointer, defense-in-depth check on `REPLACE_PARTS` | new `SharedCatalog/CatalogState.*`, `CatalogLogTailer.*` | P1.3 | L, 3 | `sh`, fault injection |
+| P1.5 | `IPartManifestStore`, the plain-object layout with a footer index, and the manifest conformance suite | new `SharedCatalog/PartManifest.*`, `PartManifestStorePlain.*` | — | M, 2 | `sh` conformance suite |
+| P1.6 | `DataPartStorageFromManifest`, read side: new `MergeTreeDataPartStorageType`, part files read through the manifest and the object storage, small files from the manifest | `src/Storages/MergeTree/IDataPartStorage.h`, `MergeTreeDataPartType.h`, `MergeTreeDataPartBuilder.cpp`, new `DataPartStorageFromManifest.*` | P1.5 | L, 4 | `sql` |
+| P1.7 | Write side: blobset intent (`blobsets/<uuid>` and `refs` in one `multi`), journal, blob keys `<blobset_uuid>/<random>`, manifest accumulation, no-op rename | new `SharedCatalog/Blobset.*`, `BlobsetJournal.*`, `DataPartStorageFromManifest.*` | P1.6, P1.11 | L, 3 | `sql`, failpoints |
+| P1.8 | `loadDataParts` from the catalog (snapshot + log); local cleanup (`grabOldParts`, `clearOldPartsFromFilesystem`, temporary directories) disabled; `format_version.txt` in table metadata | `src/Storages/MergeTree/MergeTreeData.{h,cpp}` | P1.4, P1.6 | M, 2 | `sql` (`DETACH` / `ATTACH TABLE`) |
+| P1.9 | Insert commit: sink, the `multi` of §5.5, dedup nodes, `layout_version` check, block number from `path_created`, `max_parts_per_commit`, unknown-outcome resolution by reading the log, apply own commit before acknowledging | new `SharedCatalogMergeTreeSink.*` (modelled on `ReplicatedMergeTreeSink.cpp`), `MergeTreeDataWriter.cpp` | P1.4, P1.7 | L, 3 | `sql`, fault injection |
+| P1.10 | Async insert deduplication: one dedup node per sub-insert hash, filter and retry on conflict; dedup window cleanup (§5.11) | `SharedCatalogMergeTreeSink.*`, `AsyncBlockIDsCache.cpp` | P1.9 | M, 1.5 | `sql` / `sh` |
+| P1.11 | Node registry: `nodes/<node_id>`, incarnation, heartbeat; liveness evaluated in Keeper time | new `SharedCatalog/NodeRegistry.*` | P0.1 | S, 1 | `sh` |
+| P1.12 | Reader registration and GC horizon protocol: `readers/<reader_id>`, pin `max(applied, H)`, serving gate, jitter, session-loss handling with `session_loss_query_grace`, position batching from `P0.7` | new `SharedCatalog/ReaderRegistration.*` | P1.4 | L, 3 | `sh`, fault injection, `integration` (`P1.24`) |
+| P1.13 | Read path, per-bucket snapshot with `bucket_count = 1`: per-query pin, `scmt_min_catalog_version`, retryable exception for a missing blob (never a broken part) | `StorageSharedCatalogMergeTree.cpp`, `MergeTreeDataSelectExecutor.cpp`, `src/Core/Settings.cpp` | P1.8, P1.12 | M, 2 | `sql` |
+| P1.14 | Range drops and part-level drops: `DROP PARTITION`, `TRUNCATE`, `DROP PART`; fence lifecycle (`CHECK_NOT_EXISTS`, versioned `check`), `table_fence` | `StorageSharedCatalogMergeTree.cpp`, `CatalogState.*` | P1.9 | M, 2.5 | `sql`, fault injection |
+| P1.15 | GC leader, steps 1–3: leader election, removed parts below `gc_horizon`, unreferenced blobsets, abandoned attempts, horizon advance with `sync`, `DROP TABLE` cleanup and `UNDROP` | new `SharedCatalog/GarbageCollector.*`; evaluate `src/Disks/DiskObjectStorage/Replication/BlobKillerThread.*` for the deletion worker; `LeaderElection.h` | P1.9, P1.12, P1.14 | L, 4 | `sh`, failpoints |
+| P1.16 | Orphan scan and Keeper regression detection: two-phase deletion, `orphan_grace`, fail-closed latch, `cluster_id`, `gc_generation`, snapshot-position check; all deletion stops on a failed check | `GarbageCollector.*`, new `OrphanScanner.*` | P1.15, P1.17 | L, 3 | `sh` with shortened grace, `integration` for the Keeper restore case |
+| P1.17 | Snapshots: per-partition objects and root, pending-removal list, validation by reload, `snapshot` pointer, `snapshot_retention`, log truncation with `truncated_below`, node start from a snapshot | new `SharedCatalog/CatalogSnapshot.*` | P1.4, P1.12 | L, 4 | `sh`, fault injection |
+| P1.18 | In-process merges: `IPartsCollector` and `IMergePredicate` over the catalog, `REPLACE_PARTS` commit, `OPTIMIZE`, `parts_to_delay_insert` / `parts_to_throw_insert` on the catalog index | `src/Storages/MergeTree/Compaction/PartsCollectors/`, `Compaction/MergePredicates/`, `MergeTask.cpp`, `StorageSharedCatalogMergeTree.cpp` | P1.9, P1.14 | L, 3 | `sql` |
+| P1.19 | `Replicated` database integration: stub statement, `CREATE` replay keyed by UUID, local metadata cache, dependency substitution at startup, startup without Keeper, `SHOW CREATE TABLE` from storage metadata, `recoverLostReplica` | `src/Databases/DatabaseReplicated.cpp` (`commitCreateTable`), `DatabaseOnDisk.cpp`, `TablesLoader.cpp`, `DDLLoadingDependencyVisitor.cpp`, `src/Interpreters/DatabaseCatalog.cpp` | P1.8 | L, 4 | `sql` in a `Replicated` database, `integration` for a new replica and for start without Keeper |
+| P1.20 | Multi-step operation framework: `ops/<op_id>`, pin, batched references with `CREATE_IF_NOT_EXISTS`, operation-version check, abandonment by GC | new `SharedCatalog/MultiStepOperation.*`, `GarbageCollector.*` | P1.12, P1.15 | M, 2 | `sh`, failpoints (first user arrives in `P5.4`) |
+| P1.21 | Fault injection: `ZooKeeperWithFaultInjection` on all catalog paths; failpoints of `P0.8` | `src/Common/ZooKeeper/ZooKeeperWithFaultInjection.h`, `src/Common/FailPoint.cpp` | P1.9 | M, 2 | `sql` / `sh` with `insert_keeper_fault_injection_probability` |
+| P1.22 | Minimal `system.scmt_catalog`, `system.scmt_blobsets`, `system.scmt_gc` (needed by the tests above) | `src/Storages/System/`, `attachSystemTables.cpp` | P1.4, P1.15 | S, 1 | `sql` |
+| P1.23 | Stateless suite on the engine: CI job, allow-list, burn-down of failures | `tests/clickhouse-test`, `ci/jobs/functional_tests.py`, `tests/config/` | P1.2, P1.13, P1.18, P1.19 | L, 3 | suite run |
+| P1.24 | 3-node correctness test: inserts, selects, merges, `kill -9`, Keeper session loss, long query under GC; one module-scoped cluster | `tests/integration/test_shared_catalog/` | P1.15, P1.17, P1.18 | M, 2 | `integration` |
+| P1.25 | Keeper sizing measurement at 500 thousand parts (§6) | `utils/keeper-bench`, report | P1.15, P1.17 | M, 1.5 | bench |
+
+### P1R
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P1R.1 | Load-time spike: `dlopen("librados.so.2")` into a release and an ASan binary, static TLS, tcmalloc dependency, `nm -D` for `malloc`, `updatePHDRCache`, exception and profiler unwinding through librados frames | throwaway branch; `base/base/phdr_cache.{h,cpp}` | — | M, 1.5 | written result; gate D1 |
+| P1R.2 | Ceph in CI: MicroCeph or `cephadm` single-host image (check `quay.io/ceph/demo` maintenance), helper for integration tests, an optional `rados` stateless configuration | `tests/integration/compose/`, `tests/integration/helpers/cluster.py`, `ci/docker/`, `tests/config/` | — | M, 2 | a trivial test that connects |
+| P1R.3 | `RadosAPI` function table: vendored C header, symbol presence check with a clear exception, `SUPPORT_IS_DISABLED` in unsupported builds, amended comments | new `contrib/librados-headers/`, `src/Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.*`, `CMakeLists.txt`, `base/base/phdr_cache.h`, `src/Disks/DiskType.h` | P1R.1 | M, 2 | `sql` (disabled build), `integration` |
+| P1R.4 | Verification of open librados items: `LIBRADOS_OPERATION_FULL_TRY` on writes and removals, `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES`, omap C symbols on Reef, `rados_aio_cancel` availability | notes in the P1R report | P1R.2 | S, 1 | written result |
+| P1R.5 | `RadosObjectStorage` core: cluster handle and `ioctx` per (pool, namespace), configuration of §4.8, striping, compound head write with `ch.*` xattrs, `-EEXIST` + `ch.id` retry rule, removal by size | `ObjectStorages/Rados/RadosObjectStorage.*`, `ObjectStorageFactory.cpp` | P1R.3 | L, 4 | conformance suite (`P1R.9`) |
+| P1R.6 | `ReadBufferFromRados` (`readBigAt`) and `WriteBufferFromRados`: bounded in-flight window, operation records owned on the ClickHouse side, reaper for cancelled operations, callbacks that only signal | `ObjectStorages/Rados/` | P1R.5 | L, 3 | `sh`, ASan, query cancellation test |
+| P1R.7 | Remaining `IObjectStorage` surface: `listObjects` / `iterate` with PG slices, `getObjectMetadata`, `copyObject`, key generator, throttlers, profile events | `ObjectStorages/Rados/`, `src/Common/ProfileEvents.cpp` | P1R.5 | M, 2 | conformance suite |
+| P1R.8 | Timeouts and full pool: `op_timeout_ms` before `rados_connect`, `NOT_ENOUGH_SPACE` mapping, `max_pool_used_ratio` poller | `ObjectStorages/Rados/` | P1R.5, P1R.4 | M, 2 | `integration` (pool quota, stopped OSD) |
+| P1R.9 | Object storage conformance suite, run on `s3`, `local_blob_storage`, `rados` | `tests/queries/0_stateless/` (`.sh` with `clickhouse disks`), `programs/disks/` | P1R.2 | M, 2 | `sh` |
+| P1R.10 | `clickhouse disks` command listing objects not referenced by local metadata (§4.4) | `programs/disks/` (new `Command*.cpp`) | P1R.7 | S, 1 | `sh` |
+| P1R.11 | cephx roles and per-tenant namespaces: separate GC user, documented caps | `ObjectStorages/Rados/`, deployment notes | P1R.5 | S, 1 | `integration` (delete denied for a restricted user) |
+| P1R.12 | Smoke tests: `MergeTree` and `ReplicatedMergeTree` on `rados`, erasure-coded data pool, packed parts | `tests/integration/test_rados_disk/` | P1R.6, P1R.7, P1R.8 | M, 2 | `integration` |
+| P1R.13 | Omap manifest layout: `f/`, `p/`, `s/`, `h` keys, payload for large small-files, paginated reads, read by keys | new `SharedCatalog/PartManifestStoreRados.*` | P1.5, P1R.5 | M, 2.5 | manifest conformance suite |
+| P1R.14 | Meta pool primitives on RADOS: omap journals, `gc_state` with `rados_write_op_omap_cmp`, `orphans/<scan_id>`, omap snapshot partition objects | `SharedCatalog/`, `ObjectStorages/Rados/` | P1.7, P1.16, P1.17, P1R.5 | M, 2.5 | `sh` / `integration` |
+| P1R.15 | Throughput benchmark against RGW S3 (insert, cold select, merge) | report | P1R.12 | M, 1.5 | bench |
+
+### P2
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P2.1 | `merge_worker` server role: no client endpoints, replica of `Replicated` databases, no filesystem cache for sources | `programs/server/Server.cpp`, `src/Core/ServerSettings.cpp` | P1.19 | M, 2 | `integration` |
+| P2.2 | Scheduler: leader election, selectors over applied state, predicate for pending mutation versions, assignments in `merges/queue/<id>` with fence and layout versions from the applied state | `Compaction/`, new `SharedCatalog/MergeScheduler.*` | P1.18 | L, 3 | `sh` with `merges_executor = 'local'` |
+| P2.3 | Worker: claim by versioned `set`, heartbeat leases, execution, merge commit of §5.5 including assignment removal, reassignment of dead owners | new `SharedCatalog/MergeWorker.*`, `MergeTask.cpp` | P2.2 | L, 3 | `sh`, `integration` (`P2.10`) |
+| P2.4 | Failure handling and signals: backoff, `max_merge_attempts`, `system.merge_assignments`, `MergeQueueDepth` | `MergeScheduler.*`, `src/Storages/System/`, `src/Common/CurrentMetrics.cpp` | P2.3 | M, 1.5 | `sql` with a failpoint |
+| P2.5 | `merges_executor` setting: `'service'` and `'local'` share the scheduler and worker code; `P1.18` path removed | `MergeTreeSettings.cpp`, `StorageSharedCatalogMergeTree.cpp` | P2.3 | S, 1 | `sql` |
+| P2.6 | Mutations: `MUTATION` group, `mutation_fence`, `MUTATE` assignments, references to reused source blobsets, lightweight deletes, `system.mutations`, `KILL MUTATION` | `MutateTask.cpp`, `src/Storages/MutationCommands.h`, `MergeScheduler.*` | P2.3 | L, 4 | `sql` |
+| P2.7 | Catalog-authoritative `ALTER`: `ALTER_METADATA` group, fail-closed allow-list, `layout_version`, `shouldReplicateQuery` exemption, `ON CLUSTER` rejection, `alter_sync = 2`, dependency re-registration, local metadata cache rewrite | `src/Databases/DatabaseReplicated.cpp`, `src/Interpreters/InterpreterAlterQuery.cpp`, `src/Storages/AlterCommands.h`, `StorageSharedCatalogMergeTree.cpp` | P2.6, P1.19 | L, 4 | `sql`, `integration` (`P2.10`) |
+| P2.8 | Lightweight updates: patch version `2P + 1`, patch fences, `mutation_fence` and range-fence checks, recompute on conflict, range drops covering patch partitions | `src/Storages/MergeTree/PatchParts/`, `MergeTreeSinkPatch.cpp`, new sink for the engine | P2.6 | L, 3 | `sql`, `utils/lightweight_updates_stress.py` |
+| P2.9 | Model and fault-injection update for merge, mutation, `ALTER`, and patch commits | `utils/scmt-model/`, failpoints | P2.3, P2.6, P2.7, P2.8 | S, 1 | model, `sql` |
+| P2.10 | Merge service test: `kill -9` of workers and scheduler, merge longer than 10 minutes under continuous inserts, `ALTER` during merges (reuses the `P1.24` cluster module) | `tests/integration/test_shared_catalog/` | P2.4, P2.7 | M, 2.5 | `integration` |
+| P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates | `tests/clickhouse-test`, allow-list | P2.6, P2.7, P2.8 | M, 2 | suite run |
+
+### P3
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P3.1 | Catalog on a `rados` disk: meta pool and data pool wiring, tenant namespace in every manifest blob reference | `SharedCatalog/`, `ObjectStorages/Rados/` | P1 exit, P1R.13, P1R.14 | M, 2 | `sql` on `rados` |
+| P3.2 | GC on RADOS: separate cephx user and keyring, pool-wide sliced orphan scan for all tables | `GarbageCollector.*`, `OrphanScanner.*` | P3.1, P1R.11 | M, 2 | `integration` |
+| P3.3 | Stateless suite on `rados` as a CI job | `ci/jobs/functional_tests.py`, `tests/config/` | P3.1, P1R.2 | M, 2 | suite run |
+| P3.4 | P1 and P2 integration tests parameterized by object storage; fixes | `tests/integration/test_shared_catalog/` | P3.2, P2.10 | L, 3 | `integration` |
+| P3.5 | Small-file and cache tuning on Ceph: packed parts, `min_bytes_for_wide_part`, omap bytes per part, scan time on 10 million objects | settings defaults, report | P3.3 | M, 2 | bench |
+
+### P4
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P4.1 | Benchmark for D3: logical ranges (`parallel_replicas_custom_key`, `range` filter) against physical buckets emulated with an explicit `sipHash64(...) % 16` partition component; no engine change needed | `tests/performance/` or report | P1 exit | M, 2 | bench; gate D3 |
+| P4.2 | Implicit `_bucket` partition component: `bucket_count`, partition IDs through `MergeTreePartition`, expansion of user partition values in partition commands, `max_partitions_per_insert_block` on user partitions | `MergeTreePartition.cpp`, `MergeTreeDataWriter.cpp`, `StorageSharedCatalogMergeTree.cpp` | P4.1 | L, 3 | `sql` |
+| P4.3 | Bucket map: `bucket_map` with `epoch`, shard definitions, oldest epoch in `readers/*`, shared map for co-located joins | new `SharedCatalog/BucketMap.*` | P1.12 | M, 2 | `sql`, `system.bucket_map` |
+| P4.4 | Distributed reads: bucket lists and catalog position sent to shards, wait for position, bucket pruning shared with `optimize_skip_unused_shards`, re-routing of an unavailable shard | `src/Interpreters/ClusterProxy/`, `StorageSharedCatalogMergeTree.cpp` | P4.2, P4.3 | L, 4 | `sql` on `test_cluster_*` local clusters; `integration` (`P4.7`) |
+| P4.5 | Lazy state per served bucket: manifests, marks, primary indexes only for served buckets; `system.parts.bucket` | `MergeTreeData.cpp`, `src/Storages/System/StorageSystemParts.cpp` | P4.3 | M, 2 | `sql` |
+| P4.6 | `SYSTEM REBALANCE TABLE` / `CLUSTER`: minimal-move map, mandatory prepare with readiness in Keeper, optional warm-up, commit `epoch + 1`, old owners drop state, shard removal waits for epochs | `src/Parsers/ASTSystemQuery.h`, `src/Interpreters/InterpreterSystemQuery.cpp`, `BucketMap.*` | P4.4, P4.5 | L, 3 | `integration` (`P4.7`) |
+| P4.7 | Rebalance test: 2 → 4 → 3 shards under insert and select load, exact results | `tests/integration/test_shared_catalog_rebalance/` | P4.6 | M, 2 | `integration` |
+| P4.8 | Bucket-aware packed-part memory bound and insert limits per bucket (§4.5, §7.1) | `MergeTreeDataWriter.cpp` | P4.2 | S, 1 | `sql` |
+
+### P5
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P5.1 | Projections: projection file lists in manifests, merges and mutations of projections | `PartManifest.*`, `DataPartStorageFromManifest.*` | P2 exit | M, 1.5 | `sql` |
+| P5.2 | TTL: `TTL` assignments, whole-part TTL drops as empty `REPLACE_PARTS` with fence checks, recompression | `MergeScheduler.*`, `Compaction/` | P2.3 | M, 2 | `sql` |
+| P5.3 | `DETACH` / `ATTACH PART` and `PARTITION` as catalog operations (`detached` record state) | `StorageSharedCatalogMergeTree.cpp`, `CatalogState.*` | P2 exit | M, 2 | `sql` |
+| P5.4 | `ATTACH` / `REPLACE PARTITION FROM` as multi-step operations; copy across tenants and Keeper clusters | `MultiStepOperation.*` | P1.20, P5.3 | M, 2.5 | `sql`, failpoints |
+| P5.5 | `BACKUP` / `RESTORE`: copying backup first, then in-place with `backup-<id>` references; database backup carries the full statement | `src/Backups/`, `MultiStepOperation.*`, `DatabaseReplicated.cpp` | P1.20, P2.7 | L, 4 | `sql` / `sh` with a `local_blob_storage` backup destination |
+| P5.6 | Global snapshot reads: `added_at` / `removed_at` per part, retention until `gc_horizon`, visibility filter, `scmt_snapshot_reads` | `CatalogState.*`, `StorageSharedCatalogMergeTree.cpp` | P4.4 (for multi-shard), P2 exit | L, 3 | `sql`, `integration` case in `P4.7` module |
+| P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out | allow-list | P5.1–P5.5 | S, 1 | suite run |
+
+### P6
+
+| ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
+|----|-----------------------|---------------|------------|------|-------------|
+| P6.1 | Complete system tables of §5.13; `system.part_log` written by the executing node | `src/Storages/System/` | P2 exit | M, 2 | `sql` |
+| P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
+| P6.3 | Runbook: GC latch, Keeper restore, full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
+| P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
+| P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit | M, 2 | soak report |
+
+### Totals
+
+| Phase | Items | Engineer-weeks |
+|-------|-------|----------------|
+| P0 | 10 | 17 |
+| P1 | 25 | 62 |
+| P1R | 15 | 30 |
+| P2 | 11 | 27 |
+| P3 | 5 | 11 |
+| P4 | 8 | 19 |
+| P5 | 7 | 16 |
+| P6 | 5 | 8 |
+| **Sum** | **86** | **190** |
+| Contingency (about 15%) | | 28 |
+| **Planned** | | **about 218** |
+
+## 4. Dependency graph
+
+### Phase level
+
+```mermaid
+graph LR
+    P0 --> P1
+    P1 --> P2
+    P1 --> P4
+    P1 --> P3
+    P1R --> P3
+    P2 --> P3
+    P2 --> P5
+    P2 --> P6
+    P3 --> P6
+    P4 --> P6
+    P5 --> P6
+```
+
+`P2 --> P3` is partial: P3 starts after P1 and P1R, and finishes after P2 (it re-runs the P2 suites). `P4 --> P5`
+exists only for the multi-shard test of `P5.6`.
+
+### Critical path
+
+`P0.1` → `P0.2` → `P0.3` → `P0.4` → `P1.3` → `P1.4` → `P1.9` → `P1.14` → `P1.15` → `P1.17` → `P1.16` → `P1.24` →
+`P2.2` → `P2.3` → `P2.6` → `P2.7` → `P2.10` → `P3.4` → `P6.5`.
+
+The longest single chain inside P1 is the part storage chain `P1.5` → `P1.6` → `P1.7` → `P1.9`; it joins the
+catalog chain at `P1.9`, so `P1.5` and `P1.6` must start no later than `P1.3`.
+
+### Item-level cross-dependencies worth watching
+
+| From | To | Why |
+|------|----|-----|
+| `P1.5` | `P1R.13` | the omap layout implements `IPartManifestStore`; the interface must be stable before the RADOS engineer starts |
+| `P1.7`, `P1.16`, `P1.17` | `P1R.14` | journals, `gc_state`, orphan candidates, and snapshots need a meta-store interface with omap and conditional writes, which `IObjectStorage` does not have and the design does not name; define it in `P1.7` |
+| `P0.5` | `P1.9` | block numbers `2 · seq` exceed `Int32` quickly |
+| `P0.6` | `P1.3`, `P1.14` | the log numbering and the fence checks rely on Keeper semantics and feature flags |
+| `P0.7` | `P1.12` | the batching interval shapes the reader node format |
+| `P1.2` | `P1.23` | no suite run without the harness option |
+| `P1.19` | `P2.1`, `P2.7` | merge nodes are database replicas; `ALTER` relies on the stub |
+| `P1.20` | `P5.4`, `P5.5` | the framework is built in P1, its users in P5 |
+| `P1.18` | `P2.2`, `P2.5` | the P1 in-process path is replaced by scheduler + worker in local mode |
+| `P1R.2` | `P3.3`, `P3.4` | Ceph CI environment |
+| `P4.1` | `P4.2` | D3 gate: if logical ranges win, `P4.2`, `P4.5`, `P4.8` shrink to the `bucket_count = 1` path |
+| `P4.4` | `P5.6` | global snapshot reads are only observable with several shards |
+
+### Parallel tracks and staffing (4 engineers)
+
+| Track | Engineers | Content |
+|-------|-----------|---------|
+| A — protocol and catalog | 2 | P0 model; `P1.3`, `P1.4`, `P1.9`–`P1.17`, `P1.20`, `P1.21`; then P2 |
+| B — RADOS | 1 | P1R end to end; then P3 |
+| C — engine and integration | 1 | `P0.5`, `P0.6`; `P1.1`, `P1.2`, `P1.5`–`P1.8`, `P1.18`, `P1.19`, `P1.22`, `P1.23`; then P4 |
+
+After P1, track A takes P2, track C takes P4, track B takes P3; P5 and P6 are shared by whoever frees up first.
+With 3 engineers, drop track B to half-time until P1 is done (P1R exit moves by about 12 weeks; the critical path
+is unaffected until P3). With 5, add the fifth to track C during P1: the part storage chain is the second-longest.
+
+## 5. Schedule
+
+Assumption: 4 engineers full-time, tracks as above, one shared Ceph test cluster from Week 1, no calendar holidays
+counted, 15% contingency placed at the end of P1 and before the final soak. **Bold** rows are on the critical path.
+
+| Weeks | Track A (2) | Track B (1) | Track C (1) |
+|-------|-------------|-------------|-------------|
+| 1–2 | **`P0.1`**, `P0.9` | `P1R.1` (D1 gate at Week 2), `P1R.2` | `P0.5`, `P0.6` |
+| 3–7 | **`P0.2`, `P0.3`, `P0.4`**, `P0.7`, `P0.8` | `P1R.3`, `P1R.4`, `P1R.5` | `P1.1`, `P1.2`, `P1.5` |
+| 7 | **P0 exit, `P0.10` sign-off** | | |
+| 8–13 | **`P1.3`, `P1.4`**, `P1.11`, `P1.12` | `P1R.5`, `P1R.6`, `P1R.9` | `P1.6`, `P1.7` |
+| 14–20 | **`P1.9`, `P1.14`, `P1.15`**, `P1.10`, `P1.21` | `P1R.7`, `P1R.8`, `P1R.10`, `P1R.11`, `P1R.12` | `P1.8`, `P1.13`, `P1.18`, `P1.22` |
+| 21–26 | **`P1.17`, `P1.16`**, `P1.20`, **`P1.24`**, `P1.25` | `P1R.13`, `P1R.15` | `P1.19`, `P1.23` |
+| 27–28 | **P1 exit** (contingency, allow-list burn-down) | `P1R.14` | `P1.23` |
+| 29–35 | **`P2.2`, `P2.3`**, `P2.1`, `P2.4`, `P2.5` | P1R exit (Week 30); `P3.1`, `P3.2`, `P3.3` | `P4.1` (D3 gate at Week 31), `P4.2`, `P4.3` |
+| 36–42 | **`P2.6`, `P2.7`**, `P2.8`, `P2.9`, **`P2.10`**, `P2.11` | `P3.5`, `P3.4` (P1 suites) | `P4.4`, `P4.5`, `P4.8` |
+| 42 | **P2 exit** | | |
+| 43–48 | `P5.3`, `P5.4`, `P5.5`, `P6.1`, `P6.2` | **`P3.4`** (P2 suites; P3 exit at Week 46), `P5.1`, `P5.2`, `P6.3` | `P4.6`, `P4.7` (P4 exit at Week 47), `P5.6` |
+| 49–52 | `P5.7`, `P6.4` (P5 exit at Week 50) | **`P6.5`** soak and drills | fixes from the soak |
+| 52 | **Project exit** | | |
+
+Summary: P0 ends Week 7, P1 Week 28, P1R Week 30, P2 Week 42, P3 Week 46, P4 Week 47, P5 Week 50, P6 Week 52.
+Capacity is 208 ew against 190 ew estimated; the remaining contingency is therefore about 9%, less than planned.
+If P1 slips by more than 4 weeks, the first things to move out are `P5.6` (global snapshot reads), in-place backup
+in `P5.5`, and the optional warm-up in `P4.6`.
+
+## 6. Risks register
+
+L = likelihood, I = impact (H / M / L).
+
+| # | Risk | L | I | Early-warning signal | Mitigation | Decision point and fallback |
+|---|------|---|---|----------------------|------------|-----------------------------|
+| R1 | librados does not load cleanly into the binary (static TLS exhaustion, tcmalloc pulled in, unwinding through its frames fails) | M | H | `P1R.1` result; `std::terminate` or allocator mismatch under ASan | Do `P1R.1` in Weeks 1–2, before any other RADOS code | Week 2, gate D1: switch to the out-of-process sidecar (adds about 6–8 ew to P1R; `IObjectStorage` surface unchanged); RGW with `type=s3` remains for unsupported builds |
+| R2 | The model finds a protocol flaw that changes the Keeper layout | M | H | Invariant violations late in `P0.3` / `P0.4`; more than one design revision during P0 | Model the riskiest parts first (GC horizon, R1–R3, truncation); freeze `P1.3` formats only after `P0.4` | Week 7: P0 exit is a hard gate for `P1.3`, `P1.4`, `P1.9`; track C items are unaffected |
+| R3 | Keeper capacity: memory or latency at 500 thousand parts, or `readers/*` and heartbeat write rates | M | H | `P0.9` shows more than 1.5 KB per part or commit latency growing with part count; `P1.25` confirms | Batch position updates (`P0.7`); cap `max_parts_per_commit`; keep per-part nodes minimal | After `P1.25` (Week 26): assign tables to several Keeper clusters (§6), accepting that blob sharing stops at the Keeper cluster boundary |
+| R4 | `DataPartStorageFromManifest` touches more of `MergeTreeData` than expected (code that assumes a disk path, hardlinks, renames, `checksums.txt` on disk) | H | M | `P1.6` exceeds 5 ew; allow-list above 15% of the suite at Week 20 | Start `P1.6` at Week 8; run the suite from the first working insert | Week 20: narrow P1 to wide + compact parts without projections (already P5) and defer packed parts on the catalog |
+| R5 | Stateless allow-list does not shrink (features in P2 and P5 are used by many tests) | H | M | Weekly allow-list count flat for 3 weeks | Classify failures by missing feature, not by test; P1 exit is judged on the "unexplained" class being empty | P1 exit review at Week 27 |
+| R6 | D3 benchmark is inconclusive or logical ranges win | M | M | `P4.1` differences within noise on the target workloads | Fix the workloads and the decision rule before running | Week 31: default to `bucket_count = 1` (logical ranges), keep physical buckets as a table option only if `P4.2` is cheap; `P4.2`, `P4.5`, `P4.8` shrink |
+| R7 | GC bug deletes live data | L | H | Any "blob missing on read" retryable exception in tests; orphan candidates above zero in a quiet cluster | Model (P0), fail-closed latch, two-phase deletion, GC disabled by default until `P1.24` passes; run tests with `orphan_grace` shortened and a checker that verifies every catalog part is readable | Any occurrence stops GC rollout until root-caused; pool snapshots or a delayed-delete mode during early deployments |
+| R8 | Omap-heavy meta pool performs poorly or OSD limits are hit (entries per request, RocksDB value sizes) | M | M | `P1R.13` conformance run slow; omap bytes per part above estimate in `P3.5` | Inline limit `manifest_inline_value_max_bytes`; meta pool on NVMe OSDs | After `P3.5`: use the plain-object manifest layout on RADOS too (D6 reversal; journals stay on omap) |
+| R9 | Ceph in CI is flaky or too slow, so RADOS tests do not run per PR | M | M | `P1R.2` takes more than 3 weeks; test cluster start above 2 minutes | Keep RADOS tests few; conformance suite is the main gate; nightly job for the full suite | Week 6: run RADOS jobs nightly only, with the conformance suite per PR |
+| R10 | `Replicated` database stub breaks existing invariants (digest, dependencies, `recoverLostReplica`, `RESTORE`) | M | M | Digest mismatch exceptions in `P1.19` tests; dependency-order failures at startup | Tests with dictionaries in `DEFAULT` expressions and a new replica; keep the change behind the engine check | Week 24: fall back to storing the full statement and updating it from the catalog applier (weakens D8, keeps the catalog authoritative) |
+| R11 | Patch-part numbering `2P + 1` conflicts with code assumptions | M | M | `P0.5` audit finds code assuming consecutive or even-only numbers | Audit in P0, before the schema is frozen | Week 7 (D10): otherwise reserve patch versions through a commit-time numbering and add an in-flight check to merges |
+| R12 | Team bus factor on the protocol (two people understand it) | M | H | Reviews of catalog PRs wait on one person | Protocol specification (`P0.1`) is a reviewed document; rotate one engineer through GC work | Continuous |
+| R13 | Minimum Ceph release differs from what operators run; symbols missing | L | M | Symbol check failures in `P1R.3` on other releases | Symbol table checked at load; test Reef and the current release | P1R exit: document the tested matrix |
+| R14 | Schedule: contingency is 9%, not 15% | H | M | P1 exit after Week 30 | Scope levers listed in section 5 | Week 28 review |
+
+## 7. Decision gates
+
+| Decision | Sign-off at | Evidence required | If rejected |
+|----------|-------------|-------------------|-------------|
+| D1 — librados C API through `dlopen` | Week 2 (provisional, after `P1R.1`); final at P1R exit | `P1R.1` results on x86_64 and aarch64, release and ASan; `P1R.12` stability; ASan clean | Sidecar (R1) |
+| D2 — new engine with a shared catalog log | Before Week 1 (entry to P0); confirmed at P0 exit | Design review; model passes (`P0.4`) | Project re-plan |
+| D3 — buckets as an implicit partition component, `bucket_count = 16` | Week 31, after `P4.1` | Benchmark report with a decision rule agreed beforehand | Logical ranges with `bucket_count = 1` (R6) |
+| D4 — merge nodes as a `clickhouse-server` role | P0 exit | Review of §8.1; no measurement needed. Revisit at P2 exit with the memory footprint of an idle merge node | Separate binary, later |
+| D5 — blobset references with R1–R3 | P0 exit | Model: "no blob deleted while reachable", "no reference added to a `deleting` or `abandoned` blobset" under all adversaries | Forbid sharing (mutations copy whole parts) |
+| D6 — omap manifests and journals on RADOS | Provisional at P0 exit; final after `P3.5` | `P1R.4` (symbols on Reef), `P1R.13` conformance, omap bytes per part and read latency from `P3.5` | Plain-object manifests on RADOS (R8) |
+| D7 — per-bucket snapshot reads by default | P0 exit | Review of §5.10 caveats with the users of the system (partly visible multi-bucket blocks) | Pull `P5.6` before P4 exit |
+| D8 — `ALTER` bypasses the `Replicated` database; stub statement | P0 exit; confirmed after `P1.19` | Code reading of `DatabaseReplicated` digest and recovery paths; `P1.19` tests | Full statement mirrored from the catalog (R10) |
+| D9 — ClickHouse Keeper only | P0 exit | `P0.6` tests | None (the log numbering depends on it) |
+| D10 — block numbers `2 · seq`, patch versions `2P + 1` | P0 exit | `P0.5` audit result; model of the lightweight update rule with a mutation between `P` and `Q` | Alternative numbering (R11) |
+
+## 8. Open items of design §13
+
+| Open item | Work item | Output |
+|-----------|-----------|--------|
+| Write rate of `readers/*` updates with many tables (batching interval) | `P0.7`, measured in `P0.9`, implemented in `P1.12`, re-measured in `P1.25` | batching interval and node format in the protocol specification |
+| Confirm that Keeper `sync` is linearizable | `P0.6` | test plus a code reference in `src/Coordination/KeeperStateMachine.cpp`; consumed by `P1.15`, `P1.16`, `P1.17` |
+| Nothing outside the patch-part paths assumes consecutive block numbers or that every number is an inserted block | `P0.5` | audit list and fixes; input to D10 |
+
+Items marked "to be verified" or "unverified" elsewhere in the design, also assigned:
+
+| Item | Section | Work item |
+|------|---------|-----------|
+| Load-time behaviour of `librados.so.2` | §4.2 | `P1R.1` |
+| `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` | §4.6 | `P1R.4` |
+| `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | §4.7 | `P1R.4`, `P1R.8` |
+| Exact omap C API symbols on the minimum release | §5.3 | `P1R.4` |
+| `rados_aio_cancel` availability | §4.2 | `P1R.4` |
+| `quay.io/ceph/demo` maintenance status | §10 | `P1R.2` |
+| Keeper memory and operations per second at the target part count | §6 | `P0.9`, `P1.25` |
+| Test tags: what they actually exclude | §3 | `P1.2` |
+| `BlobKillerThread` as the GC deletion worker | §3 | `P1.15` |
+
+## 9. Definition of done
+
+The project is done when all of the following hold on a Ceph cluster of the minimum supported release:
+
+1. All phase exit criteria of section 2 are checked, with links to the test runs and reports.
+2. The stateless suite passes on `SharedCatalogMergeTree` with `s3` and with `rados`, in release and ASan builds;
+   the remaining allow-list contains only the non-goals of §1 and each entry names its reason.
+3. The integration tests of `P1.24`, `P2.10`, `P4.7` pass on MinIO and on Ceph, and run in CI.
+4. The protocol model matches the implemented protocol (every `multi` in the code maps to a model action) and is
+   checked in CI or by a documented command.
+5. No data loss or duplication in the 7-day soak with node kills, Keeper session losses, rebalances, `ALTER`s,
+   and GC running; the Keeper restore drill and the GC latch drill were executed and the runbook was corrected
+   from them.
+6. Measured and published: Keeper memory per part and commit latency; RADOS throughput against RGW S3; the D3
+   benchmark; meta pool omap usage per part; orphan-scan duration.
+7. D1–D10 are each recorded as accepted, changed, or rejected, with the evidence.
+8. User documentation and the runbook are merged; the build matrix and known limits (unsupported builds, stripe
+   leak with `metadata_type = local`, sharing limits across tenants and Keeper clusters) are documented.
+9. No open defect of the classes "wrong result", "data loss", "GC deletes reachable data", or "node cannot start".
