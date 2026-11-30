@@ -331,12 +331,12 @@ The manifest is accessed through an interface `IPartManifestStore` with two layo
 
 - **RADOS (meta pool, omap):** object `manifests/<part_uuid>`. The omap holds one key per file
   (`f/<file name>` → blob key, size) and one key per projection file (`p/<projection>/<file name>`); the small part
-  files (`columns.txt`, `checksums.txt`, …) are stored as omap values `s/<file name>`, and the omap header holds the
-  format version and checksum. The writer builds it with one `rados_write_op` (`rados_write_op_create`
-  exclusive + `rados_write_op_omap_set2` + `rados_write_op_omap_set_header`), and a reader loads it with one
+  files (`columns.txt`, `checksums.txt`, …) are stored as omap values `s/<file name>`, and the key `h` holds the format
+  version and checksum (an ordinary key rather than the omap header, which the C API may not expose). The writer
+  builds it with one `rados_write_op` (`rados_write_op_create` exclusive + `rados_write_op_omap_set2`), and a reader loads it with one
   `rados_read_op_omap_get_vals2` (paginated for parts with very many files). Omap also allows reading a single
   entry (`rados_read_op_omap_get_vals_by_keys2`), useful for loading only `columns.txt` and `checksums.txt` of parts
-  in buckets the node does not serve. The meta pool is replicated, so omap is available; the data pool, which may be
+  in buckets the node does not serve. The exact C API symbols are verified against the minimum Ceph release in P1R. The meta pool is replicated, so omap is available; the data pool, which may be
   erasure-coded, never uses omap.
 - **S3 / MinIO / `local_blob_storage`:** one plain object `manifests/<part_uuid>` with the same content serialized
   as a single binary document. This is the layout used in P1, before the RADOS track lands.
