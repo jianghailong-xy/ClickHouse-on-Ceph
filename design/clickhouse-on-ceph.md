@@ -1,6 +1,6 @@
 # ClickHouse on Ceph: native RADOS storage, elastic shards, and an external merge service
 
-Status: draft, revision 7, 2026-12-01. Target: private fork (no upstream compatibility constraints).
+Status: draft, revision 8, 2026-12-01. Target: private fork (no upstream compatibility constraints).
 
 Revisions 2–5 incorporate the reviews of revisions 1–4; revision 6 fills the gaps found while writing the project
 plan (`design/clickhouse-on-ceph-plan.md`); revision 7 applies the protocol specification
@@ -1251,9 +1251,12 @@ Per table, partition, node, or operation (independent of the part count):
 | `nodes/<node_id>`, leader candidates (section 5.16) | ~150 B each | nodes; eligible nodes × tables for the scheduler |
 | table nodes (`metadata`, `layout_version`, `mutation_fence`, `snapshot`, `gc_horizon`, `table_fence`, `bucket_map`) | ~2–20 KB per table, dominated by `metadata` | tables |
 
-That is roughly **1–1.5 KB per part**, so 1 million active parts take 1–1.5 GB of Keeper memory, plus the log window
-(~500 B per entry) and the per-table items above, which matter only with tens of thousands of tables or partitions. The target for one Keeper cluster is at most ~500 thousand active parts across its tables;
-measured in P1.
+The estimate was 1–1.5 KB per part; `P0.9` measured **about 2.2 KB per part** of resident memory (5 znodes with their
+long paths), so 1 million active parts take about 2.2 GB of Keeper memory, plus the log window
+(~0.9 KB per entry) and the per-table items above, which matter only with tens of thousands of tables or partitions. The target for one Keeper cluster is at most ~500 thousand active parts across its tables;
+measured in P1. `P0.9` also measured about 20 KB per table (4 KiB `metadata`, 32 partitions) and 0.57 KB per
+`readers/<reader_id>` node, and 500 thousand parts with two log entries each in 2.1 GiB
+(`design/keeper-capacity/report.md`).
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
@@ -2715,10 +2718,18 @@ Status and evidence of each: plan section 7, "Decision record".
   `2P + 1`, so D10 needs no alternative numbering. The engine must not use
   `MergeTreePartInfo::areAllBlockNumbersCovered`, which requires adjacent numbers.
 
+### Changes from revision 7
+
+From the Keeper capacity prototype (`P0.9`, `design/keeper-capacity/report.md`):
+
+- Keeper memory per active part is about 2.2 KB, not 1–1.5 KB; per-table and per-reader sizes measured (6).
+- The default `reader_position_update_interval` is 60 s instead of 30 s, by the rule of protocol specification
+  10.4.1.
+
 ### Changes from revision 6
 
 - `readers/*` write rate (`P0.7`): the position nodes stay per table (5.9); each node writes them in one batched
-  `multi` per interval (default 30 s, jittered, only changed tables), with immediate writes for `ALTER` and bucket-map
+  `multi` per interval (default 30 s, since revision 8 60 s; jittered, only changed tables), with immediate writes for `ALTER` and bucket-map
   epoch changes. Per-node aggregation rejected (protocol specification 10.4.1).
 
 From the protocol specification (`design/clickhouse-on-ceph-protocol.md`, work item `P0.1`); its section 13 gives the
@@ -2857,7 +2868,7 @@ Gaps found while writing the project plan:
 ### Open items for P0
 
 - Write rate of `readers/*` updates on deployments with many tables: decided by `P0.7` (per-table nodes, per-node
-  batched writes every 30 s, change-only; protocol specification section 10.4.1); the interval is confirmed with `P0.9` numbers.
+  batched writes every 60 s, change-only; protocol specification section 10.4.1); `P1.25` re-measures the capacity behind the interval.
 - Confirm that Keeper `sync` is linearizable (it appears to go through Raft in `KeeperStateMachine.cpp`).
 - Closed by `P0.5`: no path the engine reuses assumes consecutive numbers or that every number is an inserted
   block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).

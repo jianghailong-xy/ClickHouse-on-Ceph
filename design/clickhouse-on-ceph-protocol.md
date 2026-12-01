@@ -1413,7 +1413,7 @@ Rules:
 
 1. **Staleness is safe.** A stored `pinned` or `applied` below the true value only delays horizon advance and log
    truncation (GC takes minima); only a stored value above the truth is unsafe. So updates may lag.
-2. **Interval.** A flusher tick every `reader_position_update_interval` (default 30 s, jittered by ±20% per node so that
+2. **Interval.** A flusher tick every `reader_position_update_interval` (default 60 s, jittered by ±20% per node so that
    nodes do not tick together). On a tick, for each table whose computed `(pinned, applied, bucket_map_epoch)` differs
    from the last written value, add one `set T/readers/<r>` to a `multi`; tables with no change write nothing (an idle
    table costs no writes). Chunks of at most 100 operations per `multi`.
@@ -1440,12 +1440,25 @@ operations per second in `N / Δ · ⌈T · a / 100⌉` transactions; without ba
 | 50 | 10,000 | 1.0 | 60 s | 8,333 | 42 |
 
 Compared with the commit path (12 operations for a one-part insert, section 12.3), an update is one 200 B `set`; the
-Keeper memory is unchanged (the nodes exist anyway). The default `Δ` is 30 s. `P0.9` measures the Keeper operations
+Keeper memory is unchanged (the nodes exist anyway). The provisional default `Δ` of `P0.7` was 30 s. `P0.9` measures the Keeper operations
 capacity with the synthetic workload and sets the rule used to choose `Δ`: reader updates must stay below 10% of the
 measured sustained write capacity at the target (`N`, `T`); if the 10,000-table row exceeds it, the default becomes
 60 s, and beyond that the tables are assigned to several Keeper clusters (design §6, risk R3). The effect of `Δ` on
 the system is bounded: log truncation and horizon advance lag by at most `Δ`, small against `old_parts_lifetime`.
-Numbers from `P0.9` are not available at the time of writing; they are recorded here when they are.
+
+**Numbers from `P0.9`** (2026-12-01, `design/keeper-capacity/report.md`). One Keeper server, `force_sync` on, 90 s of
+load, operations per second:
+
+| State | Commit mix | Mixed (10% reader updates) | Reader updates only |
+|-------|------------|----------------------------|---------------------|
+| 10,000 tables, 500,000 reader nodes | 8,300 | 5,700 | 25,700 |
+| 100 tables, 500,000 parts | 5,400 | 7,100 | 36,000 |
+
+The 10,000-table row at `Δ` = 30 s (3,333 operations per second) needs a capacity of 33,300, more than was sustained
+at that state, so by the rule **the default `Δ` is 60 s**. At 60 s (1,667 operations per second, needing 16,700) the
+row passes against the reader-only capacity and fails against the commit and mixed loads. The host was heavily shared,
+so these are not capacity limits: `P1.25` re-measures on dedicated hardware and decides whether such a deployment
+needs several Keeper clusters. A reader node takes about 0.57 KB of Keeper memory.
 
 `M-READER-UNREGISTER`, when the node stops serving the table (the table is dropped or detached on the node, or the
 node shuts down):
