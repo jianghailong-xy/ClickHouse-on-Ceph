@@ -372,7 +372,7 @@ Databases containing such tables must be `Replicated` (section 5.12).
     leaders/gc/candidate-<seq>              -- ephemeral sequential: GC leader election (section 5.16)
     nodes/<node_id>       -- persistent: incarnation, process ID, heartbeat (mtime)
     nodes/<node_id>/attempts/<blobset_uuid> -- blobsets of the node that are writing, or abandoned and not yet deleted
-    blobsets/<blobset_uuid>                 -- data: owner (node_id, incarnation, attempt), state
+    blobsets/<blobset_uuid>                 -- data: owner (node_id, incarnation, process ID, attempt), state
     blobsets/<blobset_uuid>/refs            -- reference container, created with the blobset (section 5.6)
     blobsets/<blobset_uuid>/refs/<ref_id>   -- references
     backups/<backup_id>/batches/<k>         -- in-place backups and the blobsets they reference (section 5.7)
@@ -579,8 +579,9 @@ happened in the partition) or *present with version `v`*. Both are known from th
 - Fences are **never deleted**. Keeping one small znode per partition that ever had a range drop is cheap, and it
   avoids a version reset that nodes could not observe in the log.
 
-**Insert.** Each insert **block** is committed atomically, as today: all parts of the block (one per partition, where
-the partition includes the bucket, section 7.1) in one `multi`. A multi-block `INSERT` or `INSERT SELECT` commits
+**Insert.** Each insert **block** is committed atomically, up to `max_parts_per_commit` parts (below): all parts of
+the block (one per partition, where the partition includes the bucket, section 7.1) in one `multi`. (Today
+`ReplicatedMergeTree` commits a block part by part.) A multi-block `INSERT` or `INSERT SELECT` commits
 block by block, so its parts become visible to merges and to `parts_to_throw_insert` progressively, as today. The
 `multi` for a block:
 
@@ -737,13 +738,13 @@ even a round in progress.
      (`gc_state` object, one per catalog root, named by configuration rather than by `cluster_id`, so that a replaced
      Keeper finds the old state). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool
      with a compare-and-write that only ever raises it (`rados_write_op_omap_cmp` on RADOS, write-once generation keys
-     on S3, section 5.15), so a zombie GC leader cannot lower it. Before every GC round it checks: Keeper's
-     `cluster_id` equals the meta pool's; Keeper's `gc_generation` is not lower than the meta pool's; and, for every
-     table that is not being purged, the position of the latest snapshot object in the meta pool is not above
-     Keeper's log tail (this catches a restore point taken after the last GC round, when the generations are equal,
-     until new commits overtake that position; see the open items in section 13). If any check fails, Keeper was restored from an older state or
-     replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore
-     point is then recoverable from the object storage.
+     on S3, section 5.15), so a zombie GC leader cannot lower it. Before every GC round it checks: Keeper's `cluster_id`
+     equals the meta pool's; Keeper's `gc_generation` is not lower than the meta pool's; and, for every table that is
+     not being purged, the position of the latest snapshot object in the meta pool is not above Keeper's log tail (this
+     catches a restore point taken after the last GC round, when the generations are equal, until new commits overtake
+     that position; see the open items in section 13). If any check fails, Keeper was restored from an older state or
+     replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore point
+     is then recoverable from the object storage.
 
 **Safety argument, in one place.**
 
@@ -780,16 +781,17 @@ does not affect a multi-hour operation.
 1. **Pin.** Create `ops/<op_id>` with its pinned position `P` through the GC horizon protocol (section 5.9): in one
    `multi` with the versioned same-value `set` of `gc_horizon`, with `P = max(applied position, gc_horizon)`. If
    `P` is above the node's applied position, the operation first applies the log up to `P`. The source parts are the
-   parts visible at `P`.
-2. **Reference, in batches** of at most `max_parts_per_commit`. The operation keeps the set of blobsets it has
-   already referenced and references each blobset once, even if several source parts in different batches use it.
-   Each `multi`: `check ops/<op_id>` (operation version), `create ops/<op_id>/batches/<k>` listing the batch's
-   blobsets (so that GC can find and remove the references of an abandoned operation), and
-   `create blobsets/<b>/refs/op-<op_id>` for every new blobset `b` of the batch. After a `multi` with unknown outcome
-   (session loss during the request), the retry uses `CREATE_IF_NOT_EXISTS` for the batch record and these references. There is **no** check of `parts/<source_uuid>`: a source part may be
-   merged away concurrently, which is fine. It is visible at `P`, so its removal position is above `P`; the
-   persistent pin keeps `gc_horizon <= P`, so it is not collectable; by R2 its references exist; so by R1 the creation
-   succeeds (this is R3 for operations). A `ZNONODE` without a failed operation-version check is a protocol
+   parts visible at `P`, or at any later position of the node's applied state: a part visible there was removed after
+   `P`, so the pin protects it too.
+2. **Reference, in batches** of at most `max_parts_per_commit`. The operation keeps the set of blobsets it has already
+   referenced and references each blobset once, even if several source parts in different batches use it. Each `multi`:
+   `check ops/<op_id>` (operation version), `create ops/<op_id>/batches/<k>` listing the batch's blobsets (so that GC
+   can find and remove the references of an abandoned operation), and `create blobsets/<b>/refs/op-<op_id>` for every
+   new blobset `b` of the batch. After a `multi` with unknown outcome (session loss during the request), the retry uses
+   `CREATE_IF_NOT_EXISTS` for the batch record and these references. There is **no** check of `parts/<source_uuid>`: a
+   source part may be merged away concurrently, which is fine. It is visible at `P`, so its removal position is above
+   `P`; the persistent pin keeps `gc_horizon <= P`, so it is not collectable; by R2 its references exist; so by R1 the
+   creation succeeds (this is R3 for operations). A `ZNONODE` without a failed operation-version check is a protocol
    violation: the operation aborts with an exception (fail-closed).
 3. **Final commit.**
    - `ATTACH`/`REPLACE PARTITION FROM`: one `multi`: a versioned `set` of `ops/<op_id>` to state `committed` (the
@@ -812,10 +814,10 @@ does not affect a multi-hour operation.
    - When the operation fails or is cancelled while its owner is alive (a refused validation, a failed final commit,
      `KILL QUERY`), the owner sets it `abandoned` itself; GC then cleans it up as below.
 4. **Zombie owner.** If the owner is declared dead, GC sets the operation `abandoned` (changing its version), then
-   removes its references, found through the batch records and recorded in `gc/released/*`, and finally the record
-   (an `abandoned` record no longer pins). The pin is also serialized with log truncation: the pinning `multi` does a
-   same-value `set` of the `snapshot` pointer, as a reader's registration does (section 5.8). A partitioned owner that is
-   still running fails at its next `multi`, because every `multi` of the operation checks the operation version. The
+   removes its references, found through the batch records and recorded in `gc/released/*`, and finally the record (an
+   `abandoned` record no longer pins). The pin is also serialized with log truncation: the pinning `multi` does a
+   same-value `set` of the `snapshot` pointer, as a reader's registration does (section 5.8). A partitioned owner that
+   is still running fails at its next `multi`, because every `multi` of the operation checks the operation version. The
    final commit can therefore never apply after abandonment.
 
 ### 5.8 Durable truth and snapshots
@@ -834,8 +836,8 @@ validated snapshot plus the log after it.
   publishing, it loads `S2` back and compares its state checksum with the state it computed by replay. Only then is
   the `snapshot` pointer updated (versioned `set`). The last `snapshot_retention` (default 3) snapshots are kept.
 - **Log retention.** GC reads the `snapshot` pointer (version `w`), calls `sync`, lists `readers/*` and `ops/*`, and
-  computes `T = min(latest validated snapshot position, minimum applied position over readers/*, minimum pinned
-  position over non-abandoned ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
+  computes `T = min(latest validated snapshot position, minimum applied position over readers/*, minimum pinned position
+  over non-abandoned ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
   `w`**, and only after that deletes log nodes below `T`. Query pins do not hold the log: removed parts are carried in
   the pending-removal list.
 - **Starting node.** A node reads the `snapshot` pointer (position `S`, version `w`) and `gc_horizon` (value `H`,
@@ -861,11 +863,11 @@ fails with a retryable exception and the merge commit would fail anyway.
 **GC horizon protocol.** `gc_horizon` holds a position `H`; GC collects only parts removed below `H`.
 
 - **Advancing (GC).** Read `gc_horizon` (value `H`, version `u`); apply the log at least up to `H`; `sync`; list
-  `readers/*` and `ops/*` and compute `M`, the minimum of the pinned positions of readers and running operations and of
-  GC's own applied position (so `H` never exceeds what GC can evaluate, and a new GC leader that lags behind its
+  `readers/*` and `ops/*` and compute `M`, the minimum of the pinned positions of readers and non-abandoned operations
+  and of GC's own applied position (so `H` never exceeds what GC can evaluate, and a new GC leader that lags behind its
   predecessor does not compute `M < H`). GC asserts `M >= H` (a lower value is a `LOGICAL_ERROR` exception and stops
-  GC). Then `set gc_horizon = M` **with
-  expected version `u`**. Only after that `set` succeeds does GC collect below `M`.
+  GC). Then `set gc_horizon = M` **with expected version `u`**. Only after that `set` succeeds does GC collect below
+  `M`.
 - **Registering (reader or operation).** Read `gc_horizon` (value `H`, version `u`); choose the pinned position
   `P = max(own applied position, H)`; then, in one `multi`: `create readers/<reader_id>` (or `ops/<op_id>`) with `P`,
   and `set gc_horizon = H` **with expected version `u`** (same value, new version). If the `multi` fails, re-read and
@@ -979,9 +981,10 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   dictionaries are created by DDL in `Replicated` databases.
 - `DROP TABLE` marks the table dropped in Keeper (`tables/<uuid>/dropped`, tagged with the database log entry, so
   that a replica that executes an older `DROP` or `UNDROP` entry late does not undo a newer one). After
-  `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails), removes
-  the table's log first (from then on no lagging node can commit into it), then the records and references of all its
-  parts (R2), which frees blobsets not shared with other tables, then the table's Keeper subtree and snapshots.
+  `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
+  publishes a final snapshot at the log tip, removes the table's log (from then on no lagging node can commit into
+  it), then the records and references of all its parts (R2), which frees blobsets not shared with other tables, then
+  the table's Keeper subtree and snapshots. Nodes watch `dropped` and stop serving the table when it is `purging`.
   `UNDROP` works until the table is `purging`.
 
 ### 5.13 System tables and logs

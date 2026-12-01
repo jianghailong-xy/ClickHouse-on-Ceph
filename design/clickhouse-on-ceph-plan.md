@@ -2,7 +2,8 @@
 
 Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6; revision 7 (the protocol
 specification of `P0.1`, `design/clickhouse-on-ceph-protocol.md`) changes no item, dependency, or size. Section
-references ("§5.7") point into the design document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
+references ("§5.7") point into the design document. Work item IDs (`P1.3`) are stable and meant to be used in task
+trackers and PR titles.
 
 ## 1. Goal and scope
 
