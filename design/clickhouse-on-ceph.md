@@ -512,13 +512,11 @@ Consequences:
 **Sequence width.** In this tree the Keeper sequence counter is 64-bit (`ephemeral_or_seq_num_or_ttl` is `int64_t`
 in `src/Coordination/KeeperCommon.h`), so there are no epochs and no rollover. Two consequences for P0:
 
-- `MergeTreePartInfo::MAX_BLOCK_NUMBER` is a `UInt32` constant equal to the `Int32` maximum, deliberately
-  conservative (see its comment in `MergeTreePartInfo.h`), while `min_block`, `max_block`, and `mutation` are
-  already `Int64`. It is used as a sentinel for "all blocks" in drop ranges and mutations, in `MergeTreeData.cpp`,
-  `StorageReplicatedMergeTree.cpp`, `ReplicatedMergeTreeQueue.cpp`, and
-  `Compaction/MergePredicates/DistributedMergePredicate.h`. With block numbers `2 · seq`, one log node per part
-  reaches the limit in weeks at high commit rates. P0 audits every use and raises the limit to the 64-bit range for
-  this engine.
+- With block numbers `2 · seq`, one log node per part passes the `Int32` maximum in weeks at high commit rates.
+  `MergeTreePartInfo::MAX_BLOCK_NUMBER`, the "all blocks and mutation versions" bound of covering ranges, is
+  therefore the `Int64` maximum, and part names carry a 64-bit mutation version. The `DROP_RANGE` names in the
+  `ReplicatedMergeTree` log keep the old 32-bit value (`REPLICATED_DROP_RANGE_MUTATION`); this engine never uses it.
+  Every use and the assumptions about block numbers are listed in `design/max-block-number-audit.md`.
 - Keeper pads sequence numbers to 10 digits (`KeeperStorageImpl.cpp`); beyond 10^10 the names are longer, so
   lexicographic order of names stops matching numeric order. The engine always parses the sequence number and never
   sorts log node names as strings.
@@ -1372,6 +1370,14 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P0.5` (block number audit, 2026-12-01)
+
+- `MergeTreePartInfo::MAX_BLOCK_NUMBER` raised to the `Int64` maximum; part names parse a 64-bit mutation version;
+  `ReplicatedMergeTree` keeps the 32-bit value in its replication log (5.4).
+- New audit document `design/max-block-number-audit.md`: no code in the reused paths breaks with `2 · seq` and
+  `2P + 1`, so D10 needs no alternative numbering. The engine must not use
+  `MergeTreePartInfo::areAllBlockNumbersCovered`, which requires adjacent numbers.
+
 ### Changes from revision 6
 
 - `readers/*` write rate (`P0.7`): the position nodes stay per table (5.9); each node writes them in one batched
@@ -1516,8 +1522,8 @@ Gaps found while writing the project plan:
 - Write rate of `readers/*` updates on deployments with many tables: decided by `P0.7` (per-table nodes, per-node
   batched writes every 30 s, change-only; protocol specification section 10.4.1); the interval is confirmed with `P0.9` numbers.
 - Confirm that Keeper `sync` is linearizable (it appears to go through Raft in `KeeperStateMachine.cpp`).
-- Confirm in the code that nothing outside the patch-part paths assumes block numbers are consecutive or that every
-  number is an inserted block, now that odd numbers are patch versions (part of the `MAX_BLOCK_NUMBER` audit).
+- Closed by `P0.5`: no path the engine reuses assumes consecutive numbers or that every number is an inserted
+  block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
   (`P0.6`); a Keeper restored to a point inside the last GC round is detected only by the snapshot-position check
   (`P0.3`, `P1.16`, runbook); whether operation pins need to hold the log back (`P0.3`); the size of the final commit

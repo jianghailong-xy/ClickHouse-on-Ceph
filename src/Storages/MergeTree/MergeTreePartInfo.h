@@ -159,11 +159,16 @@ public:
     static bool areAllBlockNumbersCovered(const MergeTreePartInfo & blocks_range, std::vector<MergeTreePartInfo> candidates);
 
     static constexpr UInt32 MAX_LEVEL = 999999999;
-    /// The maximum block number cannot be higher than the maximum sequence number that Keeper can handle.
-    /// The sequence number was Int32 originally, it was recently changed to Int64 (https://github.com/ClickHouse/ClickHouse/pull/99120).
-    /// To be safe, we keep it as Int32, but more than doubled than the old maximum block number (999999999).
-    /// Once we are sure bigger block numbers don't cause any issues, we can increase it even higher.
-    static constexpr UInt32 MAX_BLOCK_NUMBER = static_cast<UInt32>(std::numeric_limits<Int32>::max());
+    /// Upper bound of `min_block`, `max_block` and `mutation`, which are all `Int64`.
+    /// Used in memory as the "every block number" and "every mutation version" bound of covering ranges.
+    /// It must be not less than any number a part can have, otherwise the range silently stops covering that part.
+    static constexpr Int64 MAX_BLOCK_NUMBER = std::numeric_limits<Int64>::max();
+    /// The mutation version of the `DROP_RANGE` and `REPLACE_RANGE` virtual parts of `ReplicatedMergeTree`.
+    /// Unlike `MAX_BLOCK_NUMBER`, it is written into part names in the replication log, so it is a part of the
+    /// format shared by replicas of different versions, and versions before the 64-bit range parse the mutation
+    /// as `UInt32`. `ReplicatedMergeTree` allocates block numbers from per-partition Keeper counters,
+    /// which are far below this value.
+    static constexpr Int64 REPLICATED_DROP_RANGE_MUTATION = std::numeric_limits<Int32>::max();
     static constexpr std::string_view PATCH_PART_PREFIX = "patch-";
     /// The full prefix of patch part is "patch-<hash>-".
     /// The size of hash is 32 chars plus 1 char for extra dash.
