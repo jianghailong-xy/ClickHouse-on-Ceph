@@ -1,6 +1,6 @@
 # ClickHouse on Ceph: catalog protocol specification
 
-Status: draft 3, 2026-12-01 (revised after two review rounds, section 15). Work item `P0.1` of
+Status: draft 4, 2026-12-01 (revised after three review rounds, section 15). Work item `P0.1` of
 `design/clickhouse-on-ceph-plan.md`. Written against `design/clickhouse-on-ceph.md` revision 7, which carries the
 changes this specification makes to revision 6 (section 13 here, and "Changes from revision 6" in the design).
 
@@ -494,8 +494,8 @@ The model (`P0.2`–`P0.4`) checks these, together with the invariants of design
   the node.
 - **I-LAYOUT.** Every `multi` that adds parts checks `layout_version` against the layout under which they were
   written (for attached parts: the target's layout version at the basis, after validation). No part is added whose
-  layout predates a conversion it would then miss: parts are written and committed under one layout, and an attached
-  part's layout is not below the last conversion layout (section 7.6).
+  layout predates a conversion it would then miss: parts are written and committed under one layout, and the layout of
+  a part attached from detached is not below the last conversion layout (section 7.6).
 - **I-MUT.** Every `MUTATION` group and every layout-changing `ALTER_METADATA` group bumps `mutation_fence`; every
   `PATCH` commit checks it.
 - **I-PATCH.** A part is detached, or taken by `ATTACH` / `REPLACE PARTITION FROM` or a backup, only if no patch part
@@ -521,10 +521,11 @@ The model (`P0.2`–`P0.4`) checks these, together with the invariants of design
   orphan scan after `check-absent` of its blobset.
 - **I-H1.** After `M-HORIZON-ADVANCE` sets `H`, every registered reader and every pinning operation (section 9.1) of
   the table has a pin of at least `H`, and every later registration pins at least `H`.
-- **I-H2.** GC removes the references of a part only if its removal position is below `H` (as in design §5.9; it is also
-  at most GC's applied position). The one exception is the purge of a dropped table (section 11.4), which ignores the
-  readers of nodes that have not executed the `DROP TABLE` entry yet; such a node stops serving the table when it sees
-  the purge.
+- **I-H2.** GC removes the references of a part only if its removal position `r` is at or before `H` (`r ≤ H`; it is
+  also at most GC's applied position). Every reader and pinning operation is pinned at or above `H` (I-H1) and reads
+  only states at positions `≥ H ≥ r`, in which the part is already removed (section 3.1). The one exception is the
+  purge of a dropped table (section 11.4), which ignores the readers of nodes that have not executed the `DROP TABLE`
+  entry yet; such a node stops serving the table when it sees the purge.
 - **I-T1.** `truncated_below` is at most `applied + 1` for every registered reader, at most `pinned + 1` for every
   pinning operation, and at most the position of the latest validated snapshot.
 - **I-OP.** Every `multi` of a multi-step operation, including the final commit and the commits of a restore or a copy
@@ -887,8 +888,9 @@ The attempt entry stays; GC deletes the objects and then the node (section 8.8).
 **Self-cleanup.** Periodically, and after every unknown outcome of `M-INTENT`, a process lists
 `R/nodes/<n>/attempts/` and issues `M-ABANDON-OWN` for every `writing` blobset whose owner is this process (same
 incarnation and process ID) and that it does not track as a running attempt. It does the same for the operation
-records (`T/ops/*`, `M-OP-ABANDON-OWN`) and the claimed assignments (`T/merges/queue/*`, `M-RELEASE`) of the tables it
-serves whose owner is this process and that it does not track. This ends lost writes that were applied after the
+records (`T/ops/*`, `M-OP-ABANDON-OWN`) and the claimed assignments (`T/merges/queue/*`, `M-RELEASE`, which also
+abandons the claim's blobset) of every table in which the process created such records, whose owner is this process
+and that it does not track. This ends lost writes that were applied after the
 process gave up on them; nothing else would, because their owner is alive. A process counts an attempt, operation, or
 claim as tracked from before it sends the write that creates it, so the self-cleanup never abandons one that is being
 created.
@@ -950,9 +952,14 @@ The `mtime` in the response is the round's Keeper time, compared with the `mtime
 ### 8.6 `M-GC-COLLECT-PART`: step 1, removed parts
 
 Candidates: parts removed from the catalog (section 3.1), from GC's applied state or a snapshot's pending-removal list,
-whose removal position `r` is below `H` (`r < H`, as design §5.9 states it), and whose removing group is older than
+whose removal position `r` is at or before `H` (`r ≤ H`, I-H2), and whose removing group is older than
 `old_parts_lifetime` in Keeper time (hygiene). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
 after `sync`; any value it holds is safe (I-H1).
+
+"Removed below `H`" in design §5.9 means exactly this: removed by a group that ends at or before `H`. The strict
+reading `r < H` protects no reader (none reads a state before `H`), and it would never collect the parts removed by
+the last group of a table that gets no further commit, such as a `TRUNCATE` of an idle table: `H` never exceeds GC's
+applied position, which is then `r` itself.
 
 Operations, one part per `multi`, many `multi`s in parallel:
 
@@ -1547,12 +1554,14 @@ exception, not-before time. Its data version is the lease version `x`.
 On failure: 1, `ZBADVERSION` or `ZNONODE`: claimed by another worker, reassigned, or cancelled; skip it. During the
 resolution of an unknown outcome this applies only after section 3.7 ruled out that the lost claim applied.
 
-`M-RELEASE`, by a worker that gives up after an exception:
+`M-RELEASE`, by a worker that gives up after an exception, and by the self-cleanup of section 8.3:
 
 1. `set T/merges/queue/<a> v<x'> {owner: none, attempts + 1, last exception, not before}`.
-2. The operations of `M-ABANDON-OWN(b)`.
+2. The operations of `M-ABANDON-OWN(b)`, only while `b` is `writing` (read after `sync`; none for an assignment that
+   writes no data).
 
-On failure: 1, `ZBADVERSION` or `ZNONODE`: reassigned or cancelled meanwhile; issue `M-ABANDON-OWN(b)` alone.
+On failure: 1, `ZBADVERSION` or `ZNONODE`: reassigned or cancelled meanwhile; issue `M-ABANDON-OWN(b)` alone. 2,
+`ZBADVERSION`: `b` was abandoned meanwhile (by GC or by the self-cleanup); issue operation 1 alone.
 
 `M-REASSIGN`, by the scheduler, for an assignment whose owner is dead (section 8.4):
 
@@ -1761,6 +1770,10 @@ a commit check, a fence, rule R1, or the GC horizon protocol of revision 6; item
     the horizon and the log retention of the source table forever.
 24. **`M-OP-PIN` also does a same-value `set` of the `snapshot` pointer**, so the operation pin is serialized with log
     truncation exactly like a reader registration, which the truncation bound of design §5.8 assumed.
+25. **"Removed below `H`" is defined precisely**: a part is collectable when the group that removed it ends at or
+    before `H`. Every reader is pinned at or above `H` and reads only states in which such a part is already removed,
+    so this is the guarantee of design §5.9, not a relaxation of it; the strict reading would never free the last
+    removal of an idle table (section 8.6).
 
 ## 14. Open items
 
@@ -1865,5 +1878,16 @@ specification. Draft 3 resolves the new findings:
 | Item 3: design §5.9 says "running" operations | — | "Non-abandoned", as revision 6 (design 5.9) |
 | Item 4: design leftovers | — | Design §5.2 (owner with process ID), §5.5, §5.7, §5.9, §5.12 updated |
 
-The specification also states the GC horizon rule as revision 6 does: a part is collected when its removal position
-is below `H` (draft 2 said "at most `H`", which is safe but a relaxation of the revision 6 wording).
+Draft 3 also worded the collection rule as the strict `r < H`, to follow revision 6's "below `H`" literally; round
+3 showed that this reading never frees the last removal of an idle table, and draft 4 states the meaning precisely
+instead (I-H2, section 8.6).
+
+**Round 3**, 2026-12-01, of draft 3 (commit `e37ac094a4a`), by the same reviewer (run `356sc3oqyCfdS164c7HT2`).
+Verdict: **approve**. N1–N8 and items 3 and 4 resolved; no weakening against revision 6. Draft 4 resolves the three
+small findings it raised:
+
+| Finding | Severity | Resolution in draft 4 |
+|---------|----------|-----------------------|
+| X1 `M-RELEASE` fails at its abandonment when the blobset is already abandoned, leaving the claim | minor | Abandonment only while the blobset is `writing`; operation 1 alone otherwise (11.5) |
+| X2 strict `r < H` never collects the parts removed by the last group of an idle table | minor | `r ≤ H` with its safety argument; "below `H`" in design §5.9 defined as "removed by a group that ends at or before `H`" (6, 8.6) |
+| X3 self-cleanup scope for merge workers; I-LAYOUT wording | nit | "Every table in which the process created such records"; "a part attached from detached" (6, 8.3) |

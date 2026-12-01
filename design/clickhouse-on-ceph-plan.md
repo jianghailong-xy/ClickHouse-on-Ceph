@@ -38,7 +38,8 @@ Entry: design revision 5 accepted as the baseline; D2 and D9 agreed in principle
 
 Exit:
 
-- [ ] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
+- [x] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
+      Delivered by `P0.1` in `design/clickhouse-on-ceph-protocol.md`; reviewed in three rounds (its section 15).
 - [ ] Model checked with zero violations for all invariants of §10, with each of the 13 listed adversaries enabled.
 - [ ] Model sources and the check configuration committed; the run is reproducible with one command.
 - [ ] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done.

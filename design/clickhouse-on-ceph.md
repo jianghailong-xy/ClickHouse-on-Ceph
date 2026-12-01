@@ -713,8 +713,9 @@ even a round in progress.
 
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
-   `gc_horizon` (section 5.9). GC removes its record (if still present) and references together (R2). It does not
-   delete the part's manifest: the manifest belongs to its blobset and goes with it in step 2.
+   `gc_horizon` in the sense of section 5.9 (the group that removed it ends at or before the horizon). GC removes its
+   record (if still present) and references together (R2). It does not delete the part's manifest: the manifest
+   belongs to its blobset and goes with it in step 2.
 2. **Unreferenced blobsets.** A `committed` blobset with no references: one `multi` with a versioned `set` to
    `deleting` and `remove refs` (R1; fails if a reference appeared in the meantime), then delete the objects listed in
    the journal (blobs and manifests), the journal, then the node. GC finds candidates through the parts it collects
@@ -860,7 +861,11 @@ record instead (section 5.7). Merge nodes need no reader
 position: their source parts stay in the catalog until their own commit, and if a range drop removes them, a read
 fails with a retryable exception and the merge commit would fail anyway.
 
-**GC horizon protocol.** `gc_horizon` holds a position `H`; GC collects only parts removed below `H`.
+**GC horizon protocol.** `gc_horizon` holds a position `H`; GC collects only parts removed below `H`, that is, parts
+whose removal position (the end of the group that removed them) is at or before `H`. A reader pinned at or above `H`
+reads only states at positions `≥ H`, in which such a part is already removed. (A strict `<` would protect no reader,
+and would never free the parts removed by the last group of a table that gets no further commit, such as a
+`TRUNCATE` of an idle table, because `H` never exceeds GC's applied position.)
 
 - **Advancing (GC).** Read `gc_horizon` (value `H`, version `u`); apply the log at least up to `H`; `sync`; list
   `readers/*` and `ops/*` and compute `M`, the minimum of the pinned positions of readers and non-abandoned operations
@@ -1412,6 +1417,8 @@ After the review of the specification (its section 15):
 - Revision 6 is kept, not relaxed, where the first draft of the specification had relaxed it: the merge commits of the
   P1 interim path stay fenced by the scheduler election (5.16), and committed operations pin until their record is
   removed (5.7).
+- "Removed below `H`" is defined as "removed by a group that ends at or before `H`": the same reader guarantee, stated
+  for positions that are group ends, so that the last removal of an idle table is freed (5.6, 5.9).
 
 ### Changes from revision 5
 
