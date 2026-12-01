@@ -533,7 +533,17 @@ crossing 10^10 or the `int32` range of `cversion` is safe. `Sync` has `isReadReq
 is answered after commit, so it is linearizable (comment in `KeeperStateMachine.cpp`). `CHECK_NOT_EXISTS` and
 `CREATE_IF_NOT_EXISTS` are in `enabled_by_default_feature_flags` in `KeeperContext.cpp`. Tests:
 `TestSequentialNumbersInMulti`, `TestFenceFeatureFlagsEnabledByDefault` (`gtest_coordination_storage.cpp`); they were
-written without a local build and must be run in CI.
+run in `unit_tests_dbms` (both the `Mem` and `LSMT` node storages). Also covered: the `int32` `cversion` wraps while the
+sequence number stays correct (`TestSequentialNumbersAcrossCversionWrap`; the wrap is a signed overflow in Keeper
+`++cversion`, harmless in a release build, reported by UBSan), `try_remove` returns `ZOK` without removing for a missing
+node, a version mismatch or children (K8, `TestTryRemoveSemantics`), and an ephemeral node created by a late request
+of a closed session is removed when the session is expired again (K11, `TestLateRequestOfClosedSession`).
+
+`sync` path: the client request is not a read request, so `KeeperRequestDispatcher` sends it to Raft
+(`KeeperServer::putRequestBatch`, `append_entries`), a follower forwards it to the leader, and the response is produced
+in `KeeperStateMachine::commit` only after the entry is committed and applied in log order on the replica that answers;
+a read issued after it on that replica therefore sees every write committed before the `sync`. This is established by
+code reading; no multi-replica test was written.
 
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every

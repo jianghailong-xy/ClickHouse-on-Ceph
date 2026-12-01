@@ -11,7 +11,9 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/Stopwatch.h>
 
+#include <limits>
 #include <map>
+#include <thread>
 #include <unordered_set>
 
 TEST_P(CoordinationTest, TestSystemNodeModify)
@@ -3514,7 +3516,14 @@ TEST_P(CoordinationTest, TestSequentialNumbersInMulti)
         zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
         zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
         zkutil::makeCheckRequest("/nonexistent", -1)}));
-    ASSERT_NE(response->error, Error::ZOK);
+    {
+        /// The multi reports the failure in the per-operation results.
+        const auto & sub_responses = dynamic_cast<const ZooKeeperMultiResponse &>(*response).responses;
+        bool any_failed = false;
+        for (const auto & sub : sub_responses)
+            any_failed |= sub->error != Error::ZOK;
+        ASSERT_TRUE(any_failed);
+    }
 
     response = run(multi_of({
         zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
@@ -3529,6 +3538,8 @@ TEST_P(CoordinationTest, TestSequentialNumbersInMulti)
     const int32_t cversion_before = stats.cversion;
     stats.setSeqNum(9'999'999'999);
     storage.nodes_storage->updateCommittedNode("/log", &stats, std::nullopt, nullptr);
+    /// Drop the cached uncommitted copy of `/log`, which would otherwise shadow the edited stats.
+    storage.nodes_storage->cleanupUncommittedState(zxid);
 
     response = run(multi_of({
         zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
@@ -3548,6 +3559,151 @@ TEST_P(CoordinationTest, TestFenceFeatureFlagsEnabledByDefault)
     using namespace DB;
     EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CheckNotExists));
     EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CreateIfNotExists));
+}
+
+/// P0.6: the parent's `cversion` is `int32` and wraps; the sequence number is a separate `int64` and must not be affected.
+TEST_P(CoordinationTest, TestSequentialNumbersAcrossCversionWrap)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto create = [&](const String & path, bool sequential)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_sequential = sequential;
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        EXPECT_EQ(responses.at(0).response->error, Error::ZOK);
+        return dynamic_cast<const ZooKeeperCreateResponse &>(*responses.at(0).response).path_created;
+    };
+
+    create("/log", false);
+    KeeperNodeStats stats;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    stats.cversion = std::numeric_limits<int32_t>::max() - 1;
+    storage.nodes_storage->updateCommittedNode("/log", &stats, std::nullopt, nullptr);
+    /// Drop the cached uncommitted copy of `/log`, which would otherwise shadow the edited stats.
+    storage.nodes_storage->cleanupUncommittedState(zxid);
+
+    /// The second and third creates pass the `int32` maximum of `cversion`.
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000000");
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000001");
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000002");
+
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    EXPECT_EQ(stats.getSeqNum(), 3);
+    EXPECT_LT(stats.cversion, 0); /// wrapped
+}
+
+/// P0.6, K8: `try_remove` returns `ZOK` without removing when the node is missing, the version differs, or it has children.
+/// A plain `remove` fails with `ZNONODE`, `ZBADVERSION`, `ZNOTEMPTY`.
+TEST_P(CoordinationTest, TestTryRemoveSemantics)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        return responses.at(0).response->error;
+    };
+    const auto create = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        return run(request);
+    };
+    const auto remove = [&](const String & path, int32_t version, bool try_remove)
+    {
+        auto request = std::make_shared<ZooKeeperRemoveRequest>();
+        request->path = path;
+        request->version = version;
+        request->try_remove = try_remove;
+        return run(request);
+    };
+    const auto exists = [&](const String & path) { return storage.nodes_storage->getCommittedNodeSimple(path, nullptr, nullptr); };
+
+    ASSERT_EQ(create("/a"), Error::ZOK);
+    ASSERT_EQ(create("/a/child"), Error::ZOK);
+
+    /// Children.
+    EXPECT_EQ(remove("/a", -1, false), Error::ZNOTEMPTY);
+    EXPECT_EQ(remove("/a", -1, true), Error::ZOK);
+    EXPECT_TRUE(exists("/a"));
+    /// Version mismatch.
+    EXPECT_EQ(remove("/a/child", 42, false), Error::ZBADVERSION);
+    EXPECT_EQ(remove("/a/child", 42, true), Error::ZOK);
+    EXPECT_TRUE(exists("/a/child"));
+    /// Missing node, and missing parent.
+    EXPECT_EQ(remove("/a/missing", -1, false), Error::ZNONODE);
+    EXPECT_EQ(remove("/a/missing", -1, true), Error::ZOK);
+    EXPECT_EQ(remove("/x/missing", -1, true), Error::ZOK);
+    /// A leaf with matching version is removed.
+    EXPECT_EQ(remove("/a/child", 0, true), Error::ZOK);
+    EXPECT_FALSE(exists("/a/child"));
+}
+
+/// P0.6, K11: Keeper does not reject a request of a closed session. An ephemeral node created by such a late request
+/// is removed again because applying the request registers the session in the expiry queue (timeout 0), so it is
+/// reported by `getDeadSessions`, and `Close` for it removes the node.
+TEST_P(CoordinationTest, TestLateRequestOfClosedSession)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const int64_t session = 7;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+    storage.addSessionID(session, 10'000);
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, session, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, session, zxid);
+        ++zxid;
+        return responses;
+    };
+    const auto create_ephemeral = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_ephemeral = true;
+        return run(request).at(0).response->error;
+    };
+    const auto exists = [&](const String & path) { return storage.nodes_storage->getCommittedNodeSimple(path, nullptr, nullptr); };
+
+    ASSERT_EQ(create_ephemeral("/before"), Error::ZOK);
+    run(std::make_shared<ZooKeeperCloseRequest>());
+    EXPECT_FALSE(exists("/before"));
+    EXPECT_TRUE(storage.getDeadSessions().empty());
+
+    /// The late request is not rejected, and its node survives until the session is expired again.
+    ASSERT_EQ(create_ephemeral("/late"), Error::ZOK);
+    EXPECT_TRUE(exists("/late"));
+
+    /// The session was registered with timeout 0: it becomes dead within one expiry interval.
+    Stopwatch watch;
+    while (storage.getDeadSessions().empty() && watch.elapsedSeconds() < 30)
+        std::this_thread::yield();
+    ASSERT_EQ(storage.getDeadSessions(), std::vector<int64_t>{session});
+
+    /// The session cleaner then sends `Close`, which removes the ephemeral node.
+    run(std::make_shared<ZooKeeperCloseRequest>());
+    EXPECT_FALSE(exists("/late"));
+    EXPECT_TRUE(storage.getDeadSessions().empty());
 }
 
 #endif
