@@ -6,6 +6,7 @@ types are the ones `keeper-bench` reads. Node data sizes are those of design sec
 """
 
 import hashlib
+import os
 import subprocess
 import uuid
 
@@ -23,6 +24,8 @@ DEDUP = 100
 LOG = 500
 READER = 200
 METADATA = 4096
+
+LOCAL_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.xml")
 
 STRUCTURE = (
     "hostname String, request_event_time DateTime64(6), thread_id UInt64, session_id Int64, xid Int64,"
@@ -66,7 +69,7 @@ def check_absent(path):
 class Log:
     def __init__(self, binary, path):
         self.process = subprocess.Popen(
-            [binary, "local", "--input-format", "TSV", "--structure", STRUCTURE,
+            [binary, "local", "--config-file", LOCAL_CONFIG, "--input-format", "TSV", "--structure", STRUCTURE,
              "--query", f"INSERT INTO FUNCTION file('{path}', 'Parquet') SELECT * FROM table"
              " SETTINGS engine_file_truncate_on_insert = 1, max_threads = 1, max_insert_threads = 1"],
             stdin=subprocess.PIPE, text=True)

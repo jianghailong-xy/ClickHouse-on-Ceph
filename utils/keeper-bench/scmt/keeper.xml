@@ -7,6 +7,8 @@
     </logger>
     <listen_host>127.0.0.1</listen_host>
     <path>@DIR@/</path>
+    <!-- Account only this process: in a shared cgroup the memory tracker would count unrelated processes. -->
+    <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
     <keeper_server>
         <tcp_port>@PORT@</tcp_port>
         <server_id>@ID@</server_id>

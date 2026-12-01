@@ -1,0 +1,4 @@
+<!-- For the `clickhouse local` that writes request logs: account only this process, not its cgroup. -->
+<clickhouse>
+    <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
+</clickhouse>
