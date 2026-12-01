@@ -1891,3 +1891,8 @@ small findings it raised:
 | X1 `M-RELEASE` fails at its abandonment when the blobset is already abandoned, leaving the claim | minor | Abandonment only while the blobset is `writing`; operation 1 alone otherwise (11.5) |
 | X2 strict `r < H` never collects the parts removed by the last group of an idle table | minor | `r ≤ H` with its safety argument; "below `H`" in design §5.9 defined as "removed by a group that ends at or before `H`" (6, 8.6) |
 | X3 self-cleanup scope for merge workers; I-LAYOUT wording | nit | "Every table in which the process created such records"; "a part attached from detached" (6, 8.3) |
+
+**Round 4**, 2026-12-01, of draft 4 (commit `42eb05a1b7f`), by the same reviewer (run `356sh4HlfKhZIWYA78kpk`):
+X1–X3 resolved; the collection rule of I-H2 and section 8.6 confirmed to give readers exactly the guarantee of design
+revision 6 §5.9, so there is no weakening of the GC horizon protocol; no new problem. Verdict: **approve** as the
+`P0.1` deliverable.
