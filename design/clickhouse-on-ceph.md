@@ -1374,6 +1374,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ### Changes from revision 6
 
+- `readers/*` write rate (`P0.7`): the position nodes stay per table (5.9); each node writes them in one batched
+  `multi` per interval (default 30 s, jittered, only changed tables), with immediate writes for `ALTER` and bucket-map
+  epoch changes. Per-node aggregation rejected (protocol specification 10.4.1).
+
 From the protocol specification (`design/clickhouse-on-ceph-protocol.md`, work item `P0.1`); its section 13 gives the
 reason for each item:
 
@@ -1509,7 +1513,8 @@ Gaps found while writing the project plan:
 
 ### Open items for P0
 
-- Write rate of `readers/*` updates on deployments with many tables (batching interval).
+- Write rate of `readers/*` updates on deployments with many tables: decided by `P0.7` (per-table nodes, per-node
+  batched writes every 30 s, change-only; protocol specification section 10.4.1); the interval is confirmed with `P0.9` numbers.
 - Confirm that Keeper `sync` is linearizable (it appears to go through Raft in `KeeperStateMachine.cpp`).
 - Confirm in the code that nothing outside the patch-part paths assumes block numbers are consecutive or that every
   number is an inserted block, now that odd numbers are patch versions (part of the `MAX_BLOCK_NUMBER` audit).
