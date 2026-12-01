@@ -1410,8 +1410,8 @@ missing, stops serving the table: it is being purged (section 11.4).
 
 ### 11.1 Node registry (design §5.6)
 
-Each process start picks a random process ID. `M-NODE-START`, at every process start, on every Keeper cluster the
-process uses. If `R/nodes/<n>` does not exist:
+`M-NODE-START`, at every process start, on every Keeper cluster the process uses; each start picks a random process
+ID. If `R/nodes/<n>` does not exist:
 
 1. `create R/nodes/<n> {incarnation: 1, process, host, role}`.
 2. `create R/nodes/<n>/attempts {}`.
