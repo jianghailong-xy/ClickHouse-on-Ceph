@@ -1,7 +1,8 @@
 # ClickHouse on Ceph: project plan
 
-Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6. Section references ("§5.7")
-point into that document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
+Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6; revision 7 (the protocol
+specification of `P0.1`, `design/clickhouse-on-ceph-protocol.md`) changes no item, dependency, or size. Section
+references ("§5.7") point into the design document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
 
 ## 1. Goal and scope
 
@@ -177,7 +178,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P0.3 | Model, part 2: blobset state machine and R1–R3, GC steps 1–4, GC horizon protocol, snapshots and truncation, reader registration and serving gate, multi-step operations | same | P0.2 | L, 4 | model |
 | P0.4 | Adversaries and invariants of §10: all 13 adversaries, all invariants, bounded configurations documented | same | P0.3 | M, 2 | model |
 | P0.5 | `MAX_BLOCK_NUMBER` audit and 64-bit range: list the uses (`MergeTreePartInfo.h`, `MergeTreeData.cpp`, `StorageReplicatedMergeTree.cpp`, `ReplicatedMergeTreeQueue.cpp`, `Compaction/MergePredicates/DistributedMergePredicate.h`), raise the limit for the engine; audit assumptions that block numbers are consecutive or always inserted blocks (§13) | `src/Storages/MergeTree/MergeTreePartInfo.{h,cpp}`, `MergeTreeData.cpp`, `PatchParts/` | — | M, 2 | `sql` (part names with large block numbers), existing suite |
-| P0.6 | Keeper semantics: tests that a `multi` creates consecutive sequential nodes, a failed `multi` consumes none, the counter survives 10^10 (name width), `sync` is linearizable (§13); confirm `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` feature flags | `src/Coordination/KeeperStorageImpl.cpp`, `KeeperStateMachine.cpp`, `src/Common/ZooKeeper/KeeperFeatureFlags.h`, `src/Coordination/tests/` | — | S, 1 | `sh` with `keeper-client`; gtest in `src/Coordination/tests/` only where a `.sh` test cannot reach |
+| P0.6 | Keeper semantics: tests that a `multi` creates consecutive sequential nodes, a failed `multi` consumes none, the counter survives 10^10 (name width; this crosses the 2^31 wrap of the parent's `int32` `cversion`, protocol specification §14), `sync` is linearizable (§13); confirm `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` feature flags | `src/Coordination/KeeperStorageImpl.cpp`, `KeeperStateMachine.cpp`, `src/Common/ZooKeeper/KeeperFeatureFlags.h`, `src/Coordination/tests/` | — | S, 1 | `sh` with `keeper-client`; gtest in `src/Coordination/tests/` only where a `.sh` test cannot reach |
 | P0.7 | `readers/*` write rate: batching interval for pinned and applied positions with many tables; decide per-table or per-node aggregation (§13) | P0.1 document | P0.1 | S, 0.5 | analysis + `P0.9` numbers |
 | P0.8 | Fault-injection test plan: failpoints between blob write, manifest write, and commit; unknown-outcome `multi` | P0.1 document, `src/Common/FailPoint.cpp` (list only) | P0.1 | S, 1 | review |
 | P0.9 | Keeper capacity prototype: synthetic catalog workload (§6 node sizes, 5–10 operations per commit) | `utils/keeper-bench` configuration | P0.1 | S, 1 | bench |
