@@ -1,0 +1,46 @@
+# Closed-loop commit workload for `keeper-bench` (generator mode): the write mix of one single-part insert,
+# `M-INTENT` (3 operations) and `M-INSERT` (9 operations) of design/clickhouse-on-ceph-protocol.md, with the node
+# data sizes of design section 6. Two requests are one commit. The generator has no `check`, sequential `create`,
+# or versioned operations: a `set` of an 8-byte node stands for each `check`, and random names for log entries.
+# `remove_factor: 0.5` keeps the tree size stable (collected blobsets, truncated log). `run.py` substitutes the
+# connection and the run options.
+connections:
+  operation_timeout_ms: 60000
+  session_timeout_ms: 120000
+  connection:
+    host: "@HOST@"
+    sessions: 16
+
+setup:
+  node:
+    name: "bench_gen"
+    node:
+      - name: "blobsets"
+      - name: "refs"
+      - name: "attempts"
+      - name: "dedup"
+      - name: "parts"
+      - name: "log"
+      - name: "existing"
+        node:
+          repeat: 10000
+          name:
+            random_string:
+              size: 36
+          data:
+            random_string:
+              size: 8
+      - name: "readers"
+        node:
+          repeat: 10000
+          name:
+            random_string:
+              size: 36
+          data:
+            random_string:
+              size: 200
+
+generator:
+  seed: 42
+  requests:
+@REQUESTS@

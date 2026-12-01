@@ -1,0 +1,26 @@
+<!-- Keeper for the P0.9 capacity prototype. `run.py` replaces @...@ placeholders. -->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+        <log>@DIR@/keeper.log</log>
+        <errorlog>@DIR@/keeper.err.log</errorlog>
+    </logger>
+    <listen_host>127.0.0.1</listen_host>
+    <path>@DIR@/</path>
+    <keeper_server>
+        <tcp_port>@PORT@</tcp_port>
+        <server_id>@ID@</server_id>
+        <log_storage_path>@DIR@/log</log_storage_path>
+        <snapshot_storage_path>@DIR@/snapshots</snapshot_storage_path>
+        <four_letter_word_white_list>*</four_letter_word_white_list>
+        <coordination_settings>
+            <operation_timeout_ms>60000</operation_timeout_ms>
+            <session_timeout_ms>120000</session_timeout_ms>
+            <force_sync>@FORCE_SYNC@</force_sync>
+            <raft_logs_level>warning</raft_logs_level>
+        </coordination_settings>
+        <raft_configuration>
+@SERVERS@
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>
