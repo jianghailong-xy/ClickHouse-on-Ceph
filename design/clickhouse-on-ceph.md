@@ -1387,6 +1387,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P0.8` (fault-injection test plan, 2026-12-02)
+
+- New document `design/fault-injection-test-plan.md`: fault classes (before, after = applied with the response lost, late, crash, pause), failpoints between blob write, manifest write, and commit, for GC, multi-step operations, and supporting writes, Keeper and object-store fault paths. No change to the protocol; §10 "Fault injection" is now backed by it.
+
 ### Changes in `P0.5` (block number audit, 2026-12-01)
 
 - `MergeTreePartInfo::MAX_BLOCK_NUMBER` raised to the `Int64` maximum; part names parse a 64-bit mutation version;
