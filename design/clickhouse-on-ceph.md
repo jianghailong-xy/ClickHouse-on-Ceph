@@ -528,6 +528,13 @@ Therefore: nothing but the sequential log nodes is ever created under `log/`, an
 while the table exists (that would reset the counter); only the purge of a dropped table removes it, after which no
 commit can succeed (section 5.12). The catalog requires ClickHouse Keeper; Apache ZooKeeper is not supported.
 
+*Confirmed (P0.6).* The sequence counter is a separate `int64` (`KeeperNodeStats::ephemeral_or_seq_num_or_ttl`), so
+crossing 10^10 or the `int32` range of `cversion` is safe. `Sync` has `isReadRequest() == false`, goes through Raft and
+is answered after commit, so it is linearizable (comment in `KeeperStateMachine.cpp`). `CHECK_NOT_EXISTS` and
+`CREATE_IF_NOT_EXISTS` are in `enabled_by_default_feature_flags` in `KeeperContext.cpp`. Tests:
+`TestSequentialNumbersInMulti`, `TestFenceFeatureFlagsEnabledByDefault` (`gtest_coordination_storage.cpp`); they were
+written without a local build and must be run in CI.
+
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every
 commit. After a watch fires, it reads forward until the first missing name. A gap cannot occur, because a group is

@@ -318,6 +318,9 @@ bool forEachRequestPath(const Coordination::ZooKeeperRequest & request, F && f)
         }
         /// These touch no node path at all.
         ///
+        /// `Sync` is linearizable (P0.6, design section 13): `ZooKeeperSyncRequest::isReadRequest` is false, so it is
+        /// never served by `KeeperServer::putLocalReadRequests`; it is appended to the Raft log like a write and
+        /// answered only after commit, i.e. after everything committed before it has been applied on this replica.
         /// `Sync` carries a path but never reads or writes the tree -- its handler ignores the storage
         /// argument entirely and just echoes the path back (see `process(const ZooKeeperSyncRequest &,
         /// KeeperStorage & /* storage */, ...)` in KeeperStorageImpl.cpp). Treating its path as touched

@@ -8,6 +8,7 @@
 
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/Stopwatch.h>
 
 #include <map>
@@ -3455,6 +3456,98 @@ TEST_P(CoordinationTest, ReadViewStableCountAndRepeatedNext)
     EXPECT_EQ(view->getNodeCount(), count_before);
     EXPECT_FALSE(view->next(path, node_data, stats));
     EXPECT_FALSE(view->next(path, node_data, stats));
+}
+
+/// P0.6: Keeper semantics the catalog log relies on (design section 5.4 and 13).
+/// A `multi` creating sequential children of one parent gets consecutive numbers, a failed `multi`
+/// consumes none, the counter is separate from `cversion` and passes 10^10 (names get longer than 10 digits).
+TEST_P(CoordinationTest, TestSequentialNumbersInMulti)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        EXPECT_GE(responses.size(), 1);
+        return responses[0].response;
+    };
+
+    const auto create = [](const String & path, bool sequential)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_sequential = sequential;
+        return request;
+    };
+
+    const auto multi_of = [&](const Requests & ops) { return std::make_shared<ZooKeeperMultiRequest>(ops, ACLs{}); };
+
+    const auto created_paths = [](const Coordination::ResponsePtr & response)
+    {
+        std::vector<String> paths;
+        for (const auto & sub : dynamic_cast<const ZooKeeperMultiResponse &>(*response).responses)
+            paths.push_back(dynamic_cast<const ZooKeeperCreateResponse &>(*sub).path_created);
+        return paths;
+    };
+
+    ASSERT_EQ(run(create("/log", false))->error, Error::ZOK);
+
+    /// Consecutive numbers within one multi; a non-sequential create also advances the counter.
+    auto response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-0000000000", "/log/entry-0000000001", "/log/entry-0000000002"}));
+
+    ASSERT_EQ(run(create("/log/plain", false))->error, Error::ZOK);
+
+    /// A failed multi consumes no numbers.
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCheckRequest("/nonexistent", -1)}));
+    ASSERT_NE(response->error, Error::ZOK);
+
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    /// 3 sequential + 1 plain create precede, so the next number is 4.
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-0000000004", "/log/entry-0000000005"}));
+
+    /// Push the counter beyond 10^10 and beyond the int32 range, independently of cversion.
+    KeeperNodeStats stats;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    const int32_t cversion_before = stats.cversion;
+    stats.setSeqNum(9'999'999'999);
+    storage.nodes_storage->updateCommittedNode("/log", &stats, std::nullopt, nullptr);
+
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-9999999999", "/log/entry-10000000000", "/log/entry-10000000001"}));
+
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    EXPECT_EQ(stats.getSeqNum(), 10'000'000'002);
+    EXPECT_LT(stats.cversion, cversion_before + 100);
+}
+
+/// P0.6: the feature flags for `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` are enabled by default.
+TEST_P(CoordinationTest, TestFenceFeatureFlagsEnabledByDefault)
+{
+    using namespace DB;
+    EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CheckNotExists));
+    EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CreateIfNotExists));
 }
 
 #endif
