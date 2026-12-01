@@ -368,8 +368,9 @@ Databases containing such tables must be `Replicated` (section 5.12).
     gc_generation         -- monotonic counter, mirrored to the meta pool (section 5.6)
     gc/clock              -- set by GC to read Keeper time from its mtime
     gc/latch              -- exists while GC deletion is stopped; an operator removes it (section 5.6)
+    gc/released/<release_id>                -- blobsets whose references an owner released, for GC (section 5.6)
     leaders/gc/candidate-<seq>              -- ephemeral sequential: GC leader election (section 5.16)
-    nodes/<node_id>       -- persistent: incarnation, heartbeat (mtime)
+    nodes/<node_id>       -- persistent: incarnation, process ID, heartbeat (mtime)
     nodes/<node_id>/attempts/<blobset_uuid> -- blobsets of the node that are writing, or abandoned and not yet deleted
     blobsets/<blobset_uuid>                 -- data: owner (node_id, incarnation, attempt), state
     blobsets/<blobset_uuid>/refs            -- reference container, created with the blobset (section 5.6)
@@ -379,7 +380,8 @@ Databases containing such tables must be `Replicated` (section 5.12).
         metadata          -- full table metadata at the latest applied ALTER_METADATA (cache of the log)
         layout_version    -- bumped only by layout-changing ALTERs (section 9.2)
         mutation_fence    -- bumped by MUTATION groups and layout-changing ALTERs (section 9.3)
-        log/entry-<seq>   -- the catalog log (section 5.4); only sequential children, never deleted itself
+        log/entry-<seq>   -- the catalog log (section 5.4); only sequential children; `log/` is removed only by
+                             the purge of a dropped table (section 5.12)
         snapshot          -- versioned pointer: latest validated snapshot position, truncated_below (section 5.8)
         gc_horizon        -- versioned: position below which GC may collect (section 5.9)
         parts/<part_uuid> -- record of each active or detached part; exists ⇒ the part's references exist
@@ -525,7 +527,8 @@ in `src/Coordination/KeeperCommon.h`), so there are no epochs and no rollover. T
 preprocesses a `multi` serially against uncommitted state, and a failed `multi` consumes no numbers. The parent's
 sequence counter is incremented by **every** child `create`, sequential or not, and is separate from `cversion`.
 Therefore: nothing but the sequential log nodes is ever created under `log/`, and `log/` itself is never deleted
-(that would reset the counter). The catalog requires ClickHouse Keeper; Apache ZooKeeper is not supported.
+while the table exists (that would reset the counter); only the purge of a dropped table removes it, after which no
+commit can succeed (section 5.12). The catalog requires ClickHouse Keeper; Apache ZooKeeper is not supported.
 
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every
@@ -674,12 +677,15 @@ Keeper data version is the state version.
   are fine); on S3 and `local_blob_storage`, write-once journal chunks (section 5.15). Every object of an attempt — blobs,
   manifests, the journal — is therefore attributable to its blobset by its key.
 - **Owner liveness.** Each node has a persistent `nodes/<node_id>` with an incarnation number (incremented at every
-  start) and a heartbeat (its `mtime`, refreshed every few seconds). An attempt's owner is dead if the heartbeat is
-  older than `blobset_owner_timeout` — measured with Keeper time (the heartbeat's `mtime` against the `ctime` of a
-  node GC creates for the purpose), not with GC's local clock — or if the node's incarnation differs from the one
-  recorded in the blobset
-  (the node restarted and cannot continue the attempt). A Keeper session loss does **not** abandon attempts: merges
-  that run for hours survive a brief disconnect.
+  start), a process ID (random, chosen at every start), and a heartbeat (its `mtime`, refreshed every few seconds by
+  a versioned `set`). An owner is the node ID, incarnation, and process ID. An attempt's owner is dead if the
+  heartbeat is older than `blobset_owner_timeout` — measured with Keeper time (the heartbeat's `mtime` against the
+  `mtime` of `gc/clock`, which GC sets; both are the clocks of the Keeper servers that received the requests, so the
+  timeout must exceed their offset), not with GC's local clock — or if the node's incarnation or process ID differs
+  from the one recorded in the blobset (the node restarted and cannot continue the attempt). A Keeper session loss
+  does **not** abandon attempts: merges that run for hours survive a brief disconnect. A process also abandons, from
+  time to time, attempts of its own that it does not track (an intent whose response was lost and that applied
+  later).
 
 **Reference rules.** A reference is a node `blobsets/<uuid>/refs/<ref_id>`. Kinds: a part (`<part_uuid>`), a backup
 (`backup-<id>`), a pending multi-step operation (`op-<op_id>`, section 5.7).
@@ -710,7 +716,9 @@ even a round in progress.
    delete the part's manifest: the manifest belongs to its blobset and goes with it in step 2.
 2. **Unreferenced blobsets.** A `committed` blobset with no references: one `multi` with a versioned `set` to
    `deleting` and `remove refs` (R1; fails if a reference appeared in the meantime), then delete the objects listed in
-   the journal (blobs and manifests), the journal, then the node.
+   the journal (blobs and manifests), the journal, then the node. GC finds candidates through the parts it collects
+   and through `gc/released/*`: an owner that removes references of an operation or a backup records the released
+   blobsets there in the same `multi`, and GC removes the record after trying each of them.
 3. **Abandoned attempts.** GC lists the attempts of every node. A `writing` blobset whose owner is dead: one `multi`
    with a versioned `set` to `abandoned` (with the version read when it was found `writing`) and `remove refs`. An
    `abandoned` blobset (by GC or by its owner): delete as in step 2, and remove the attempt entry with the node.
@@ -726,13 +734,14 @@ even a round in progress.
    - **Fail-closed latch.** If candidates exceed `orphan_max_fraction` of the scanned objects (default 1%) or
      `orphan_max_count`, the scan deletes nothing, sets a latch in Keeper and alerts; an operator clears it.
    - **Keeper regression detection.** `cluster_id` and `gc_generation` exist in both Keeper and the meta pool
-     (`gc_state` object). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool with a
-     compare-and-write that only ever raises it (`rados_write_op_omap_cmp` on RADOS, write-once generation keys on S3,
-     section 5.15), so a
-     zombie GC leader cannot lower it. Before every GC round it checks: Keeper's `cluster_id` equals the meta pool's;
-     Keeper's `gc_generation` is not lower than the meta pool's; and, for every table, the position of the latest
-     snapshot object in the meta pool is not above Keeper's log tail (this catches a restore point taken after the
-     last GC round, when the generations are equal). If any check fails, Keeper was restored from an older state or
+     (`gc_state` object, one per catalog root, named by configuration rather than by `cluster_id`, so that a replaced
+     Keeper finds the old state). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool
+     with a compare-and-write that only ever raises it (`rados_write_op_omap_cmp` on RADOS, write-once generation keys
+     on S3, section 5.15), so a zombie GC leader cannot lower it. Before every GC round it checks: Keeper's
+     `cluster_id` equals the meta pool's; Keeper's `gc_generation` is not lower than the meta pool's; and, for every
+     table that is not being purged, the position of the latest snapshot object in the meta pool is not above
+     Keeper's log tail (this catches a restore point taken after the last GC round, when the generations are equal,
+     until new commits overtake that position; see the open items in section 13). If any check fails, Keeper was restored from an older state or
      replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore
      point is then recoverable from the object storage.
 
@@ -784,9 +793,8 @@ does not affect a multi-hour operation.
    violation: the operation aborts with an exception (fail-closed).
 3. **Final commit.**
    - `ATTACH`/`REPLACE PARTITION FROM`: one `multi`: a versioned `set` of `ops/<op_id>` to state `committed` (the
-     operation-version check, which also records the commit; a committed operation no longer pins), fence and
-     `layout_version` checks of the target table, the target's `DROP_RANGE` (for `REPLACE`), records and part
-     references of the new parts (R3: the
+     operation-version check, which also records the commit), fence and `layout_version` checks of the target table,
+     the target's `DROP_RANGE` (for `REPLACE`), records and part references of the new parts (R3: the
      operation's own references keep those blobsets alive, including the blobsets holding the source manifests), and
      the group. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
      releases the pin).
@@ -795,11 +803,18 @@ does not affect a multi-hour operation.
      later releases); copying backups copy the blobs and manifests, then remove the references. The operation record
      is removed last.
    - Across Keeper clusters one `multi` cannot cover both tables: the owner copies the data into a new blobset on the
-     target's cluster and commits it there; that commit depends only on the new blobset (protocol specification,
-     `M-ATTACH-COPY`).
+     target's cluster and commits it there, guarded by an operation record of kind `copy` in the target table, so it
+     cannot commit after GC of that cluster abandoned it (protocol specification, `M-ATTACH-COPY`). An in-place
+     `RESTORE` is guarded the same way, by a `restore` record in the new table that every batch sets.
+   - The source parts are taken from the state at the pin or later. As upstream `assertNoPatchesForParts` does, the
+     operation is refused while a source partition has patch parts not yet applied to the source parts; patch parts
+     themselves are never copied, referenced, or backed up as parts.
+   - When the operation fails or is cancelled while its owner is alive (a refused validation, a failed final commit,
+     `KILL QUERY`), the owner sets it `abandoned` itself; GC then cleans it up as below.
 4. **Zombie owner.** If the owner is declared dead, GC sets the operation `abandoned` (changing its version), then
-   removes its references, found through the batch records, and finally the record (an `abandoned` record no longer
-   pins). A partitioned owner that is
+   removes its references, found through the batch records and recorded in `gc/released/*`, and finally the record
+   (an `abandoned` record no longer pins). The pin is also serialized with log truncation: the pinning `multi` does a
+   same-value `set` of the `snapshot` pointer, as a reader's registration does (section 5.8). A partitioned owner that is
    still running fails at its next `multi`, because every `multi` of the operation checks the operation version. The
    final commit can therefore never apply after abandonment.
 
@@ -820,7 +835,7 @@ validated snapshot plus the log after it.
   the `snapshot` pointer updated (versioned `set`). The last `snapshot_retention` (default 3) snapshots are kept.
 - **Log retention.** GC reads the `snapshot` pointer (version `w`), calls `sync`, lists `readers/*` and `ops/*`, and
   computes `T = min(latest validated snapshot position, minimum applied position over readers/*, minimum pinned
-  position over live ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
+  position over non-abandoned ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
   `w`**, and only after that deletes log nodes below `T`. Query pins do not hold the log: removed parts are carried in
   the pending-removal list.
 - **Starting node.** A node reads the `snapshot` pointer (position `S`, version `w`) and `gc_horizon` (value `H`,
@@ -869,7 +884,7 @@ fails with a retryable exception and the merge commit would fail anyway.
   pinned position `max(applied, H)` and the serving gate; if the log was truncated past its applied position it
   reloads from the snapshot first) before serving again. Queries that still read a collected blob get a retryable
   exception. The grace period and `old_parts_lifetime` are hygiene; `old_parts_lifetime` is measured with Keeper time
-  (the `ctime` of log nodes against the `ctime` of a node GC creates for the purpose).
+  (the `ctime` of log nodes against the `mtime` of `gc/clock`, which GC sets).
 
 ### 5.10 Read path and consistency
 
@@ -981,8 +996,11 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 `BACKUP TABLE` is a multi-step operation (section 5.7) at a pinned position: it references every blobset used at
 that position, then either copies the blobs and drops the references, or (in-place backup within the same Ceph
 cluster and Keeper cluster) keeps `backup-<id>` references until the backup is deleted. The snapshot of the catalog
-at the position is stored with the backup. `RESTORE` creates a new table whose parts reference copied blobsets, or,
-in place, the same blobsets (subject to R1–R3).
+at the position is stored with the backup; partitions with patch parts not yet applied are refused, as for
+`ATTACH PARTITION FROM` (section 5.7). `RESTORE` creates a new table whose parts reference copied blobsets, or,
+in place, the same blobsets (subject to R1–R3). Every batch of a restore sets the `restore` operation record of the new
+table, checks the backup record, and checks the new table's `layout_version`, so a batch is never committed twice or
+after the restore was abandoned, and never with an outdated layout.
 
 ### 5.15 Meta store
 
@@ -999,7 +1017,7 @@ and `local_blob_storage`).
 | `mapCreate(key, entries, payload)` | omap manifests | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
 | `mapAppend(key, entries)` | blobset journals | `omap_set2` (no read-modify-write) | write-once chunk `key/<uuid>` | file per chunk in a directory |
 | `mapRead(key, keys or all)` | journals, omap manifests | `omap_get_vals2` (paginated) / `omap_get_vals_by_keys2` | list `key/` + get chunks | list directory |
-| `raiseMonotonic(key, value)` | `gc_state` (`cluster_id`, `gc_generation`) | `omap_cmp` + `omap_set2` in one operation | write-once object `key/<zero-padded value>` with `If-None-Match: *`; current value = largest key, so a lower value can never win | `O_EXCL` file per value |
+| `raiseMonotonic(key, value)` | `gc_state` (`cluster_id`, `gc_generation`; one key per catalog root, named by configuration) | `omap_cmp` + `omap_set2` in one operation | write-once object `key/<zero-padded value>` with `If-None-Match: *`; current value = largest key, so a lower value can never win | `O_EXCL` file per value |
 
 Keys live under `<root>/meta/` in the same bucket for S3 and `local_blob_storage`, and in the meta pool (tenant
 namespace) for RADOS. Whether the MinIO version used in CI honours `If-None-Match` on `PutObject` is verified in P1;
@@ -1018,8 +1036,8 @@ Mechanism: each eligible node creates an ephemeral sequential `candidate-<seq>`;
 leader; every other candidate watches its predecessor. **Fencing:** every Keeper `multi` issued in a leader role
 includes a `check` that the leader's own candidate node exists; the GC leader's also check the current round's
 `gc_generation` version and the absence of `gc/latch` (section 5.6). After a session loss the node is gone, so a zombie
-leader's Keeper writes fail. The merge commits of the P1 interim path are not fenced by the scheduler election: they
-are safe without it (section 5.5), and a session blip must not abort a long merge. Its non-Keeper actions are harmless by construction: it deletes objects only of
+leader's Keeper writes fail. This includes the merge commits of the P1 interim path, which the scheduler leader
+issues in its role. A zombie GC leader's non-Keeper actions are harmless by construction: it deletes objects only of
 blobsets whose `deleting` / `abandoned` transition already committed (idempotent deletes), the orphan scan's
 second-phase re-check is a fenced Keeper `multi` per batch, and `gc_generation` can only be raised (section 5.15).
 The protocol model includes a zombie leader as an adversary. (The existing `src/Storages/MergeTree/LeaderElection.h`
@@ -1057,7 +1075,9 @@ That is roughly **1–1.5 KB per part**, so 1 million active parts take 1–1.5 
 (~500 B per entry) and the per-table items above, which matter only with tens of thousands of tables or partitions. The target for one Keeper cluster is at most ~500 thousand active parts across its tables;
 measured in P1.
 
-Commit rate = insert blocks + merges + mutations + drops; each commit is roughly 5–10 Keeper operations. P1
+Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
+operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
+for a merge of five parts. P1
 measures Keeper operations per second, latency, and memory at the target part count and insert rate.
 
 If one Keeper cluster is not enough, tables are assigned to several Keeper clusters (the table's Keeper path can
@@ -1265,7 +1285,14 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   `system.mutations`.
 - Range drops cover patch parts too: a `DROP_RANGE` on partition `p` also covers the patch partitions of `p`
   (`patch-<hash>-<partition_id>` partition IDs, `MergeTreePartInfo.h`), and bumps the same fence. Patch partitions
-  have no range fences of their own: merges of patch parts check the fence of their base partition.
+  have no range fences of their own: merges of patch parts check the fence of their base partition. The scheduler
+  never merges patch parts into a patch whose data-version range spans the data version of a part of the base
+  partition (upstream `findDataVersionInRange`); it also counts the versions of the mutations pending at its basis,
+  because a `MUTATE` result committed later gets such a version.
+- `DETACH PART` / `DETACH PARTITION` bump the patch fences of their partitions and are refused while a patch part of
+  the partition is not yet applied to a detached part, as upstream `assertNoPatchesForParts` does: a re-attached part
+  gets a block number above every patch version, so an update not yet applied to it would be lost. The same rule
+  refuses `ATTACH` / `REPLACE PARTITION FROM` and `BACKUP` (sections 5.7, 5.14).
 - Lightweight deletes are mutations of a special kind and follow section 9.1. Patch parts are applied by merges as
   today.
 
@@ -1364,6 +1391,24 @@ reason for each item:
 - `MUTATION` checks the `metadata` version it was validated against (9.1); the conversion commands of a
   layout-changing `ALTER` are part of its `ALTER_METADATA` group (9.2).
 - Keeper time is the clock of the Keeper server that received the request; it is used only for hygiene (5.6).
+- Dedup nodes name the blobset and part that committed them, and their partition node is created in the insert's
+  `multi` (5.11); `gc_state` is named per catalog root by configuration, not by `cluster_id` (5.6, 5.15).
+
+After the review of the specification (its section 15):
+
+- In every commit the one-shot guard (the committing blobset's versioned `set`, the consumed record's versioned
+  `remove` or `set`, the first version bump) comes first, and every `multi` has a defined resolution of an unknown
+  outcome; otherwise a re-issued `MUTATION` could be committed twice (5.5).
+- Owners are identified by node ID, incarnation, and a process ID chosen at every start; a process abandons its own
+  untracked attempts, and an owner never moves an attempt to a new blobset while the old one is `writing` (5.6).
+- `gc/released/<release_id>` hands blobsets released by operations and backups to GC (5.2, 5.6, 5.7).
+- A live owner can abandon its own operation; restores and copies across Keeper clusters are guarded by operation
+  records in the target table; the operation pin also does a same-value `set` of the `snapshot` pointer (5.7, 5.14).
+- `DETACH`, `ATTACH` / `REPLACE PARTITION FROM`, and `BACKUP` are refused while patches are unapplied, and `DETACH`
+  bumps the patch fences; the patch-merge predicate counts pending mutation versions (9.3).
+- Revision 6 is kept, not relaxed, where the first draft of the specification had relaxed it: the merge commits of the
+  P1 interim path stay fenced by the scheduler election (5.16), and committed operations pin until their record is
+  removed (5.7).
 
 ### Changes from revision 5
 
@@ -1461,7 +1506,7 @@ Gaps found while writing the project plan:
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
   (`P0.6`); a Keeper restored to a point inside the last GC round is detected only by the snapshot-position check
   (`P0.3`, `P1.16`, runbook); whether operation pins need to hold the log back (`P0.3`); the size of the final commit
-  of a large `REPLACE PARTITION FROM` (`P0.9`).
+  of a large `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`).
 
 ### Changes from revision 2
 
