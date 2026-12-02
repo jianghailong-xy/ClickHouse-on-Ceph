@@ -3,7 +3,9 @@
 #include <Common/Exception.h>
 #include <Disks/IStoragePolicy.h>
 #include <Interpreters/Context.h>
+#include <QueryPipeline/Pipe.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/PartitionCommands.h>
 
 
