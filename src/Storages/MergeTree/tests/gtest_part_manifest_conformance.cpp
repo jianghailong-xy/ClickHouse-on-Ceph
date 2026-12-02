@@ -271,22 +271,32 @@ TEST_P(ManifestConformance, KeysAreIndependent)
     EXPECT_TRUE(store->read(KEY + "x") == sampleManifest(1));
 }
 
+namespace
+{
+
+String storeCaseName(const testing::TestParamInfo<StoreCase> & param)
+{
+    return String(param.param.name);
+}
+
+}
+
 INSTANTIATE_TEST_SUITE_P(
     PartManifestStores,
     ManifestConformance,
     testing::Values(StoreCase{"PlainMemory", makePlainMemory}, StoreCase{"PlainFiles", makePlainFiles}),
-    [](const testing::TestParamInfo<StoreCase> & info) { return String(info.param.name); });
+    storeCaseName);
 
 /// The document format of the plain layout: damage is detected, never read as a valid manifest.
 
 namespace
 {
 
-std::pair<std::shared_ptr<MemoryObjectStore>, PartManifestStorePlain> storeWith(const String & bytes)
+std::shared_ptr<PartManifestStorePlain> storeWith(const String & bytes)
 {
     auto memory = std::make_shared<MemoryObjectStore>();
     memory->objects[KEY] = bytes;
-    return {memory, PartManifestStorePlain(memory)};
+    return std::make_shared<PartManifestStorePlain>(memory);
 }
 
 }
@@ -296,10 +306,10 @@ TEST(PartManifestDocument, EveryTruncatedPrefixIsRejected)
     const String doc = PartManifestFormat::serialize(sampleManifest());
     for (size_t n = 0; n < doc.size(); ++n)
     {
-        auto [memory, store] = storeWith(doc.substr(0, n));
-        EXPECT_NE(errorCodeOf([&] { store.read(KEY); }), 0) << "prefix " << n;
-        EXPECT_NE(errorCodeOf([&] { store.readSmallFiles(KEY, {"count.txt"}); }), 0) << "prefix " << n;
-        EXPECT_NE(errorCodeOf([&] { store.readFileList(KEY); }), 0) << "prefix " << n;
+        auto store = storeWith(doc.substr(0, n));
+        EXPECT_NE(errorCodeOf([&] { store->read(KEY); }), 0) << "prefix " << n;
+        EXPECT_NE(errorCodeOf([&] { store->readSmallFiles(KEY, {"count.txt"}); }), 0) << "prefix " << n;
+        EXPECT_NE(errorCodeOf([&] { store->readFileList(KEY); }), 0) << "prefix " << n;
     }
 }
 
@@ -310,8 +320,8 @@ TEST(PartManifestDocument, FlippedByteIsDetectedByFullRead)
     {
         String bad = doc;
         bad[i] = static_cast<char>(bad[i] ^ 0x5a);
-        auto [memory, store] = storeWith(bad);
-        EXPECT_NE(errorCodeOf([&] { store.read(KEY); }), 0) << "flipped byte " << i;
+        auto store = storeWith(bad);
+        EXPECT_NE(errorCodeOf([&] { store->read(KEY); }), 0) << "flipped byte " << i;
     }
 }
 
@@ -323,8 +333,8 @@ TEST(PartManifestDocument, FlippedByteInIndexIsDetectedByPartialRead)
     {
         String bad = doc;
         bad[i] = static_cast<char>(bad[i] ^ 0x5a);
-        auto [memory, store] = storeWith(bad);
-        EXPECT_EQ(errorCodeOf([&] { store.readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::CORRUPTED_DATA) << "flipped byte " << i;
+        auto store = storeWith(bad);
+        EXPECT_EQ(errorCodeOf([&] { store->readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::CORRUPTED_DATA) << "flipped byte " << i;
     }
 }
 
@@ -332,17 +342,17 @@ TEST(PartManifestDocument, UnknownVersionIsReported)
 {
     String doc = PartManifestFormat::serialize(sampleManifest());
     doc[4] = 2; /// The header version.
-    auto [memory, store] = storeWith(doc);
-    EXPECT_EQ(errorCodeOf([&] { store.read(KEY); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+    auto store = storeWith(doc);
+    EXPECT_EQ(errorCodeOf([&] { store->read(KEY); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
 
     doc = PartManifestFormat::serialize(sampleManifest());
     doc[doc.size() - PartManifestFormat::FOOTER_SIZE + 28] = 2; /// The footer version.
-    auto [memory2, store2] = storeWith(doc);
-    EXPECT_EQ(errorCodeOf([&] { store2.readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+    auto store2 = storeWith(doc);
+    EXPECT_EQ(errorCodeOf([&] { store2->readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
 }
 
 TEST(PartManifestDocument, GarbageIsRejected)
 {
-    auto [memory, store] = storeWith(String(500, 'x'));
-    EXPECT_EQ(errorCodeOf([&] { store.read(KEY); }), ErrorCodes::CORRUPTED_DATA);
+    auto store = storeWith(String(500, 'x'));
+    EXPECT_EQ(errorCodeOf([&] { store->read(KEY); }), ErrorCodes::CORRUPTED_DATA);
 }

@@ -17,6 +17,9 @@ class IPartManifestStore
 {
 public:
     virtual ~IPartManifestStore() = default;
+    IPartManifestStore() = default;
+    IPartManifestStore(const IPartManifestStore &) = delete;
+    IPartManifestStore & operator=(const IPartManifestStore &) = delete;
 
     /// Writes the manifest if there is none under `key`. Returns false, and changes nothing, if one exists already
     /// (a retry of an attempt that lost the response, or a key collision). Either the complete manifest is visible
