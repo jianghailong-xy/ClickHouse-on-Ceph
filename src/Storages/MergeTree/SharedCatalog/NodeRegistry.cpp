@@ -1,4 +1,4 @@
-#include <Storages/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -109,6 +109,13 @@ void NodeRegistry::start(zkutil::ZooKeeper & zookeeper)
         else
         {
             auto previous = NodeRecord::parse(data);
+            if (previous.process == process)
+            {
+                /// A write of this very process already applied (the response of an earlier attempt was lost): adopt it.
+                record = previous;
+                version = stat.version;
+                return;
+            }
             candidate.incarnation = previous.incarnation + 1;
             auto code = zookeeper.trySet(path, candidate.serialize(), stat.version, &stat);
             if (code == Coordination::Error::ZOK)
