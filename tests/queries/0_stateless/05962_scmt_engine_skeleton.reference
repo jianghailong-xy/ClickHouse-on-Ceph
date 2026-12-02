@@ -1,11 +1,11 @@
-SharedCatalogAggregatingMergeTree	1	0
-SharedCatalogCoalescingMergeTree	1	0
-SharedCatalogCollapsingMergeTree	1	0
-SharedCatalogGraphiteMergeTree	1	0
-SharedCatalogMergeTree	1	0
-SharedCatalogReplacingMergeTree	1	0
-SharedCatalogSummingMergeTree	1	0
-SharedCatalogVersionedCollapsingMergeTree	1	0
+SharedCatalogAggregatingMergeTree	0	1
+SharedCatalogCoalescingMergeTree	0	1
+SharedCatalogCollapsingMergeTree	0	1
+SharedCatalogGraphiteMergeTree	0	1
+SharedCatalogMergeTree	0	1
+SharedCatalogReplacingMergeTree	0	1
+SharedCatalogSummingMergeTree	0	1
+SharedCatalogVersionedCollapsingMergeTree	0	1
 scmt_aggregating	SharedCatalogAggregatingMergeTree
 scmt_coalescing	SharedCatalogCoalescingMergeTree
 scmt_collapsing	SharedCatalogCollapsingMergeTree
@@ -13,7 +13,7 @@ scmt_ordinary	SharedCatalogMergeTree
 scmt_replacing	SharedCatalogReplacingMergeTree
 scmt_summing	SharedCatalogSummingMergeTree
 scmt_versioned_collapsing	SharedCatalogVersionedCollapsingMergeTree
-bucket_count	16
 blobset_owner_timeout	600
+bucket_count	16
 orphan_grace	86400
 session_loss_query_grace	30

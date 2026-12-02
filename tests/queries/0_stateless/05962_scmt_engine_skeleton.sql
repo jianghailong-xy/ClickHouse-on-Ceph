@@ -3,7 +3,7 @@
 -- `FREEZE` and transactions. Reads and writes need the shared catalog and arrive with later work items.
 
 -- Every `MergingParams` mode is registered.
-SELECT name, supports_schema_inference, supports_replication
+SELECT name, supports_replication, supports_deduplication
 FROM system.table_engines
 WHERE name LIKE 'SharedCatalog%MergeTree'
 ORDER BY name;
