@@ -229,6 +229,7 @@ add_headers_and_sources(dbms Storages/Elasticsearch)
 
 add_headers_and_sources(dbms Core/Streaming)
 add_headers_and_sources(dbms Storages/Streaming)
+add_headers_and_sources(dbms Storages/MergeTree/SharedCatalog)
 add_headers_and_sources(dbms Storages/MergeTree/Streaming)
 add_headers_and_sources(dbms Storages/MergeTree/Streaming/Cursors)
 add_headers_and_sources(dbms Storages/MergeTree/Streaming/ReadingPlan)
