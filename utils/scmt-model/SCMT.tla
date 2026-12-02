@@ -2955,14 +2955,18 @@ InvDedup ==
 \* R1 and R2 (6), with GC: refs exists exactly while its blobset is writing or
 \* committed; every active or detached part references only committed
 \* blobsets, whose references to it exist; and every part record in Keeper
-\* (a covered part included, until GC collects it) has its references.
+\* (a covered part included, until GC collects it) has its references.  The
+\* one exception (part 3) is a table that M-TABLE-PURGE purges (11.4, step
+\* 4 collects its active parts): there the second clause holds for the parts
+\* whose record still exists, as M-GC-COLLECT-PART removes the record and
+\* its references in one multi.
 RecBss(u) == UNION {RecBssT(t, u) : t \in Tables}
 InvR1R2 ==
     /\ \A n \in DOMAIN zk : n[1] = "bs" =>
           ((<<"refs", n[2]>> \in DOMAIN zk) <=> zk[n].d.st \in {"writing", "committed"})
     /\ \A t \in Tables : \A u \in DOMAIN st[t].act \cup DOMAIN st[t].det :
-          <<"part", u>> \in DOMAIN zk => \A b \in st[t].act[u].bss \cup RecBssT(t, u) :
-              <<"ref", b, u>> \in DOMAIN zk /\ BsSt(b) = "committed"
+          ((~Purging(t) /\ t \notin hv.purged) \/ <<"part", u>> \in DOMAIN zk) =>
+              \A b \in RecBssT(t, u) : <<"ref", b, u>> \in DOMAIN zk /\ BsSt(b) = "committed"
     /\ \A n \in DOMAIN zk : n[1] = "part" => \A b \in RecBss(n[2]) : <<"ref", b, n[2]>> \in DOMAIN zk
 
 \* The incrementally maintained st equals the fold of the log (for small
