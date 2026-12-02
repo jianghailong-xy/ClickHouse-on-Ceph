@@ -578,10 +578,10 @@ class SharedEngineReplacer:
         # `<engine_prefix><Kind>MergeTree` without arguments (the catalog needs no Keeper path or replica name).
         # This is unrelated to `--shared-catalog`, which refers to Cloud's database-level shared catalog.
         prefix = self.args.replace_merge_tree_engine.removesuffix("MergeTree")
-        if re.search(r"(?i)ENGINE\s*=\s*(Shared|SharedCatalog)", line):
+        if re.search(r"(?i)ENGINE\s*=?\s*(Shared|SharedCatalog)", line):
             return line
         pattern = (
-            rf"(?i)(ENGINE\s*=\s*)(Replicated)?((?:{self.SPECIALIZED_ENGINES})?MergeTree)"
+            rf"(?i)(ENGINE\s*=?\s*)(Replicated)?((?:{self.SPECIALIZED_ENGINES})?MergeTree)"
             r"(?:\(((?:\\?'[^']*\\?'|[^()'])*)\))?"
         )
 
