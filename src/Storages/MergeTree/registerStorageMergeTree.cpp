@@ -7,6 +7,7 @@
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/TableZnodeInfo.h>
 
 #include <Compression/CompressionFactory.h>
@@ -68,6 +69,7 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_tuple_element_aggregation;
     extern const MergeTreeSettingsBool allow_floating_point_partition_key;
+    extern const MergeTreeSettingsUInt64 bucket_count;
     extern const MergeTreeSettingsBool allow_suspicious_indices;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsUInt64 index_granularity;
@@ -225,12 +227,20 @@ static bool isReplicated(const String & engine_name)
     return engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree");
 }
 
-/// Returns the part of the name of a table engine between "Replicated" (if any) and "MergeTree".
+/// Returns whether this is a SharedCatalog table engine?
+static bool isSharedCatalog(const String & engine_name)
+{
+    return engine_name.starts_with("SharedCatalog") && engine_name.ends_with("MergeTree");
+}
+
+/// Returns the part of the name of a table engine between "Replicated" or "SharedCatalog" (if any) and "MergeTree".
 static std::string_view getNamePart(const String & engine_name)
 {
     std::string_view name_part = engine_name;
     if (name_part.starts_with("Replicated"))
         name_part.remove_prefix(strlen("Replicated"));
+    else if (name_part.starts_with("SharedCatalog"))
+        name_part.remove_prefix(strlen("SharedCatalog"));
 
     if (name_part.ends_with("MergeTree"))
         name_part.remove_suffix(strlen("MergeTree"));
@@ -456,6 +466,7 @@ static StoragePtr create(const StorageFactory::Arguments & args)
     const Settings & local_settings = args.getLocalContext()->getSettingsRef();
 
     bool replicated = isReplicated(args.engine_name);
+    const bool shared_catalog = isSharedCatalog(args.engine_name);
     std::string_view name_part = getNamePart(args.engine_name);
 
     MergeTreeData::MergingParams merging_params;
@@ -702,6 +713,11 @@ static StoragePtr create(const StorageFactory::Arguments & args)
     ColumnsDescription columns;
     if (args.columns.empty() && replicated)
         columns = getColumnsDescriptionFromZookeeper(zookeeper_info, context);
+    else if (args.columns.empty() && shared_catalog)
+        /// The engine declares `supports_schema_inference` for the columnless stub of a `Replicated` database
+        /// (design section 5.12), but the columns come from the catalog, which is not implemented yet.
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "Loading the table structure from the shared part catalog is not implemented yet for {}", args.engine_name);
     else
         columns = args.columns;
 
@@ -1305,6 +1321,30 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             std::move(storage_settings),
             need_check_table_structure,
             create_query_zk_retries_info);
+    }
+
+    if (shared_catalog)
+    {
+        /// The shared catalog owns the table: the data lives in object storage, and there is no local directory to freeze,
+        /// no storage policy with several volumes, and no transaction to roll back.
+        if (!is_extended_storage_def)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "{} supports only the extended syntax (`ORDER BY`, `PARTITION BY` clauses)", args.engine_name);
+
+        const UInt64 bucket_count = (*storage_settings)[MergeTreeSetting::bucket_count];
+        if (bucket_count == 0 || (bucket_count & (bucket_count - 1)) != 0)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "The `bucket_count` setting must be a power of two, got {}", bucket_count);
+
+        return std::make_shared<StorageSharedCatalogMergeTree>(
+            args.table_id,
+            args.relative_data_path,
+            metadata,
+            args.mode,
+            context,
+            date_column_name,
+            merging_params,
+            std::move(storage_settings));
     }
 
     return std::make_shared<StorageMergeTree>(
@@ -4839,6 +4879,30 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
         .description = "Replicated version of the VersionedCollapsingMergeTree engine.",
         .syntax = "ENGINE = ReplicatedVersionedCollapsingMergeTree('zoo_path', 'replica_name', sign, version) ORDER BY expr",
         .related = {"VersionedCollapsingMergeTree"}});
+
+    /// The `SharedCatalogMergeTree` family: one engine per `MergingParams` mode. The data is in object storage, the set of
+    /// parts is in the shared catalog. Not a temporary table, no replication arguments, no `UNIQUE KEY` (yet).
+    features.supports_replication = false;
+    features.supports_deduplication = true;
+    features.supports_schema_inference = true;
+    features.supports_unique_key = false;
+    features.supports_temporary = false;
+
+    for (const char * engine_name : {
+             "SharedCatalogMergeTree",
+             "SharedCatalogReplacingMergeTree",
+             "SharedCatalogAggregatingMergeTree",
+             "SharedCatalogSummingMergeTree",
+             "SharedCatalogCoalescingMergeTree",
+             "SharedCatalogGraphiteMergeTree",
+             "SharedCatalogCollapsingMergeTree",
+             "SharedCatalogVersionedCollapsingMergeTree"})
+    {
+        factory.registerStorage(engine_name, create, SecretArgumentsSpec{}, features, Documentation{
+            .description = "A `MergeTree` table whose set of parts is kept in a shared catalog and whose data is kept in object storage.",
+            .syntax = "ENGINE = SharedCatalogMergeTree ORDER BY expr",
+            .related = {"MergeTree", "ReplicatedMergeTree"}});
+    }
 }
 
 }

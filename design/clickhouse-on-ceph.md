@@ -1404,6 +1404,18 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   merge assignments, `M-BOOTSTRAP`, the GC latch, generation, and clock, the table lifecycle, `M-DEDUP-CLEANUP`,
   `M-ATTACH-COPY`, `M-OP-DONE`, `M-BUCKET-MAP`).
 
+### Changes in `P1.1` (engine skeleton, 2026-12-02)
+
+- `StorageSharedCatalogMergeTree` (`src/Storages/MergeTree/StorageSharedCatalogMergeTree.{h,cpp}`) derives from `MergeTreeData`;
+  the engines `SharedCatalog{,Replacing,Aggregating,Summing,Coalescing,Graphite,Collapsing,VersionedCollapsing}MergeTree`
+  are registered with `supports_schema_inference`. Only the extended syntax is accepted; the engine takes no arguments of
+  its own (the catalog root comes from the server configuration, a later item).
+- Rejected: a storage policy with several volumes, `FREEZE` and `UNFREEZE`, `UNIQUE KEY`, transactions
+  (`supportsTransactions` is false). Everything that needs the catalog throws `NOT_IMPLEMENTED` until its work item lands.
+- Engine settings added to `MergeTreeSettings`, defaults chosen here (the protocol fixes no values): `bucket_count` (16, a
+  power of two, checked at `CREATE`), `orphan_grace` (24 hours), `blobset_owner_timeout` (10 minutes),
+  `session_loss_query_grace` (30 seconds).
+
 ### Changes in `P0.8` (fault-injection test plan, 2026-12-02)
 
 - New document `design/fault-injection-test-plan.md`: fault classes (before, after = applied with the response lost, late, crash, pause), failpoints between blob write, manifest write, and commit, for GC, multi-step operations, and supporting writes, Keeper and object-store fault paths. No change to the protocol; §10 "Fault injection" is now backed by it.
