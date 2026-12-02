@@ -41,7 +41,12 @@ Exit:
 - [x] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
       Delivered by `P0.1` in `design/clickhouse-on-ceph-protocol.md`; reviewed in three rounds (its section 15).
 - [ ] Model checked with zero violations for all invariants of §10, with each of the 13 listed adversaries enabled.
-- [ ] Model sources and the check configuration committed; the run is reproducible with one command.
+      `P0.4`: every invariant holds under all 14 adversaries that §10 now lists, in the bounds stated in
+      `utils/scmt-model/README.md`, adversary 5 (Keeper restored from an older snapshot) only with the runbook rule of
+      the protocol specification's section 14 (`restore_latched`); without it a restore point after the last
+      `gc_generation` bump loses data written after it (`restore_b`), which the runbook (`P6.3`) or `P1.16` closes.
+- [x] Model sources and the check configuration committed; the run is reproducible with one command.
+      `utils/scmt-model/run.sh` (`P0.2`–`P0.4`).
 - [ ] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done.
 - [ ] Keeper semantics confirmed by tests: consecutive sequence numbers in a `multi`, no numbers consumed by a
       failed `multi`, linearizable `sync`.

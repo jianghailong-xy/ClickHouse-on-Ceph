@@ -795,7 +795,9 @@ version. Because the record is persistent and liveness is the owner node's heart
 does not affect a multi-hour operation.
 
 1. **Pin.** Create `ops/<op_id>` with its pinned position `P` through the GC horizon protocol (section 5.9): in one
-   `multi` with the versioned same-value `set` of `gc_horizon`, with `P = max(applied position, gc_horizon)`. If
+   `multi` with the versioned same-value `set` of `gc_horizon` and a `check` that the table's log exists (so that no
+   operation starts on a table being purged after the purge listed its operations, section 5.12), with
+   `P = max(applied position, gc_horizon)`. If
    `P` is above the node's applied position, the operation first applies the log up to `P`. The source parts are the
    parts visible at `P`, or at any later position of the node's applied state: a part visible there was removed after
    `P`, so the pin protects it too.
@@ -1003,8 +1005,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   that a replica that executes an older `DROP` or `UNDROP` entry late does not undo a newer one). After
   `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
   publishes a final snapshot at the log tip, removes the table's log (from then on no lagging node can commit into
-  it), then the records and references of all its parts (R2), which frees blobsets not shared with other tables, then
-  the table's Keeper subtree and snapshots. Nodes watch `dropped` and stop serving the table when it is `purging`.
+  it or pin it for a multi-step operation, which checks the log, section 5.7), abandons its operations, then the
+  records and references of all its parts (R2), which frees blobsets not shared with other tables, then the table's
+  Keeper subtree and snapshots. Nodes watch `dropped` and stop serving the table when it is `purging`.
   `UNDROP` works until the table is `purging`.
 
 ### 5.13 System tables and logs
@@ -1387,6 +1390,25 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P0.4` (protocol model, part 3, 2026-12-02)
+
+- The model (`utils/scmt-model`) now covers every write of the protocol specification: also leader elections with
+  their fences, GC rounds with the generation, latch, clock, and regression check, the node registry, merge
+  assignments, `M-BOOTSTRAP`, the table lifecycle, `M-DEDUP-CLEANUP`, `M-BUCKET-MAP`, and operations across tables and
+  Keeper clusters. In its bounded configurations every invariant of section 10 holds under all 14 adversaries listed
+  there, adversary 5 (Keeper restored from an older snapshot) with the runbook rule. The Keeper writes of the
+  implementation (the node registry) map to actions of the model.
+- `M-OP-PIN` checks that the source table's log exists (5.7, 5.12; protocol specification 9.2, 11.4). Without it a
+  lagging node could pin a table after the purge removed the log, escape the purge's abandonment of operations, and
+  take parts whose blobs the purge deletes. This adds a check; nothing is relaxed.
+- Keeper restored to a point after the last `gc_generation` bump (5.6; protocol specification 14): the model shows
+  that the orphan scan deletes data written after the restore point unless the operator sets the GC latch in the
+  restored Keeper before GC starts (runbook, `P6.3`) or `P1.16` adds a defence that detects the restore; a restore
+  point before the last bump is safe as designed.
+- Protocol specification 3.6: after a re-issued commit of the P1 interim path fails on `SCHED-FENCE`, a committing
+  blobset that is still `writing` means "not applied"; 11.2: the leader's check names its candidate by path, never
+  another candidate of the same process.
+
 ### Changes in `P0.3` (protocol model, part 2, 2026-12-02)
 
 - The model (`utils/scmt-model`) now covers the blobset state machine and R1–R3 under GC, GC steps 1–4, the GC
@@ -1576,7 +1598,8 @@ Gaps found while writing the project plan:
   block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
   (`P0.6`); a Keeper restored to a point inside the last GC round is detected only by the snapshot-position check
-  (`P0.4`, `P1.16`, runbook); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
+  (modelled by `P0.4`: the orphan scan then deletes data written after the restore point unless the runbook latch is
+  set; `P1.16`, runbook); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
   rule stays as written until a decision to simplify it); the size of the final commit of a large
   `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`).
 

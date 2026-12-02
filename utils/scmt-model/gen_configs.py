@@ -24,28 +24,54 @@ KILL = '[t |-> "kill"]'
 ALTER = lambda kind: '[t |-> "alter", kind |-> "%s"]' % kind
 UPD = lambda *qs: '[t |-> "update", Q |-> {%s}]' % ", ".join('"%s"' % q for q in qs)
 
-# Multi-step operations of part 2 (see README.md, "Operations").
-OPR = lambda t, q: '[t |-> "%s", q |-> "%s"]' % (t, q)
+# Multi-step operations of part 2 (see README.md, "Operations"); part 3: source and target tables, copies.
+def OPR(t, q, src=None, tgt=None):
+    return '[t |-> "%s", q |-> "%s"%s%s]' % (t, q, ', src |-> "%s"' % src if src else "",
+                                            ', tgt |-> "%s"' % tgt if tgt else "")
+
+# Part 3 requests (see README.md, "Part 3"): a table other than t1, the P1 interim path of the scheduler leader
+# ("by"), workers of the merge service, M-BOOTSTRAP, the table lifecycle with database log entries ("e") executed in
+# order on a node ("after"), M-BUCKET-MAP.
+INST = lambda tb, q, *subs: INS(q, *subs)[:-1] + ', tb |-> "%s"]' % tb
+MERGE_S = '[t |-> "merge", by |-> "sched"]'
+DROPPART_S = '[t |-> "dropPart", by |-> "sched"]'
+WORKER = '[t |-> "worker"]'
+BOOT = '[t |-> "boot"]'
+CREATE = lambda tb: '[t |-> "create", tb |-> "%s"]' % tb
+REBAL = '[t |-> "rebalance"]'
+def TDROP(tb, e, after=None):
+    return '[t |-> "tdrop", tb |-> "%s", e |-> %d%s]' % (tb, e, ', after |-> "%s"' % after if after else "")
+def TUNDROP(tb, e, after=None):
+    return '[t |-> "tundrop", tb |-> "%s", e |-> %d%s]' % (tb, e, ', after |-> "%s"' % after if after else "")
 
 ALL = ["TypeOK", "InvLogWellFormed", "InvNoSkippedGroup", "InvKeeperCoupled", "InvExactlyOnce", "InvNoViolation",
        "InvBlockNumbers", "InvPatchOrder", "InvRows", "InvLayout", "InvDedup", "InvR1R2",
        # part 2 (P0.3)
        "InvBlobsets", "InvNoCommitAfterAbandon", "InvNoDeleteReachable", "InvNoDeleteReadable", "InvH1", "InvT1",
        "InvNoServeTruncated", "InvOps", "InvGCSound",
+       # part 3 (P0.4)
+       "InvLeaderTerms", "InvRestoreSafe", "InvLifecycle", "InvBucketMap", "InvBoot", "InvAssign",
        "InvLogBound"]
+# After a Keeper restore the restored history has lost commits by definition: a committer's "applied", an operation's
+# commit, GC's own applied positions and horizon, and its record of collected parts can be newer than Keeper's state.
+RESTORE_EXCLUDED = ["InvExactlyOnce", "InvOps", "InvH1", "InvKeeperCoupled", "InvGCSound"]
+RESTORE = [i for i in ALL if i not in RESTORE_EXCLUDED]
 
 # name: dict(parts, clients, bugs, lost, retries, maxlog, expect, invariants, about, readers, ops, on, lim)
 # expect: "pass" (no violation), or the name of the invariant TLC must report as violated.
 # Part 2: readers (query nodes), ops (owner -> operation), on (actors and adversaries switched on), lim (bounds
 # on registrations, session losses, queries, and orphan scans); all empty or zero in the configurations of part 1.
+# Part 3: tables, GC-eligible and scheduler-eligible processes, further bounds (rounds, candidate creates and session
+# losses per leader process, assignments, heartbeats, restarts), and a temporal property instead of invariants.
 C = {}
-LIM0 = dict(reg=0, ses=0, q=0, scan=0)
+LIM0 = dict(reg=0, ses=0, q=0, scan=0, gr=0, cand=0, lses=0, asg=0, hb=0, rst=0)
 
 def cfg(name, parts, clients, about, bugs=(), lost=1, retries=1, maxlog=30, expect="pass", invariants=ALL,
-        readers=(), ops=None, on=(), lim=None):
+        readers=(), ops=None, on=(), lim=None, tables=("t1",), gcs=("g1",), scheds=(), prop=None):
     C[name] = dict(parts=parts, clients=clients, bugs=list(bugs), lost=lost, retries=retries, maxlog=maxlog,
                    expect=expect, invariants=list(invariants), about=about, readers=list(readers),
-                   ops=dict(ops or {}), on=list(on), lim=dict(LIM0, **(lim or {})))
+                   ops=dict(ops or {}), on=list(on), lim=dict(LIM0, **(lim or {})), tables=list(tables),
+                   gcs=list(gcs), scheds=list(scheds), prop=prop)
 
 # --- The protocol: every invariant, no violation expected. ---
 cfg("ingest", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "i3": INS("q1", "e"), "m1": MERGE, "m2": MERGE},
@@ -198,7 +224,8 @@ def witness(name, base, invariant, about):
     b = C[base]
     cfg(name, b["parts"], b["clients"], "reachability in configuration %s: %s" % (base, about), bugs=b["bugs"],
         lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, invariants=[invariant],
-        readers=b["readers"], ops=b["ops"], on=b["on"], lim=b["lim"])
+        readers=b["readers"], ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"],
+        scheds=b["scheds"])
 
 witness("w_merge_race", "ingest", "WitMergeRace", "two merges race for a part")
 witness("w_merge_fenced", "drop", "WitMergeFenced", "a merge planned before DROP PARTITION fails its fence check")
@@ -224,7 +251,8 @@ def mutant(name, base, bug, invariant, about):
     b = C[base]
     cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug],
         lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, readers=b["readers"],
-        ops=b["ops"], on=b["on"], lim=b["lim"])
+        ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
+        **({} if b["invariants"] == ALL else dict(invariants=b["invariants"])))
 
 mutant("mut_collect_ignores_horizon", "reader", "COLLECT_IGNORES_HORIZON", "InvNoDeleteReadable",
        "GC collects parts removed after the horizon: a query of a registered reader loses its objects")
@@ -314,6 +342,194 @@ witness("w_restored", "backup", "WitRestored", "a backup is restored")
 witness("w_restore_failed", "backup", "WitRestoreFailed", "a restore fails on the backup check")
 witness("w_backup_released", "backup", "WitBackupReleased", "a backup's references are released")
 
+# --- Part 3 (P0.4): leaders and their fences, assignments, the node registry, Keeper restores, several tables. Every
+# invariant (RESTORE: those that a restore does not void, see above); expected result as stated. ---
+cfg("gc_failover", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "two GC-eligible processes with leader elections, GC rounds, and session losses: a zombie GC leader (adversary "
+    "14) goes on with its round (collecting, deleting, advancing the horizon) while a newer leader runs its own, a "
+    "late candidate create of a closed session (K11) exists meanwhile; GC-FENCE, M-GC-GENERATION, M-GC-CLOCK, "
+    "M-LEADER-CANDIDATE and its resolution",
+    on=["gc", "elect", "rounds", "leadLoss"], gcs=["g1", "g2"], lim=dict(gr=1, cand=2, lses=1))
+cfg("sched_interim", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE_S},
+    "the P1 interim path: a merge committed by the scheduler leader with SCHED-FENCE, two scheduler-eligible "
+    "processes with session losses, a zombie scheduler leader and its late candidate create (K11), a lost response "
+    "resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the committing blobset)",
+    on=["leadLoss"], scheds=["s1", "s2"], lim=dict(cand=2, lses=1))
+cfg("sched_drop", ["q1", "q2"], {"i1": INS2("q1", "a", "q2", "b"), "p1": DROPPART_S, "p2": DROPPART_S},
+    "the P1 interim path: two DROP PARTs committed by scheduler leaders with SCHED-FENCE (two role multis, so that "
+    "a zombie leader's one can apply after a newer leader's), one scheduler-eligible process with a session loss, "
+    "which makes it a zombie leader and then the newer leader in its next session, its late candidate create (K11), "
+    "a lost response resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the log)",
+    on=["leadLoss"], scheds=["s1"], lim=dict(cand=2, lses=1))
+cfg("assign", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "w1": WORKER, "w2": WORKER},
+    "merge assignments: the scheduler leader assigns the same merge twice (as a lagging or zombie scheduler would), "
+    "two workers claim (M-CLAIM, lost responses resolved by 3.7), commit (M-MERGE removing the assignment), lose the "
+    "race for the sources, give up (M-RELEASE); the scheduler reassigns an owner it declares dead (M-REASSIGN) and "
+    "cancels assignments whose sources are gone (M-CANCEL)",
+    on=["zombie", "wkFail"], scheds=["s1"], lim=dict(cand=1, asg=2))
+cfg("node", ["q1"], {"i1": INS("q1", "a")},
+    "the node registry: heartbeats whose responses are lost and that apply late (K12), a restart of the process "
+    "during an attempt (adversary 6: M-NODE-START with a new incarnation, the user retries the INSERT, deduplicated "
+    "against the old attempt's late commit), GC abandoning attempts and removing the node record (M-NODE-REMOVE), "
+    "the process finding itself a zombie",
+    on=["gc", "zombie", "node"], lim=dict(hb=2, rst=1))
+cfg("restore_a", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "Keeper restored from a backup taken before the last M-GC-GENERATION (adversary 5): GC-FENCE stops the round in "
+    "progress on the generation, the regression check of the next round latches GC, nothing written after the "
+    "restore point is deleted", lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kA"],
+    lim=dict(gr=2, scan=1), invariants=RESTORE)
+cfg("restore_b", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "open item of protocol specification 14: Keeper restored from a backup taken after the last M-GC-GENERATION: a "
+    "round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the "
+    "restore once commits overtake the snapshot; the orphan scan deletes objects of blobsets committed after the "
+    "restore point", lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE, expect="InvRestoreSafe")
+cfg("restore_b_idle", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the open item without a round in progress at the restore (as when every GC process ended its round on the "
+    "session loss): the regression check of the next round misses the restore once commits overtake the snapshot, "
+    "and its orphan scan deletes objects of blobsets committed after the restore point",
+    lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kIdle"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE, expect="InvRestoreSafe")
+cfg("restore_quiet", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check "
+    "detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress",
+    lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kQuiet"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE)
+cfg("restore_latched", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the runbook rule for the open item: the operator creates R/gc/latch in the restored Keeper before GC starts "
+    "again, so every GC write fails GC-FENCE", lost=0,
+    on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kLatch"], lim=dict(gr=2, scan=1), invariants=RESTORE)
+cfg("readers2", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against "
+    "M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while "
+    "the other is pinned (adversary 7)", lost=0, on=["gc", "rdLoss"], readers=["r1", "r2"],
+    lim=dict(reg=2, ses=1, q=1))
+cfg("op_cross", ["q1"], {"i1": INS("q1", "a"), "i2": INST("t2", "q1", "b")},
+    "ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the "
+    "commit in the target table on its own basis, GC of both tables", on=["gc", "opZombie"],
+    ops={"o1": OPR("attach", "q1", "t1", "t2")}, tables=["t1", "t2"])
+cfg("op_copy", ["q1"], {"i1": INS("q1", "a")},
+    "a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's "
+    "blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the "
+    "operation, the copy record, or the copy's blobset while the owner goes on",
+    on=["gc", "opZombie", "zombie"], ops={"o1": OPR("copy", "q1", "t1", "t2")}, tables=["t1", "t2"])
+cfg("lifecycle", ["q1"], {"cr1": CREATE("t2"), "cr2": CREATE("t2"), "i1": INST("t2", "q1", "a"),
+                          "dr1": TDROP("t2", 1), "ud": TUNDROP("t2", 2, after="dr1"), "dr2": TDROP("t2", 1)},
+    "the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry "
+    "executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, "
+    "M-TABLE-PURGE by GC racing the UNDROP and the insert", on=["gc", "purge"], tables=["t1", "t2"])
+cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
+    "M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned "
+    "and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)",
+    on=["gc", "purge"], ops={"o1": OPR("attach", "q1", "t1", "t2")}, tables=["t1", "t2"])
+cfg("dedup_cleanup", ["q1"], {"x": INS("q1", "a"), "y": INS("q1", "a")},
+    "M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its "
+    "hash is gone, the removal of T/dedup/<q> failing on a new hash", on=["gc", "dclean"])
+cfg("bucket_map", ["q1"], {"rb1": REBAL, "rb2": REBAL},
+    "two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version", lost=2)
+cfg("boot", ["q1"], {"b1": BOOT, "b2": BOOT},
+    "two nodes bootstrapping one Keeper cluster (M-BOOTSTRAP) with lost responses", lost=2)
+cfg("live_stale", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "liveness, with weak fairness of the server closing a re-registered session: a reader node that a late "
+    "registration of a closed session created (K11) is eventually removed, so it cannot hold the GC horizon back "
+    "forever", lost=0, on=["gc", "rdLoss"], readers=["r1"], lim=dict(reg=2, ses=1, q=1), prop="LStaleRemoved")
+
+# --- Part 3 mutants: the expected invariant is checked first. ---
+def mutant3(name, base, bug, invariant, about):
+    b = C[base]
+    inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant]
+    cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug],
+        lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, readers=b["readers"],
+        ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
+        invariants=inv, prop=b["prop"])
+
+mutant3("mut_gc_fence_by_owner", "gc_failover", "GC_FENCE_BY_OWNER", "InvLeaderTerms",
+        "GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create "
+        "(K11) restores its leadership, and it starts a round after the newer leader's")
+mutant3("mut_gc_fence_no_candidate", "gc_failover", "GC_FENCE_NO_CANDIDATE", "InvLeaderTerms",
+        "GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer "
+        "leader's")
+mutant3("mut_gc_fence_no_generation", "restore_a", "GC_FENCE_NO_GENERATION", "InvRestoreSafe",
+        "GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point "
+        "before its M-GC-GENERATION")
+mutant3("mut_regression_no_gen_check", "restore_a", "REGRESSION_NO_GEN_CHECK", "InvRestoreSafe",
+        "the regression check of a new round does not compare gc_generation with the meta store")
+mutant3("mut_regression_no_snap_check", "restore_quiet", "REGRESSION_NO_SNAP_CHECK", "InvRestoreSafe",
+        "the regression check of a new round does not compare the snapshot positions of the meta store with the log")
+mutant3("mut_fence_ignores_latch", "restore_latched", "FENCE_IGNORES_LATCH", "InvRestoreSafe",
+        "GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress")
+mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
+        "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
+        "old term applies late, after the process's candidate of a new session (or a late candidate create of its "
+        "closed session, K11) restored its fence")
+mutant3("mut_sched_fence_none", "sched_drop", "SCHED_FENCE_NONE", "InvLeaderTerms",
+        "the scheduler's multis and the interim path without SCHED-FENCE")
+mutant3("mut_merge_keeps_assignment", "assign", "MERGE_KEEPS_ASSIGNMENT", "InvAssign",
+        "M-MERGE of a worker does not remove its assignment")
+mutant3("mut_node_remove_recursive", "node", "NODE_REMOVE_RECURSIVE", "InvBlobsets",
+        "M-NODE-REMOVE removes the attempts container with its entries: a writing attempt loses its entry")
+mutant3("mut_purge_any_version", "lifecycle", "PURGE_ANY_VERSION", "InvLifecycle",
+        "the point of no return of M-TABLE-PURGE sets T/dropped with any version: it purges a table undropped since "
+        "GC read it")
+mutant3("mut_drop_ignores_entry", "lifecycle", "DROP_IGNORES_ENTRY", "InvLifecycle",
+        "M-TABLE-DROP ignores the entry that set T/dropped: a lagging node drops a table that a later UNDROP made "
+        "live")
+mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "InvLifecycle",
+        "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
+mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
+        "M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of "
+        "step 3, and the purge deletes the sources of a pinned operation")
+mutant3("mut_boot_if_absent", "boot", "BOOT_IF_ABSENT", "InvBoot",
+        "M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster")
+mutant3("mut_bmap_any_version", "bucket_map", "BMAP_ANY_VERSION", "InvBucketMap",
+        "M-BUCKET-MAP with any version: a concurrent rebalance is lost")
+mutant3("mut_no_reexpire", "live_stale", "NO_REEXPIRE", "liveness",
+        "the server never closes a re-registered session: a stale reader node stays forever")
+
+# --- Part 3 reachability witnesses. ---
+witness("w_gc_failover", "gc_failover", "WitGCFailover", "two GC processes each lead a round whose writes apply")
+witness("w_gc_fenced", "gc_failover", "WitGCFenced", "a write of a zombie GC leader fails GC-FENCE")
+witness("w_gc_late_candidate", "gc_failover", "WitLateCandidate",
+        "a late candidate create of a closed session exists while a newer leader holds the lowest candidate")
+witness("w_sched_fenced", "sched_interim", "WitSchedFenced", "a commit of the interim path fails SCHED-FENCE")
+witness("w_sched_resolved", "sched_interim", "WitSchedResolved",
+        "a lost response of the interim path is resolved after the re-issue failed SCHED-FENCE")
+witness("w_sched_drop_resolved", "sched_drop", "WitSchedResolved",
+        "a lost response of an interim DROP PART is resolved after the re-issue failed SCHED-FENCE")
+witness("w_sched_late_candidate", "sched_interim", "WitLateCandidate",
+        "a late scheduler candidate create of a closed session exists while a newer leader holds the lowest one")
+witness("w_worker_committed", "assign", "WitWorkerCommitted", "a worker commits the merge of its assignment")
+witness("w_worker_lost", "assign", "WitWorkerLost", "a worker loses the race for its sources")
+witness("w_claim_skipped", "assign", "WitClaimSkipped", "a worker skips an assignment claimed or changed meanwhile")
+witness("w_restart_dedup", "node", "WitRestartDedup",
+        "the retry after a restart is deduplicated against the old attempt's late commit")
+witness("w_restart_committed", "node", "WitRestartCommitted", "the retry after a restart commits")
+witness("w_node_zombie", "node", "WitNodeZombie", "the process finds itself a zombie")
+witness("w_node_removed", "node", "WitNodeRemoved", "GC removes the node record")
+witness("w_node_restarted", "node", "WitNodeRestarted", "M-NODE-START retries after a late heartbeat moved the version")
+witness("w_restore_latched", "restore_a", "WitRestoreLatched", "a regression check latches GC after the restore")
+witness("w_restore_in_round", "restore_a", "WitRestoreInRound", "Keeper is restored while a GC round is in progress")
+witness("w_backup_in_round", "restore_a", "WitBackupInRound", "the restore point lies inside a GC round")
+witness("w_backup_in_round_latched", "restore_latched", "WitBackupInRound",
+        "the restore point lies inside a GC round (the runbook latch)")
+witness("w_restore_quiet_latched", "restore_quiet", "WitRestoreLatched", "the snapshot check latches GC")
+witness("w_two_readers", "readers2", "WitTwoReaders", "both readers serve at once")
+witness("w_readers2_hz_race", "readers2", "WitHzRace", "M-HORIZON-ADVANCE fails on a registration in between")
+witness("w_readers2_stale", "readers2", "WitStaleNode", "a late registration creates a node of a closed session")
+witness("w_cross_committed", "op_cross", "WitCrossCommitted", "the operation commits into the other table")
+witness("w_cross_zombie", "op_cross", "WitOpZombie", "GC abandons the operation while its owner goes on")
+witness("w_copy_done", "op_copy", "WitCopyDone", "the copy commits and the source operation ends")
+witness("w_purged", "lifecycle", "WitPurged", "a table is purged completely")
+witness("w_undrop", "lifecycle", "WitUndrop", "UNDROP TABLE applies")
+witness("w_lagging_drop", "lifecycle", "WitLaggingDrop", "a lagging DROP TABLE entry is ignored")
+witness("w_create_race", "lifecycle", "WitCreateRace", "the second M-TABLE-CREATE finds the catalog")
+witness("w_purge_shared", "purge_shared", "WitPurgeShared", "a blobset shared with another table survives the purge")
+witness("w_pin_purged", "purge_shared", "WitPinPurged", "M-OP-PIN fails on the log check of a table being purged")
+witness("w_dedup_cleaned", "dedup_cleanup", "WitDedupCleaned", "the same data is inserted again after its hash is gone")
+witness("w_bmap_conflict", "bucket_map", "WitBmapConflict", "a rebalance fails on the version")
+witness("w_boot_race", "boot", "WitBootRace", "the second M-BOOTSTRAP finds the cluster bootstrapped")
+witness("w_live_stale_node", "live_stale", "WitStaleNode", "a late registration creates a node of a closed session")
+
 MC = '''---- MODULE MC_{name} ----
 \\* Configuration "{name}" of the catalog protocol model, generated by gen_configs.py: {about}.
 EXTENDS SCMT
@@ -327,7 +543,11 @@ MCOps == {{{ops}}}
 MCOW == [o \\in MCOps |->
 {opcases}]
 MCOn == {{{on}}}
-MCLim == [reg |-> {reg}, ses |-> {ses}, q |-> {q}, scan |-> {scan}]
+MCLim == [reg |-> {reg}, ses |-> {ses}, q |-> {q}, scan |-> {scan}, gr |-> {gr}, cand |-> {cand}, lses |-> {lses},
+          asg |-> {asg}, hb |-> {hb}, rst |-> {rst}]
+MCTables == {{{tables}}}
+MCGCs == {{{gcs}}}
+MCScheds == {{{scheds}}}
 ====
 '''
 
@@ -342,15 +562,22 @@ CONSTANTS
   OW <- MCOW
   On <- MCOn
   Lim <- MCLim
+  Tables <- MCTables
+  GCs <- MCGCs
+  Scheds <- MCScheds
   MaxLost = {lost}
   MaxRetries = {retries}
   MaxLog = {maxlog}
-INIT Init
+{spec}
+'''
+SAFETY = '''INIT Init
 NEXT Next
 CONSTRAINT StateConstraint
 INVARIANTS
-{invariants}
-'''
+{invariants}'''
+# A temporal property: the state space is finite without the constraint, which TLC would treat as a deadlock.
+LIVENESS = '''SPECIFICATION LSpec
+PROPERTY {prop}'''
 
 def q(x):
     return '"%s"' % x
@@ -369,10 +596,13 @@ def main():
             f.write(MC.format(name=name, about=c["about"], parts=", ".join(map(q, c["parts"])),
                               clients=", ".join(map(q, names)), cases=cases, bugs=", ".join(map(q, c["bugs"])),
                               readers=", ".join(map(q, c["readers"])), ops=", ".join(map(q, onames)),
-                              opcases=opcases, on=", ".join(map(q, c["on"])), **c["lim"]))
+                              opcases=opcases, on=", ".join(map(q, c["on"])), tables=", ".join(map(q, c["tables"])),
+                              gcs=", ".join(map(q, c["gcs"])), scheds=", ".join(map(q, c["scheds"])), **c["lim"]))
+        spec = (LIVENESS.format(prop=c["prop"]) if c["prop"]
+                else SAFETY.format(invariants="\n".join("  " + i for i in c["invariants"])))
         with open(os.path.join(HERE, "MC_%s.cfg" % name), "w") as f:
             f.write(CFG.format(name=name, expect=c["expect"], lost=c["lost"], retries=c["retries"], maxlog=c["maxlog"],
-                               invariants="\n".join("  " + i for i in c["invariants"])))
+                               spec=spec))
         tsv.append("%s\t%s\t%s" % (name, c["expect"], c["about"]))
     with open(os.path.join(HERE, "configs.tsv"), "w") as f:
         f.write("\n".join(tsv) + "\n")

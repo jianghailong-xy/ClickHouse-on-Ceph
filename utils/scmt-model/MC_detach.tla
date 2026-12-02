@@ -16,5 +16,9 @@ MCOps == {}
 MCOW == [o \in MCOps |->
     [t |-> "none", q |-> "none"]]
 MCOn == {}
-MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0]
+MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0, gr |-> 0, cand |-> 0, lses |-> 0,
+          asg |-> 0, hb |-> 0, rst |-> 0]
+MCTables == {"t1"}
+MCGCs == {"g1"}
+MCScheds == {}
 ====

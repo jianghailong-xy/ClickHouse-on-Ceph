@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Model-checks the catalog protocol model (P0.2, P0.3) with TLC: every configuration of configs.tsv, or the ones named
-# on the command line. A configuration passes when TLC's result matches its expectation: "pass" means no invariant
-# violated; an invariant name means TLC must report exactly that invariant as violated (regression scenarios, mutants,
-# and reachability witnesses).
+# Model-checks the catalog protocol model (P0.2, P0.3, P0.4) with TLC: every configuration of configs.tsv, or the ones
+# named on the command line. A configuration passes when TLC's result matches its expectation: "pass" means no invariant
+# (or temporal property) violated; an invariant name means TLC must report exactly that invariant as violated
+# (regression scenarios, mutants, and reachability witnesses); "liveness" means TLC must report the temporal property
+# of the configuration as violated (mutants of the liveness configurations).
 #
 #   utils/scmt-model/run.sh                 # all configurations
 #   utils/scmt-model/run.sh drop f1         # some of them
@@ -70,6 +71,8 @@ for name in "${NAMES[@]}"; do
     elif [[ $code -eq 12 ]]; then
         result="$(grep -m1 -o 'Invariant [A-Za-z0-9_]* is violated' "$log" | cut -d' ' -f2 || true)"
         result="${result:-violation}"
+    elif [[ $code -eq 13 ]] && grep -q "Temporal properties were violated" "$log"; then
+        result="liveness"
     else
         result="error($code)"
     fi
