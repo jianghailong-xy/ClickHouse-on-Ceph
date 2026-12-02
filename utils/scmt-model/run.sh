@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Model-checks the P0.2 catalog protocol model with TLC: every configuration of configs.tsv, or the ones named on the
-# command line. A configuration passes when TLC's result matches its expectation: "pass" means no invariant violated;
-# an invariant name means TLC must report exactly that invariant as violated (regression scenarios and mutants).
+# Model-checks the catalog protocol model (P0.2, P0.3) with TLC: every configuration of configs.tsv, or the ones named
+# on the command line. A configuration passes when TLC's result matches its expectation: "pass" means no invariant
+# violated; an invariant name means TLC must report exactly that invariant as violated (regression scenarios, mutants,
+# and reachability witnesses).
 #
 #   utils/scmt-model/run.sh                 # all configurations
 #   utils/scmt-model/run.sh drop f1         # some of them
@@ -25,6 +26,7 @@ TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 JAR="$CACHE/tla2tools-$TLA_VERSION.jar"
 
 mkdir -p "$OUT" "$CACHE"
+OUT="$(cd "$OUT" && pwd)"   # TLC runs in the model directory: the paths it gets must be absolute
 if [[ ! -f "$JAR" ]]; then
     curl -sSL --fail -o "$JAR.part" "https://github.com/tlaplus/tlaplus/releases/download/v$TLA_VERSION/tla2tools.jar"
     mv "$JAR.part" "$JAR"
@@ -46,7 +48,7 @@ while IFS=$'\t' read -r name expect _; do
 done < <(tail -n +2 "$HERE/configs.tsv")
 
 failures=0
-printf '%-28s %-18s %-26s %12s %12s %6s %8s\n' config expected result generated distinct depth seconds
+printf '%-30s %-24s %-33s %12s %12s %6s %8s\n' config expected result generated distinct depth seconds
 for name in "${NAMES[@]}"; do
     expect="${EXPECT[$name]:?unknown configuration $name}"
     log="$OUT/MC_$name.log"
@@ -66,7 +68,7 @@ for name in "${NAMES[@]}"; do
     if [[ $code -eq 0 ]] && grep -q "Model checking completed. No error has been found." "$log"; then
         result="pass"
     elif [[ $code -eq 12 ]]; then
-        result="$(grep -m1 -o 'Invariant [A-Za-z]* is violated' "$log" | cut -d' ' -f2)"
+        result="$(grep -m1 -o 'Invariant [A-Za-z0-9_]* is violated' "$log" | cut -d' ' -f2 || true)"
         result="${result:-violation}"
     else
         result="error($code)"
@@ -76,7 +78,7 @@ for name in "${NAMES[@]}"; do
     distinct="$(echo "$stats" | awk '{print $4}')"
     depth="$(grep -m1 -o 'depth of the complete state graph search is [0-9]*' "$log" | awk '{print $NF}' || true)"
     [[ "$result" == "$expect" ]] || failures=$((failures + 1))
-    printf '%-28s %-18s %-26s %12s %12s %6s %8s\n' "$name" "$expect" \
+    printf '%-30s %-24s %-33s %12s %12s %6s %8s\n' "$name" "$expect" \
         "$result$([[ "$result" == "$expect" ]] && echo '' || echo ' MISMATCH')" \
         "${generated:--}" "${distinct:--}" "${depth:--}" "$seconds"
 done
