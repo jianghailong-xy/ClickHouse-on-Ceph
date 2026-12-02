@@ -1387,6 +1387,23 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P0.3` (protocol model, part 2, 2026-12-02)
+
+- The model (`utils/scmt-model`) now covers the blobset state machine and R1–R3 under GC, GC steps 1–4, the GC
+  horizon protocol, snapshots and log truncation, reader registration and the serving gate, and the multi-step
+  operations with in-place backups and restores. In its bounded configurations the invariants of section 10 hold for
+  these writes under adversaries 3, 7, 8, 9, 11, 12, and 13 (part 1 covers 1, 2, 4, and 10); 5, 6, and 14 are
+  `P0.4`'s. No change to the Keeper layout, to a check, or to the horizon rule.
+- Protocol specification 9.5: `M-OP-FINISH` gets its failure handling. GC may abandon an operation after its final
+  commit and remove its batches and record before the owner finishes; the owner then reads the record and stops,
+  instead of reporting a violation.
+- Protocol specification 14: operation pins do not need to hold the log back (5.7, 5.8). The model checks both the
+  rule as written and the rule without the operations; the specification keeps them in the bound for now, and leaving
+  them out (together with the same-value `set` of `snapshot` in `M-OP-PIN`) is a permitted simplification.
+- Plan: `P0.4` also takes the writes that the model does not cover yet (node registry, leader election and fencing,
+  merge assignments, `M-BOOTSTRAP`, the GC latch, generation, and clock, the table lifecycle, `M-DEDUP-CLEANUP`,
+  `M-ATTACH-COPY`, `M-OP-DONE`, `M-BUCKET-MAP`).
+
 ### Changes in `P0.8` (fault-injection test plan, 2026-12-02)
 
 - New document `design/fault-injection-test-plan.md`: fault classes (before, after = applied with the response lost, late, crash, pause), failpoints between blob write, manifest write, and commit, for GC, multi-step operations, and supporting writes, Keeper and object-store fault paths. No change to the protocol; §10 "Fault injection" is now backed by it.
@@ -1547,8 +1564,9 @@ Gaps found while writing the project plan:
   block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
   (`P0.6`); a Keeper restored to a point inside the last GC round is detected only by the snapshot-position check
-  (`P0.3`, `P1.16`, runbook); whether operation pins need to hold the log back (`P0.3`); the size of the final commit
-  of a large `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`).
+  (`P0.4`, `P1.16`, runbook); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
+  rule stays as written until a decision to simplify it); the size of the final commit of a large
+  `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`).
 
 ### Changes from revision 2
 
