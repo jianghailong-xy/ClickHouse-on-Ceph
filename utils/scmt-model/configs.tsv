@@ -1,0 +1,43 @@
+name	expect	about
+ingest	pass	three inserts and two concurrent merge executors in one partition, two lost responses: block numbers 2 * seq, consumption with version 0, exactly-once commits
+drop	pass	a two-partition insert block, two merge executors, DROP PARTITION, DROP PART, two lost responses: range fences from the applied state
+truncate	pass	TRUNCATE (table_fence) and DROP PARTITION against merges and inserts in two partitions, two lost responses
+mutation	pass	a mutation of one partition, merges and MUTATE results, two lost responses: mutation versions 2 * s, the merge predicate, data versions
+alter	pass	a layout-changing ALTER with conversion and a metadata-only ALTER against inserts, a mutation and merges: layout_version, mutation_fence, the metadata check of M-MUTATION
+kill	pass	KILL MUTATION racing MUTATE results and merges, two lost responses
+patch	pass	a lightweight update against a mutation between P and Q, inserts, merges applying patches, the removal of obsolete patch parts: patch fences, mutation_fence, 2P + 1
+updates	pass	two lightweight updates racing on a partition, a range drop of a touched partition, two lost responses: patch fence lifecycle, patch versions increasing in commit order
+detach	pass	DETACH PART and DETACH PARTITION / ATTACH against a lightweight update: I-PATCH, the patch fence bump of DETACH
+detached	pass	ATTACH racing DROP DETACHED, merges of re-attached parts, two lost responses
+layout	pass	ATTACH of a part detached before a conversion, merges and MUTATE across a conversion, two lost responses: the attach layout rule, I-LAYOUT
+mixed	pass	inserts, a merge executor, a mutation, a lightweight update, and DROP PARTITION in one partition
+dedup	pass	an asynchronous insert whose sub-inserts are duplicated by two other inserts, DROP PARTITION and M-DEDUP-CLEAR, two lost responses
+f1	InvExactlyOnce	F1 pre-fix: M-MUTATION of draft 1 checks the metadata before its guard; a re-issue commits it twice
+f2	InvExactlyOnce	F2 pre-fix: the deduplicated async insert is rewritten into a new blobset, the old one stays writing; its lost multi applies after DROP PARTITION
+f3	InvRows	F3 pre-fix: M-DETACH of draft 1 neither validates unapplied patches nor bumps the patch fence; an update is lost
+mut_no_fence_check	InvNoSkippedGroup	merges without FENCE-CHECK resurrect a dropped partition
+mut_fence_from_keeper	InvNoSkippedGroup	a merge planned on a lagging basis reads the fence version from Keeper (forbidden by I-BASIS)
+mut_merge_any_version	InvNoSkippedGroup	merges remove source records with any version: a detached part is consumed
+mut_no_layout_check	InvLayout	inserts without LAYOUT-CHECK: a part written under the old layout misses the conversion
+mut_no_mfence_check	InvRows	lightweight updates without the mutation_fence check: an update is lost behind a MUTATE result
+mut_no_merge_predicate	InvRows	merges across a pending mutation version apply it to rows inserted after it
+mut_dedup_clear_all	InvDedup	M-DEDUP-CLEAR also removes hashes created after the drop's header: the same block is inserted twice
+mut_no_attach_layout_rule	InvLayout	ATTACH of a part detached before a conversion is not refused
+w_merge_race	WitMergeRace	reachability in configuration ingest: two merges race for a part
+w_merge_fenced	WitMergeFenced	reachability in configuration drop: a merge planned before DROP PARTITION fails its fence check
+w_lost_applied	WitLostApplied	reachability in configuration drop: a commit with a lost response is resolved as applied
+w_lost_not_applied	WitLostNotApplied	reachability in configuration drop: a commit with a lost response is resolved as not applied
+w_truncate_fenced	WitMergeFenced	reachability in configuration truncate: a merge planned before TRUNCATE fails its fence check
+w_mutate	WitMutateCommitted	reachability in configuration mutation: a MUTATE result is committed
+w_insert_layout	WitInsertLayoutConflict	reachability in configuration alter: an insert fails LAYOUT-CHECK after the ALTER
+w_killed_mutated	WitKilledButMutated	reachability in configuration kill: a MUTATE result of a killed mutation stays
+w_update_recomputed	WitUpdateRecomputed	reachability in configuration patch: a lightweight update is recomputed at a new P
+w_patch_materialized	WitPatchMaterialized	reachability in configuration patch: a merge or MUTATE materializes a patch
+w_obsolete_patch	WitObsoletePatchDropped	reachability in configuration patch: an obsolete patch part is dropped
+w_updates_recomputed	WitUpdateRecomputed	reachability in configuration updates: racing lightweight updates are recomputed
+w_detach_refused	WitDetachRefused	reachability in configuration detach: DETACH is refused while a patch is unapplied
+w_detach_retried	WitDetachRetried	reachability in configuration detach: DETACH fails the patch fence and is retried
+w_attach_applied	WitAttachApplied	reachability in configuration detached: a detached part is attached again
+w_attach_refused	WitAttachRefused	reachability in configuration layout: ATTACH is refused below the last conversion layout
+w_dedup_rewrite	WitDedupRewrite	reachability in configuration dedup: an insert filters duplicated sub-inserts and commits the rest
+w_dedup_lost	WitLostApplied	reachability in configuration dedup: a deduplicating insert with lost responses is resolved
