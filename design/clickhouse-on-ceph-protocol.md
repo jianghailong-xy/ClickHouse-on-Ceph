@@ -208,7 +208,8 @@ one commit. Resolution, on a new session:
    which change the guard (if `M-ABANDON-OWN` fails on its guard, the lost `multi` applied in between: go to step 1).
    If it fails on a role guard that precedes the guard (`SCHED-FENCE` of the P1 interim path, section 11.2), the lost
    `multi` can no longer apply either, because a leader candidate never comes back; whether it applied is decided by
-   step 3 (a commit with a blobset) or step 4 (one without).
+   step 3 (a commit with a blobset, which is still `writing` if it did not apply: not applied, definitively) or step 4
+   (one without).
 3. If the guard is the committing blobset and it changed: `committed` (version 1) or `deleting` (version 2) means
    applied; `abandoned` (version 1) means not applied, definitively. If the blobset node no longer exists, continue
    with step 4.
@@ -237,7 +238,7 @@ copy impossible (by re-issuing the write, or by a change of the guarded node).
 | `M-INTENT` | none | Do not retry with the same UUID: start the attempt again with a new blobset UUID. A lost intent that is applied later is an attempt the process does not track, and its self-cleanup abandons it (section 8.3). |
 | `M-CLAIM` | the assignment's version | Read the assignment: our owner and blobset in it means applied (even if the re-issue failed: section 11.5's "skip it" applies only once this is ruled out); the version unchanged means not applied, re-issue; otherwise not applied, and it never will be. |
 | `M-RELEASE`, `M-ABANDON-OWN` | the blobset's `v0` | Read the blobset: `abandoned` means applied (or GC abandoned it: done either way); `committed` means the commit applied (section 3.6). |
-| `M-OP-PIN`, `M-OP-START` | `create` of a new operation ID | Read the record: it exists means applied. Otherwise re-issue the identical write until its outcome is known: it succeeds; or it fails on the `create` because the lost one applied; or (`M-OP-PIN`) it fails on a same-value `set` whose version moved, after which the lost one cannot apply either. An issuer that no longer wants the operation ends a record that exists with `M-OP-ABANDON-OWN`. |
+| `M-OP-PIN`, `M-OP-START` | `create` of a new operation ID | Read the record: it exists means applied. Otherwise re-issue the identical write until its outcome is known: it succeeds; or it fails on the `create` because the lost one applied; or (`M-OP-PIN`) it fails on a same-value `set` whose version moved, or on the check of `T_s/log`, after which the lost one cannot apply either. An issuer that no longer wants the operation ends a record that exists with `M-OP-ABANDON-OWN`. |
 | `M-OP-REF`, `M-OP-BACKUP-CONVERT` | the operation's version; creates and removes are repeated as `create-if-absent` and as removals of what still exists | Re-issue in that form. |
 | `M-OP-DONE`, `M-OP-ABANDON-OWN`, `M-BACKUP-ACTIVATE`, `M-BACKUP-DELETE` | the record's version | Read the record: the new state with the version we would have written means applied; a different state means someone else (GC) changed it. A `ZBADVERSION` on re-issue is resolved the same way, never by assuming that GC abandoned the operation. |
 | `M-OP-RELEASE`, `M-OP-FINISH`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH`, `M-GC-OP-CLEANUP` | removals; the release record (section 8.7) is created only once | Read what still exists and re-issue for that. |
@@ -354,7 +355,7 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/layout_version` | persistent | — | layout version | `M-TABLE-CREATE` | `M-ALTER` (layout-changing) | `M-TABLE-PURGE` |
 | `T/mutation_fence` | persistent | — | mutation fence version | `M-TABLE-CREATE` | `M-MUTATION`, `M-ALTER` (layout-changing) | `M-TABLE-PURGE` |
 | `T/table_fence` | persistent | — | table fence version | `M-TABLE-CREATE` | `M-DROP-RANGE` (table-wide) | `M-TABLE-PURGE` |
-| `T/log` | persistent | — | — (its sequence counter numbers the log) | `M-TABLE-CREATE` | — | `M-TABLE-PURGE` only |
+| `T/log` | persistent | — | — (its sequence counter numbers the log; `M-OP-PIN` checks that it exists) | `M-TABLE-CREATE` | — | `M-TABLE-PURGE` only |
 | `T/log/entry-<seq>` | persistent sequential | header or part node (section 5) | — | `GROUP` (in every commit), `M-TABLE-CREATE` | never | `M-LOG-DELETE`, `M-TABLE-PURGE` |
 | `T/snapshot` | persistent | `position`, `root`, `checksum`, `truncated_below` | serializes registration with publication and truncation | `M-TABLE-CREATE` | `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE`, `M-READER-REGISTER` and `M-OP-PIN` (same value) | `M-TABLE-PURGE` |
 | `T/gc_horizon` | persistent | `position` (`H`) | serializes registration with horizon advances | `M-TABLE-CREATE` | `M-HORIZON-ADVANCE`, `M-READER-REGISTER` and `M-OP-PIN` (same value) | `M-TABLE-PURGE` |
@@ -1084,9 +1085,12 @@ Operations:
 4. `set T_s/gc_horizon v<u> {position: H}` (same value).
 5. `set T_s/snapshot v<w_s> {unchanged}` (same value), so that the pin is serialized with truncation like a reader's
    registration (I-T1).
+6. `check T_s/log` (any version), so that no operation pins a table whose log `M-TABLE-PURGE` removed (section 11.4,
+   step 2): the list of operations in step 3 of the purge is then complete.
 
-On failure: 4 or 5, `ZBADVERSION`: re-read, retry with random jitter (design §5.9). Unknown outcome: the guard is
-operation 1 (the operation ID is new).
+On failure: 4 or 5, `ZBADVERSION`: re-read, retry with random jitter (design §5.9). 6, `ZNONODE`: the source table is
+being purged; the command fails with the exception of a dropped table. Unknown outcome: the guard is operation 1 (the
+operation ID is new).
 
 Then the issuer applies the log of `T_s` up to `P` if needed, and takes the source parts and their blobsets from its
 applied state at any position `p ≥ P`: a part visible at `p` is removed after `p ≥ P ≥ H`, so the pin keeps it from
@@ -1509,8 +1513,10 @@ predecessor with an `exists` watch. A leader acts only after it saw itself lowes
 includes a `check` of its own candidate (`GC-FENCE`, `SCHED-FENCE`). A later candidate has a higher number, so a
 leader stays leader while its node exists; after its session is lost the node disappears (K11), and its later
 `multi`s fail. A request of the lost session that is applied late (K12) still finds the node only while the session
-is not expired, and no new leader is elected before that, so leader terms never overlap. To resign, the leader removes
-its candidate.
+is not expired, and no new leader is elected before that, so leader terms never overlap. The check names the
+candidate by its path: another candidate of the same process, one of its new session or one that a late candidate
+create of a closed session left (K11), must not count (the model's mutants `mut_gc_fence_by_owner` and
+`mut_sched_fence_by_owner`). To resign, the leader removes its candidate.
 
 The P1 interim merge path (design §8.1) commits with `M-MERGE` and `M-PART-DROP` including `SCHED-FENCE`, as every
 `multi` in a leader role (their operation 0): a session blip of the scheduler leader aborts its in-flight interim
@@ -1573,8 +1579,10 @@ the state is `purging`.
 2. No more commits: apply `T/log` to its tip and publish a snapshot at the tip (`M-SNAPSHOT-PUBLISH`), so that the
    snapshot and the records under `T/parts` describe every part even after the log is gone; then remove the entries and
    `remove T/log`. `ZNOTEMPTY`: a lagging node committed meanwhile; apply the new entries, publish again, remove them,
-   retry. Once `T/log` is gone every commit fails, because each creates a log entry (`ZNONODE`).
-3. Operations: `M-GC-OP-ABANDON` and `M-GC-OP-CLEANUP` for every `T/ops/*`; remove every `T/merges/queue/*`.
+   retry. Once `T/log` is gone every commit fails, because each creates a log entry (`ZNONODE`), and so does every
+   `M-OP-PIN` (operation 6).
+3. Operations: list `T/ops/*` after step 2, then `M-GC-OP-ABANDON` and `M-GC-OP-CLEANUP` for every operation listed;
+   no operation can start afterwards (step 2). Remove every `T/merges/queue/*`.
 4. Parts: `M-GC-COLLECT-PART` for every part of the final state (active, detached, pending removal), without the
    horizon condition: the table is dropped. This is the one exception to I-H2: a node that has not executed the
    `DROP TABLE` entry yet may still run queries on the table; it stops serving when it sees the purge (section 10.6),
@@ -1741,7 +1749,7 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-ALTER` | 2 or 4 | |
 | `M-PATCH`, one partition | 11 or 12 | 11 |
 | `M-READER-REGISTER` | 3 | 3 |
-| `M-OP-PIN` | 4, or 6 for an in-place backup | |
+| `M-OP-PIN` | 5, or 7 for an in-place backup | |
 | `M-OP-REF` | `2 + |B_k|` | |
 | `M-READER-UPDATE` | 1 per table | batched by `P0.7` |
 | `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 4 each | |
@@ -1845,12 +1853,26 @@ For the model (`P0.2`–`P0.4`):
   `M-OP-COMMIT-ATTACH`: the new parts are numbered above every range drop before their group (design §5.5), and the
   operation validates nothing that a fence version protects. Operation 1 of `M-OP-RELEASE`: removing the batch
   already makes the owner's release and GC's cleanup of a batch exclusive, so the check only stops the owner early.
-- Keeper restored to a point after the last `gc_generation` bump: only the snapshot-position check of section 8.5
-  catches it, and only until new commits make the log longer than the newest snapshot position again. The orphan scan
-  then sees the lost blobsets' objects as orphans, and deletes them after `orphan_grace` unless the fraction trips the
-  latch. Model the adversary "Keeper restored from an older snapshot" with a restore point inside a GC round (`P0.4`,
-  with `M-GC-GENERATION` and `M-GC-LATCH`); candidate defences for `P1.16` are a stricter threshold for journal objects
-  without a blobset node (normally only zombie writers produce them) and the runbook rule below.
+- Answered by `P0.4`: Keeper restored to a point after the last `gc_generation` bump loses data written after the
+  restore point unless the runbook rule below is followed. Only the snapshot-position check of section 8.5 catches such
+  a restore, and only until new commits make the log longer than the newest snapshot position again; a round in
+  progress passes `GC-FENCE`, and a new round passes the regression check. The orphan scan then sees the lost
+  blobsets' objects as orphans and deletes them after `orphan_grace`, unless the fraction trips the latch. The model
+  (`utils/scmt-model`) shows it with the restore point inside a GC round and between rounds (configurations
+  `restore_b`, `restore_b_idle`), and shows that a restore point before the last bump is safe (`restore_a`) and that
+  the runbook rule makes every restore safe (`restore_latched`). No comparison of Keeper with the meta store can detect
+  a restore point after the meta store's last write; the candidate defence for `P1.16` stays a stricter threshold for
+  journal objects without a blobset node (normally only zombie writers produce them), and until it exists the runbook
+  rule is required.
+- Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
+  operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
+  checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.
+- Found by `P0.4`: after a re-issued interim commit fails on `SCHED-FENCE`, a committing blobset that is still
+  `writing` means "not applied" (section 3.6, step 2 now says so).
+- Found by `P0.4`, harmless: when `M-NODE-REMOVE` removes a record while a heartbeat of a live process is in flight,
+  and a new process creates the record again at version 0, the late heartbeat (`set v0`) can apply to the new record.
+  The new process then finds another process ID and stops as a zombie, and the old one adopts the record: one live
+  process per record, as before, and owners are judged by the record (section 8.4).
 
 For `P0.6` (Keeper semantics tests):
 
