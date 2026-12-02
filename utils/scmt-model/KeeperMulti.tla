@@ -12,8 +12,9 @@
 (*     K4: the entries of one multi get consecutive numbers in operation   *)
 (*     order.  Rule 4.3.2 of the specification (only sequential children   *)
 (*     under T/log, T/log never removed) makes the counter equal to the    *)
-(*     length of the log as long as nothing is truncated, so the log is a  *)
-(*     sequence here (truncation is modelled by P0.3).                     *)
+(*     length of the log, so the log is a sequence here.  M-LOG-DELETE     *)
+(*     removes a prefix; SCMT keeps the whole sequence as the history of   *)
+(*     the log and tracks the deleted prefix separately (part 2).          *)
 (* K3  A failed multi changes nothing, including the log counter.          *)
 (* K5  set / check / remove with an expected version; -1 matches any.      *)
 (* K6  check-absent (CheckNotExists) fails with ZNODEEXISTS.               *)
@@ -35,12 +36,26 @@
 (*                                  T/mutation_fence, T/table_fence        *)
 (*   <<"fen", q>>, <<"pfen", q>>    T/fences/<q>, T/patch_fences/<q>       *)
 (*   <<"part", u>>                  T/parts/<u>                            *)
-(*   <<"bs", b>>, <<"refs", b>>, <<"ref", b, u>>                           *)
-(*                                  R/blobsets/<b>, its refs, a reference  *)
+(*   <<"bs", b>>, <<"refs", b>>, <<"ref", b, id>>                          *)
+(*                                  R/blobsets/<b>, its refs, a reference: *)
+(*                                  id is a part UUID, <<"op", o, 0>>      *)
+(*                                  (op-<o>), or <<"bk", o, 0>> (backup-)  *)
 (*   <<"att", b>>                   R/nodes/<owner>/attempts/<b>           *)
 (*   <<"dq", q>>, <<"dh", q, h>>    T/dedup/<q>, T/dedup/<q>/<h>           *)
+(* and, from part 2 (P0.3) on:                                             *)
+(*   <<"gch">>, <<"snap">>          T/gc_horizon, T/snapshot               *)
+(*   <<"gen">>, <<"latch">>         R/gc_generation, R/gc/latch            *)
+(*   <<"rdr", x, r>>                T/readers/<r> of query node x          *)
+(*                                  (ephemeral: its data names the session)*)
+(*   <<"op", o>>, <<"opb", o>>, <<"opbk", o, k>>                           *)
+(*                                  T/ops/<o>, its batches, batch k        *)
+(*   <<"rop", o>>                   the restore record of operation o      *)
+(*   <<"bk", o>>, <<"bkb", o>>, <<"bkbk", o, k>>                           *)
+(*                                  R/backups/<id> of the backup made by   *)
+(*                                  operation o, its batches, batch k      *)
+(*   <<"rel", id>>                  R/gc/released/<id>                     *)
 (* Parents that always exist while the table exists (T/parts, T/fences,    *)
-(* R/blobsets, ...) are not represented.                                   *)
+(* R/blobsets, T/readers, R/gc/released, ...) are not represented.         *)
 (***************************************************************************)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 
@@ -50,6 +65,10 @@ Parent(n) ==
     CASE n[1] = "ref"  -> <<"refs", n[2]>>
       [] n[1] = "refs" -> <<"bs", n[2]>>
       [] n[1] = "dh"   -> <<"dq", n[2]>>
+      [] n[1] = "opb"  -> <<"op", n[2]>>
+      [] n[1] = "opbk" -> <<"opb", n[2]>>
+      [] n[1] = "bkb"  -> <<"bk", n[2]>>
+      [] n[1] = "bkbk" -> <<"bkb", n[2]>>
       [] OTHER         -> <<"root">>
 
 ParentExists(zk, n) == Parent(n) = <<"root">> \/ Parent(n) \in DOMAIN zk
