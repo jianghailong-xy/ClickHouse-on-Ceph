@@ -31,7 +31,7 @@ Not in this document:
 - byte encodings of node data and log entries (`P1.3`); sections 4 and 5 define their logical fields;
 - objects of the meta store (design §5.15), except where a Keeper write depends on them;
 - the batching interval and exact format of `readers/*` position updates (`P0.7`, which extends section 10.4);
-- the list of failpoints and fault-injection paths (`P0.8`, which extends this document per write);
+- the list of failpoints and fault-injection paths (`P0.8`, `design/fault-injection-test-plan.md`, which extends this document per write);
 - Keeper capacity numbers (`P0.9`; section 12.3 gives the operation counts it needs).
 
 Where this specification and the design text differ, this specification is normative. The differences are listed in

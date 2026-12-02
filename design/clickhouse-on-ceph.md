@@ -528,6 +528,23 @@ Therefore: nothing but the sequential log nodes is ever created under `log/`, an
 while the table exists (that would reset the counter); only the purge of a dropped table removes it, after which no
 commit can succeed (section 5.12). The catalog requires ClickHouse Keeper; Apache ZooKeeper is not supported.
 
+*Confirmed (P0.6).* The sequence counter is a separate `int64` (`KeeperNodeStats::ephemeral_or_seq_num_or_ttl`), so
+crossing 10^10 or the `int32` range of `cversion` is safe. `Sync` has `isReadRequest() == false`, goes through Raft and
+is answered after commit, so it is linearizable (comment in `KeeperStateMachine.cpp`). `CHECK_NOT_EXISTS` and
+`CREATE_IF_NOT_EXISTS` are in `enabled_by_default_feature_flags` in `KeeperContext.cpp`. Tests:
+`TestSequentialNumbersInMulti`, `TestFenceFeatureFlagsEnabledByDefault` (`gtest_coordination_storage.cpp`); they were
+run in `unit_tests_dbms` (both the `Mem` and `LSMT` node storages). Also covered: the `int32` `cversion` wraps while the
+sequence number stays correct (`TestSequentialNumbersAcrossCversionWrap`; the wrap is a signed overflow in Keeper
+`++cversion`, harmless in a release build, reported by UBSan), `try_remove` returns `ZOK` without removing for a missing
+node, a version mismatch or children (K8, `TestTryRemoveSemantics`), and an ephemeral node created by a late request
+of a closed session is removed when the session is expired again (K11, `TestLateRequestOfClosedSession`).
+
+`sync` path: the client request is not a read request, so `KeeperRequestDispatcher` sends it to Raft
+(`KeeperServer::putRequestBatch`, `append_entries`), a follower forwards it to the leader, and the response is produced
+in `KeeperStateMachine::commit` only after the entry is committed and applied in log order on the replica that answers;
+a read issued after it on that replica therefore sees every write committed before the `sync`. This is established by
+code reading; no multi-replica test was written.
+
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every
 commit. After a watch fires, it reads forward until the first missing name. A gap cannot occur, because a group is
@@ -1369,6 +1386,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P0.8` (fault-injection test plan, 2026-12-02)
+
+- New document `design/fault-injection-test-plan.md`: fault classes (before, after = applied with the response lost, late, crash, pause), failpoints between blob write, manifest write, and commit, for GC, multi-step operations, and supporting writes, Keeper and object-store fault paths. No change to the protocol; §10 "Fault injection" is now backed by it.
 
 ### Changes in `P0.5` (block number audit, 2026-12-01)
 
