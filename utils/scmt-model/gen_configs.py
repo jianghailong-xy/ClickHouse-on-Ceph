@@ -264,6 +264,8 @@ mutant("mut_op_pin_no_horizon_set", "op_attach", "OP_PIN_NO_HORIZON_SET", "InvH1
        "M-OP-PIN without the same-value set of gc_horizon")
 mutant("mut_op_pin_no_snapshot_set", "op_trunc", "OP_PIN_NO_SNAPSHOT_SET", "InvT1",
        "M-OP-PIN without the same-value set of snapshot")
+mutant("mut_op_pin_applied_only", "op_drop", "OP_PIN_APPLIED_ONLY", "InvH1",
+       "M-OP-PIN pins the owner's applied position instead of max(applied, H)")
 mutant("mut_op_no_gate", "op_drop", "OP_NO_GATE", "InvNoDeleteReadable",
        "an operation takes its sources before it has applied its pin: it takes a dropped part whose blobset GC has "
        "deleted")
@@ -273,6 +275,12 @@ mutant("mut_op_commit_any_version", "op_attach", "OP_COMMIT_ANY_VERSION", "InvOp
        "the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it")
 mutant("mut_op_no_layout_check", "op_layout", "OP_NO_LAYOUT_CHECK", "InvLayout",
        "the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK")
+mutant("mut_op_convert_no_check", "backup", "OP_CONVERT_NO_CHECK", "InvOps",
+       "M-OP-BACKUP-CONVERT without the check of the operation record")
+mutant("mut_op_activate_any_version", "backup", "OP_ACTIVATE_ANY_VERSION", "InvOps",
+       "M-BACKUP-ACTIVATE sets the operation record with any version: a zombie owner activates after GC abandoned it")
+mutant("mut_restore_any_version", "backup", "RESTORE_ANY_VERSION", "InvOps",
+       "M-RESTORE-ATTACH sets the restore record with any version: a zombie restore commits after GC abandoned it")
 mutant("mut_restore_no_backup_check", "backup", "RESTORE_NO_BACKUP_CHECK", "InvOps",
        "M-RESTORE-ATTACH without the check of the backup")
 

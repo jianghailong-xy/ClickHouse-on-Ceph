@@ -76,10 +76,14 @@ mut_reg_no_reload	InvT1	mutant of configuration trunc: M-READER-REGISTER keeps a
 mut_horizon_ignores_ops	InvH1	mutant of configuration op_attach: M-HORIZON-ADVANCE ignores the pins of operations
 mut_op_pin_no_horizon_set	InvH1	mutant of configuration op_attach: M-OP-PIN without the same-value set of gc_horizon
 mut_op_pin_no_snapshot_set	InvT1	mutant of configuration op_trunc: M-OP-PIN without the same-value set of snapshot
+mut_op_pin_applied_only	InvH1	mutant of configuration op_drop: M-OP-PIN pins the owner's applied position instead of max(applied, H)
 mut_op_no_gate	InvNoDeleteReadable	mutant of configuration op_drop: an operation takes its sources before it has applied its pin: it takes a dropped part whose blobset GC has deleted
 mut_op_ref_no_check	InvOps	mutant of configuration op_attach: M-OP-REF without the check of the operation record
 mut_op_commit_any_version	InvOps	mutant of configuration op_attach: the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it
 mut_op_no_layout_check	InvLayout	mutant of configuration op_layout: the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK
+mut_op_convert_no_check	InvOps	mutant of configuration backup: M-OP-BACKUP-CONVERT without the check of the operation record
+mut_op_activate_any_version	InvOps	mutant of configuration backup: M-BACKUP-ACTIVATE sets the operation record with any version: a zombie owner activates after GC abandoned it
+mut_restore_any_version	InvOps	mutant of configuration backup: M-RESTORE-ATTACH sets the restore record with any version: a zombie restore commits after GC abandoned it
 mut_restore_no_backup_check	InvOps	mutant of configuration backup: M-RESTORE-ATTACH without the check of the backup
 w_deleted	WitDeleted	reachability in configuration gc_merge: GC deletes the objects of a merged part's blobset
 w_resolved_gone	WitResolvedGone	reachability in configuration gc_merge: a lost response is resolved after GC removed the committing blobset

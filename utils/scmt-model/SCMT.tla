@@ -1385,7 +1385,7 @@ OpPin(o) ==
     /\ LET sn  == zk[<<"snap">>]
            hz  == zk[<<"gch">>]
            A   == IF op[o].pos >= 0 /\ op[o].pos + 1 >= sn.d.T THEN op[o].pos ELSE sn.d.S
-           P   == Max({A, hz.d.pos})
+           P   == IF "OP_PIN_APPLIED_ONLY" \in Bugs THEN A ELSE Max({A, hz.d.pos})
            ops == << Op("create", OpRec(o), 0, [st |-> "running", pin |-> P], "guard"),
                      Op("create", <<"opb", o>>, 0, "", "rec") >>
                   \o (IF OW[o].t = "backup"
@@ -1475,6 +1475,9 @@ ApplyNew(res, n0) == IF Len(res.lg) > n0 THEN ApplyGroup(st, n0, res.lg[n0 + 1],
 \* copies as new parts).  Failures: the guard: GC abandoned it, stop;
 \* LAYOUT-CHECK, FENCE-*: re-validate on a new basis and retry; ADD-PART:
 \* violation.  The copies are validated against the basis (layout rule).
+\* FENCE-CHECK(q) of ATTACH has no mutant: no invariant depends on it, since
+\* the copies are numbered above every range drop before the group (design
+\* 5.5) and the operation validates nothing that a fence version protects.
 OpCommit(o) ==
     /\ op[o].ph = "commit"
     /\ LET q    == OW[o].q
@@ -1485,8 +1488,7 @@ OpCommit(o) ==
            g    == IF "OP_COMMIT_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].w
            ops  == << Op("set", OpRec(o), g, [st |-> "committed", pin |-> op[o].P], "guard") >>
                    \o (IF "OP_NO_LAYOUT_CHECK" \in Bugs THEN <<>> ELSE LayoutCheck(bas.lay))
-                   \o (IF rep THEN FenceBump("fen", bas.fen, {q}, "fence")
-                       ELSE IF "OP_NO_FENCE_CHECK" \in Bugs THEN <<>> ELSE FenceCheck(bas.fen, bas.tf, {q}))
+                   \o (IF rep THEN FenceBump("fen", bas.fen, {q}, "fence") ELSE FenceCheck(bas.fen, bas.tf, {q}))
                    \o MapCat(recs, LAMBDA r : AddPart(r, r.bss))
                    \o Group(IF rep THEN [HD EXCEPT !.type = "DROP_RANGE", !.cid = o, !.Q = {q},
                                                    !.fv = [x \in {q} |-> Bump(bas.fen[q])]]
@@ -1511,7 +1513,9 @@ OpCommit(o) ==
 \* M-OP-RELEASE (9.5), per batch: check v<w'>, remove refs/op-<o>, remove the
 \* batch, create the released record; then M-OP-FINISH: remove batches,
 \* remove the record v<w'> (which releases the pin).  ZBADVERSION: GC
-\* abandoned the operation and took over its cleanup.  M-OP-FINISH fails
+\* abandoned the operation and took over its cleanup.  The check has no
+\* mutant: the removal of the batch already makes the owner's release and
+\* GC's cleanup of a batch exclusive, so the check only stops the owner.  M-OP-FINISH fails
 \* on its first operation if GC abandoned a committed operation and removed
 \* its batches already: the owner reads the record, and stops if it is no
 \* longer at v<w'> (any other failure is a violation).
@@ -1541,8 +1545,8 @@ OpConvert(o) ==
     /\ op[o].ph = "convert"
     /\ LET k    == op[o].k
            b    == op[o].B[k]
-           ops  == << Op("check", OpRec(o), op[o].w, "", "guard"),
-                      Op("create", <<"bkbk", o, k>>, 0, [bss |-> {b}], "batch"),
+           ops  == (IF "OP_CONVERT_NO_CHECK" \in Bugs THEN <<>> ELSE << Op("check", OpRec(o), op[o].w, "", "guard") >>)
+                   \o << Op("create", <<"bkbk", o, k>>, 0, [bss |-> {b}], "batch"),
                       Op("create", <<"ref", b, BkRef(o)>>, 0, "", "ref"),
                       Op("remove", <<"ref", b, OpRef(o)>>, -1, "", "ref"),
                       Op("remove", <<"opbk", o, k>>, -1, "", "batch") >>
@@ -1561,7 +1565,8 @@ OpConvert(o) ==
 \* sp, was written); then M-OP-FINISH.
 OpActivate(o) ==
     /\ op[o].ph = "activate"
-    /\ LET res == Multi(<< Op("set", OpRec(o), op[o].w, [st |-> "committed", pin |-> op[o].P], "guard"),
+    /\ LET g   == IF "OP_ACTIVATE_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].w
+           res == Multi(<< Op("set", OpRec(o), g, [st |-> "committed", pin |-> op[o].P], "guard"),
                            Op("set", <<"bk", o>>, 0, [st |-> "active", by |-> ""], "backup") >>, zk, log)
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
@@ -1616,7 +1621,8 @@ OpRestore(o) ==
     /\ LET bas  == op[o].bas
            recs == Copies(o, "rs")
            ok   == \A u \in DOMAIN op[o].src : op[o].src[u].lay >= bas.lastConv
-           ops  == << Op("set", <<"rop", o>>, op[o].rw, [st |-> "running", batch |-> 1], "guard") >>
+           g    == IF "RESTORE_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].rw
+           ops  == << Op("set", <<"rop", o>>, g, [st |-> "running", batch |-> 1], "guard") >>
                    \o (IF "RESTORE_NO_BACKUP_CHECK" \in Bugs THEN <<>>
                        ELSE << Op("check", <<"bk", o>>, op[o].y, "", "backup") >>)
                    \o LayoutCheck(bas.lay)
