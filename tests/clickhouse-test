@@ -532,6 +532,7 @@ class SharedEngineReplacer:
             )
             or self.cloud
             or self.args.replace_log_memory_with_mergetree
+            or self.args.replace_merge_tree_engine
         )
 
     def _has_show_create_table(self):
@@ -571,6 +572,28 @@ class SharedEngineReplacer:
             )
             return modified_statement
         return line
+
+    def _replace_merge_tree_engine(self, line):
+        # Rewrite `[Replicated|Shared]<Kind>MergeTree[(args)]` in an `ENGINE =` clause to
+        # `<engine_prefix><Kind>MergeTree` without arguments (the catalog needs no Keeper path or replica name).
+        # This is unrelated to `--shared-catalog`, which refers to Cloud's database-level shared catalog.
+        prefix = self.args.replace_merge_tree_engine.removesuffix("MergeTree")
+        if re.search(r"(?i)ENGINE\s*=\s*(Shared|SharedCatalog)", line):
+            return line
+        pattern = (
+            rf"(?i)(ENGINE\s*=\s*)(Replicated)?((?:{self.SPECIALIZED_ENGINES})?MergeTree)"
+            r"(?:\(((?:\\?'[^']*\\?'|[^()'])*)\))?"
+        )
+
+        def rewrite(m):
+            args = m.group(4)
+            if m.group(2) and args is not None:
+                # Drop the Keeper path and the replica name, keep the engine parameters
+                args = re.sub(r"^\s*\\?'[^']*\\?'\s*,\s*\\?'[^']*\\?'\s*,?\s*", "", args)
+            call = f"({args})" if args else ""
+            return f"{m.group(1)}{prefix}{m.group(3)}{call}"
+
+        return re.sub(pattern, rewrite, line)
 
     def _replace_temporary_tables(self, line):
         # These table engines are not supported
@@ -642,6 +665,16 @@ class SharedEngineReplacer:
                 if self.cloud and self.with_echo:
                     self.replace_replicated = True
                     self.replace_non_replicated = True
+
+                if self.args.replace_merge_tree_engine:
+                    if self._is_select_line(line) or (
+                        reference_file and not self._is_create_query(line)
+                    ):
+                        modified.write(line)
+                        continue
+                    line = self._replace_merge_tree_engine(line)
+                    modified.write(line)
+                    continue
 
                 if self.args.replace_log_memory_with_mergetree:
                     line = self._replace_data_engines(
@@ -1787,6 +1820,7 @@ class FailureReason(enum.Enum):
     NO_LLVM_COVERAGE = "test is not supported with llvm coverage enabled"
     SHARED_MERGE_TREE = "no-shared-merge-tree"
     REQUIRE_REPLICATED_TO_SHARED_MERGE_TREE_REPLACEMENT = "Test with shared_merge_tree in name require option --replace-replicated-with-shared for clickhouse-test"
+    SCMT = "no-scmt"
     SHARED_CATALOG = "no-shared-catalog"
     SHARED_CATALOG_ONLY = "shared-catalog"
     DISTRIBUTED_CACHE = "distributed-cache"
@@ -3728,6 +3762,13 @@ class TestCase:
             and args.replace_replicated_with_shared
         ):
             return FailureReason.SHARED_MERGE_TREE
+
+        if tags and ("no-scmt" in tags) and args.replace_merge_tree_engine:
+            return FailureReason.SCMT
+
+        # Tests about the Cloud `SharedMergeTree` engine itself cannot run on a replaced engine
+        if args.replace_merge_tree_engine and "shared_merge_tree" in self.name:
+            return FailureReason.SCMT
 
         if (
             tags
@@ -8591,6 +8632,13 @@ def parse_args():
         help="Replace ordinary MergeTree engine with SharedMergeTree",
     )
     parser.add_argument(
+        "--replace-merge-tree-engine",
+        choices=["SharedCatalogMergeTree"],
+        default=os.environ.get("REPLACE_MERGE_TREE_ENGINE") or None,
+        help="Rewrite `MergeTree` and `ReplicatedMergeTree` families to the given engine family; "
+        "tests tagged `no-scmt` are skipped. Unrelated to --shared-catalog (Cloud's shared catalog)",
+    )
+    parser.add_argument(
         "--replace-log-memory-with-mergetree",
         action="store_true",
         default=str_to_bool(os.environ.get("REPLACE_LOG_MEM_WITH_MT", False)),
@@ -8793,6 +8841,7 @@ if __name__ == "__main__":
             print("      when using --record to ensure reference files are updated with original test output.", file=sys.stderr)
         args.replace_replicated_with_shared = False
         args.replace_non_replicated_with_shared = False
+        args.replace_merge_tree_engine = None
 
     # Collect explicit settings (if any)
     args.fixed_settings = {}
