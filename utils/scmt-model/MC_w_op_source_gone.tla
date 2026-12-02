@@ -13,5 +13,9 @@ MCOps == {"o1"}
 MCOW == [o \in MCOps |->
     CASE o = "o1" -> [t |-> "replace", q |-> "q1"]]
 MCOn == {"gc"}
-MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0]
+MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0, gr |-> 0, cand |-> 0, lses |-> 0,
+          asg |-> 0, hb |-> 0, rst |-> 0]
+MCTables == {"t1"}
+MCGCs == {"g1"}
+MCScheds == {}
 ====

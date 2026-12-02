@@ -12,5 +12,9 @@ MCOps == {}
 MCOW == [o \in MCOps |->
     [t |-> "none", q |-> "none"]]
 MCOn == {"gc", "rdLoss"}
-MCLim == [reg |-> 2, ses |-> 1, q |-> 1, scan |-> 0]
+MCLim == [reg |-> 2, ses |-> 1, q |-> 1, scan |-> 0, gr |-> 0, cand |-> 0, lses |-> 0,
+          asg |-> 0, hb |-> 0, rst |-> 0]
+MCTables == {"t1"}
+MCGCs == {"g1"}
+MCScheds == {}
 ====
