@@ -2,10 +2,10 @@
 
 #include <base/types.h>
 
-#include <map>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace DB::SharedCatalog
 {
@@ -25,13 +25,13 @@ struct ManifestBlobRef
 struct PartManifest
 {
     /// Part files that are stored in blobs: file name to the blob reference.
-    std::map<String, ManifestBlobRef> files;
+    MapWithMemoryTracking<String, ManifestBlobRef> files;
 
     /// Files of projections: projection name, then file name.
-    std::map<String, std::map<String, ManifestBlobRef>> projection_files;
+    MapWithMemoryTracking<String, MapWithMemoryTracking<String, ManifestBlobRef>> projection_files;
 
     /// Small part files (`columns.txt`, `checksums.txt`, `count.txt`, ...) stored in the manifest itself.
-    std::map<String, String> small_files;
+    MapWithMemoryTracking<String, String> small_files;
 
     bool operator==(const PartManifest &) const = default;
 };
@@ -87,7 +87,7 @@ namespace PartManifestFormat
     Footer parseFooter(std::string_view tail, UInt64 document_size);
 
     /// Parses the index. `index` is the byte range `[footer.index_offset, document_size - FOOTER_SIZE)`.
-    std::vector<ManifestIndexEntry> parseIndex(std::string_view index, const Footer & footer, UInt64 document_size);
+    VectorWithMemoryTracking<ManifestIndexEntry> parseIndex(std::string_view index, const Footer & footer, UInt64 document_size);
 
     /// Decodes the value of a small file (the raw bytes) or of a blob reference.
     ManifestBlobRef parseBlobRef(std::string_view value);

@@ -3,7 +3,6 @@
 #include <Storages/MergeTree/SharedCatalog/PartManifest.h>
 
 #include <memory>
-#include <vector>
 
 namespace DB::SharedCatalog
 {
@@ -29,7 +28,7 @@ public:
 
     /// Reads only the small files with the given names, without transferring the other entries. A name that is not in
     /// the manifest is absent from the result. Throws like `read`.
-    virtual std::map<String, String> readSmallFiles(const String & key, const std::vector<String> & names) = 0;
+    virtual MapWithMemoryTracking<String, String> readSmallFiles(const String & key, const VectorWithMemoryTracking<String> & names) = 0;
 
     /// The file list of the manifest (blob references of the part and of its projections), without small files.
     virtual PartManifest readFileList(const String & key) = 0;

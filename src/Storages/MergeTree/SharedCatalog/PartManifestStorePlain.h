@@ -40,13 +40,13 @@ public:
 
     bool create(const String & key, const PartManifest & manifest) override;
     PartManifest read(const String & key) override;
-    std::map<String, String> readSmallFiles(const String & key, const std::vector<String> & names) override;
+    MapWithMemoryTracking<String, String> readSmallFiles(const String & key, const VectorWithMemoryTracking<String> & names) override;
     PartManifest readFileList(const String & key) override;
     bool exists(const String & key) override;
     bool remove(const String & key) override;
 
 private:
-    std::vector<ManifestIndexEntry> readIndex(const String & key, UInt64 & document_size);
+    VectorWithMemoryTracking<ManifestIndexEntry> readIndex(const String & key, UInt64 & document_size);
 
     std::shared_ptr<IPlainObjectStore> objects;
 };

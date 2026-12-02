@@ -131,7 +131,7 @@ String serialize(const PartManifest & manifest)
     String document(HEADER_MAGIC, sizeof(HEADER_MAGIC));
     putU32(document, VERSION);
 
-    std::vector<ManifestIndexEntry> index;
+    VectorWithMemoryTracking<ManifestIndexEntry> index;
     auto add = [&](ManifestEntryKind kind, const String & projection, const String & name, const String & value)
     {
         index.push_back({kind, projection, name, document.size(), value.size()});
@@ -190,13 +190,13 @@ Footer parseFooter(std::string_view tail, UInt64 document_size)
     return footer;
 }
 
-std::vector<ManifestIndexEntry> parseIndex(std::string_view index, const Footer & footer, UInt64 document_size)
+VectorWithMemoryTracking<ManifestIndexEntry> parseIndex(std::string_view index, const Footer & footer, UInt64 document_size)
 {
     if (checksum(index) != footer.index_checksum)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Part manifest: index checksum mismatch");
 
     const UInt64 body_end = footer.index_offset;
-    std::vector<ManifestIndexEntry> entries;
+    VectorWithMemoryTracking<ManifestIndexEntry> entries;
     Reader reader(index);
     for (UInt32 i = 0; i < footer.index_count; ++i)
     {

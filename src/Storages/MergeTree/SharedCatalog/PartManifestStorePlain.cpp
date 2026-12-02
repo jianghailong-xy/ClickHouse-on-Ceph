@@ -29,7 +29,7 @@ PartManifest PartManifestStorePlain::read(const String & key)
     return PartManifestFormat::parse(*document);
 }
 
-std::vector<ManifestIndexEntry> PartManifestStorePlain::readIndex(const String & key, UInt64 & document_size)
+VectorWithMemoryTracking<ManifestIndexEntry> PartManifestStorePlain::readIndex(const String & key, UInt64 & document_size)
 {
     auto size = objects->size(key);
     if (!size)
@@ -44,12 +44,12 @@ std::vector<ManifestIndexEntry> PartManifestStorePlain::readIndex(const String &
     return PartManifestFormat::parseIndex(objects->getRange(key, footer.index_offset, index_length), footer, document_size);
 }
 
-std::map<String, String> PartManifestStorePlain::readSmallFiles(const String & key, const std::vector<String> & names)
+MapWithMemoryTracking<String, String> PartManifestStorePlain::readSmallFiles(const String & key, const VectorWithMemoryTracking<String> & names)
 {
     UInt64 document_size = 0;
     auto index = readIndex(key, document_size);
 
-    std::map<String, String> result;
+    MapWithMemoryTracking<String, String> result;
     for (const auto & entry : index)
     {
         if (entry.kind != ManifestEntryKind::SmallFile)
