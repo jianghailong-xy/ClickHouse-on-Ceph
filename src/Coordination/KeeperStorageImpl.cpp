@@ -396,7 +396,7 @@ static Coordination::Error preprocess(
     new_parent_stats.increaseSeqNum();
 
     if (parent_cversion == -1)
-        ++new_parent_stats.cversion;
+        new_parent_stats.cversion = KeeperNodeStats::incrementWrapping(new_parent_stats.cversion);
     else if (parent_cversion > new_parent_stats.cversion)
         new_parent_stats.cversion = parent_cversion;
 
@@ -651,7 +651,7 @@ static Coordination::Error preprocess(
         return Coordination::Error::ZNOTEMPTY;
     }
 
-    ++new_parent_stats.cversion;
+    new_parent_stats.cversion = KeeperNodeStats::incrementWrapping(new_parent_stats.cversion);
     new_parent_stats.decreaseNumChildren();
 
     if (node->stats.isEphemeral())
@@ -769,7 +769,7 @@ static Coordination::Error preprocess(
         /// The node doesn't exist. Don't update parent.
         return Coordination::Error::ZOK;
 
-    ++new_parent_stats.cversion;
+    new_parent_stats.cversion = KeeperNodeStats::incrementWrapping(new_parent_stats.cversion);
     new_parent_stats.decreaseNumChildren();
 
     for (const auto & [path, uncommitted_ref] : nodes_to_remove)
@@ -941,7 +941,7 @@ static Coordination::Error preprocess(
         return Coordination::Error::ZBADVERSION;
 
     KeeperNodeStats new_stats = node->stats;
-    new_stats.version++;
+    new_stats.version = KeeperNodeStats::incrementWrapping(new_stats.version);
     new_stats.mzxid = storage.staging.zxid;
     new_stats.mtime = time;
     new_stats.data_size = static_cast<uint32_t>(zk_request.data.size());
@@ -953,7 +953,7 @@ static Coordination::Error preprocess(
         auto parent_node_ref = storage.nodes.getUncommittedNode(parent_path);
         const auto * parent_node = parent_node_ref.get();
         KeeperNodeStats new_parent_stats = parent_node->stats;
-        ++new_parent_stats.cversion;
+        new_parent_stats.cversion = KeeperNodeStats::incrementWrapping(new_parent_stats.cversion);
         storage.nodes.prepareUpdateNodeStat(parent_path, std::move(parent_node_ref), new_parent_stats, storage.staging);
     }
 
@@ -1647,7 +1647,7 @@ static Coordination::Error preprocess(
         return Coordination::Error::ZINVALIDACL;
 
     KeeperNodeStats new_stats = node->stats;
-    ++new_stats.aversion;
+    new_stats.aversion = KeeperNodeStats::incrementWrapping(new_stats.aversion);
     new_stats.acl_id = storage.acl_map.convertACLs(node_acls);
     if (new_stats.acl_id == node->stats.acl_id)
         /// Undo the usage increment done by convertACLs. Delta that doesn't change acl_id doesn't
@@ -2580,7 +2580,7 @@ void KeeperStorageImpl<NS>::prepareRemoveEphemeralNodes(const std::unordered_set
         }
 
         auto & parent_update = parent_update_it->second;
-        ++parent_update.new_stats.cversion;
+        parent_update.new_stats.cversion = KeeperNodeStats::incrementWrapping(parent_update.new_stats.cversion);
         parent_update.new_stats.decreaseNumChildren();
 
         nodes.prepareRemoveNodeWithoutUpdatingParent(ephemeral_path, std::move(node), staging);

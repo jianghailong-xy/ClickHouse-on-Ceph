@@ -220,6 +220,10 @@ struct KeeperNodeStats
     /// for sequentially named children (otherwise).
     int64_t ephemeral_or_seq_num_or_ttl = 0;
 
+    /// `cversion`, `version` and `aversion` are `int32` counters that wrap like in ZooKeeper (Java): `INT32_MAX + 1` is `INT32_MIN`.
+    /// A plain `++` would be signed overflow, which is undefined behaviour, so the arithmetic is done in `uint32_t`.
+    static int32_t incrementWrapping(int32_t counter) { return static_cast<int32_t>(static_cast<uint32_t>(counter) + 1U); }
+
     [[nodiscard]] bool isEphemeral() const { return (ctime_and_flags & EPHEMERAL) != 0; }
     [[nodiscard]] bool isTTL() const { return (ctime_and_flags & TTL) != 0; }
     [[nodiscard]] bool isContainer() const { return (ctime_and_flags & CONTAINER) != 0; }

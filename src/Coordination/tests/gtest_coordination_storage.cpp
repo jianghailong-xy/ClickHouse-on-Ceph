@@ -3706,4 +3706,103 @@ TEST_P(CoordinationTest, TestLateRequestOfClosedSession)
     EXPECT_TRUE(storage.getDeadSessions().empty());
 }
 
+/// The `int32` counters `cversion`, `version` and `aversion` wrap like in ZooKeeper (Java): `INT32_MAX + 1` is `INT32_MIN`.
+/// A plain `++` was signed overflow, which is undefined behaviour.
+TEST_P(CoordinationTest, TestStatCountersWrapAround)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    constexpr int32_t max_value = std::numeric_limits<int32_t>::max();
+    constexpr int32_t min_value = std::numeric_limits<int32_t>::min();
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        return responses.at(0).response->error;
+    };
+    const auto create = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        return run(request);
+    };
+    const auto set = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperSetRequest>();
+        request->path = path;
+        request->data = "x";
+        request->version = version;
+        return run(request);
+    };
+    const auto set_acl = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperSetACLRequest>();
+        request->path = path;
+        request->acls = {ACL{.permissions = ACL::All, .scheme = "world", .id = "anyone"}};
+        request->version = version;
+        return run(request);
+    };
+    const auto check = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperCheckRequest>();
+        request->path = path;
+        request->version = version;
+        return run(request);
+    };
+    const auto get_stats = [&](const String & path)
+    {
+        KeeperNodeStats stats;
+        EXPECT_TRUE(storage.nodes_storage->getCommittedNodeSimple(path, &stats, nullptr));
+        return stats;
+    };
+    /// Edit the committed stats, and drop the cached uncommitted copy, which would otherwise shadow them.
+    const auto edit_stats = [&](const String & path, auto && edit)
+    {
+        KeeperNodeStats stats = get_stats(path);
+        edit(stats);
+        storage.nodes_storage->updateCommittedNode(path, &stats, std::nullopt, nullptr);
+        storage.nodes_storage->cleanupUncommittedState(zxid);
+    };
+
+    ASSERT_EQ(create("/node"), Error::ZOK);
+
+    /// `cversion` of the parent, on creating a child.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.cversion = max_value; });
+    ASSERT_EQ(create("/node/child"), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").cversion, min_value);
+    /// Removing a child bumps it as well.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.cversion = max_value; });
+    {
+        auto request = std::make_shared<ZooKeeperRemoveRequest>();
+        request->path = "/node/child";
+        ASSERT_EQ(run(request), Error::ZOK);
+    }
+    EXPECT_EQ(get_stats("/node").cversion, min_value);
+
+    /// `version`, on `set`.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.version = max_value; });
+    ASSERT_EQ(set("/node", max_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").version, min_value);
+    EXPECT_EQ(set("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(check("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(check("/node", min_value), Error::ZOK);
+    EXPECT_EQ(set("/node", min_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").version, min_value + 1);
+
+    /// `aversion`, on `setACL`.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.aversion = max_value; });
+    ASSERT_EQ(set_acl("/node", max_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").aversion, min_value);
+    EXPECT_EQ(set_acl("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(set_acl("/node", min_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").aversion, min_value + 1);
+}
+
 #endif
