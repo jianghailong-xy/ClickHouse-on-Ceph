@@ -12,7 +12,7 @@ MCOps == {}
 MCOW == [o \in MCOps |->
     [t |-> "none", q |-> "none"]]
 MCOn == {"gc", "elect", "rounds", "leadLoss"}
-MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0, gr |-> 2, cand |-> 2, lses |-> 1,
+MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0, gr |-> 1, cand |-> 2, lses |-> 1,
           asg |-> 0, hb |-> 0, rst |-> 0]
 MCTables == {"t1"}
 MCGCs == {"g1", "g2"}

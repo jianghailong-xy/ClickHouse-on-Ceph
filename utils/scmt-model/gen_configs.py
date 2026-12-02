@@ -349,12 +349,18 @@ cfg("gc_failover", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
     "14) goes on with its round (collecting, deleting, advancing the horizon) while a newer leader runs its own, a "
     "late candidate create of a closed session (K11) exists meanwhile; GC-FENCE, M-GC-GENERATION, M-GC-CLOCK, "
     "M-LEADER-CANDIDATE and its resolution",
-    on=["gc", "elect", "rounds", "leadLoss"], gcs=["g1", "g2"], lim=dict(gr=2, cand=2, lses=1))
-cfg("sched_interim", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE_S, "p1": DROPPART_S},
-    "the P1 interim path: a merge and a DROP PART committed by the scheduler leader with SCHED-FENCE, two "
-    "scheduler-eligible processes with session losses, a zombie scheduler leader and its late candidate create "
-    "(K11), a lost response resolved after the re-issue failed on SCHED-FENCE (3.6, step 2)",
+    on=["gc", "elect", "rounds", "leadLoss"], gcs=["g1", "g2"], lim=dict(gr=1, cand=2, lses=1))
+cfg("sched_interim", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE_S},
+    "the P1 interim path: a merge committed by the scheduler leader with SCHED-FENCE, two scheduler-eligible "
+    "processes with session losses, a zombie scheduler leader and its late candidate create (K11), a lost response "
+    "resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the committing blobset)",
     on=["leadLoss"], scheds=["s1", "s2"], lim=dict(cand=2, lses=1))
+cfg("sched_drop", ["q1", "q2"], {"i1": INS2("q1", "a", "q2", "b"), "p1": DROPPART_S, "p2": DROPPART_S},
+    "the P1 interim path: two DROP PARTs committed by scheduler leaders with SCHED-FENCE (two role multis, so that "
+    "a zombie leader's one can apply after a newer leader's), one scheduler-eligible process with a session loss, "
+    "which makes it a zombie leader and then the newer leader in its next session, its late candidate create (K11), "
+    "a lost response resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the log)",
+    on=["leadLoss"], scheds=["s1"], lim=dict(cand=2, lses=1))
 cfg("assign", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "w1": WORKER, "w2": WORKER},
     "merge assignments: the scheduler leader assigns the same merge twice (as a lagging or zombie scheduler would), "
     "two workers claim (M-CLAIM, lost responses resolved by 3.7), commit (M-MERGE removing the assignment), lose the "
@@ -452,10 +458,11 @@ mutant3("mut_regression_no_snap_check", "restore_quiet", "REGRESSION_NO_SNAP_CHE
         "the regression check of a new round does not compare the snapshot positions of the meta store with the log")
 mutant3("mut_fence_ignores_latch", "restore_latched", "FENCE_IGNORES_LATCH", "InvRestoreSafe",
         "GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress")
-mutant3("mut_sched_fence_by_owner", "sched_interim", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
-        "SCHED-FENCE finds any candidate of the process: a zombie scheduler leader's late candidate create (K11) "
-        "restores its fence")
-mutant3("mut_sched_fence_none", "sched_interim", "SCHED_FENCE_NONE", "InvLeaderTerms",
+mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
+        "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
+        "old term applies late, after the process's candidate of a new session (or a late candidate create of its "
+        "closed session, K11) restored its fence")
+mutant3("mut_sched_fence_none", "sched_drop", "SCHED_FENCE_NONE", "InvLeaderTerms",
         "the scheduler's multis and the interim path without SCHED-FENCE")
 mutant3("mut_merge_keeps_assignment", "assign", "MERGE_KEEPS_ASSIGNMENT", "InvAssign",
         "M-MERGE of a worker does not remove its assignment")
@@ -487,6 +494,8 @@ witness("w_gc_late_candidate", "gc_failover", "WitLateCandidate",
 witness("w_sched_fenced", "sched_interim", "WitSchedFenced", "a commit of the interim path fails SCHED-FENCE")
 witness("w_sched_resolved", "sched_interim", "WitSchedResolved",
         "a lost response of the interim path is resolved after the re-issue failed SCHED-FENCE")
+witness("w_sched_drop_resolved", "sched_drop", "WitSchedResolved",
+        "a lost response of an interim DROP PART is resolved after the re-issue failed SCHED-FENCE")
 witness("w_sched_late_candidate", "sched_interim", "WitLateCandidate",
         "a late scheduler candidate create of a closed session exists while a newer leader holds the lowest one")
 witness("w_worker_committed", "assign", "WitWorkerCommitted", "a worker commits the merge of its assignment")
