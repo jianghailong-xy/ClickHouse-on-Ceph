@@ -23,6 +23,23 @@ mut_no_mfence_check	InvRows	lightweight updates without the mutation_fence check
 mut_no_merge_predicate	InvRows	merges across a pending mutation version apply it to rows inserted after it
 mut_dedup_clear_all	InvDedup	M-DEDUP-CLEAR also removes hashes created after the drop's header: the same block is inserted twice
 mut_no_attach_layout_rule	InvLayout	ATTACH of a part detached before a conversion is not refused
+gc_merge	pass	GC steps 1-2 and M-HORIZON-ADVANCE after a merge, a lost response: M-GC-COLLECT-PART, M-GC-DELETE, M-GC-REMOVE-BLOBSET; outcome resolution of a commit whose blobset GC deleted
+gc_ingest	pass	configuration ingest with GC: collection and deletion racing two merge executors and merges of merged parts
+gc_drop	pass	GC after DROP PARTITION and merges: records of covered parts removed with version 0, blobsets shared by two partitions
+gc_mutate	pass	GC of a part whose MUTATE result reuses its blobset: M-GC-DELETE fails with ZNOTEMPTY while referenced (R1)
+gc_detach	pass	GC of detached, re-attached, and dropped detached parts
+gc_zombie	pass	GC abandons the attempts of owners it declares dead while they go on: their commits fail on the guard, zombie writers write objects after the abandonment and after the removal of the blobset, the orphan scan
+gc_intent	pass	lost intents applied late (K12), the self-cleanup and GC abandoning them, against the writers' own attempts
+reader	pass	a reader registering, serving a query, updating its pin, and unregistering, against M-HORIZON-ADVANCE and the collection of a dropped part: the serving gate, registrations racing the horizon (adversaries 7, 12)
+reader_loss	pass	a reader losing its session: the server closes it before or after the client notices, a late registration of the closed session (K11), the node vanishing while the reader tails the log (adversary 9)
+trunc	pass	snapshots and truncation against a reader that registers, loses its session, and reloads: registrations racing M-TRUNCATE (adversary 13), truncation detection
+op_attach	pass	ATTACH PARTITION FROM with a zombie owner: M-OP-PIN, M-OP-REF, M-OP-COMMIT-ATTACH, M-OP-RELEASE, M-OP-FINISH, M-GC-OP-ABANDON, M-GC-OP-CLEANUP, M-GC-RELEASED
+op_replace	pass	REPLACE PARTITION FROM racing a merge of its sources: M-OP-COMMIT-REPLACE, the fence bump, copies of removed sources
+op_drop	pass	ATTACH PARTITION FROM against DROP PART of its source and GC: the operation's serving gate, its pin holding the dropped source
+op_layout	pass	ATTACH PARTITION FROM against an ALTER with conversion: the layout rule and LAYOUT-CHECK of the final commit
+op_trunc	pass	an operation pinned while GC publishes snapshots and truncates the log (the operation's pin in the bound)
+op_trunc_free	pass	open item of protocol specification 14: the operation's pin does not hold the log back
+backup	pass	an in-place backup, its restore, and its deletion against DROP PARTITION and GC: M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, M-RESTORE-ATTACH, M-BACKUP-DELETE, M-BACKUP-RELEASE, M-BACKUP-FINISH
 w_merge_race	WitMergeRace	reachability in configuration ingest: two merges race for a part
 w_merge_fenced	WitMergeFenced	reachability in configuration drop: a merge planned before DROP PARTITION fails its fence check
 w_lost_applied	WitLostApplied	reachability in configuration drop: a commit with a lost response is resolved as applied
@@ -41,3 +58,56 @@ w_attach_applied	WitAttachApplied	reachability in configuration detached: a deta
 w_attach_refused	WitAttachRefused	reachability in configuration layout: ATTACH is refused below the last conversion layout
 w_dedup_rewrite	WitDedupRewrite	reachability in configuration dedup: an insert filters duplicated sub-inserts and commits the rest
 w_dedup_lost	WitLostApplied	reachability in configuration dedup: a deduplicating insert with lost responses is resolved
+mut_collect_ignores_horizon	InvNoDeleteReadable	mutant of configuration reader: GC collects parts removed after the horizon: a query of a registered reader loses its objects
+mut_gc_delete_try_remove	InvR1R2	mutant of configuration gc_mutate: M-GC-DELETE removes refs with TRY_REMOVE (K8): a blobset still referenced by a MUTATE result is deleted
+mut_abandon_any_version	InvGCSound	mutant of configuration gc_zombie: M-GC-ABANDON sets the blobset with any version: GC abandons a committed blobset, and its removal of refs meets the part's reference (ZNOTEMPTY, which the specification excludes)
+mut_orphan_check_before_list	InvGCSound	mutant of configuration gc_zombie: the orphan scan reads the blobset nodes before it lists the objects: objects of a new blobset are candidates
+mut_horizon_ignores_readers	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE ignores the readers' pins
+mut_horizon_any_version	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE sets gc_horizon with any version: a registration between its listing and its write is missed
+mut_reg_no_horizon_set	InvH1	mutant of configuration reader: M-READER-REGISTER without the same-value set of gc_horizon
+mut_pin_applied_only	InvH1	mutant of configuration reader: M-READER-REGISTER pins the applied position instead of max(applied, H)
+mut_no_serving_gate	InvNoDeleteReadable	mutant of configuration reader: a reader serves before it has applied its pin
+mut_update_pin_applied	InvNoDeleteReadable	mutant of configuration reader: M-READER-UPDATE pins the applied position while a query runs at an older one
+mut_reg_no_snapshot_set	InvT1	mutant of configuration trunc: M-READER-REGISTER without the same-value set of snapshot
+mut_trunc_ignores_readers	InvT1	mutant of configuration trunc: M-TRUNCATE ignores the readers' applied positions
+mut_trunc_any_version	InvT1	mutant of configuration trunc: M-TRUNCATE sets snapshot with any version: a registration between its listing and its write is missed
+mut_trunc_ignores_snapshot	InvT1	mutant of configuration trunc: M-TRUNCATE truncates past the published snapshot
+mut_reg_no_reload	InvT1	mutant of configuration trunc: M-READER-REGISTER keeps a state the truncation has passed instead of loading the snapshot
+mut_horizon_ignores_ops	InvH1	mutant of configuration op_attach: M-HORIZON-ADVANCE ignores the pins of operations
+mut_op_pin_no_horizon_set	InvH1	mutant of configuration op_attach: M-OP-PIN without the same-value set of gc_horizon
+mut_op_pin_no_snapshot_set	InvT1	mutant of configuration op_trunc: M-OP-PIN without the same-value set of snapshot
+mut_op_pin_applied_only	InvH1	mutant of configuration op_drop: M-OP-PIN pins the owner's applied position instead of max(applied, H)
+mut_op_no_gate	InvNoDeleteReadable	mutant of configuration op_drop: an operation takes its sources before it has applied its pin: it takes a dropped part whose blobset GC has deleted
+mut_op_ref_no_check	InvOps	mutant of configuration op_attach: M-OP-REF without the check of the operation record
+mut_op_commit_any_version	InvOps	mutant of configuration op_attach: the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it
+mut_op_no_layout_check	InvLayout	mutant of configuration op_layout: the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK
+mut_op_convert_no_check	InvOps	mutant of configuration backup: M-OP-BACKUP-CONVERT without the check of the operation record
+mut_op_activate_any_version	InvOps	mutant of configuration backup: M-BACKUP-ACTIVATE sets the operation record with any version: a zombie owner activates after GC abandoned it
+mut_restore_any_version	InvOps	mutant of configuration backup: M-RESTORE-ATTACH sets the restore record with any version: a zombie restore commits after GC abandoned it
+mut_restore_no_backup_check	InvOps	mutant of configuration backup: M-RESTORE-ATTACH without the check of the backup
+w_deleted	WitDeleted	reachability in configuration gc_merge: GC deletes the objects of a merged part's blobset
+w_resolved_gone	WitResolvedGone	reachability in configuration gc_merge: a lost response is resolved after GC removed the committing blobset
+w_gc_abandoned	WitGCAbandoned	reachability in configuration gc_zombie: GC abandons a writing attempt whose owner goes on
+w_zombie_wrote	WitZombieWrote	reachability in configuration gc_zombie: a zombie writer writes objects after the abandonment
+w_orphan_deleted	WitOrphanDeleted	reachability in configuration gc_zombie: the orphan scan deletes a zombie's objects
+w_self_clean	WitSelfClean	reachability in configuration gc_intent: the self-cleanup abandons a lost intent
+w_hz_race	WitHzRace	reachability in configuration reader: M-HORIZON-ADVANCE fails on a registration between listing and write
+w_reg_failed	WitRegFailed	reachability in configuration reader: a registration fails on a same-value set and is retried
+w_gated	WitGated	reachability in configuration reader: a reader registered below the horizon passes its serving gate
+w_query_held	WitQueryHeld	reachability in configuration reader: a query reads a part that GC knows to be removed
+w_stale_node	WitStaleNode	reachability in configuration reader_loss: a late registration creates a node of a closed session
+w_vanished	WitVanished	reachability in configuration reader_loss: a reader whose node vanished still serves
+w_truncated	WitTruncated	reachability in configuration trunc: log entries are deleted
+w_tr_race	WitTrRace	reachability in configuration trunc: M-TRUNCATE fails on a registration between listing and write
+w_reload	WitReload	reachability in configuration trunc: a reader finds the log truncated past it and loads the snapshot
+w_op_applied	WitOpApplied	reachability in configuration op_attach: ATTACH PARTITION FROM commits
+w_op_zombie	WitOpZombie	reachability in configuration op_attach: GC abandons an operation whose owner goes on and stops
+w_op_cleanup	WitOpCleanup	reachability in configuration op_attach: GC removes the references of an abandoned operation
+w_released	WitReleased	reachability in configuration op_attach: a released record is removed by M-GC-RELEASED
+w_op_source_gone	WitOpSourceGone	reachability in configuration op_replace: REPLACE PARTITION FROM commits copies of sources merged away after they were taken
+w_op_retried	WitOpRetried	reachability in configuration op_layout: a final commit fails LAYOUT-CHECK and is retried
+w_op_reload	WitOpReload	reachability in configuration op_trunc: an operation's applier finds its next entry deleted and reloads
+w_trunc_past_op	WitTruncPastOp	reachability in configuration op_trunc_free: truncation passes the pin of a running operation
+w_restored	WitRestored	reachability in configuration backup: a backup is restored
+w_restore_failed	WitRestoreFailed	reachability in configuration backup: a restore fails on the backup check
+w_backup_released	WitBackupReleased	reachability in configuration backup: a backup's references are released

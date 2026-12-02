@@ -1193,6 +1193,11 @@ On failure: 1, `ZBADVERSION`: read the record (section 3.7); if GC abandoned the
 For a `restore` or `copy` record, which has no batches, only operation 2. The removal of the record releases the
 pin.
 
+On failure: 1, `ZNONODE`, or 2, `ZBADVERSION` or `ZNONODE`: read the record (section 3.7). If it is gone or no longer
+at `v<w'>`, GC abandoned the committed operation (its owner was declared dead after the final commit, section 9.6) and
+took over the cleanup, which may already have removed the batches and the record; stop. Otherwise: violation (only
+the owner and GC remove these nodes).
+
 `M-OP-DONE` ends an operation whose result was committed elsewhere: a copying backup, once the blobs and manifests were
 copied while the references held them, and an operation whose copy was committed by `M-ATTACH-COPY` on another
 Keeper cluster:
@@ -1828,15 +1833,24 @@ For the model (`P0.2`–`P0.4`):
 
 - Model every write of sections 7–11 as one action with the identifiers used here, the outcome resolution of sections
   3.6–3.7 (a lost `multi` that is applied later is an adversary of design §10), and the invariants of section 6.
-- Check whether the pins of operations need to hold the log back (`M-TRUNCATE`): an operation takes its parts from
-  any state at or after its pin (section 9.2), so it seems not to need the log, and long operations would then not
-  hold the log back. This specification keeps them in the bound, as design §5.8 does.
+- Answered by `P0.3`: the pins of operations do not need to hold the log back (`M-TRUNCATE`). An operation takes its
+  parts from any state at or after its pin (section 9.2), which the horizon protects; an owner whose next entry was
+  deleted loads the latest snapshot, which is at or after `truncated_below` (I-T1), as a lagging owner must even with
+  the pin in the bound; after the selection the operation works from its record, batches, and references, and
+  resolves outcomes by its record (I-OP). The model checks both forms (`utils/scmt-model`, configurations `op_trunc`
+  and `op_trunc_free`, witness `w_trunc_past_op`). This specification keeps the operations in the bound, as design
+  §5.8 does, which is safe; leaving them out, together with operation 5 of `M-OP-PIN`, is a permitted simplification
+  that stops long operations from holding the log back.
+- Found by `P0.3`: no invariant of the model depends on two checks, which stay as written. `FENCE-CHECK(Q_t)` of
+  `M-OP-COMMIT-ATTACH`: the new parts are numbered above every range drop before their group (design §5.5), and the
+  operation validates nothing that a fence version protects. Operation 1 of `M-OP-RELEASE`: removing the batch
+  already makes the owner's release and GC's cleanup of a batch exclusive, so the check only stops the owner early.
 - Keeper restored to a point after the last `gc_generation` bump: only the snapshot-position check of section 8.5
   catches it, and only until new commits make the log longer than the newest snapshot position again. The orphan scan
   then sees the lost blobsets' objects as orphans, and deletes them after `orphan_grace` unless the fraction trips the
-  latch. Model the adversary "Keeper restored from an older snapshot" with a restore point inside a GC round; candidate
-  defences for `P1.16` are a stricter threshold for journal objects without a blobset node (normally only zombie
-  writers produce them) and the runbook rule below.
+  latch. Model the adversary "Keeper restored from an older snapshot" with a restore point inside a GC round (`P0.4`,
+  with `M-GC-GENERATION` and `M-GC-LATCH`); candidate defences for `P1.16` are a stricter threshold for journal objects
+  without a blobset node (normally only zombie writers produce them) and the runbook rule below.
 
 For `P0.6` (Keeper semantics tests):
 
