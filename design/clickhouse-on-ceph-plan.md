@@ -92,7 +92,9 @@ Exit:
         "no exported `malloc`" check is dropped, because a glibc build exports `malloc` by design (`malloc.cpp`) and
         `librados` then shares ClickHouse's allocator.
   - [x] x86_64, full `clickhouse` binary of a `-DUSE_MUSL=OFF` build: export list compared with the harness
-        (`design/clickhouse-on-ceph-load-spike.md` section 6).
+        (`design/clickhouse-on-ceph-load-spike.md` section 6). Finding: the real binary overrides `dlopen` with a
+        stub returning null (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`), so `P1R.3` must lift it in
+        builds with the `rados` disk.
   - [ ] **aarch64: open.** No aarch64 Linux machine was available to the project on 2026-12-04. On an aarch64 Linux
         host with `librados2` 18.2 or newer, build the three harness configurations (`cmake -G Ninja
         -DENABLE_LIBRADOS_SPIKE=1 -DENABLE_THINLTO=0 -DENABLE_RUST=OFF` with, respectively, `-DUSE_MUSL=OFF
@@ -245,7 +247,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 |----|-----------------------|---------------|------------|------|-------------|
 | P1R.1 | Load-time spike: `dlopen("librados.so.2")` into a release and an ASan binary, static TLS, tcmalloc dependency, `nm -D` for `malloc`, `updatePHDRCache`, exception and profiler unwinding through librados frames | throwaway branch; `base/base/phdr_cache.{h,cpp}` | — | M, 1.5 | written result; gate D1 |
 | P1R.2 | Ceph in CI: MicroCeph or `cephadm` single-host image (check `quay.io/ceph/demo` maintenance), helper for integration tests, an optional `rados` stateless configuration | `tests/integration/compose/`, `tests/integration/helpers/cluster.py`, `ci/docker/`, `tests/config/` | — | M, 2 | a trivial test that connects |
-| P1R.3 | `RadosAPI` function table: vendored C header, symbol presence check with a clear exception, `SUPPORT_IS_DISABLED` in unsupported builds (including `USE_MUSL`), amended comments, and the requirements of section 4 of the `P1R.1` result | new `contrib/librados-headers/`, `src/Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.*`, `CMakeLists.txt`, `base/base/phdr_cache.h`, `src/Disks/DiskType.h` | P1R.1 | M, 2 | `sql` (disabled build), `integration` |
+| P1R.3 | `RadosAPI` function table: vendored C header, symbol presence check with a clear exception, `SUPPORT_IS_DISABLED` in unsupported builds (including `USE_MUSL`), lifting the `dlopen` stub of `programs/main.cpp` and `programs/keeper/keeper_main.cpp` in builds with the `rados` disk (load-spike result, section 6.1), amended comments, and the requirements of section 4 of the `P1R.1` result | new `contrib/librados-headers/`, `src/Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.*`, `CMakeLists.txt`, `base/base/phdr_cache.h`, `src/Disks/DiskType.h` | P1R.1 | M, 2 | `sql` (disabled build), `integration` |
 | P1R.4 | Verification of open librados items: `LIBRADOS_OPERATION_FULL_TRY` on writes and removals, `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES`, omap C symbols on Reef, `rados_aio_cancel` availability | notes in the P1R report | P1R.2 | S, 1 | written result |
 | P1R.5 | `RadosObjectStorage` core: cluster handle and `ioctx` per (pool, namespace), configuration of §4.8, striping, compound head write with `ch.*` xattrs, `-EEXIST` + `ch.id` retry rule, removal by size | `ObjectStorages/Rados/RadosObjectStorage.*`, `ObjectStorageFactory.cpp` | P1R.3 | L, 4 | conformance suite (`P1R.9`) |
 | P1R.6 | `ReadBufferFromRados` (`readBigAt`) and `WriteBufferFromRados`: bounded in-flight window, operation records owned on the ClickHouse side, reaper for cancelled operations, callbacks that only signal | `ObjectStorages/Rados/` | P1R.5 | L, 3 | `sh`, ASan, query cancellation test |

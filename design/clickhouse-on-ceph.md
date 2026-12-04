@@ -169,6 +169,11 @@ Rules that follow from loading a foreign shared library into the process:
   plugins itself, so the cache is also refreshed after connecting.
 - **Symbol index.** `SymbolIndex` is built once. It must learn the libraries loaded later (a reload, or loading
   librados before its first use), otherwise librados frames are not symbolized.
+- **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
+  (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
+  plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
+  `USE_GPU` do). `checkHarmfulEnvironment` clears `LD_LIBRARY_PATH`, so `librados.so.2` is found through the default
+  loader path or an absolute path (load-spike result, section 6.1).
 - **Comments to update.** "The main clickhouse binary does not use dlopen" in `CMakeLists.txt` and "dlopen is
   forbidden in our code" in `base/base/phdr_cache.h` are amended to name this single exception, and the remark about
   thread-local objects from other libraries in `contrib/llvm-project/libcxxabi/src/cxa_thread_atexit.cpp`, whose
@@ -1408,7 +1413,9 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   a glibc release and a glibc ASan build for it (`P1R.2`, `P3.3`). The sidecar fallback of the risk table (R1) is
   no longer the plan.
 - The export list of a full `-DUSE_MUSL=OFF` `clickhouse` binary is compared with the harness in
-  `design/clickhouse-on-ceph-load-spike.md` section 6. The aarch64 run is still open.
+  `design/clickhouse-on-ceph-load-spike.md` section 6: the allocator exports match the harness, but the real binary
+  overrides `dlopen` with a stub, so builds with the `rados` disk must disable it (section 4.2, `P1R.3`). The aarch64
+  run is still open (section 7 there).
 
 ### Changes in `P1R.1` (librados load-time spike, 2026-12-04)
 
