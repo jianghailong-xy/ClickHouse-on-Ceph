@@ -14,6 +14,11 @@ if (ADD_COMPACT_SYMBOLS_SECTION)
     add_subdirectory (compact-symbols)
 endif ()
 
+# P1R.1 throwaway spike
+if (ENABLE_LIBRADOS_SPIKE)
+    add_subdirectory (librados-spike)
+endif ()
+
 # Not used in packages
 if (ENABLE_UTILS)
     add_subdirectory (corrector_utf8)

@@ -117,9 +117,10 @@ background-I/O scheduling settings work unchanged.
 
 ### 4.2 Linking librados
 
-The glibc build of ClickHouse links glibc dynamically (`-lc -lm -lrt -lpthread -ldl`) but everything else
-statically, with its own libc++ and jemalloc; the `USE_MUSL` build is fully static (`-static-pie`,
-`cmake/linux/default_libs.cmake`). The librados **C++** API uses libstdc++ types and is ABI-incompatible with
+A glibc build of ClickHouse (`-DUSE_MUSL=OFF`) links glibc dynamically (`-lc -lm -lrt -lpthread -ldl`) but
+everything else statically, with its own libc++ and jemalloc. The **default** Linux build is not that: `USE_MUSL` is on
+by default and gives a fully static binary (`-static-pie`, `cmake/linux/default_libs.cmake`), which cannot `dlopen`.
+The librados **C++** API uses libstdc++ types and is ABI-incompatible with
 libc++, and building Ceph in `contrib/` is not maintainable.
 
 Decision D1: use the stable **C API** (`rados/librados.h`), loaded at runtime with `dlopen("librados.so.2")`
@@ -129,26 +130,30 @@ Supported build matrix:
 
 | Build | `rados` disk |
 |-------|--------------|
-| glibc release, debug, ASan, UBSan (x86_64, aarch64) | supported |
+| `-DUSE_MUSL=OFF`: glibc release, debug, ASan, UBSan (x86_64, aarch64) | supported; the only builds with the `rados` disk (D1, owner decision 2026-12-04) |
 | MSan, TSan | not supported (uninstrumented `.so` produces false positives / missed races); RADOS code is tested in ASan |
-| `USE_MUSL` (static-pie) | not supported: cannot load a glibc shared library |
+| `USE_MUSL` (static-pie, the default Linux build) | not supported, and not planned: cannot load a glibc shared library; it keeps using Ceph through RGW with `type=s3` |
 | macOS, FreeBSD | not supported |
 
 In unsupported builds the disk type is registered but throws `SUPPORT_IS_DISABLED` at creation. Those builds can
-still use Ceph through RGW with `type=s3`.
+still use Ceph through RGW with `type=s3`. The `rados` disk is therefore shipped as a separate glibc build
+(`-DUSE_MUSL=OFF`) for nodes that use Ceph natively; CI needs a glibc release build and a glibc ASan build for every
+`rados` job (`P1R.2`, `P3.3`).
 
 Rules that follow from loading a foreign shared library into the process:
 
-- **Allocators.** The binary is linked with `--no-export-dynamic` (`CMakeLists.txt`), so `librados.so` uses glibc
-  `malloc`, not jemalloc. Memory crosses the boundary only as caller-owned buffers (we pass our buffers to
+- **Allocators.** Although the binary is linked with `--no-export-dynamic`, a glibc build exports `malloc` and
+  related functions on purpose (`src/Common/malloc.cpp`), so `librados.so` uses ClickHouse's jemalloc (the ASan
+  allocator under ASan). Memory crosses the boundary only as caller-owned buffers (we pass our buffers to
   `rados_aio_write` / `rados_aio_read`). Every buffer returned by librados (`rados_getxattrs` iterators,
   operation outputs) is released with the matching librados function (`rados_getxattrs_end`, `rados_buffer_free`),
-  never with `free`. Memory allocated inside librados is not counted by `MemoryTracker`; this is documented and
-  bounded by the in-flight operation window.
+  never with `free`. Memory allocated inside librados is counted in the server total of `MemoryTracker`, but is never
+  refused; it is bounded by the in-flight operation window. `RTLD_DEEPBIND` is not used.
 - **Threads and callbacks.** librados completion callbacks run on librados' own finisher threads, which have no
   `ThreadStatus` and no `MemoryTracker`. Callbacks only store the result and signal a `std::promise` / eventfd;
   they never allocate through ClickHouse code, throw, or block. All further processing happens on ClickHouse
-  threads.
+  threads. Every function handed to librados is `noexcept`: an exception that propagates into a librados C++ frame
+  kills the process even with an updated unwinder cache, because the two unwinders do not mix.
 - **Buffer lifetime and cancellation.** An aio operation may complete after the query that issued it was
   cancelled. Each in-flight operation's buffer is owned by an operation record on the ClickHouse side. The librados
   callback never releases it (that would free ClickHouse memory on a librados thread); it only marks the record
@@ -157,18 +162,27 @@ Rules that follow from loading a foreign shared library into the process:
   buffers of in-flight operations. `rados_aio_cancel` is used where the linked Ceph version provides it (checked at
   load time).
 - **Unwinder cache.** ClickHouse caches program headers and replaces `dl_iterate_phdr` with a cached version
-  (`base/base/phdr_cache.h`). Its header warns that, unless `updatePHDRCache` is called after loading a shared
-  library, exception handling from that library does not work (`std::terminate`), and ClickHouse's own unwinding
-  (stack traces, the query profiler interrupting a thread inside a librados call, the fatal-signal handler) does
-  not see its frames. Therefore `updatePHDRCache` is called right after `dlopen`, and librados is never `dlclose`d
-  (the cache does not support unloading).
+  (`base/base/phdr_cache.h`). Unless `updatePHDRCache` is called after loading a shared library, ClickHouse's own
+  unwinding (stack traces, the query profiler interrupting a thread inside a librados call, the fatal-signal handler)
+  does not get past its frames, and LeakSanitizer reports false leaks. Therefore `updatePHDRCache` is called right
+  after `dlopen`, and librados is never `dlclose`d (the cache does not support unloading). `libceph-common` loads
+  plugins itself, so the cache is also refreshed after connecting.
+- **Symbol index.** `SymbolIndex` is built once. It must learn the libraries loaded later (a reload, or loading
+  librados before its first use), otherwise librados frames are not symbolized.
+- **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
+  (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
+  plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
+  `USE_GPU` do). `checkHarmfulEnvironment` clears `LD_LIBRARY_PATH`, so `librados.so.2` is found through the default
+  loader path or an absolute path (load-spike result, section 6.1).
 - **Comments to update.** "The main clickhouse binary does not use dlopen" in `CMakeLists.txt` and "dlopen is
-  forbidden in our code" in `base/base/phdr_cache.h` are amended to name this single exception. The
-  `--no-export-dynamic` flag stays, which is what keeps librados on its own allocator.
-- **Load-time risks, tested first in P1R** (unverified): whether the distribution's `librados.so.2` and
-  `libceph-common` load into this binary at all (static TLS exhaustion is a classic `dlopen` failure); whether they
-  pull in tcmalloc; and, with `nm -D`, that the binary exports no `malloc` (jemalloc here is built with the `je_`
-  prefix, so it should not). If any of these fails, the out-of-process sidecar below becomes the plan.
+  forbidden in our code" in `base/base/phdr_cache.h` are amended to name this single exception, and the remark about
+  thread-local objects from other libraries in `contrib/llvm-project/libcxxabi/src/cxa_thread_atexit.cpp`, whose
+  `__cxa_thread_atexit_impl` the loaded `libstdc++` uses.
+- **Load-time checks** (`P1R.1`, 2026-12-04, x86_64, `librados2` 18.2.7; full result in
+  `design/clickhouse-on-ceph-load-spike.md`): in glibc release and ASan builds `librados.so.2` loads, needs no static
+  TLS and no tcmalloc, and signal-handler unwinding passes through its frames after `updatePHDRCache`. The expected
+  "no exported `malloc`" does not hold (see Allocators); no problem was observed from sharing the allocator. In the
+  default musl build `dlopen` fails.
 - **Version skew.** A minimum tested Ceph release is fixed in P1R (initially Reef, 18.2). At load time, the
   presence of every required symbol is checked, and the disk fails to start with a clear exception listing missing
   ones.
@@ -1369,8 +1383,9 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
-- D1: librados C API loaded with `dlopen` for glibc builds (section 4.2); out-of-process sidecar as the fallback
-  if P1R shows instability.
+- D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
+  ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
+  the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
 - D2: a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
 - D3: buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
   against logical key ranges (section 7).
@@ -1389,6 +1404,26 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.1` follow-up (decision D1 recorded, 2026-12-04)
+
+- Section 12: D1 is recorded as decided by the owner on 2026-12-04: in-process C API, `rados` disk only in a separate
+  `-DUSE_MUSL=OFF` glibc build; the default musl binary uses Ceph through RGW S3; no sidecar.
+- Section 4.2: the build matrix says the `rados` disk is supported only in `-DUSE_MUSL=OFF` builds, and that CI needs
+  a glibc release and a glibc ASan build for it (`P1R.2`, `P3.3`). The sidecar fallback of the risk table (R1) is
+  no longer the plan.
+- The export list of a full `-DUSE_MUSL=OFF` `clickhouse` binary is compared with the harness in
+  `design/clickhouse-on-ceph-load-spike.md` section 6: the allocator exports match the harness, but the real binary
+  overrides `dlopen` with a stub, so builds with the `rados` disk must disable it (section 4.2, `P1R.3`). The aarch64
+  run is still open (section 7 there).
+
+### Changes in `P1R.1` (librados load-time spike, 2026-12-04)
+
+- Section 4.2: the default Linux build is static musl and cannot `dlopen`; `rados` needs a `-DUSE_MUSL=OFF` build.
+- Section 4.2: a glibc build exports `malloc`, so librados shares ClickHouse's allocator and its memory is counted.
+- Section 4.2: added the `noexcept` rule for functions handed to librados, the `SymbolIndex` and plugin-loading
+  requirements, and the measured load-time results. Section 12: D1 needs an owner decision about the build.
+- Full result: `design/clickhouse-on-ceph-load-spike.md`.
 
 ### Changes in `P1.3` (catalog schema library, 2026-12-04)
 
@@ -1591,7 +1626,7 @@ Gaps found while writing the project plan:
 
 | Item | Section | When |
 |------|---------|------|
-| Load-time behaviour of `librados.so.2` (static TLS, tcmalloc, exported `malloc`, unwinding) | 4.2 | P1R, first |
+| Load-time behaviour of `librados.so.2` (static TLS, tcmalloc, exported `malloc`, unwinding) | 4.2 | done in `P1R.1` on x86_64; aarch64 open |
 | `rados_aio_cancel` availability | 4.2 | P1R |
 | `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` | 4.6 | P1R |
 | `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | 4.7 | P1R |
