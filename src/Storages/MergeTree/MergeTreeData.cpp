@@ -5589,7 +5589,9 @@ void MergeTreeData::clearPartsFromFilesystemImplMaybeInParallel(const DataPartsV
         for (const auto & part : parts_to_remove_)
         {
             MergeTreePartInfo range_info = part->info;
-            range_info.level = static_cast<UInt32>(range_info.max_block - range_info.min_block);
+            /// With `MAX_LEVEL` containment depends only on the block ranges. A level derived from the width
+            /// of the range would not fit into `UInt32` for 64-bit block numbers.
+            range_info.level = MergeTreePartInfo::MAX_LEVEL;
             range_info.mutation = 0;
             independent_ranges_set.add(range_info, range_info.getPartNameV1());
         }
@@ -5606,7 +5608,6 @@ void MergeTreeData::clearPartsFromFilesystemImplMaybeInParallel(const DataPartsV
         {
             MergeTreePartInfo & range = independent_ranges.infos[i];
             DataPartsVector & parts_in_range = independent_ranges.parts[i];
-            range.level = MergeTreePartInfo::MAX_LEVEL;
             range.mutation = MergeTreePartInfo::MAX_BLOCK_NUMBER;
 
             parts_in_range.reserve(avg_range_size * 2);

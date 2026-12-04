@@ -2252,7 +2252,7 @@ bool StorageReplicatedMergeTree::checkPartsImpl(bool skip_sanity_checks)
         }
     }
 
-    const UInt64 parts_to_fetch_blocks = std::accumulate(parts_to_fetch.cbegin(), parts_to_fetch.cend(), 0,
+    const UInt64 parts_to_fetch_blocks = std::accumulate(parts_to_fetch.cbegin(), parts_to_fetch.cend(), UInt64{0},
         [&](UInt64 acc, const String & part_name)
         {
             if (const auto part_info = MergeTreePartInfo::tryParsePartName(part_name, format_version))
@@ -7726,7 +7726,7 @@ bool StorageReplicatedMergeTree::getFakePartCoveringAllPartsInPartition(
         /// Make sure we cover all parts in drop range.
         /// There might be parts with mutation version greater than current block number
         /// if some part mutation has been assigned after block number allocation, but before creation of DROP_RANGE entry.
-        mutation_version = MergeTreePartInfo::MAX_BLOCK_NUMBER;
+        mutation_version = MergeTreePartInfo::REPLICATED_DROP_RANGE_MUTATION;
     }
 
     if (for_replace_range)

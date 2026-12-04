@@ -103,7 +103,7 @@ std::optional<MergeTreePartInfo> MergeTreePartInfo::tryParsePartName(
     Int64 min_block_num = 0;
     Int64 max_block_num = 0;
     UInt32 level = 0;
-    UInt32 mutation = 0;
+    Int64 mutation = 0;
 
     if (!tryReadIntText(min_block_num, in)
         || !checkChar('_', in)
@@ -122,7 +122,8 @@ std::optional<MergeTreePartInfo> MergeTreePartInfo::tryParsePartName(
     {
         if (!checkChar('_', in)
             || !tryReadIntText(mutation, in)
-            || !in.eof())
+            || !in.eof()
+            || mutation < 0)
         {
             return std::nullopt;
         }

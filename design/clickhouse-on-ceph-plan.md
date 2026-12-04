@@ -1,7 +1,9 @@
 # ClickHouse on Ceph: project plan
 
-Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6. Section references ("§5.7")
-point into that document. Work item IDs (`P1.3`) are stable and meant to be used in task trackers and PR titles.
+Status: draft 3, 2026-12-01. Derived from `design/clickhouse-on-ceph.md`, revision 6; revision 7 (the protocol
+specification of `P0.1`, `design/clickhouse-on-ceph-protocol.md`) changes no item, dependency, or size. Section
+references ("§5.7") point into the design document. Work item IDs (`P1.3`) are stable and meant to be used in task
+trackers and PR titles.
 
 ## 1. Goal and scope
 
@@ -36,9 +38,15 @@ Entry: design revision 5 accepted as the baseline; D2 and D9 agreed in principle
 
 Exit:
 
-- [ ] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
+- [x] Written protocol specification: every Keeper `multi` of §5.5–§5.9, §9 listed with its operations and checks.
+      Delivered by `P0.1` in `design/clickhouse-on-ceph-protocol.md`; reviewed in three rounds (its section 15).
 - [ ] Model checked with zero violations for all invariants of §10, with each of the 13 listed adversaries enabled.
-- [ ] Model sources and the check configuration committed; the run is reproducible with one command.
+      `P0.4`: every invariant holds under all 14 adversaries that §10 now lists, in the bounds stated in
+      `utils/scmt-model/README.md`, adversary 5 (Keeper restored from an older snapshot) only with the runbook rule of
+      the protocol specification's section 14 (`restore_latched`); without it a restore point after the last
+      `gc_generation` bump loses data written after it (`restore_b`), which the runbook (`P6.3`) or `P1.16` closes.
+- [x] Model sources and the check configuration committed; the run is reproducible with one command.
+      `utils/scmt-model/run.sh` (`P0.2`–`P0.4`).
 - [ ] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done.
 - [ ] Keeper semantics confirmed by tests: consecutive sequence numbers in a `multi`, no numbers consumed by a
       failed `multi`, linearizable `sync`.
@@ -175,12 +183,12 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P0.1 | Protocol specification: every `multi` of §5.5–§5.9 and §9 as an operation list with checks; Keeper layout of §5.2 frozen | new `design/` document | — | M, 2 | review |
 | P0.2 | Model, part 1: catalog log with groups, block numbers `2 · seq` and `2P + 1`, insert / merge / range-drop / part-drop commits, fences from applied state, `layout_version`, `mutation_fence`, patch fences | new `utils/scmt-model/` (TLA+ or P) | P0.1 | L, 3 | model |
 | P0.3 | Model, part 2: blobset state machine and R1–R3, GC steps 1–4, GC horizon protocol, snapshots and truncation, reader registration and serving gate, multi-step operations | same | P0.2 | L, 4 | model |
-| P0.4 | Adversaries and invariants of §10: all 13 adversaries, all invariants, bounded configurations documented | same | P0.3 | M, 2 | model |
+| P0.4 | Adversaries and invariants of §10: all 13 adversaries, all invariants, bounded configurations documented; the writes that `P0.2` and `P0.3` leave to it (node registry, leader election and fencing, merge assignments, `M-BOOTSTRAP`, `M-GC-LATCH` / `M-GC-GENERATION` / `M-GC-CLOCK`, the table lifecycle, `M-DEDUP-CLEANUP`, `M-ATTACH-COPY`, `M-OP-DONE`, `M-BUCKET-MAP`; "Not in part 2" of `utils/scmt-model/README.md`) | same | P0.3 | M, 2 | model |
 | P0.5 | `MAX_BLOCK_NUMBER` audit and 64-bit range: list the uses (`MergeTreePartInfo.h`, `MergeTreeData.cpp`, `StorageReplicatedMergeTree.cpp`, `ReplicatedMergeTreeQueue.cpp`, `Compaction/MergePredicates/DistributedMergePredicate.h`), raise the limit for the engine; audit assumptions that block numbers are consecutive or always inserted blocks (§13) | `src/Storages/MergeTree/MergeTreePartInfo.{h,cpp}`, `MergeTreeData.cpp`, `PatchParts/` | — | M, 2 | `sql` (part names with large block numbers), existing suite |
-| P0.6 | Keeper semantics: tests that a `multi` creates consecutive sequential nodes, a failed `multi` consumes none, the counter survives 10^10 (name width), `sync` is linearizable (§13); confirm `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` feature flags | `src/Coordination/KeeperStorageImpl.cpp`, `KeeperStateMachine.cpp`, `src/Common/ZooKeeper/KeeperFeatureFlags.h`, `src/Coordination/tests/` | — | S, 1 | `sh` with `keeper-client`; gtest in `src/Coordination/tests/` only where a `.sh` test cannot reach |
+| P0.6 | Keeper semantics: tests that a `multi` creates consecutive sequential nodes, a failed `multi` consumes none, the counter survives 10^10 (name width; this crosses the 2^31 wrap of the parent's `int32` `cversion`, protocol specification §14), `sync` is linearizable (§13); confirm `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` feature flags | `src/Coordination/KeeperStorageImpl.cpp`, `KeeperStateMachine.cpp`, `src/Common/ZooKeeper/KeeperFeatureFlags.h`, `src/Coordination/tests/` | — | S, 1 | `sh` with `keeper-client`; gtest in `src/Coordination/tests/` only where a `.sh` test cannot reach |
 | P0.7 | `readers/*` write rate: batching interval for pinned and applied positions with many tables; decide per-table or per-node aggregation (§13) | P0.1 document | P0.1 | S, 0.5 | analysis + `P0.9` numbers |
 | P0.8 | Fault-injection test plan: failpoints between blob write, manifest write, and commit; unknown-outcome `multi` | P0.1 document, `src/Common/FailPoint.cpp` (list only) | P0.1 | S, 1 | review |
-| P0.9 | Keeper capacity prototype: synthetic catalog workload (§6 node sizes, 5–10 operations per commit) | `utils/keeper-bench` configuration | P0.1 | S, 1 | bench |
+| P0.9 | Keeper capacity prototype: synthetic catalog workload (§6 node sizes; operations per commit from the protocol specification §12.3, 12 for a one-part insert) | `utils/keeper-bench` configuration | P0.1 | S, 1 | bench |
 | P0.10 | Decision record for D1–D10 | this plan, section 7 | P0.4, P0.5, P0.6, P0.12 | S, 0.5 | sign-off |
 | P0.11 | Performance baseline before any engine code lands: ClickBench (`hits`), a TPC-H subset, insert throughput (sync and async), merge throughput, and startup time with many parts, on `MergeTree` (local NVMe) and `ReplicatedMergeTree` on `s3` (MinIO) with the filesystem cache; later re-run on Ceph through RGW. Fixed hardware, pinned commit, results stored with the plan | `tests/performance/scripts/perf.py`, `clickhouse-benchmark`, new `design/perf-baseline/` report | — | M, 2 | bench |
 | P0.12 | Performance targets for the new engine against `P0.11`, recorded in section 7 with the decisions. Defaults to adjust: warm-cache `SELECT` within 10% of `ReplicatedMergeTree` on `s3`; cold reads on `rados` no slower than `s3` through RGW; insert p99 latency bounded by one Keeper round trip plus the object write; merge throughput on merge nodes at least that of `ReplicatedMergeTree` | this plan, section 7 | P0.11 | S, 0.5 | review |

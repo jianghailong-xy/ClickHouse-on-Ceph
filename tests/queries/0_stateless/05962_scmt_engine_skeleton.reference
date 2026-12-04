@@ -1,0 +1,19 @@
+SharedCatalogAggregatingMergeTree	0	1
+SharedCatalogCoalescingMergeTree	0	1
+SharedCatalogCollapsingMergeTree	0	1
+SharedCatalogGraphiteMergeTree	0	1
+SharedCatalogMergeTree	0	1
+SharedCatalogReplacingMergeTree	0	1
+SharedCatalogSummingMergeTree	0	1
+SharedCatalogVersionedCollapsingMergeTree	0	1
+scmt_aggregating	SharedCatalogAggregatingMergeTree
+scmt_coalescing	SharedCatalogCoalescingMergeTree
+scmt_collapsing	SharedCatalogCollapsingMergeTree
+scmt_ordinary	SharedCatalogMergeTree
+scmt_replacing	SharedCatalogReplacingMergeTree
+scmt_summing	SharedCatalogSummingMergeTree
+scmt_versioned_collapsing	SharedCatalogVersionedCollapsingMergeTree
+blobset_owner_timeout	600
+bucket_count	16
+orphan_grace	86400
+session_loss_query_grace	30

@@ -8,9 +8,12 @@
 
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/Stopwatch.h>
 
+#include <limits>
 #include <map>
+#include <thread>
 #include <unordered_set>
 
 TEST_P(CoordinationTest, TestSystemNodeModify)
@@ -3455,6 +3458,351 @@ TEST_P(CoordinationTest, ReadViewStableCountAndRepeatedNext)
     EXPECT_EQ(view->getNodeCount(), count_before);
     EXPECT_FALSE(view->next(path, node_data, stats));
     EXPECT_FALSE(view->next(path, node_data, stats));
+}
+
+/// P0.6: Keeper semantics the catalog log relies on (design section 5.4 and 13).
+/// A `multi` creating sequential children of one parent gets consecutive numbers, a failed `multi`
+/// consumes none, the counter is separate from `cversion` and passes 10^10 (names get longer than 10 digits).
+TEST_P(CoordinationTest, TestSequentialNumbersInMulti)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        EXPECT_GE(responses.size(), 1);
+        return responses[0].response;
+    };
+
+    const auto create = [](const String & path, bool sequential)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_sequential = sequential;
+        return request;
+    };
+
+    const auto multi_of = [&](const Requests & ops) { return std::make_shared<ZooKeeperMultiRequest>(ops, ACLs{}); };
+
+    const auto created_paths = [](const Coordination::ResponsePtr & response)
+    {
+        std::vector<String> paths;
+        for (const auto & sub : dynamic_cast<const ZooKeeperMultiResponse &>(*response).responses)
+            paths.push_back(dynamic_cast<const ZooKeeperCreateResponse &>(*sub).path_created);
+        return paths;
+    };
+
+    ASSERT_EQ(run(create("/log", false))->error, Error::ZOK);
+
+    /// Consecutive numbers within one multi; a non-sequential create also advances the counter.
+    auto response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-0000000000", "/log/entry-0000000001", "/log/entry-0000000002"}));
+
+    ASSERT_EQ(run(create("/log/plain", false))->error, Error::ZOK);
+
+    /// A failed multi consumes no numbers.
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCheckRequest("/nonexistent", -1)}));
+    {
+        /// The multi reports the failure in the per-operation results.
+        const auto & sub_responses = dynamic_cast<const ZooKeeperMultiResponse &>(*response).responses;
+        bool any_failed = false;
+        for (const auto & sub : sub_responses)
+            any_failed |= sub->error != Error::ZOK;
+        ASSERT_TRUE(any_failed);
+    }
+
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    /// 3 sequential + 1 plain create precede, so the next number is 4.
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-0000000004", "/log/entry-0000000005"}));
+
+    /// Push the counter beyond 10^10 and beyond the int32 range, independently of cversion.
+    KeeperNodeStats stats;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    const int32_t cversion_before = stats.cversion;
+    stats.setSeqNum(9'999'999'999);
+    storage.nodes_storage->updateCommittedNode("/log", &stats, std::nullopt, nullptr);
+    /// Drop the cached uncommitted copy of `/log`, which would otherwise shadow the edited stats.
+    storage.nodes_storage->cleanupUncommittedState(zxid);
+
+    response = run(multi_of({
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential),
+        zkutil::makeCreateRequest("/log/entry-", "", zkutil::CreateMode::PersistentSequential)}));
+    ASSERT_EQ(response->error, Error::ZOK);
+    EXPECT_EQ(created_paths(response), (std::vector<String>{"/log/entry-9999999999", "/log/entry-10000000000", "/log/entry-10000000001"}));
+
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    EXPECT_EQ(stats.getSeqNum(), 10'000'000'002);
+    EXPECT_LT(stats.cversion, cversion_before + 100);
+}
+
+/// P0.6: the feature flags for `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` are enabled by default.
+TEST_P(CoordinationTest, TestFenceFeatureFlagsEnabledByDefault)
+{
+    using namespace DB;
+    EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CheckNotExists));
+    EXPECT_TRUE(this->keeper_context->isOperationSupported(Coordination::OpNum::CreateIfNotExists));
+}
+
+/// P0.6: the parent's `cversion` is `int32` and wraps; the sequence number is a separate `int64` and must not be affected.
+TEST_P(CoordinationTest, TestSequentialNumbersAcrossCversionWrap)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto create = [&](const String & path, bool sequential)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_sequential = sequential;
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        EXPECT_EQ(responses.at(0).response->error, Error::ZOK);
+        return dynamic_cast<const ZooKeeperCreateResponse &>(*responses.at(0).response).path_created;
+    };
+
+    create("/log", false);
+    KeeperNodeStats stats;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    stats.cversion = std::numeric_limits<int32_t>::max() - 1;
+    storage.nodes_storage->updateCommittedNode("/log", &stats, std::nullopt, nullptr);
+    /// Drop the cached uncommitted copy of `/log`, which would otherwise shadow the edited stats.
+    storage.nodes_storage->cleanupUncommittedState(zxid);
+
+    /// The second and third creates pass the `int32` maximum of `cversion`.
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000000");
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000001");
+    EXPECT_EQ(create("/log/entry-", true), "/log/entry-0000000002");
+
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/log", &stats, nullptr));
+    EXPECT_EQ(stats.getSeqNum(), 3);
+    EXPECT_LT(stats.cversion, 0); /// wrapped
+}
+
+/// P0.6, K8: `try_remove` returns `ZOK` without removing when the node is missing, the version differs, or it has children.
+/// A plain `remove` fails with `ZNONODE`, `ZBADVERSION`, `ZNOTEMPTY`.
+TEST_P(CoordinationTest, TestTryRemoveSemantics)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        return responses.at(0).response->error;
+    };
+    const auto create = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        return run(request);
+    };
+    const auto remove = [&](const String & path, int32_t version, bool try_remove)
+    {
+        auto request = std::make_shared<ZooKeeperRemoveRequest>();
+        request->path = path;
+        request->version = version;
+        request->try_remove = try_remove;
+        return run(request);
+    };
+    const auto exists = [&](const String & path) { return storage.nodes_storage->getCommittedNodeSimple(path, nullptr, nullptr); };
+
+    ASSERT_EQ(create("/a"), Error::ZOK);
+    ASSERT_EQ(create("/a/child"), Error::ZOK);
+
+    /// Children.
+    EXPECT_EQ(remove("/a", -1, false), Error::ZNOTEMPTY);
+    EXPECT_EQ(remove("/a", -1, true), Error::ZOK);
+    EXPECT_TRUE(exists("/a"));
+    /// Version mismatch.
+    EXPECT_EQ(remove("/a/child", 42, false), Error::ZBADVERSION);
+    EXPECT_EQ(remove("/a/child", 42, true), Error::ZOK);
+    EXPECT_TRUE(exists("/a/child"));
+    /// Missing node, and missing parent.
+    EXPECT_EQ(remove("/a/missing", -1, false), Error::ZNONODE);
+    EXPECT_EQ(remove("/a/missing", -1, true), Error::ZOK);
+    EXPECT_EQ(remove("/x/missing", -1, true), Error::ZOK);
+    /// A leaf with matching version is removed.
+    EXPECT_EQ(remove("/a/child", 0, true), Error::ZOK);
+    EXPECT_FALSE(exists("/a/child"));
+}
+
+/// P0.6, K11: Keeper does not reject a request of a closed session. An ephemeral node created by such a late request
+/// is removed again because applying the request registers the session in the expiry queue (timeout 0), so it is
+/// reported by `getDeadSessions`, and `Close` for it removes the node.
+TEST_P(CoordinationTest, TestLateRequestOfClosedSession)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    int64_t zxid = 1;
+    const int64_t session = 7;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+    storage.addSessionID(session, 10'000);
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, session, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, session, zxid);
+        ++zxid;
+        return responses;
+    };
+    const auto create_ephemeral = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->is_ephemeral = true;
+        return run(request).at(0).response->error;
+    };
+    const auto exists = [&](const String & path) { return storage.nodes_storage->getCommittedNodeSimple(path, nullptr, nullptr); };
+
+    ASSERT_EQ(create_ephemeral("/before"), Error::ZOK);
+    run(std::make_shared<ZooKeeperCloseRequest>());
+    EXPECT_FALSE(exists("/before"));
+    EXPECT_TRUE(storage.getDeadSessions().empty());
+
+    /// The late request is not rejected, and its node survives until the session is expired again.
+    ASSERT_EQ(create_ephemeral("/late"), Error::ZOK);
+    EXPECT_TRUE(exists("/late"));
+
+    /// The session was registered with timeout 0: it becomes dead within one expiry interval.
+    Stopwatch watch;
+    while (storage.getDeadSessions().empty() && watch.elapsedSeconds() < 30)
+        std::this_thread::yield();
+    ASSERT_EQ(storage.getDeadSessions(), std::vector<int64_t>{session});
+
+    /// The session cleaner then sends `Close`, which removes the ephemeral node.
+    run(std::make_shared<ZooKeeperCloseRequest>());
+    EXPECT_FALSE(exists("/late"));
+    EXPECT_TRUE(storage.getDeadSessions().empty());
+}
+
+/// The `int32` counters `cversion`, `version` and `aversion` wrap like in ZooKeeper (Java): `INT32_MAX + 1` is `INT32_MIN`.
+/// A plain `++` was signed overflow, which is undefined behaviour.
+TEST_P(CoordinationTest, TestStatCountersWrapAround)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    constexpr int32_t max_value = std::numeric_limits<int32_t>::max();
+    constexpr int32_t min_value = std::numeric_limits<int32_t>::min();
+
+    int64_t zxid = 1;
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    const auto run = [&](const std::shared_ptr<ZooKeeperRequest> & request)
+    {
+        storage.preprocessRequest(request, 1, 0, zxid, /*check_acl=*/true, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, zxid);
+        ++zxid;
+        return responses.at(0).response->error;
+    };
+    const auto create = [&](const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        return run(request);
+    };
+    const auto set = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperSetRequest>();
+        request->path = path;
+        request->data = "x";
+        request->version = version;
+        return run(request);
+    };
+    const auto set_acl = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperSetACLRequest>();
+        request->path = path;
+        request->acls = {ACL{.permissions = ACL::All, .scheme = "world", .id = "anyone"}};
+        request->version = version;
+        return run(request);
+    };
+    const auto check = [&](const String & path, int32_t version)
+    {
+        auto request = std::make_shared<ZooKeeperCheckRequest>();
+        request->path = path;
+        request->version = version;
+        return run(request);
+    };
+    const auto get_stats = [&](const String & path)
+    {
+        KeeperNodeStats stats;
+        EXPECT_TRUE(storage.nodes_storage->getCommittedNodeSimple(path, &stats, nullptr));
+        return stats;
+    };
+    /// Edit the committed stats, and drop the cached uncommitted copy, which would otherwise shadow them.
+    const auto edit_stats = [&](const String & path, auto && edit)
+    {
+        KeeperNodeStats stats = get_stats(path);
+        edit(stats);
+        storage.nodes_storage->updateCommittedNode(path, &stats, std::nullopt, nullptr);
+        storage.nodes_storage->cleanupUncommittedState(zxid);
+    };
+
+    ASSERT_EQ(create("/node"), Error::ZOK);
+
+    /// `cversion` of the parent, on creating a child.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.cversion = max_value; });
+    ASSERT_EQ(create("/node/child"), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").cversion, min_value);
+    /// Removing a child bumps it as well.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.cversion = max_value; });
+    {
+        auto request = std::make_shared<ZooKeeperRemoveRequest>();
+        request->path = "/node/child";
+        ASSERT_EQ(run(request), Error::ZOK);
+    }
+    EXPECT_EQ(get_stats("/node").cversion, min_value);
+
+    /// `version`, on `set`.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.version = max_value; });
+    ASSERT_EQ(set("/node", max_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").version, min_value);
+    EXPECT_EQ(set("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(check("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(check("/node", min_value), Error::ZOK);
+    EXPECT_EQ(set("/node", min_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").version, min_value + 1);
+
+    /// `aversion`, on `setACL`.
+    edit_stats("/node", [&](KeeperNodeStats & stats) { stats.aversion = max_value; });
+    ASSERT_EQ(set_acl("/node", max_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").aversion, min_value);
+    EXPECT_EQ(set_acl("/node", max_value), Error::ZBADVERSION);
+    EXPECT_EQ(set_acl("/node", min_value), Error::ZOK);
+    EXPECT_EQ(get_stats("/node").aversion, min_value + 1);
 }
 
 #endif

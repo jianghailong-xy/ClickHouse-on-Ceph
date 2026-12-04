@@ -1,0 +1,185 @@
+name	expect	about
+ingest	pass	three inserts and two concurrent merge executors in one partition, two lost responses: block numbers 2 * seq, consumption with version 0, exactly-once commits
+drop	pass	a two-partition insert block, two merge executors, DROP PARTITION, DROP PART, two lost responses: range fences from the applied state
+truncate	pass	TRUNCATE (table_fence) and DROP PARTITION against merges and inserts in two partitions, two lost responses
+mutation	pass	a mutation of one partition, merges and MUTATE results, two lost responses: mutation versions 2 * s, the merge predicate, data versions
+alter	pass	a layout-changing ALTER with conversion and a metadata-only ALTER against inserts, a mutation and merges: layout_version, mutation_fence, the metadata check of M-MUTATION
+kill	pass	KILL MUTATION racing MUTATE results and merges, two lost responses
+patch	pass	a lightweight update against a mutation between P and Q, inserts, merges applying patches, the removal of obsolete patch parts: patch fences, mutation_fence, 2P + 1
+updates	pass	two lightweight updates racing on a partition, a range drop of a touched partition, two lost responses: patch fence lifecycle, patch versions increasing in commit order
+detach	pass	DETACH PART and DETACH PARTITION / ATTACH against a lightweight update: I-PATCH, the patch fence bump of DETACH
+detached	pass	ATTACH racing DROP DETACHED, merges of re-attached parts, two lost responses
+layout	pass	ATTACH of a part detached before a conversion, merges and MUTATE across a conversion, two lost responses: the attach layout rule, I-LAYOUT
+mixed	pass	inserts, a merge executor, a mutation, a lightweight update, and DROP PARTITION in one partition
+dedup	pass	an asynchronous insert whose sub-inserts are duplicated by two other inserts, DROP PARTITION and M-DEDUP-CLEAR, two lost responses
+f1	InvExactlyOnce	F1 pre-fix: M-MUTATION of draft 1 checks the metadata before its guard; a re-issue commits it twice
+f2	InvExactlyOnce	F2 pre-fix: the deduplicated async insert is rewritten into a new blobset, the old one stays writing; its lost multi applies after DROP PARTITION
+f3	InvRows	F3 pre-fix: M-DETACH of draft 1 neither validates unapplied patches nor bumps the patch fence; an update is lost
+mut_no_fence_check	InvNoSkippedGroup	merges without FENCE-CHECK resurrect a dropped partition
+mut_fence_from_keeper	InvNoSkippedGroup	a merge planned on a lagging basis reads the fence version from Keeper (forbidden by I-BASIS)
+mut_merge_any_version	InvNoSkippedGroup	merges remove source records with any version: a detached part is consumed
+mut_no_layout_check	InvLayout	inserts without LAYOUT-CHECK: a part written under the old layout misses the conversion
+mut_no_mfence_check	InvRows	lightweight updates without the mutation_fence check: an update is lost behind a MUTATE result
+mut_no_merge_predicate	InvRows	merges across a pending mutation version apply it to rows inserted after it
+mut_dedup_clear_all	InvDedup	M-DEDUP-CLEAR also removes hashes created after the drop's header: the same block is inserted twice
+mut_no_attach_layout_rule	InvLayout	ATTACH of a part detached before a conversion is not refused
+gc_merge	pass	GC steps 1-2 and M-HORIZON-ADVANCE after a merge, a lost response: M-GC-COLLECT-PART, M-GC-DELETE, M-GC-REMOVE-BLOBSET; outcome resolution of a commit whose blobset GC deleted
+gc_ingest	pass	configuration ingest with GC: collection and deletion racing two merge executors and merges of merged parts
+gc_drop	pass	GC after DROP PARTITION and merges: records of covered parts removed with version 0, blobsets shared by two partitions
+gc_mutate	pass	GC of a part whose MUTATE result reuses its blobset: M-GC-DELETE fails with ZNOTEMPTY while referenced (R1)
+gc_detach	pass	GC of detached, re-attached, and dropped detached parts
+gc_zombie	pass	GC abandons the attempts of owners it declares dead while they go on: their commits fail on the guard, zombie writers write objects after the abandonment and after the removal of the blobset, the orphan scan
+gc_intent	pass	lost intents applied late (K12), the self-cleanup and GC abandoning them, against the writers' own attempts
+reader	pass	a reader registering, serving a query, updating its pin, and unregistering, against M-HORIZON-ADVANCE and the collection of a dropped part: the serving gate, registrations racing the horizon (adversaries 7, 12)
+reader_loss	pass	a reader losing its session: the server closes it before or after the client notices, a late registration of the closed session (K11), the node vanishing while the reader tails the log (adversary 9)
+trunc	pass	snapshots and truncation against a reader that registers, loses its session, and reloads: registrations racing M-TRUNCATE (adversary 13), truncation detection
+op_attach	pass	ATTACH PARTITION FROM with a zombie owner: M-OP-PIN, M-OP-REF, M-OP-COMMIT-ATTACH, M-OP-RELEASE, M-OP-FINISH, M-GC-OP-ABANDON, M-GC-OP-CLEANUP, M-GC-RELEASED
+op_replace	pass	REPLACE PARTITION FROM racing a merge of its sources: M-OP-COMMIT-REPLACE, the fence bump, copies of removed sources
+op_drop	pass	ATTACH PARTITION FROM against DROP PART of its source and GC: the operation's serving gate, its pin holding the dropped source
+op_layout	pass	ATTACH PARTITION FROM against an ALTER with conversion: the layout rule and LAYOUT-CHECK of the final commit
+op_trunc	pass	an operation pinned while GC publishes snapshots and truncates the log (the operation's pin in the bound)
+op_trunc_free	pass	open item of protocol specification 14: the operation's pin does not hold the log back
+backup	pass	an in-place backup, its restore, and its deletion against DROP PARTITION and GC: M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, M-RESTORE-ATTACH, M-BACKUP-DELETE, M-BACKUP-RELEASE, M-BACKUP-FINISH
+w_merge_race	WitMergeRace	reachability in configuration ingest: two merges race for a part
+w_merge_fenced	WitMergeFenced	reachability in configuration drop: a merge planned before DROP PARTITION fails its fence check
+w_lost_applied	WitLostApplied	reachability in configuration drop: a commit with a lost response is resolved as applied
+w_lost_not_applied	WitLostNotApplied	reachability in configuration drop: a commit with a lost response is resolved as not applied
+w_truncate_fenced	WitMergeFenced	reachability in configuration truncate: a merge planned before TRUNCATE fails its fence check
+w_mutate	WitMutateCommitted	reachability in configuration mutation: a MUTATE result is committed
+w_insert_layout	WitInsertLayoutConflict	reachability in configuration alter: an insert fails LAYOUT-CHECK after the ALTER
+w_killed_mutated	WitKilledButMutated	reachability in configuration kill: a MUTATE result of a killed mutation stays
+w_update_recomputed	WitUpdateRecomputed	reachability in configuration patch: a lightweight update is recomputed at a new P
+w_patch_materialized	WitPatchMaterialized	reachability in configuration patch: a merge or MUTATE materializes a patch
+w_obsolete_patch	WitObsoletePatchDropped	reachability in configuration patch: an obsolete patch part is dropped
+w_updates_recomputed	WitUpdateRecomputed	reachability in configuration updates: racing lightweight updates are recomputed
+w_detach_refused	WitDetachRefused	reachability in configuration detach: DETACH is refused while a patch is unapplied
+w_detach_retried	WitDetachRetried	reachability in configuration detach: DETACH fails the patch fence and is retried
+w_attach_applied	WitAttachApplied	reachability in configuration detached: a detached part is attached again
+w_attach_refused	WitAttachRefused	reachability in configuration layout: ATTACH is refused below the last conversion layout
+w_dedup_rewrite	WitDedupRewrite	reachability in configuration dedup: an insert filters duplicated sub-inserts and commits the rest
+w_dedup_lost	WitLostApplied	reachability in configuration dedup: a deduplicating insert with lost responses is resolved
+mut_collect_ignores_horizon	InvNoDeleteReadable	mutant of configuration reader: GC collects parts removed after the horizon: a query of a registered reader loses its objects
+mut_gc_delete_try_remove	InvR1R2	mutant of configuration gc_mutate: M-GC-DELETE removes refs with TRY_REMOVE (K8): a blobset still referenced by a MUTATE result is deleted
+mut_abandon_any_version	InvGCSound	mutant of configuration gc_zombie: M-GC-ABANDON sets the blobset with any version: GC abandons a committed blobset, and its removal of refs meets the part's reference (ZNOTEMPTY, which the specification excludes)
+mut_orphan_check_before_list	InvGCSound	mutant of configuration gc_zombie: the orphan scan reads the blobset nodes before it lists the objects: objects of a new blobset are candidates
+mut_horizon_ignores_readers	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE ignores the readers' pins
+mut_horizon_any_version	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE sets gc_horizon with any version: a registration between its listing and its write is missed
+mut_reg_no_horizon_set	InvH1	mutant of configuration reader: M-READER-REGISTER without the same-value set of gc_horizon
+mut_pin_applied_only	InvH1	mutant of configuration reader: M-READER-REGISTER pins the applied position instead of max(applied, H)
+mut_no_serving_gate	InvNoDeleteReadable	mutant of configuration reader: a reader serves before it has applied its pin
+mut_update_pin_applied	InvNoDeleteReadable	mutant of configuration reader: M-READER-UPDATE pins the applied position while a query runs at an older one
+mut_reg_no_snapshot_set	InvT1	mutant of configuration trunc: M-READER-REGISTER without the same-value set of snapshot
+mut_trunc_ignores_readers	InvT1	mutant of configuration trunc: M-TRUNCATE ignores the readers' applied positions
+mut_trunc_any_version	InvT1	mutant of configuration trunc: M-TRUNCATE sets snapshot with any version: a registration between its listing and its write is missed
+mut_trunc_ignores_snapshot	InvT1	mutant of configuration trunc: M-TRUNCATE truncates past the published snapshot
+mut_reg_no_reload	InvT1	mutant of configuration trunc: M-READER-REGISTER keeps a state the truncation has passed instead of loading the snapshot
+mut_horizon_ignores_ops	InvH1	mutant of configuration op_attach: M-HORIZON-ADVANCE ignores the pins of operations
+mut_op_pin_no_horizon_set	InvH1	mutant of configuration op_attach: M-OP-PIN without the same-value set of gc_horizon
+mut_op_pin_no_snapshot_set	InvT1	mutant of configuration op_trunc: M-OP-PIN without the same-value set of snapshot
+mut_op_pin_applied_only	InvH1	mutant of configuration op_drop: M-OP-PIN pins the owner's applied position instead of max(applied, H)
+mut_op_no_gate	InvNoDeleteReadable	mutant of configuration op_drop: an operation takes its sources before it has applied its pin: it takes a dropped part whose blobset GC has deleted
+mut_op_ref_no_check	InvOps	mutant of configuration op_attach: M-OP-REF without the check of the operation record
+mut_op_commit_any_version	InvOps	mutant of configuration op_attach: the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it
+mut_op_no_layout_check	InvLayout	mutant of configuration op_layout: the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK
+mut_op_convert_no_check	InvOps	mutant of configuration backup: M-OP-BACKUP-CONVERT without the check of the operation record
+mut_op_activate_any_version	InvOps	mutant of configuration backup: M-BACKUP-ACTIVATE sets the operation record with any version: a zombie owner activates after GC abandoned it
+mut_restore_any_version	InvOps	mutant of configuration backup: M-RESTORE-ATTACH sets the restore record with any version: a zombie restore commits after GC abandoned it
+mut_restore_no_backup_check	InvOps	mutant of configuration backup: M-RESTORE-ATTACH without the check of the backup
+w_deleted	WitDeleted	reachability in configuration gc_merge: GC deletes the objects of a merged part's blobset
+w_resolved_gone	WitResolvedGone	reachability in configuration gc_merge: a lost response is resolved after GC removed the committing blobset
+w_gc_abandoned	WitGCAbandoned	reachability in configuration gc_zombie: GC abandons a writing attempt whose owner goes on
+w_zombie_wrote	WitZombieWrote	reachability in configuration gc_zombie: a zombie writer writes objects after the abandonment
+w_orphan_deleted	WitOrphanDeleted	reachability in configuration gc_zombie: the orphan scan deletes a zombie's objects
+w_self_clean	WitSelfClean	reachability in configuration gc_intent: the self-cleanup abandons a lost intent
+w_hz_race	WitHzRace	reachability in configuration reader: M-HORIZON-ADVANCE fails on a registration between listing and write
+w_reg_failed	WitRegFailed	reachability in configuration reader: a registration fails on a same-value set and is retried
+w_gated	WitGated	reachability in configuration reader: a reader registered below the horizon passes its serving gate
+w_query_held	WitQueryHeld	reachability in configuration reader: a query reads a part that GC knows to be removed
+w_stale_node	WitStaleNode	reachability in configuration reader_loss: a late registration creates a node of a closed session
+w_vanished	WitVanished	reachability in configuration reader_loss: a reader whose node vanished still serves
+w_truncated	WitTruncated	reachability in configuration trunc: log entries are deleted
+w_tr_race	WitTrRace	reachability in configuration trunc: M-TRUNCATE fails on a registration between listing and write
+w_reload	WitReload	reachability in configuration trunc: a reader finds the log truncated past it and loads the snapshot
+w_op_applied	WitOpApplied	reachability in configuration op_attach: ATTACH PARTITION FROM commits
+w_op_zombie	WitOpZombie	reachability in configuration op_attach: GC abandons an operation whose owner goes on and stops
+w_op_cleanup	WitOpCleanup	reachability in configuration op_attach: GC removes the references of an abandoned operation
+w_released	WitReleased	reachability in configuration op_attach: a released record is removed by M-GC-RELEASED
+w_op_source_gone	WitOpSourceGone	reachability in configuration op_replace: REPLACE PARTITION FROM commits copies of sources merged away after they were taken
+w_op_retried	WitOpRetried	reachability in configuration op_layout: a final commit fails LAYOUT-CHECK and is retried
+w_op_reload	WitOpReload	reachability in configuration op_trunc: an operation's applier finds its next entry deleted and reloads
+w_trunc_past_op	WitTruncPastOp	reachability in configuration op_trunc_free: truncation passes the pin of a running operation
+w_restored	WitRestored	reachability in configuration backup: a backup is restored
+w_restore_failed	WitRestoreFailed	reachability in configuration backup: a restore fails on the backup check
+w_backup_released	WitBackupReleased	reachability in configuration backup: a backup's references are released
+gc_failover	pass	two GC-eligible processes with leader elections, GC rounds, and session losses: a zombie GC leader (adversary 14) goes on with its round (collecting, deleting, advancing the horizon) while a newer leader runs its own, a late candidate create of a closed session (K11) exists meanwhile; GC-FENCE, M-GC-GENERATION, M-GC-CLOCK, M-LEADER-CANDIDATE and its resolution
+sched_interim	pass	the P1 interim path: a merge committed by the scheduler leader with SCHED-FENCE, two scheduler-eligible processes with session losses, a zombie scheduler leader and its late candidate create (K11), a lost response resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the committing blobset)
+sched_drop	pass	the P1 interim path: two DROP PARTs committed by scheduler leaders with SCHED-FENCE (two role multis, so that a zombie leader's one can apply after a newer leader's), one scheduler-eligible process with a session loss, which makes it a zombie leader and then the newer leader in its next session, its late candidate create (K11), a lost response resolved after the re-issue failed on SCHED-FENCE (3.6, step 2: by the log)
+assign	pass	merge assignments: the scheduler leader assigns the same merge twice (as a lagging or zombie scheduler would), two workers claim (M-CLAIM, lost responses resolved by 3.7), commit (M-MERGE removing the assignment), lose the race for the sources, give up (M-RELEASE); the scheduler reassigns an owner it declares dead (M-REASSIGN) and cancels assignments whose sources are gone (M-CANCEL)
+node	pass	the node registry: heartbeats whose responses are lost and that apply late (K12), a restart of the process during an attempt (adversary 6: M-NODE-START with a new incarnation, the user retries the INSERT, deduplicated against the old attempt's late commit), GC abandoning attempts and removing the node record (M-NODE-REMOVE), the process finding itself a zombie
+restore_a	pass	Keeper restored from a backup taken before the last M-GC-GENERATION (adversary 5): GC-FENCE stops the round in progress on the generation, the regression check of the next round latches GC, nothing written after the restore point is deleted
+restore_b	InvRestoreSafe	open item of protocol specification 14: Keeper restored from a backup taken after the last M-GC-GENERATION: a round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the restore once commits overtake the snapshot; the orphan scan deletes objects of blobsets committed after the restore point
+restore_b_idle	InvRestoreSafe	the open item without a round in progress at the restore (as when every GC process ended its round on the session loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its orphan scan deletes objects of blobsets committed after the restore point
+restore_quiet	pass	Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress
+restore_latched	pass	the runbook rule for the open item: the operator creates R/gc/latch in the restored Keeper before GC starts again, so every GC write fails GC-FENCE
+readers2	pass	two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while the other is pinned (adversary 7)
+op_cross	pass	ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the commit in the target table on its own basis, GC of both tables
+op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the operation, the copy record, or the copy's blobset while the owner goes on
+lifecycle	pass	the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, M-TABLE-PURGE by GC racing the UNDROP and the insert
+purge_shared	pass	M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)
+dedup_cleanup	pass	M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its hash is gone, the removal of T/dedup/<q> failing on a new hash
+bucket_map	pass	two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version
+boot	pass	two nodes bootstrapping one Keeper cluster (M-BOOTSTRAP) with lost responses
+live_stale	pass	liveness, with weak fairness of the server closing a re-registered session: a reader node that a late registration of a closed session created (K11) is eventually removed, so it cannot hold the GC horizon back forever
+mut_gc_fence_by_owner	InvLeaderTerms	mutant of configuration gc_failover: GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create (K11) restores its leadership, and it starts a round after the newer leader's
+mut_gc_fence_no_candidate	InvLeaderTerms	mutant of configuration gc_failover: GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer leader's
+mut_gc_fence_no_generation	InvRestoreSafe	mutant of configuration restore_a: GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point before its M-GC-GENERATION
+mut_regression_no_gen_check	InvRestoreSafe	mutant of configuration restore_a: the regression check of a new round does not compare gc_generation with the meta store
+mut_regression_no_snap_check	InvRestoreSafe	mutant of configuration restore_quiet: the regression check of a new round does not compare the snapshot positions of the meta store with the log
+mut_fence_ignores_latch	InvRestoreSafe	mutant of configuration restore_latched: GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress
+mut_sched_fence_by_owner	InvLeaderTerms	mutant of configuration sched_drop: SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its old term applies late, after the process's candidate of a new session (or a late candidate create of its closed session, K11) restored its fence
+mut_sched_fence_none	InvLeaderTerms	mutant of configuration sched_drop: the scheduler's multis and the interim path without SCHED-FENCE
+mut_merge_keeps_assignment	InvAssign	mutant of configuration assign: M-MERGE of a worker does not remove its assignment
+mut_node_remove_recursive	InvBlobsets	mutant of configuration node: M-NODE-REMOVE removes the attempts container with its entries: a writing attempt loses its entry
+mut_purge_any_version	InvLifecycle	mutant of configuration lifecycle: the point of no return of M-TABLE-PURGE sets T/dropped with any version: it purges a table undropped since GC read it
+mut_drop_ignores_entry	InvLifecycle	mutant of configuration lifecycle: M-TABLE-DROP ignores the entry that set T/dropped: a lagging node drops a table that a later UNDROP made live
+mut_table_create_if_absent	InvLifecycle	mutant of configuration lifecycle: M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again
+mut_op_pin_no_log_check	InvNoDeleteReadable	mutant of configuration purge_shared: M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of step 3, and the purge deletes the sources of a pinned operation
+mut_boot_if_absent	InvBoot	mutant of configuration boot: M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster
+mut_bmap_any_version	InvBucketMap	mutant of configuration bucket_map: M-BUCKET-MAP with any version: a concurrent rebalance is lost
+mut_no_reexpire	liveness	mutant of configuration live_stale: the server never closes a re-registered session: a stale reader node stays forever
+w_gc_failover	WitGCFailover	reachability in configuration gc_failover: two GC processes each lead a round whose writes apply
+w_gc_fenced	WitGCFenced	reachability in configuration gc_failover: a write of a zombie GC leader fails GC-FENCE
+w_gc_late_candidate	WitLateCandidate	reachability in configuration gc_failover: a late candidate create of a closed session exists while a newer leader holds the lowest candidate
+w_sched_fenced	WitSchedFenced	reachability in configuration sched_interim: a commit of the interim path fails SCHED-FENCE
+w_sched_resolved	WitSchedResolved	reachability in configuration sched_interim: a lost response of the interim path is resolved after the re-issue failed SCHED-FENCE
+w_sched_drop_resolved	WitSchedResolved	reachability in configuration sched_drop: a lost response of an interim DROP PART is resolved after the re-issue failed SCHED-FENCE
+w_sched_late_candidate	WitLateCandidate	reachability in configuration sched_interim: a late scheduler candidate create of a closed session exists while a newer leader holds the lowest one
+w_worker_committed	WitWorkerCommitted	reachability in configuration assign: a worker commits the merge of its assignment
+w_worker_lost	WitWorkerLost	reachability in configuration assign: a worker loses the race for its sources
+w_claim_skipped	WitClaimSkipped	reachability in configuration assign: a worker skips an assignment claimed or changed meanwhile
+w_restart_dedup	WitRestartDedup	reachability in configuration node: the retry after a restart is deduplicated against the old attempt's late commit
+w_restart_committed	WitRestartCommitted	reachability in configuration node: the retry after a restart commits
+w_node_zombie	WitNodeZombie	reachability in configuration node: the process finds itself a zombie
+w_node_removed	WitNodeRemoved	reachability in configuration node: GC removes the node record
+w_node_restarted	WitNodeRestarted	reachability in configuration node: M-NODE-START retries after a late heartbeat moved the version
+w_restore_latched	WitRestoreLatched	reachability in configuration restore_a: a regression check latches GC after the restore
+w_restore_in_round	WitRestoreInRound	reachability in configuration restore_a: Keeper is restored while a GC round is in progress
+w_backup_in_round	WitBackupInRound	reachability in configuration restore_a: the restore point lies inside a GC round
+w_backup_in_round_latched	WitBackupInRound	reachability in configuration restore_latched: the restore point lies inside a GC round (the runbook latch)
+w_restore_quiet_latched	WitRestoreLatched	reachability in configuration restore_quiet: the snapshot check latches GC
+w_two_readers	WitTwoReaders	reachability in configuration readers2: both readers serve at once
+w_readers2_hz_race	WitHzRace	reachability in configuration readers2: M-HORIZON-ADVANCE fails on a registration in between
+w_readers2_stale	WitStaleNode	reachability in configuration readers2: a late registration creates a node of a closed session
+w_cross_committed	WitCrossCommitted	reachability in configuration op_cross: the operation commits into the other table
+w_cross_zombie	WitOpZombie	reachability in configuration op_cross: GC abandons the operation while its owner goes on
+w_copy_done	WitCopyDone	reachability in configuration op_copy: the copy commits and the source operation ends
+w_purged	WitPurged	reachability in configuration lifecycle: a table is purged completely
+w_undrop	WitUndrop	reachability in configuration lifecycle: UNDROP TABLE applies
+w_lagging_drop	WitLaggingDrop	reachability in configuration lifecycle: a lagging DROP TABLE entry is ignored
+w_create_race	WitCreateRace	reachability in configuration lifecycle: the second M-TABLE-CREATE finds the catalog
+w_purge_shared	WitPurgeShared	reachability in configuration purge_shared: a blobset shared with another table survives the purge
+w_pin_purged	WitPinPurged	reachability in configuration purge_shared: M-OP-PIN fails on the log check of a table being purged
+w_dedup_cleaned	WitDedupCleaned	reachability in configuration dedup_cleanup: the same data is inserted again after its hash is gone
+w_bmap_conflict	WitBmapConflict	reachability in configuration bucket_map: a rebalance fails on the version
+w_boot_race	WitBootRace	reachability in configuration boot: the second M-BOOTSTRAP finds the cluster bootstrapped
+w_live_stale_node	WitStaleNode	reachability in configuration live_stale: a late registration creates a node of a closed session

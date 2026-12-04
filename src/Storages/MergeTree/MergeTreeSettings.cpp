@@ -3084,6 +3084,26 @@ use an explicit [MATERIALIZE PROJECTION](/reference/statements/alter/projection#
 are also created during INSERTs with [materialize_projections_on_insert](/reference/settings/merge-tree-settings/materialize-projections#materialize_projections_on_insert).
 )", 0, \
         {"26.6", false, false, "New setting"}) \
+    DECLARE(UInt64, bucket_count, 16, R"(
+Only for the `SharedCatalogMergeTree` family. The number of buckets of the table: the implicit last component of the partition key,
+`_bucket = sipHash64(<sharding key>) % bucket_count`. It is set at `CREATE TABLE`, must be a power of two, and never changes for the table.
+)", 0, \
+        {"26.12", 16, 16, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(Seconds, orphan_grace, 24 * 60 * 60, R"(
+Only for the `SharedCatalogMergeTree` family. How long a blob that no blobset references must stay unreferenced before the orphan scan may delete it.
+It protects against operational accidents, not against races.
+)", 0, \
+        {"26.12", 24 * 60 * 60, 24 * 60 * 60, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(Seconds, blobset_owner_timeout, 10 * 60, R"(
+Only for the `SharedCatalogMergeTree` family. A blobset that a node is writing is considered abandoned when the heartbeat of its owner is older than this
+timeout, measured with Keeper time. It must exceed the clock offset between Keeper servers.
+)", 0, \
+        {"26.12", 10 * 60, 10 * 60, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(Seconds, session_loss_query_grace, 30, R"(
+Only for the `SharedCatalogMergeTree` family. After the Keeper session is lost, queries that are already running on the table are cancelled once this
+grace period expires, while new queries are refused immediately.
+)", 0, \
+        {"26.12", 30, 30, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
 
 #define MAKE_OBSOLETE_MERGE_TREE_SETTING(M, TYPE, NAME, DEFAULT, ...) \
     M(TYPE, NAME, DEFAULT, "Obsolete setting, does nothing.", SettingsTierType::OBSOLETE __VA_OPT__(,) __VA_ARGS__)
