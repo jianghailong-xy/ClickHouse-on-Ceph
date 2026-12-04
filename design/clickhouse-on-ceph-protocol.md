@@ -2012,8 +2012,9 @@ Keeper memory per part low (design section 6).
   ClickHouse Keeper; beyond 10^10 the name is longer and the lexicographic order of names stops matching the
   numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).
 
-Sizes of format version 1 (measured by `gtest_catalog_log_entry` and `system.scmt_catalog_format_check` on samples
-with one-blobset parts and 36-byte IDs): a part node is about 120 bytes plus the lengths of its partition ID,
-projections and each extra blobset; the `parts/<u>` record is about 20 bytes per blobset; a small `ADD_PARTS`
-header is about 75 bytes. The paths of the five znodes of an insert (blobset, `refs` container, one reference,
-part record, dedup node) are fixed by the frozen layout of section 4 and are unchanged.
+Sizes of format version 1 (measured by `system.scmt_catalog_format_check` on samples with two-blobset parts,
+36-byte UUID text and a seven-character partition ID): a part node is 122 bytes including two projection names; the
+`parts/<part_uuid>` record is 35 bytes with two blobsets (2 bytes plus 16 bytes per blobset); a small `ADD_PARTS`
+header is 51 bytes. The paths of the five znodes of an insert (blobset, `refs` container, one reference, part
+record, dedup node) are fixed by the frozen layout of section 4 and are unchanged; reference nodes carry no data
+(protocol section 4.2).
