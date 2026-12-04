@@ -332,7 +332,7 @@ static MainFunc getStandaloneKeeperApp(std::vector<char *> & argv)
 /// cannot load libraries in the first place.
 ///
 /// Keep this guard identical to the one in `programs/keeper/keeper_main.cpp`.
-#if !(defined(USE_MUSL) || USE_OPENSSL_FIPS || USE_GPU || defined(OS_WASM))
+#if !(defined(USE_MUSL) || USE_OPENSSL_FIPS || USE_GPU || USE_RADOS || defined(OS_WASM))
 /// Exported even under `-fvisibility=hidden`: otherwise libc would use its real `dlopen`.
 #pragma GCC visibility push(default)
 extern "C"
@@ -495,7 +495,7 @@ int main(int argc_, char ** argv_)
     /// PHDR cache is required for query profiler to work reliably
     /// It also speed up exception handling, but exceptions from dynamically loaded libraries (dlopen)
     ///  will work only after additional call of this function.
-    /// Note: we forbid dlopen in our code.
+    /// Note: we forbid dlopen in our code, except for librados in builds with USE_RADOS (see `RadosAPI`).
     updatePHDRCache();
 
 #if !defined(USE_MUSL)

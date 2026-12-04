@@ -1,0 +1,49 @@
+#pragma once
+
+#include <base/types.h>
+
+#include <rados/librados.h>
+
+namespace DB
+{
+
+/// The librados calls ClickHouse uses, resolved with `dlsym` from a `librados.so.2` loaded at run time (design 4.2).
+///
+/// Supported only in builds with `USE_RADOS`, which needs glibc: the default musl binary cannot `dlopen`.
+/// In other builds `RadosAPI::instance` throws `SUPPORT_IS_DISABLED`.
+///
+/// The library is never unloaded (`dlclose`), and `updatePHDRCache` is called after the load.
+/// No exception may cross a librados frame: every callback passed to librados must be `noexcept`.
+struct RadosAPI
+{
+    rados_version_fn version = nullptr;
+    rados_create_fn create = nullptr;
+    rados_conf_read_file_fn conf_read_file = nullptr;
+    rados_conf_set_fn conf_set = nullptr;
+    rados_connect_fn connect = nullptr;
+    rados_shutdown_fn shutdown = nullptr;
+    rados_ioctx_create_fn ioctx_create = nullptr;
+    rados_ioctx_destroy_fn ioctx_destroy = nullptr;
+    rados_ioctx_set_namespace_fn ioctx_set_namespace = nullptr;
+    rados_write_full_fn write_full = nullptr;
+    rados_read_fn read = nullptr;
+    rados_remove_fn remove = nullptr;
+    rados_stat_fn stat = nullptr;
+
+    /// Loads `library` (default `librados.so.2`) on the first call and returns the table.
+    /// Throws `SUPPORT_IS_DISABLED` in unsupported builds, `CANNOT_DLOPEN` if the library does not load, and
+    /// `CANNOT_DLSYM` naming all missing symbols if the library lacks any function of the table.
+    /// The library name of the first call wins: later calls with another name are ignored.
+    static const RadosAPI & instance(const String & library = {});
+
+    /// `major.minor.extra` of the loaded library.
+    String versionString() const;
+
+    using SymbolResolver = void * (*)(void * context, const char * name);
+
+    /// Fills the table through `resolve(context, name)` (null for a missing symbol) and throws `CANNOT_DLSYM`
+    /// naming every missing symbol. Public so that the check can be tested against a fake library.
+    static RadosAPI fromResolver(SymbolResolver resolve, void * context);
+};
+
+}

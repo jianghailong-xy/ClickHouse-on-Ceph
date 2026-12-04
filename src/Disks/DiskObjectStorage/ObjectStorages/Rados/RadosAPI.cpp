@@ -1,0 +1,128 @@
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.h>
+
+#include <Common/Exception.h>
+#include <Common/config.h>
+
+#if USE_RADOS
+#    include <base/phdr_cache.h>
+
+#    include <dlfcn.h>
+
+#    include <mutex>
+#    include <string>
+#endif
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int SUPPORT_IS_DISABLED;
+    extern const int CANNOT_DLOPEN;
+    extern const int CANNOT_DLSYM;
+}
+
+#if USE_RADOS
+
+RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
+{
+    RadosAPI api;
+    std::string missing;
+
+    auto bind = [&](auto & member, const char * name)
+    {
+        void * symbol = resolve(context, name);
+        if (!symbol)
+        {
+            if (!missing.empty())
+                missing += ", ";
+            missing += name;
+            return;
+        }
+        member = reinterpret_cast<std::remove_reference_t<decltype(member)>>(symbol);
+    };
+
+    bind(api.version, "rados_version");
+    bind(api.create, "rados_create");
+    bind(api.conf_read_file, "rados_conf_read_file");
+    bind(api.conf_set, "rados_conf_set");
+    bind(api.connect, "rados_connect");
+    bind(api.shutdown, "rados_shutdown");
+    bind(api.ioctx_create, "rados_ioctx_create");
+    bind(api.ioctx_destroy, "rados_ioctx_destroy");
+    bind(api.ioctx_set_namespace, "rados_ioctx_set_namespace");
+    bind(api.write_full, "rados_write_full");
+    bind(api.read, "rados_read");
+    bind(api.remove, "rados_remove");
+    bind(api.stat, "rados_stat");
+
+    if (!missing.empty())
+        throw Exception(
+            ErrorCodes::CANNOT_DLSYM,
+            "The librados library does not export the required symbols: {}. The Ceph release is too old or not supported",
+            missing);
+    return api;
+}
+
+const RadosAPI & RadosAPI::instance(const String & library)
+{
+    static RadosAPI api;
+
+    /// A failure is not cached: the next call tries again, so that an operator can fix the installation.
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (api.version)
+        return api;
+
+    const String name = library.empty() ? "librados.so.2" : library;
+    /// `RTLD_LOCAL`, never `RTLD_DEEPBIND`; never `dlclose`.
+    void * handle = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle)
+    {
+        const char * reason = dlerror();
+        throw Exception(ErrorCodes::CANNOT_DLOPEN, "Cannot load {}: {}", name, reason ? reason : "unknown error");
+    }
+
+    /// Make the new objects visible to the lock-free `dl_iterate_phdr` that C++ exception unwinding uses.
+    updatePHDRCache();
+
+    api = fromResolver([](void * h, const char * symbol) { return dlsym(h, symbol); }, handle);
+    return api;
+}
+
+String RadosAPI::versionString() const
+{
+    int major = 0;
+    int minor = 0;
+    int extra = 0;
+    version(&major, &minor, &extra);
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(extra);
+}
+
+#else
+
+[[noreturn]] static void throwDisabled()
+{
+    throw Exception(
+        ErrorCodes::SUPPORT_IS_DISABLED,
+        "The rados disk is not supported in this build: it needs a glibc build with ENABLE_RADOS=1 (not USE_MUSL)");
+}
+
+RadosAPI RadosAPI::fromResolver(SymbolResolver, void *)
+{
+    throwDisabled();
+}
+
+const RadosAPI & RadosAPI::instance(const String &)
+{
+    throwDisabled();
+}
+
+String RadosAPI::versionString() const
+{
+    return {};
+}
+
+#endif
+
+}
