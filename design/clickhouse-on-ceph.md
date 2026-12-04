@@ -130,13 +130,15 @@ Supported build matrix:
 
 | Build | `rados` disk |
 |-------|--------------|
-| glibc release, debug, ASan, UBSan (x86_64, aarch64) | supported |
+| `-DUSE_MUSL=OFF`: glibc release, debug, ASan, UBSan (x86_64, aarch64) | supported; the only builds with the `rados` disk (D1, owner decision 2026-12-04) |
 | MSan, TSan | not supported (uninstrumented `.so` produces false positives / missed races); RADOS code is tested in ASan |
-| `USE_MUSL` (static-pie, the default Linux build) | not supported: cannot load a glibc shared library |
+| `USE_MUSL` (static-pie, the default Linux build) | not supported, and not planned: cannot load a glibc shared library; it keeps using Ceph through RGW with `type=s3` |
 | macOS, FreeBSD | not supported |
 
 In unsupported builds the disk type is registered but throws `SUPPORT_IS_DISABLED` at creation. Those builds can
-still use Ceph through RGW with `type=s3`.
+still use Ceph through RGW with `type=s3`. The `rados` disk is therefore shipped as a separate glibc build
+(`-DUSE_MUSL=OFF`) for nodes that use Ceph natively; CI needs a glibc release build and a glibc ASan build for every
+`rados` job (`P1R.2`, `P3.3`).
 
 Rules that follow from loading a foreign shared library into the process:
 
@@ -1376,9 +1378,9 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
-- D1: librados C API loaded with `dlopen` for glibc builds (section 4.2); out-of-process sidecar as the fallback
-  if P1R shows instability. Open after `P1R.1`: glibc builds are not the default build, so either `rados` ships in a
-  separate `-DUSE_MUSL=OFF` build (recommended) or the sidecar is built to serve the default binary.
+- D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
+  ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
+  the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
 - D2: a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
 - D3: buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
   against logical key ranges (section 7).
@@ -1397,6 +1399,16 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.1` follow-up (decision D1 recorded, 2026-12-04)
+
+- Section 12: D1 is recorded as decided by the owner on 2026-12-04: in-process C API, `rados` disk only in a separate
+  `-DUSE_MUSL=OFF` glibc build; the default musl binary uses Ceph through RGW S3; no sidecar.
+- Section 4.2: the build matrix says the `rados` disk is supported only in `-DUSE_MUSL=OFF` builds, and that CI needs
+  a glibc release and a glibc ASan build for it (`P1R.2`, `P3.3`). The sidecar fallback of the risk table (R1) is
+  no longer the plan.
+- The export list of a full `-DUSE_MUSL=OFF` `clickhouse` binary is compared with the harness in
+  `design/clickhouse-on-ceph-load-spike.md` section 6. The aarch64 run is still open.
 
 ### Changes in `P1R.1` (librados load-time spike, 2026-12-04)
 

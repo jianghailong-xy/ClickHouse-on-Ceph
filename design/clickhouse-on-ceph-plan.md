@@ -23,7 +23,7 @@ Out of scope (§1, §7.5, §8.1): cross-datacenter Ceph; `MergeTreeTransaction`;
 replication compatibility; storage policies with several volumes; `ALTER ... FREEZE`; `MOVE PART TO SHARD`; Apache
 ZooKeeper (D9); `rados_plain` / `rados_plain_rewritable` metadata types (§4.6); MSan, TSan, `USE_MUSL`, macOS, and
 FreeBSD builds of the `rados` disk (§4.2); changing `bucket_count` of an existing table and bucket splitting (§7.5);
-a separate lightweight merge binary (§8.1); the out-of-process RADOS sidecar unless the D1 gate fails.
+a separate lightweight merge binary (§8.1); the out-of-process RADOS sidecar (not pursued: D1, owner decision 2026-12-04).
 
 ## 2. Milestones
 
@@ -84,10 +84,22 @@ Entry: none. A Ceph test cluster of the minimum release (Reef, 18.2) is availabl
 Exit:
 
 - [ ] Load-time checks pass on the minimum Ceph release on x86_64 and aarch64 (`dlopen`, static TLS, no tcmalloc,
-      no exported `malloc`, exceptions and stack traces through librados frames after `updatePHDRCache`). Otherwise
-      the sidecar decision is taken (gate D1). `P1R.1` result (`design/clickhouse-on-ceph-load-spike.md`): x86_64
-      glibc builds pass except "no exported `malloc`", which does not hold by design of `malloc.cpp`; the default
-      musl build cannot `dlopen`; aarch64 not tested. Open until the D1 build decision and aarch64.
+      exceptions and stack traces through librados frames after `updatePHDRCache`), in `-DUSE_MUSL=OFF` builds.
+      Decision D1 (owner, 2026-12-04): in-process C API; the `rados` disk is shipped only in a separate glibc
+      build; the default musl binary uses Ceph through RGW S3; no sidecar. CI needs a glibc release and a glibc ASan
+      build for every `rados` job (`P1R.2`, `P3.3` own the jobs). Parts:
+  - [x] x86_64, harness (`P1R.1`): glibc release and ASan pass; the default musl build cannot `dlopen`; the
+        "no exported `malloc`" check is dropped, because a glibc build exports `malloc` by design (`malloc.cpp`) and
+        `librados` then shares ClickHouse's allocator.
+  - [x] x86_64, full `clickhouse` binary of a `-DUSE_MUSL=OFF` build: export list compared with the harness
+        (`design/clickhouse-on-ceph-load-spike.md` section 6).
+  - [ ] **aarch64: open.** No aarch64 Linux machine was available to the project on 2026-12-04. On an aarch64 Linux
+        host with `librados2` 18.2 or newer, build the three harness configurations (`cmake -G Ninja
+        -DENABLE_LIBRADOS_SPIKE=1 -DENABLE_THINLTO=0 -DENABLE_RUST=OFF` with, respectively, `-DUSE_MUSL=OFF
+        -DCMAKE_BUILD_TYPE=Release`; `-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address`; the
+        default `-DCMAKE_BUILD_TYPE=Release`; then `ninja librados_spike` in each) and run
+        `utils/librados-spike/run.sh <glibc release build dir> <glibc ASan build dir> <musl build dir>`. It must
+        report 0 failed checks; record the output in section 7 of the result document and tick this box.
 - [ ] Every "to be verified" librados item of §4 has a written result (`P1R.4`).
 - [ ] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados`.
 - [ ] Manifest conformance suite passes on the omap layout.
