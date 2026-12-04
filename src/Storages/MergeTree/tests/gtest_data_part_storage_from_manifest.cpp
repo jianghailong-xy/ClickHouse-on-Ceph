@@ -1,0 +1,299 @@
+/// The read side of the manifest part storage (design `clickhouse-on-ceph.md`, section 5.3, work item
+/// `P1.6`): files are read through the manifest and the object storage, small files are served from the
+/// manifest itself. The test uses the plain manifest layout of `P1.5` over an in-memory object store
+/// and `LocalObjectStorage` on a temporary directory for the blobs, so reads go through the real
+/// `IObjectStorage::readObject` path.
+
+#include <gtest/gtest.h>
+
+#include <Common/Exception.h>
+#include <IO/ReadBufferFromFileBase.h>
+#include <IO/ReadHelpers.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <Storages/MergeTree/DataPartStorageFromManifest.h>
+#include <Storages/MergeTree/MergeTreeDataPartType.h>
+#include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
+
+#include <map>
+#include <optional>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+using namespace DB;
+using namespace DB::SharedCatalog;
+
+namespace DB::ErrorCodes
+{
+    extern const int FILE_DOESNT_EXIST;
+    extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
+    extern const int NOT_IMPLEMENTED;
+}
+
+namespace
+{
+
+class MemoryObjectStore : public IPlainObjectStore
+{
+public:
+    std::map<String, String> objects;
+
+    bool putIfAbsent(const String & key, const String & bytes) override { return objects.emplace(key, bytes).second; }
+
+    std::optional<String> get(const String & key) override
+    {
+        auto it = objects.find(key);
+        if (it == objects.end())
+            return std::nullopt;
+        return it->second;
+    }
+
+    String getRange(const String & key, UInt64 offset, UInt64 length) override
+    {
+        auto it = objects.find(key);
+        if (it == objects.end())
+            throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "No object {}", key);
+        if (offset > it->second.size() || length > it->second.size() - offset)
+            throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "Range is outside of {}", key);
+        return it->second.substr(offset, length);
+    }
+
+    std::optional<UInt64> size(const String & key) override
+    {
+        auto it = objects.find(key);
+        if (it == objects.end())
+            return std::nullopt;
+        return it->second.size();
+    }
+
+    bool remove(const String & key) override { return objects.erase(key) > 0; }
+};
+
+int errorCodeOf(const std::function<void()> & f)
+{
+    try
+    {
+        f();
+    }
+    catch (const Exception & e)
+    {
+        return e.code();
+    }
+    return 0;
+}
+
+const String KEY = "manifests/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222";
+
+String readToString(std::unique_ptr<ReadBufferFromFileBase> buf)
+{
+    String result;
+    readStringUntilEOF(result, *buf);
+    return result;
+}
+
+class DataPartStorageFromManifestTest : public testing::Test
+{
+protected:
+    std::filesystem::path blobs_root;
+    ObjectStoragePtr object_storage;
+    std::shared_ptr<PartManifestStorePlain> manifest_store;
+
+    /// The blob keys the fixture writes into the object storage, with their contents.
+    std::map<String, String> blobs;
+
+    PartManifest manifest;
+
+    void SetUp() override
+    {
+        blobs_root = std::filesystem::temp_directory_path()
+            / ("data_part_storage_from_manifest_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(blobs_root);
+        std::filesystem::create_directories(blobs_root);
+        object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", blobs_root.string(), false));
+        manifest_store = std::make_shared<PartManifestStorePlain>(std::make_shared<MemoryObjectStore>());
+
+        putBlob("b1/rand0", "column data\n");
+        putBlob("b1/rand0-marks", "marks\n");
+        putBlob("b1/proj", "projection data\n");
+        putBlob("b1/projm", "projection marks\n");
+        putBlob("b1/proj-columns", "projection columns\n");
+
+        manifest.files["x.bin"] = {"b1/rand0", "", blobs["b1/rand0"].size()};
+        manifest.files["x.mrk3"] = {"b1/rand0-marks", "", blobs["b1/rand0-marks"].size()};
+        manifest.projection_files["proj1"]["data.bin"] = {"b1/proj", "", blobs["b1/proj"].size()};
+        manifest.projection_files["proj1"]["data.mrk3"] = {"b1/projm", "", blobs["b1/projm"].size()};
+        manifest.projection_files["proj1"]["columns.txt"] = {"b1/proj-columns", "", blobs["b1/proj-columns"].size()};
+        manifest.small_files["columns.txt"] = "columns format version: 1\n1 columns:\n`x` UInt64\n";
+        manifest.small_files["count.txt"] = "7";
+        manifest.small_files["checksums.txt"] = String("binary\0checksums\xff", 17);
+        manifest.small_files["empty.txt"] = "";
+
+        ASSERT_TRUE(manifest_store->create(KEY, manifest));
+    }
+
+    void TearDown() override
+    {
+        std::filesystem::remove_all(blobs_root);
+    }
+
+    void putBlob(const String & key, const String & contents)
+    {
+        auto path = blobs_root / key;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out << contents;
+        blobs[key] = contents;
+    }
+
+    std::shared_ptr<DataPartStorageFromManifest> storage()
+    {
+        return std::make_shared<DataPartStorageFromManifest>("data/db/table", "all_1_2_1", manifest_store, KEY, object_storage);
+    }
+};
+
+}
+
+TEST_F(DataPartStorageFromManifestTest, StorageType)
+{
+    EXPECT_EQ(storage()->getType(), MergeTreeDataPartStorageType::FromManifest);
+    MergeTreeDataPartStorageType parsed;
+    parsed.fromString("FromManifest");
+    EXPECT_EQ(parsed, MergeTreeDataPartStorageType::FromManifest);
+    EXPECT_EQ(MergeTreeDataPartStorageType(MergeTreeDataPartStorageType::FromManifest).toString(), "FromManifest");
+}
+
+TEST_F(DataPartStorageFromManifestTest, FileExistenceAndSizes)
+{
+    auto s = storage();
+    EXPECT_TRUE(s->exists());
+    EXPECT_TRUE(s->existsFile("x.bin"));
+    EXPECT_TRUE(s->existsFile("columns.txt"));
+    EXPECT_TRUE(s->existsFile("empty.txt"));
+    EXPECT_FALSE(s->existsFile("missing.txt"));
+
+    EXPECT_EQ(s->getFileSize("x.bin"), blobs["b1/rand0"].size());
+    EXPECT_EQ(s->getFileSize("columns.txt"), manifest.small_files.at("columns.txt").size());
+    EXPECT_EQ(s->getFileSize("empty.txt"), 0u);
+    EXPECT_EQ(errorCodeOf([&] { s->getFileSize("missing.txt"); }), ErrorCodes::FILE_DOESNT_EXIST);
+
+    EXPECT_TRUE(s->existsDirectory("proj1.proj"));
+    EXPECT_FALSE(s->existsDirectory("proj2.proj"));
+    EXPECT_FALSE(s->existsDirectory("x.bin"));
+    EXPECT_FALSE(s->existsDirectory("columns.txt"));
+
+    EXPECT_EQ(s->getRemotePaths("x.bin"), std::vector<std::string>{"b1/rand0"});
+    EXPECT_TRUE(s->getRemotePaths("columns.txt").empty());
+    EXPECT_TRUE(s->getRemotePaths("missing.txt").empty());
+
+    UInt64 total = blobs["b1/rand0"].size() + blobs["b1/rand0-marks"].size()
+        + manifest.small_files.at("columns.txt").size() + manifest.small_files.at("count.txt").size()
+        + manifest.small_files.at("checksums.txt").size();
+    EXPECT_EQ(s->calculateTotalSizeOnDisk(), total);
+
+    EXPECT_EQ(s->getUniqueId(), KEY);
+}
+
+TEST_F(DataPartStorageFromManifestTest, Iterate)
+{
+    auto s = storage();
+    std::map<String, bool> entries;
+    for (auto it = s->iterate(); it->isValid(); it->next())
+        entries[it->name()] = it->isFile();
+
+    EXPECT_EQ(entries.size(), 8u);
+    EXPECT_EQ(entries["x.bin"], true);
+    EXPECT_EQ(entries["x.mrk3"], true);
+    EXPECT_EQ(entries["columns.txt"], true);
+    EXPECT_EQ(entries["count.txt"], true);
+    EXPECT_EQ(entries["checksums.txt"], true);
+    EXPECT_EQ(entries["empty.txt"], true);
+    EXPECT_EQ(entries["proj1.proj"], false);
+
+    for (auto it = s->iterate(); it->isValid(); it->next())
+        EXPECT_EQ(it->path(), "data/db/table/all_1_2_1/" + it->name());
+}
+
+TEST_F(DataPartStorageFromManifestTest, ReadBlobThroughObjectStorage)
+{
+    auto s = storage();
+    EXPECT_EQ(readToString(s->readFile("x.bin", ReadSettings{}, std::nullopt)), blobs["b1/rand0"]);
+
+    /// A seek on the blob read buffer: the middle of the file is served from the same object.
+    auto buf = s->readFile("x.bin", ReadSettings{}, std::nullopt);
+    buf->seek(7, SEEK_SET);
+    String rest;
+    readStringUntilEOF(rest, *buf);
+    EXPECT_EQ(rest, blobs["b1/rand0"].substr(7));
+
+    EXPECT_EQ(readToString(s->readFile("x.mrk3", ReadSettings{}, std::nullopt)), blobs["b1/rand0-marks"]);
+}
+
+TEST_F(DataPartStorageFromManifestTest, ReadSmallFilesFromManifest)
+{
+    auto s = storage();
+    EXPECT_EQ(readToString(s->readFile("columns.txt", ReadSettings{}, std::nullopt)), manifest.small_files.at("columns.txt"));
+    EXPECT_EQ(readToString(s->readFile("count.txt", ReadSettings{}, std::nullopt)), "7");
+    EXPECT_EQ(readToString(s->readFile("checksums.txt", ReadSettings{}, std::nullopt)), manifest.small_files.at("checksums.txt"));
+    EXPECT_EQ(readToString(s->readFile("empty.txt", ReadSettings{}, std::nullopt)), "");
+    EXPECT_EQ(s->readFileIfExists("missing.txt", ReadSettings{}, std::nullopt), nullptr);
+
+    /// Seeking works on small files too.
+    auto buf = s->readFile("columns.txt", ReadSettings{}, std::nullopt);
+    buf->seek(9, SEEK_SET);
+    String rest;
+    readStringUntilEOF(rest, *buf);
+    EXPECT_EQ(rest, manifest.small_files.at("columns.txt").substr(9));
+}
+
+TEST_F(DataPartStorageFromManifestTest, ProjectionView)
+{
+    auto s = storage();
+    auto projection = s->getProjection("proj1.proj");
+    EXPECT_TRUE(projection->exists());
+    EXPECT_TRUE(projection->existsFile("data.bin"));
+    EXPECT_FALSE(projection->existsFile("x.bin"));
+    EXPECT_FALSE(projection->existsDirectory("proj1.proj"));
+    EXPECT_EQ(projection->getFileSize("data.bin"), blobs["b1/proj"].size());
+    EXPECT_EQ(readToString(projection->readFile("data.bin", ReadSettings{}, std::nullopt)), blobs["b1/proj"]);
+    EXPECT_EQ(readToString(projection->readFile("columns.txt", ReadSettings{}, std::nullopt)), blobs["b1/proj-columns"]);
+    EXPECT_EQ(projection->getRelativePath(), "data/db/table/all_1_2_1/proj1.proj");
+
+    EXPECT_EQ(errorCodeOf([&] { s->getProjection("proj2.proj"); }), ErrorCodes::FILE_DOESNT_EXIST);
+    EXPECT_EQ(errorCodeOf([&] { s->getProjection("data.bin"); }), ErrorCodes::LOGICAL_ERROR);
+}
+
+TEST_F(DataPartStorageFromManifestTest, ManifestIsValidatedAtConstruction)
+{
+    EXPECT_EQ(errorCodeOf([&] {
+        DataPartStorageFromManifest("data/db/table", "all_1_2_1", manifest_store, "manifests/no/such-key", object_storage);
+    }), ErrorCodes::FILE_DOESNT_EXIST);
+
+    auto objects = std::make_shared<MemoryObjectStore>();
+    objects->objects[KEY] = String(100, 'x');
+    auto broken_store = std::make_shared<PartManifestStorePlain>(objects);
+    EXPECT_EQ(errorCodeOf([&] {
+        DataPartStorageFromManifest("data/db/table", "all_1_2_1", broken_store, KEY, object_storage);
+    }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST_F(DataPartStorageFromManifestTest, ReadOnlyMethods)
+{
+    auto s = storage();
+    WriteSettings write_settings;
+    EXPECT_EQ(errorCodeOf([&] { s->writeFile("new.bin", 1024, WriteMode::Rewrite, write_settings); }), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(errorCodeOf([&] { s->createFile("new.bin"); }), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(errorCodeOf([&] { s->removeFile("x.bin"); }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_EQ(errorCodeOf([&] { s->removeRecursive(); }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_EQ(errorCodeOf([&] {
+        s->remove([](void) { return CanRemoveDescription{true, {}}; }, MergeTreeDataPartChecksums{}, {}, false, nullptr);
+    }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_TRUE(s->isReadonly());
+    EXPECT_FALSE(s->hasActiveTransaction());
+    EXPECT_FALSE(s->hasSharedTransaction());
+
+    /// "Renaming" a temporary part to its final name is a no-op (design section 5.3).
+    s->rename("data/db/table", "all_1_2_5", nullptr, false, false);
+    EXPECT_EQ(s->getRelativePath(), "data/db/table/all_1_2_5");
+    EXPECT_EQ(readToString(s->readFile("x.bin", ReadSettings{}, std::nullopt)), blobs["b1/rand0"]);
+}

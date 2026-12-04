@@ -127,6 +127,12 @@ MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
             return std::make_shared<DataPartStorageOnDiskFull>(volume_, root_path_, part_dir_);
         case Type::Packed:
             return std::make_shared<DataPartStorageOnDiskPacked>(volume_, root_path_, part_dir_, read_settings, initialize);
+        case Type::FromManifest:
+            /// There is no part directory on a volume to open: the storage is built from the part's
+            /// manifest and the object storage, by `SharedCatalogMergeTree` (design
+            /// `clickhouse-on-ceph.md`, section 5.3), and passed with `withPartStorage`.
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "DataPartStorageFromManifest cannot be constructed from a volume: build it from the part's manifest (design clickhouse-on-ceph.md, section 5.3)");
         default:
             throw Exception(ErrorCodes::UNKNOWN_PART_TYPE,
                 "Unknown type of storage for part {}", fs::path(root_path_) / part_dir_);
