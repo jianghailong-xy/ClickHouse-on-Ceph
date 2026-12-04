@@ -84,6 +84,7 @@
 #include <Storages/System/StorageSystemTimeZones.h>
 #include <Storages/System/StorageSystemDisks.h>
 #include <Storages/System/StorageSystemDiskTypes.h>
+#include <Storages/System/StorageSystemScmtCatalogFormatCheck.h>
 #include <Storages/System/StorageSystemStoragePolicies.h>
 #include <Storages/System/StorageSystemZeros.h>
 #include <Storages/System/StorageSystemUsers.h>
@@ -4183,6 +4184,14 @@ SELECT * FROM system.fail_points WHERE enabled = 1
 │ replicated_merge_tree_insert_retry_pause  │ pauseable_once  │       1 │
 └───────────────────────────────────────────┴─────────────────┴─────────┘
 ```
+)DOCS_MD");
+
+    attach<StorageSystemScmtCatalogFormatCheck>(context, system_database, "scmt_catalog_format_check", R"DOCS_MD(
+.description
+Debug table of the catalog schema library of `SharedCatalogMergeTree`: it serializes and parses back one sample of
+every catalog log group type, of a part node and a part record, and reports sequence number names and Keeper paths
+of the frozen catalog layout. Each row reports the size of the encoded form and whether the round trip reproduced
+the original.
 )DOCS_MD");
 
     if (context->hasWasmModuleManager())

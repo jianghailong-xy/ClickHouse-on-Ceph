@@ -1425,6 +1425,18 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   requirements, and the measured load-time results. Section 12: D1 needs an owner decision about the build.
 - Full result: `design/clickhouse-on-ceph-load-spike.md`.
 
+### Changes in `P1.3` (catalog schema library, 2026-12-04)
+
+- No change to the design or the frozen protocol. The byte encodings that protocol section 4.3 rule 4 delegated to
+  `P1.3` are defined in appendix A of `design/clickhouse-on-ceph-protocol.md` and implemented in
+  `src/Storages/MergeTree/SharedCatalog/CatalogPaths.*` (Keeper paths of the frozen layout, sequential names with
+  the sequence number parsed, never string order) and `CatalogLogEntry.*` (group headers, part nodes, the
+  `parts/<u>` record; format version first, fail closed on an unsupported version). Compact encodings (unsigned
+  varints, length-prefixed strings, 16-byte UUIDs, manifest blobset instead of the manifest key) keep a part node at
+  about 120 bytes plus variable parts, inside the 400–500 bytes estimate of section 5.3. The debug system table
+  `system.scmt_catalog_format_check` verifies serialization from SQL; the full commit round trip is covered by
+  `P1.9` tests.
+
 ### Changes in `P0.4` (protocol model, part 3, 2026-12-02)
 
 - The model (`utils/scmt-model`) now covers every write of the protocol specification: also leader elections with
