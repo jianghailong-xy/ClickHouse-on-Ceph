@@ -1405,6 +1405,16 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1R.3` (`RadosAPI` function table, 2026-12-05)
+
+- Section 4.2 is implemented as: build option `ENABLE_RADOS` (default off, refused with `USE_MUSL`, `cmake/rados.cmake`)
+  defining `USE_RADOS`; `RadosAPI` (`ObjectStorages/Rados/RadosAPI.*`) loads `librados.so.2` with `dlopen`, calls
+  `updatePHDRCache`, never `dlclose`, and resolves a function table from the vendored C header
+  (`contrib/librados-headers`), naming all missing symbols in one `CANNOT_DLSYM`. Builds without `USE_RADOS` throw
+  `SUPPORT_IS_DISABLED`.
+- `USE_RADOS` lifts the `dlopen` stub of `programs/main.cpp` and `programs/keeper/keeper_main.cpp`; every other build keeps it.
+- `ObjectStorageType::Rados` is not added yet (`P1R.5`); `radosLibraryVersion` is the probe that loads librados in the server.
+
 ### Changes in `P1R.1` follow-up (decision D1 recorded, 2026-12-04)
 
 - Section 12: D1 is recorded as decided by the owner on 2026-12-04: in-process C API, `rados` disk only in a separate
