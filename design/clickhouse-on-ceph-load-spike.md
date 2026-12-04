@@ -128,11 +128,76 @@ cases, because the C API offers no way to make real `librados` frames carry an e
 
 ## 5. Not established here
 
-- aarch64.
-- A full `clickhouse` binary built with `-DUSE_MUSL=OFF`: only the harness was built. Its export list should be
-  checked again on the real binary, and the stateless suite has not been run on a glibc build.
+- aarch64: still open, section 7.
+- The stateless suite has not been run on a glibc build. (The full binary was built and its exports compared: section 6.)
 - Anything that needs a cluster: aio and finisher threads, I/O paths, plugins loaded after connect, long-run
   stability, behaviour of `MemoryTracker` sampling on `librados` threads.
 - The `SymbolIndex` result was measured on the index itself, not through `system.trace_log` of a server.
 - The fatal-signal handler was not exercised; it unwinds with the same `libunwind`.
 - UBSan and debug builds.
+
+## 6. Full `clickhouse` binary of a `-DUSE_MUSL=OFF` build (follow-up, 2026-12-05)
+
+Built `ninja clickhouse` from commit `608e0fd27ea` (project tip at that time plus the spike), x86_64, `Release`,
+`-DUSE_MUSL=OFF -DENABLE_THINLTO=0 -DENABLE_RUST=OFF`, clang-23, with the memory settings of the project (2 compile
+jobs, 1 link job). Result: a dynamically linked PIE (`ld-linux-x86-64.so.2`), 755 MB, `NEEDED`: `librt`, `libpthread`,
+`libc`, `libm`, `libdl` only; `BIND_NOW`, `NOOPEN`.
+
+`nm -D --defined-only` lists **108** symbols (harness: 75). All 75 harness symbols are also exported by
+the full binary, including `malloc`, `free`, `calloc`, `realloc`, `posix_memalign`, `aligned_alloc`, `memalign`,
+`malloc_usable_size`, the `__libc_*` allocator aliases and `__cxa_thread_atexit_impl`. No `_Unwind_*`, `operator new`,
+`je_*` or `dl_iterate_phdr` is exported, as in the harness. So the allocator finding of `P1R.1` holds for the real
+binary: `librados` shares ClickHouse's jemalloc, and the check "exports no `malloc`" fails as written, by design.
+
+Exported only by the full binary (33): `accept4 backtrace clock_getres dlclose dlerror dlmopen dlopen dup3 epoll_create epoll_create1 epoll_ctl epoll_pwait epoll_wait fallocate fallocate64 futimens getentropy glob globfree inotify_add_watch inotify_init inotify_init1 inotify_rm_watch mkstemps pwritev pwritev64 recvmmsg secure_getenv sendmmsg strsignal timerfd_create timerfd_gettime timerfd_settime`.
+Most are `glibc-compatibility` replacements of newer libc functions (`epoll_*`, `inotify_*`, `timerfd_*`, `glob`, ...)
+that the shared libraries on the harness link line did not refer to. They have no effect on `librados`, with
+**one exception that matters**:
+
+### 6.1 The real binary overrides `dlopen`: `librados` cannot be loaded as built
+
+`dlopen`, `dlmopen`, `dlclose` and `dlerror` are in the export list. `programs/main.cpp` (and the same guard in
+`programs/keeper/keeper_main.cpp`) defines them for every build that is not `USE_MUSL`, `USE_OPENSSL_FIPS` or `USE_GPU`,
+with default visibility so that libc and every loaded library bind to them: `dlopen` and `dlmopen` return `nullptr`,
+`dlclose` returns 0, `dlerror` returns "ClickHouse does not allow dynamic library loading". The disassembly of the
+exported `dlopen` is `xor eax,eax; ret`. The harness does not link `main.cpp`, which is why `P1R.1` did not see it.
+
+Consequences:
+
+- In a `-DUSE_MUSL=OFF` binary built as is, `dlopen("librados.so.2")` fails, and so does the `dlopen` of plugins that
+  `libceph-common` does by itself, because the stub is exported and wins the symbol binding.
+- The stub must be disabled in a build that has the `rados` disk, by adding the `rados` build option to the guard
+  at both places (the same way `USE_OPENSSL_FIPS` and `USE_GPU` do). `-DUSE_MUSL=OFF` alone is not enough. This
+  belongs to `P1R.3` (build option, `SUPPORT_IS_DISABLED` when it is off) and is recorded in its plan row.
+- `checkHarmfulEnvironment` (`src/Common/EnvironmentChecks.cpp`) clears `LD_LIBRARY_PATH` and `LD_PRELOAD` and
+  re-executes the binary. A `librados.so.2` outside the default loader path must be found through `ldconfig` or an
+  absolute path in the disk configuration, not through `LD_LIBRARY_PATH`.
+- `-z nodlopen` (`NOOPEN`) only forbids loading the executable itself, and does not matter here.
+
+### 6.2 Thread-local storage
+
+The executable has a `PT_TLS` segment of 48112 bytes in memory (the harness: 10932 bytes of all segments). `librados`
+and `libceph-common` have no `DF_STATIC_TLS` (section 3.1), so they use dynamic TLS and do not draw on the static TLS
+surplus of glibc. The result of section 3.1 therefore stands. It was not run by loading `librados` into the full
+binary, which is impossible until the stub of 6.1 is lifted.
+
+## 7. aarch64: open item
+
+No aarch64 Linux machine was available to the project on 2026-12-04. The aarch64 run is **not done** and the
+aarch64 part of the P1R load-time exit item stays unticked. To do it, on an aarch64 Linux host with `librados2` 18.2 or
+newer, `g++` and `clang-23`, with the submodules initialised:
+
+```bash
+for cfg in "rel:-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=Release" \
+           "asan:-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address" \
+           "musl:-DCMAKE_BUILD_TYPE=Release"; do
+    name=${cfg%%:*}; flags=${cfg#*:}
+    cmake -S . -B build_spike_$name -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
+        -DENABLE_LIBRADOS_SPIKE=1 -DENABLE_THINLTO=0 -DENABLE_RUST=OFF $flags
+    ninja -C build_spike_$name librados_spike
+done
+utils/librados-spike/run.sh build_spike_rel build_spike_asan build_spike_musl
+```
+
+Expected: `0 failed` checks (x86_64: 61 passed). Record the output and the `librados2` version here, then tick the
+box in the plan. The export list of a full aarch64 `clickhouse` binary can be compared in the same way as in section 6.
