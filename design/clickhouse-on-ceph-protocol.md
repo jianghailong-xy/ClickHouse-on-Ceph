@@ -383,7 +383,7 @@ that creates their parent (`M-BOOTSTRAP`, `M-NODE-START`, `M-TABLE-CREATE`, `M-O
    purge of a dropped table removes it, after its point of no return (section 11.4).
 3. All nodes are persistent unless marked ephemeral. No container nodes, no TTL nodes (section 2).
 4. Every node's data starts with a format version. A reader that finds a format version higher than it supports stops
-   working with the table (fail closed). Byte encodings are defined by `P1.3`.
+   working with the table (fail closed). Byte encodings are defined by `P1.3` (appendix A).
 5. Versions with a meaning (section 4.2) are Keeper data versions (`int32`, K5). The fastest-growing are
    `R/nodes/<n>` (one per heartbeat), `R/gc/clock` (one per `M-GC-CLOCK`), and `T/gc_horizon` and `T/snapshot` (one
    per registration, horizon advance, publication, truncation). At one write per second they last 68 years.
@@ -1979,3 +1979,41 @@ small findings it raised:
 X1–X3 resolved; the collection rule of I-H2 and section 8.6 confirmed to give readers exactly the guarantee of design
 revision 6 §5.9, so there is no weakening of the GC horizon protocol; no new problem. Verdict: **approve** as the
 `P0.1` deliverable.
+
+## Appendix A: byte encodings (P1.3)
+
+Section 4.3, rule 4 requires every node's data to start with a format version and delegates the byte encodings to
+`P1.3`. This appendix is the definition, implemented by `src/Storages/MergeTree/SharedCatalog/CatalogLogEntry.*` and
+`CatalogPaths.*`; the encodings are compact (unsigned varints, length-prefixed strings, 16-byte UUIDs), to keep the
+Keeper memory per part low (design section 6).
+
+- **Format version.** Every serialized node starts with one byte holding the format version; it is
+  `CATALOG_FORMAT_VERSION = 1`. A reader that finds a version it does not support fails closed
+  (`UNKNOWN_FORMAT_VERSION`) and stops working with the table, as rule 4 requires. A reader of a version it does
+  support never misreads unknown trailing data: every parser rejects trailing bytes and truncated payloads
+  (`CORRUPTED_DATA`).
+- **Integers.** All variable-length integers are unsigned varints (LEB128, the encoding of
+  `writeVarUInt` / `readVarUInt` in `src/IO/VarInt.h`). Fixed-length little-endian encoding is used where a value
+  is dense in its range (TTL seconds) or part of a fixed-size datum (UUIDs).
+- **Strings** are a varint length followed by the bytes. **UUIDs** are 16 bytes: the high and low 8 bytes, each
+  little-endian (`UUIDHelpers::getHighBytes`, `getLowBytes`); the order reproduces the canonical text form. Where a
+  UUID is derivable from another field it is not stored: the manifest key of a part node is derived from
+  `manifests/<manifest_blobset>/<part_uuid>`, so only the blobset UUID is stored.
+- **Catalog log entry.** Byte 0 is the format version, byte 1 is the entry kind (`'H'` header, `'P'` part node),
+  byte 2 of a header is the group type. Then the fields of section 5.1 / 5.2 in their documented order, with
+  presence bytes for the optional fields (the explicit block range of a part, TTL, conversion commands, the source
+  of a `REPLACE PARTITION`). The block range, level and data version of a part added by `ADD_PARTS`, `ATTACH` or
+  `DROP_RANGE` follow from the node's sequence number and are not stored (section 3.1); only an attached part's
+  level is stored, as the optional explicit range.
+- **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
+  version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
+  `set` writes the full record, so a reader must not depend on the version alone.
+- **Sequential node names** (`entry-<seq>`, `assignment-<seq>`, `candidate-<seq>`) are padded to 10 digits by
+  ClickHouse Keeper; beyond 10^10 the name is longer and the lexicographic order of names stops matching the
+  numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).
+
+Sizes of format version 1 (measured by `gtest_catalog_log_entry` and `system.scmt_catalog_format_check` on samples
+with one-blobset parts and 36-byte IDs): a part node is about 120 bytes plus the lengths of its partition ID,
+projections and each extra blobset; the `parts/<u>` record is about 20 bytes per blobset; a small `ADD_PARTS`
+header is about 75 bytes. The paths of the five znodes of an insert (blobset, `refs` container, one reference,
+part record, dedup node) are fixed by the frozen layout of section 4 and are unchanged.

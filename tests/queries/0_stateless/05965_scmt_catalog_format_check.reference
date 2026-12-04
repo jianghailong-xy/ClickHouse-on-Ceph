@@ -1,0 +1,23 @@
+header	ADD_PARTS	51	1	
+header	ALTER_METADATA	101	1	
+header	ATTACH	69	1	
+header	CREATE_TABLE	105	1	
+header	DETACH	78	1	
+header	DROP_DETACHED	52	1	
+header	DROP_RANGE	56	1	
+header	KILL_MUTATION	38	1	
+header	MUTATION	76	1	
+header	PATCH	63	1	
+header	REPLACE_PARTS	107	1	
+part_node	inserted	122	1	
+part_record	active	35	1	
+path	blobset_ref	104	1	/clickhouse/scmt/blobsets/858325f9-ca34-499b-b8b7-f559fbbd6d08/refs/756a144d-1aa3-4cee-9210-01aa7328a793
+path	fence	75	1	/clickhouse/scmt/tables/eb3fa644-a9c3-4c57-8f62-3055a86a2e22/fences/2026-12
+path	log_entry	81	1	/clickhouse/scmt/tables/eb3fa644-a9c3-4c57-8f62-3055a86a2e22/log/entry-0000000042
+path	part	103	1	/clickhouse/scmt/tables/eb3fa644-a9c3-4c57-8f62-3055a86a2e22/parts/756a144d-1aa3-4cee-9210-01aa7328a793
+path	table	60	1	/clickhouse/scmt/tables/eb3fa644-a9c3-4c57-8f62-3055a86a2e22
+sequence	entry-0000000000	16	1	0
+sequence	entry-0000000042	16	1	42
+sequence	entry-10000000000	17	1	10000000000
+sequence	entry-9999999999	16	1	9999999999
+0
