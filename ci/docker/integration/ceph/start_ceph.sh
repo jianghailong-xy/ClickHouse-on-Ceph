@@ -26,6 +26,7 @@
 #   CEPH_DATA_POOL, CEPH_META_POOL
 #                      pools of the `rados` disk, design section 4.3 (defaults clickhouse-data, clickhouse-meta)
 #   CEPH_EXPORT_DIR    where the client files go (default /export)
+#   CEPH_START_TIMEOUT seconds within which the cluster must be ready (default 300)
 #   CEPH_MEMORY_LIMITED
 #                      1 (default) keeps the OSD caches small for test machines
 
@@ -71,6 +72,20 @@ start_daemon()
 {
     "$@" &
     PIDS+=("$!")
+}
+
+# Startup, readiness included, must finish within this many seconds.
+deadline=$((SECONDS + ${CEPH_START_TIMEOUT:-300}))
+
+# A key that `ceph auth` or `ceph osd new` has just created is not always accepted by the monitor at once: a daemon that
+# authenticates with it too early fails with `handle_auth_bad_method` and exits. Wait until the monitor accepts it.
+wait_for_key()
+{
+    local name="$1" keyring="$2"
+    until ceph -n "$name" -k "$keyring" --connect-timeout 10 mon stat > /dev/null 2>&1; do
+        [ $SECONDS -lt $deadline ] || { log "the monitor did not accept the key of $name"; exit 1; }
+        sleep 1
+    done
 }
 
 FSID=$(uuidgen)
@@ -152,6 +167,7 @@ log "creating the manager"
 mkdir -p "/var/lib/ceph/mgr/ceph-$NAME"
 ceph auth get-or-create "mgr.$NAME" mon 'allow profile mgr' osd 'allow *' mds 'allow *' \
     -o "/var/lib/ceph/mgr/ceph-$NAME/keyring"
+wait_for_key "mgr.$NAME" "/var/lib/ceph/mgr/ceph-$NAME/keyring"
 start_daemon ceph-mgr -f -i "$NAME"
 
 log "creating the OSD"
@@ -161,6 +177,7 @@ OSD_ID=$(echo "{\"cephx_secret\": \"$OSD_SECRET\"}" | ceph osd new "$OSD_UUID" -
 OSD_DIR="/var/lib/ceph/osd/ceph-$OSD_ID"
 mkdir -p "$OSD_DIR"
 ceph-authtool --create-keyring "$OSD_DIR/keyring" --name "osd.$OSD_ID" --add-key "$OSD_SECRET" > /dev/null
+wait_for_key "osd.$OSD_ID" "$OSD_DIR/keyring"
 ceph-osd -i "$OSD_ID" --mkfs --osd-uuid "$OSD_UUID"
 start_daemon ceph-osd -f -i "$OSD_ID"
 
@@ -180,7 +197,6 @@ for role in clickhouse-query clickhouse-gc; do
 done
 
 log "waiting for the OSD and the placement groups"
-deadline=$((SECONDS + 300))
 until [ "$(ceph osd stat -f json | python3 -c 'import json, sys; print(json.load(sys.stdin)["num_up_osds"])')" = "1" ]; do
     [ $SECONDS -lt $deadline ] || { log "the OSD did not come up"; exit 1; }
     sleep 1
@@ -199,6 +215,7 @@ if [ "$RGW_PORT" != "0" ]; then
     RGW_DIR="/var/lib/ceph/radosgw/ceph-rgw.$NAME"
     mkdir -p "$RGW_DIR"
     ceph auth get-or-create "client.rgw.$NAME" mon 'allow rw' osd 'allow rwx' -o "$RGW_DIR/keyring"
+    wait_for_key "client.rgw.$NAME" "$RGW_DIR/keyring"
     start_daemon radosgw -f -n "client.rgw.$NAME" --keyring "$RGW_DIR/keyring"
     radosgw-admin user create --uid=clickhouse --display-name=ClickHouse \
         --access-key="$RGW_ACCESS_KEY" --secret-key="$RGW_SECRET_KEY" > /dev/null
