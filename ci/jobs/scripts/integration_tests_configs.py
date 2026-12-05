@@ -187,6 +187,7 @@ def force_exclusive_modules_sequential(
 
 
 IMAGES_ENV = {
+    "clickhouse/ceph-single-host": "DOCKER_CEPH_TAG",
     "clickhouse/dotnet-client": "DOCKER_DOTNET_CLIENT_TAG",
     "clickhouse/integration-helper": "DOCKER_HELPER_TAG",
     "clickhouse/integration-test": "DOCKER_BASE_TAG",

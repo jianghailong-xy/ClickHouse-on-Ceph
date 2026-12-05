@@ -861,6 +861,7 @@ class ClickHouseCluster:
 
         self.base_zookeeper_cmd = None
         self.base_minio_cmd = []
+        self.base_ceph_cmd = []
         self.base_mysql57_cmd = []
         self.base_mysql8_cmd = []
         self.base_kafka_cmd = []
@@ -917,6 +918,20 @@ class ClickHouseCluster:
         self.with_coredns = False
         self.with_ytsaurus = False
         self.with_letsencrypt_pebble = False
+
+        # available when with_ceph == True: a single-host Ceph cluster (`docker_compose_ceph.yml`) for the `rados` disk.
+        # Instances that ask for it see its `ceph.conf` and keyrings in `/etc/ceph`; its RADOS Gateway serves S3.
+        self.with_ceph = False
+        self.ceph_host = "ceph1"
+        self.ceph_dir = p.join(self.instances_dir, "ceph")
+        self.ceph_export_dir = p.join(self.ceph_dir, "export")
+        self.ceph_data_pool = "clickhouse-data"
+        self.ceph_meta_pool = "clickhouse-meta"
+        # Set by `wait_ceph_to_start` from the cluster's `rgw.env`.
+        self.ceph_rgw_url = None
+        self.ceph_rgw_bucket = None
+        self.ceph_rgw_access_key = None
+        self.ceph_rgw_secret_key = None
 
         # available when with_minio == True
         self.with_minio = False
@@ -2092,6 +2107,16 @@ class ClickHouseCluster:
         )
         return self.base_minio_cmd
 
+    def setup_ceph_cmd(self, instance, env_variables, docker_compose_yml_dir):
+        self.with_ceph = True
+        env_variables["CEPH_EXPORT_DIR"] = self.ceph_export_dir
+        compose_file = p.join(docker_compose_yml_dir, "docker_compose_ceph.yml")
+        self.base_cmd.extend(["--file", compose_file])
+        self.base_ceph_cmd = self.compose_cmd(
+            "--env-file", instance.env_file, "--file", compose_file
+        )
+        return self.base_ceph_cmd
+
     def setup_glue_catalog_cmd(self, instance, env_variables, docker_compose_yml_dir):
         self.with_glue_catalog = True
         env_variables["GLUE_CATALOG_PORT"] = str(self.glue_catalog_port)
@@ -2371,6 +2396,8 @@ class ClickHouseCluster:
         with_redis=False,
         with_elasticsearch=False,
         with_minio=False,
+        # A single-host Ceph cluster, see `setup_ceph_cmd`.
+        with_ceph=False,
         # The config is defined in tests/integration/helpers/remote_database_disk.xml
         # However, some tests cannot use with_remote_database_disk by their configs: e.g using secure keeper
         # So, we set the default value of with_remote_database_disk to None and try to enable it if possible in ASAN build (i.e. if not explicitly set to false)
@@ -2527,6 +2554,7 @@ class ClickHouseCluster:
             with_redis=with_redis,
             with_elasticsearch=with_elasticsearch,
             with_minio=with_minio,
+            with_ceph=with_ceph,
             with_remote_database_disk=with_remote_database_disk,
             with_azurite=with_azurite,
             with_jdbc_bridge=with_jdbc_bridge,
@@ -2766,6 +2794,11 @@ class ClickHouseCluster:
         if with_minio and not self.with_minio:
             cmds.append(
                 self.setup_minio_cmd(instance, env_variables, docker_compose_yml_dir)
+            )
+
+        if with_ceph and not self.with_ceph:
+            cmds.append(
+                self.setup_ceph_cmd(instance, env_variables, docker_compose_yml_dir)
             )
 
         if with_iceberg_catalog and not self.with_iceberg_catalog:
@@ -3779,6 +3812,60 @@ class ClickHouseCluster:
 
         raise Exception("Can't wait Minio to start")
 
+    def wait_ceph_to_start(self, timeout=300):
+        """Wait until the Ceph cluster has written `ready` into its export directory.
+
+        `start_ceph.sh` writes it last, after a write through the `clickhouse-query` user succeeded and the RADOS
+        Gateway answered, and the container exits if any daemon does, so a stopped container fails at once.
+        """
+        ready_file = p.join(self.ceph_export_dir, "ready")
+        start = time.time()
+        while time.time() - start < timeout:
+            if os.path.exists(ready_file):
+                with open(p.join(self.ceph_export_dir, "rgw.env")) as f:
+                    rgw = dict(
+                        line.strip().split("=", 1) for line in f if "=" in line
+                    )
+                self.ceph_rgw_url = rgw.get("CEPH_RGW_URL")
+                self.ceph_rgw_bucket = rgw.get("CEPH_RGW_BUCKET")
+                self.ceph_rgw_access_key = rgw.get("CEPH_RGW_ACCESS_KEY")
+                self.ceph_rgw_secret_key = rgw.get("CEPH_RGW_SECRET_KEY")
+                logging.info(
+                    "Ceph started in %.0f seconds, gateway at %s",
+                    time.time() - start,
+                    self.ceph_rgw_url,
+                )
+                return
+            running = run_and_check(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}}",
+                    self.get_instance_docker_id(self.ceph_host),
+                ],
+                nothrow=True,
+            )
+            if running.strip() != "true":
+                break
+            time.sleep(1)
+
+        try:
+            with open(p.join(self.ceph_dir, "docker.log"), "w+") as f:
+                subprocess.check_call(  # STYLE_CHECK_ALLOW_SUBPROCESS_CHECK_CALL
+                    self.base_ceph_cmd + ["logs"], stdout=f
+                )
+        except Exception:
+            logging.debug("Unable to get logs from docker.")
+
+        raise Exception("Can't wait Ceph to start")
+
+    def exec_in_ceph(self, cmd, **kwargs):
+        """Run a command, such as `ceph` or `rados` as the admin user, in the Ceph container and return its output."""
+        return self.exec_in_container(
+            self.get_instance_docker_id(self.ceph_host), cmd, **kwargs
+        )
+
     def create_minio_buckets(self, buckets, set_public_policy=False):
         """Create additional buckets on the standard MinIO (minio1).
 
@@ -4509,6 +4596,13 @@ class ClickHouseCluster:
                 self.up_called = True
                 logging.info("Trying to connect to Minio...")
                 self.wait_minio_to_start(secure=self.minio_certs_dir is not None)
+
+            if self.with_ceph and self.base_ceph_cmd:
+                os.makedirs(self.ceph_export_dir)
+                logging.info("Trying to create Ceph by command %s", " ".join(self.base_ceph_cmd + common_opts))
+                compose_up(self.base_ceph_cmd + common_opts)
+                self.up_called = True
+                self.wait_ceph_to_start()
 
             # Catalogs use the standard MinIO (minio1). Create their
             # buckets on it before starting the catalog services.
@@ -5296,6 +5390,7 @@ services:
             {binary_volume}
             {external_dirs_volumes}
             {odbc_ini_path}
+            {ceph_conf_volume}
             {keytab_path}
             {krb5_conf}
             {lakehouses_path}
@@ -5398,6 +5493,7 @@ class ClickHouseInstance:
         with_redis,
         with_elasticsearch,
         with_minio,
+        with_ceph,
         with_remote_database_disk,
         with_azurite,
         with_jdbc_bridge,
@@ -5534,6 +5630,7 @@ class ClickHouseInstance:
         self.with_redis = with_redis
         self.with_elasticsearch = with_elasticsearch
         self.with_minio = with_minio
+        self.with_ceph = with_ceph
         self.with_remote_database_disk = with_remote_database_disk
         self.with_azurite = with_azurite
         self.with_cassandra = with_cassandra
@@ -7425,6 +7522,9 @@ class ClickHouseInstance:
         if self.with_minio:
             depends_on.append(self.cluster.minio_host)
 
+        if self.with_ceph:
+            depends_on.append(self.cluster.ceph_host)
+
         if self.with_azurite:
             depends_on.append("azurite1")
 
@@ -7559,6 +7659,11 @@ class ClickHouseInstance:
                     user=os.getuid(),
                     env_file=self.env_file,
                     odbc_ini_path=odbc_ini_path,
+                    ceph_conf_volume=(
+                        f"- {self.cluster.ceph_export_dir}:/etc/ceph:ro"
+                        if self.with_ceph
+                        else ""
+                    ),
                     keytab_path=self.keytab_path,
                     krb5_conf=self.krb5_conf,
                     lakehouses_path=self.lakehouses_path,

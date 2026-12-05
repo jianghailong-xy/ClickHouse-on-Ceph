@@ -1,0 +1,16 @@
+# A single-host Ceph cluster for the tests of the `rados` disk: monitor, manager, one OSD and a RADOS Gateway in one
+# container, see ci/docker/integration/ceph. `start_ceph.sh` writes `ceph.conf`, the keyrings and the gateway
+# credentials into CEPH_EXPORT_DIR, which the instances started `with_ceph` mount at /etc/ceph.
+services:
+  ceph1:
+    image: clickhouse/ceph-single-host:${DOCKER_CEPH_TAG:-latest}
+    hostname: ceph1
+    volumes:
+      - ${CEPH_EXPORT_DIR}:/export
+    # Monitor and RADOS Gateway. The OSD and the manager listen on 6800-7300, which is not listed: `docker inspect`
+    # (27.0) fails on a container with an exposed port range, and the compose network reaches every port anyway.
+    expose:
+      - "3300"
+      - "8080"
+    stop_grace_period: 5s
+    cpus: 2
