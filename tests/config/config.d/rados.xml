@@ -1,5 +1,6 @@
 <clickhouse>
-    <!-- The optional `rados` configuration of the stateless tests (`install.sh --rados`, `clickhouse-test --rados`),
+    <!-- The optional `rados` configuration of the stateless tests (the `rados` option of `install.sh` and of
+         `clickhouse-test`),
          for the single-host Ceph cluster of ci/jobs/scripts/functional_tests/setup_ceph.sh, which puts `ceph.conf`
          and the keyrings of the `clickhouse-query` and `clickhouse-gc` users in /etc/ceph.
          The `rados` disk and its storage policy are added here when it exists (plan items P1R.5 and P3.3). -->
