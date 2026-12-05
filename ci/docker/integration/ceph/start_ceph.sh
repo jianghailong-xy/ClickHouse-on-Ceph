@@ -12,7 +12,8 @@
 #   ceph.client.clickhouse-query.keyring       - the query/insert role of design section 4.10,
 #   ceph.client.clickhouse-gc.keyring          - the GC role of design section 4.10,
 #   rgw.env                                    - the RADOS Gateway endpoint and its S3 credentials,
-#   ready                                      - written last, when the pools serve reads and writes.
+#   ready                                      - written last, when the pools serve reads and writes,
+#   .clickhouse-test-cluster                   - marks the directory as written by this script.
 #
 # Environment (all optional):
 #   CEPH_BIND_ADDR     IPv4 address the daemons listen on (default: the address of the container's host name)
@@ -75,6 +76,8 @@ start_daemon()
 FSID=$(uuidgen)
 mkdir -p /etc/ceph /var/log/ceph /var/run/ceph "$EXPORT_DIR"
 rm -f "$EXPORT_DIR/ready"
+# Marks the client files as this script's, so that `setup_ceph.sh` may replace them.
+touch "$EXPORT_DIR/.clickhouse-test-cluster"
 
 log "fsid $FSID, monitor $BIND_ADDR:$MON_PORT, OSD ports $OSD_PORTS, gateway port $RGW_PORT"
 
@@ -239,7 +242,10 @@ CEPH_RGW_SECRET_KEY=$RGW_SECRET_KEY
 EOF
 fi
 
-cp /etc/ceph/ceph.conf /etc/ceph/ceph.client.*.keyring "$EXPORT_DIR/"
+# Without Docker (`setup_ceph.sh` on a machine with the Ceph daemons) the export directory can be /etc/ceph itself.
+if [ ! /etc/ceph -ef "$EXPORT_DIR" ]; then
+    cp /etc/ceph/ceph.conf /etc/ceph/ceph.client.*.keyring "$EXPORT_DIR/"
+fi
 # Clients run as other users (the server of the stateless tests runs as `clickhouse`).
 chmod 644 "$EXPORT_DIR"/*
 ceph -s

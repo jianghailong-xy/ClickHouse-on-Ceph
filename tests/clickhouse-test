@@ -1823,6 +1823,7 @@ class FailureReason(enum.Enum):
     SCMT = "no-scmt"
     SHARED_CATALOG = "no-shared-catalog"
     SHARED_CATALOG_ONLY = "shared-catalog"
+    RADOS_ONLY = "needs the rados configuration (--rados)"
     DISTRIBUTED_CACHE = "distributed-cache"
     DISTRIBUTED_CACHE_ONLY = "distributed-cache-only"
     NO_SHARED_OR_REPLICATED_MERGE_TREE = "no-shared-or-replicated-merge-tree"
@@ -3807,6 +3808,8 @@ class TestCase:
 
         if tags and ("no-s3-storage" in tags) and args.s3_storage:
             return FailureReason.S3_STORAGE
+        if tags and ("rados" in tags) and not args.rados:
+            return FailureReason.RADOS_ONLY
         if tags and ("no-azure-blob-storage" in tags) and args.azure_blob_storage:
             return FailureReason.AZURE_BLOB_STORAGE
         if (
@@ -8345,6 +8348,13 @@ def parse_args():
         action="store_true",
         default=False,
         help="Run tests over s3 storage",
+    )
+    parser.add_argument(
+        "--rados",
+        action="store_true",
+        default=False,
+        help="The server has the optional rados configuration (tests/config/install.sh --rados) and a Ceph cluster "
+        "(ci/jobs/scripts/functional_tests/setup_ceph.sh): run the tests tagged `rados` too",
     )
     parser.add_argument(
         "--distributed-cache",

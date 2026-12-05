@@ -1,0 +1,14 @@
+<clickhouse>
+    <!-- The optional `rados` configuration of the stateless tests (`install.sh --rados`, `clickhouse-test --rados`),
+         for the single-host Ceph cluster of ci/jobs/scripts/functional_tests/setup_ceph.sh, which puts `ceph.conf`
+         and the keyrings of the `clickhouse-query` and `clickhouse-gc` users in /etc/ceph.
+         The `rados` disk and its storage policy are added here when it exists (plan items P1R.5 and P3.3). -->
+    <named_collections>
+        <!-- The RADOS Gateway of that cluster: the way the default (musl) build uses Ceph (decision D1). -->
+        <ceph_rgw>
+            <url>http://127.0.0.1:18080/clickhouse/</url>
+            <access_key_id>clickhouse</access_key_id>
+            <secret_access_key>clickhouse_ceph_secret</secret_access_key>
+        </ceph_rgw>
+    </named_collections>
+</clickhouse>
