@@ -1010,6 +1010,9 @@
          line) turns it off.
          Executable user defined functions and dictionaries that run scripts need their interpreters and libraries:
          list them in "filesystem_isolation_paths", or disable the isolation.
+         The "rados" disk (builds with ENABLE_RADOS) loads librados.so.2 and its libraries (and the Ceph plugins) with
+         dlopen after the isolation: list the directory of librados, such as /usr/lib, and the directory of
+         ceph.conf, such as /etc/ceph, there.
          Writable paths are not executable. Drivers of executable user defined functions need
          "dynamic_user_defined_executable_functions_path" declared as "read_write_executable", which lets the server
          run the programs it writes there.

@@ -161,6 +161,7 @@ endif ()
 # which probes with `check_c_source_compiles`. Both are blocked below, so CUDA gets enabled
 # here for the same reason `project()` enables C/CXX/ASM before the guard is installed.
 include (cmake/cuda.cmake)
+include (cmake/rados.cmake)
 
 # Block build-time CMake probes (check_*, try_compile, try_run) project-wide. Compiler and
 # toolchain are fixed (see cmake/tools.cmake), so feature detection is unnecessary - any
@@ -836,7 +837,7 @@ endif ()
 # Full RELRO (relocation read-only): '-z now' resolves all dynamic relocations at startup and '-z relro'
 # then maps the global offset table read-only, so an arbitrary write cannot redirect a call through it.
 # Resolving everything at startup costs nothing here because we link statically (musl) or dynamically
-# only against libc, and we forbid dlopen (see programs/main.cpp).
+# only against libc, and we forbid dlopen (see programs/main.cpp), except in builds with ENABLE_RADOS (cmake/rados.cmake).
 # Not on Darwin: ld64 does not accept '-z' options.
 # The native SunOS linker supports '-z now' but not '-z relro'; LLD supports both.
 if (NOT OS_DARWIN)
