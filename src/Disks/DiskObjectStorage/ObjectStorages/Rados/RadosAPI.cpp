@@ -1,7 +1,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.h>
 
 #include <Common/Exception.h>
-#include <Common/config.h>
+#include "config.h"
 
 #if USE_RADOS
 #    include <base/phdr_cache.h>
