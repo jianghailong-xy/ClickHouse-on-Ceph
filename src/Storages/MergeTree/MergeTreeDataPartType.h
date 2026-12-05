@@ -46,6 +46,9 @@ public:
     {
         Full,
         Packed,
+        /// Files are read through the part's manifest and the object storage; the part has no files
+        /// on a local disk (design `clickhouse-on-ceph.md`, section 5.3).
+        FromManifest,
         Unknown,
     };
 
