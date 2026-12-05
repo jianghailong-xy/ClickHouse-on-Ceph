@@ -1362,8 +1362,9 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   comparison of `tests/performance` for the shared code the fork changes, new performance tests for the engine's
   hot paths, and a final comparison before the soak (plan items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`).
 - **Integration tests** (few, module-scoped clusters): multi-node correctness under kill -9, Keeper session loss,
-  rebalancing under load, merge service failover. Ceph tests use MicroCeph or a `cephadm` single-host cluster
-  (the `quay.io/ceph/demo` image is to be verified as maintained before use).
+  rebalancing under load, merge service failover. Ceph tests use a single-host cluster in one container, bootstrapped
+  the way `cephadm` does for one host from the official `quay.io/ceph/ceph` image (`clickhouse/ceph-single-host`,
+  plan item `P1R.2`); `quay.io/ceph/demo` is no longer published and is not used.
 
 ## 11. Phased plan
 
@@ -1404,6 +1405,25 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.2` (Ceph in CI, 2026-12-05)
+
+- Section 10: the Ceph test cluster is `clickhouse/ceph-single-host` (`ci/docker/integration/ceph`): one container with
+  a monitor, a manager, one BlueStore OSD on a sparse file and a RADOS Gateway, bootstrapped by `start_ceph.sh` from
+  the official `quay.io/ceph/ceph:v18.2.8` image (Reef, the minimum release; another release with the build argument
+  `CEPH_IMAGE`). It creates the pools of section 4.3 (`clickhouse-data`, `clickhouse-meta`, one replica) and the
+  `clickhouse-query` and `clickhouse-gc` users of section 4.10, with the same caps for now (`P1R.11` refines them).
+- Written result for `quay.io/ceph/demo`: not maintained. Its newest tags (`latest-*-devel`) were pushed on
+  2024-12-10 and `latest-reef` on 2024-12-02 (quay.io API, checked 2026-12-05); the `ceph-container` project no longer
+  publishes it, while `quay.io/ceph/ceph` has Reef point releases up to `v18.2.8` (2026-03). MicroCeph needs snapd and
+  `cephadm bootstrap` starts its daemons as containers of its own, so neither runs as a compose service.
+- Integration tests: `add_instance(..., with_ceph=True)` (`docker_compose_ceph.yml`) mounts the cluster's `ceph.conf`
+  and keyrings at `/etc/ceph`; `clickhouse/integration-test` has `librados2` for glibc builds with the `rados` disk.
+  The cluster is ready in about 40-70 seconds and uses about 240 MiB.
+- Stateless tests: the optional `rados` configuration (`tests/config/install.sh --rados`, `clickhouse-test --rados`,
+  the job option `rados`) with `ci/jobs/scripts/functional_tests/setup_ceph.sh`; tests tagged `rados` run only there.
+  The `rados` disk joins `tests/config/config.d/rados.xml` in `P1R.5`; the CI jobs (glibc release and ASan builds,
+  the stateless-test image with the Ceph daemons or Docker) are `P3.3`.
 
 ### Changes in `P1R.3` (`RadosAPI` function table, 2026-12-05)
 
@@ -1651,7 +1671,7 @@ Gaps found while writing the project plan:
 | `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | 4.7 | P1R |
 | Omap C API symbols (`omap_set2`, `omap_get_vals2`, `omap_get_vals_by_keys2`, `omap_cmp`) on the minimum release | 5.3, 5.15 | P1R |
 | MinIO honours `If-None-Match` on `PutObject` | 5.15 | P1 |
-| `quay.io/ceph/demo` maintenance status | 10 | P1R |
+| `quay.io/ceph/demo` maintenance status | 10 | done in `P1R.2`: not maintained (last tags 2024-12-10), not used |
 | Keeper memory and operations per second at the target part count | 6 | P0 (synthetic), P1 |
 | What the existing test tags exclude | 3 | P1 |
 

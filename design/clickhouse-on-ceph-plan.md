@@ -87,7 +87,8 @@ Exit:
       exceptions and stack traces through librados frames after `updatePHDRCache`), in `-DUSE_MUSL=OFF` builds.
       Decision D1 (owner, 2026-12-04): in-process C API; the `rados` disk is shipped only in a separate glibc
       build; the default musl binary uses Ceph through RGW S3; no sidecar. CI needs a glibc release and a glibc ASan
-      build for every `rados` job (`P1R.2`, `P3.3` own the jobs). Parts:
+      build for every `rados` job: `P1R.2` provides the Ceph cluster, the integration helper and the optional
+      stateless configuration; `P3.3` adds the two build types and the jobs. Parts:
   - [x] x86_64, harness (`P1R.1`): glibc release and ASan pass; the default musl build cannot `dlopen`; the
         "no exported `malloc`" check is dropped, because a glibc build exports `malloc` by design (`malloc.cpp`) and
         `librados` then shares ClickHouse's allocator.
@@ -283,7 +284,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 |----|-----------------------|---------------|------------|------|-------------|
 | P3.1 | Catalog on a `rados` disk: meta pool and data pool wiring, tenant namespace in every manifest blob reference | `SharedCatalog/`, `ObjectStorages/Rados/` | P1 exit, P1R.13, P1R.14 | M, 2 | `sql` on `rados` |
 | P3.2 | GC on RADOS: separate cephx user and keyring, pool-wide sliced orphan scan for all tables | `GarbageCollector.*`, `OrphanScanner.*` | P3.1, P1R.11 | M, 2 | `integration` |
-| P3.3 | Stateless suite on `rados` as a CI job | `ci/jobs/functional_tests.py`, `tests/config/` | P3.1, P1R.2 | M, 2 | suite run |
+| P3.3 | Stateless suite on `rados` as a CI job, with glibc release and ASan build types (`-DUSE_MUSL=OFF -DENABLE_RADOS=1`), a stateless-test image that can run the Ceph cluster of `setup_ceph.sh` (Ceph daemons or Docker), and `test_rados_disk` in the integration jobs of those builds | `ci/jobs/functional_tests.py`, `ci/defs/`, `ci/docker/stateless-test/`, `tests/config/` | P3.1, P1R.2 | M, 2 | suite run |
 | P3.4 | P1 and P2 integration tests parameterized by object storage; fixes | `tests/integration/test_shared_catalog/` | P3.2, P2.10 | L, 3 | `integration` |
 | P3.5 | Small-file and cache tuning on Ceph: packed parts, `min_bytes_for_wide_part`, omap bytes per part, scan time on 10 million objects | settings defaults, report | P3.3 | M, 2 | bench |
 
@@ -479,7 +480,7 @@ Items marked "to be verified" or "unverified" elsewhere in the design, also assi
 | `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | §4.7 | `P1R.4`, `P1R.8` |
 | Exact omap C API symbols on the minimum release | §5.3 | `P1R.4` |
 | `rados_aio_cancel` availability | §4.2 | `P1R.4` |
-| `quay.io/ceph/demo` maintenance status | §10 | `P1R.2` |
+| `quay.io/ceph/demo` maintenance status | §10 | `P1R.2` (done: not maintained, not used; design §13) |
 | Keeper memory and operations per second at the target part count | §6 | `P0.9`, `P1.25` |
 | Test tags: what they actually exclude | §3 | `P1.2` |
 | `BlobKillerThread` as the GC deletion worker | §3 | `P1.15` |
