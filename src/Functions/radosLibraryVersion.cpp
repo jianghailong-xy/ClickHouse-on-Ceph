@@ -25,8 +25,8 @@ REGISTER_FUNCTION(RadosLibraryVersion)
     FunctionDocumentation::Description description = "Loads librados and returns its version. Throws `SUPPORT_IS_DISABLED` if the build does not support the `rados` disk.";
     FunctionDocumentation::Syntax syntax = "radosLibraryVersion()";
     FunctionDocumentation::Arguments arguments = {};
-    FunctionDocumentation::ReturnedValue returned_value = {"The version of the loaded librados library.", {"String"}};
-    FunctionDocumentation::Examples examples = {{"Usage", "SELECT radosLibraryVersion()", "18.2.7"}};
+    FunctionDocumentation::ReturnedValue returned_value = {"The API version of the loaded librados library (`rados_version`), not the Ceph release.", {"String"}};
+    FunctionDocumentation::Examples examples = {{"Usage", "SELECT radosLibraryVersion()", "3.0.0"}};
     FunctionDocumentation::IntroducedIn introduced_in = {26, 12};
     FunctionDocumentation::Category category = FunctionDocumentation::Category::Other;
     factory.registerFunction<FunctionRadosLibraryVersion>(FunctionDocumentation{description, syntax, arguments, {}, returned_value, examples, introduced_in, category});
