@@ -1414,6 +1414,12 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   `SUPPORT_IS_DISABLED`.
 - `USE_RADOS` lifts the `dlopen` stub of `programs/main.cpp` and `programs/keeper/keeper_main.cpp`; every other build keeps it.
 - `ObjectStorageType::Rados` is not added yet (`P1R.5`); `radosLibraryVersion` is the probe that loads librados in the server.
+- Tested against the distribution `librados2` 18.2.7+ds-1+deb13u1 (Reef), x86_64, glibc; `rados_version` reports the API version 3.0.0.
+- Requirements of the `P1R.1` result, section 4: item 1 (glibc only) by `ENABLE_RADOS`; item 2 (`updatePHDRCache`, no `dlclose`, no
+  `RTLD_DEEPBIND`) by `RadosAPI`; item 3 (`SymbolIndex` after a late load) and item 4 (objects loaded after connect) are moved to `P1R.5`,
+  where the first connect exists; item 5 (`noexcept` callbacks) is the rule in `RadosAPI.h`, enforced when `P1R.5`/`P1R.6` add callbacks;
+  item 6: comments amended in `CMakeLists.txt` and `base/base/phdr_cache.h`; `cxa_thread_atexit.cpp` is in the `contrib/llvm-project`
+  submodule and is not edited (its ignoring of the library handle is acceptable, load-spike section 3).
 
 ### Changes in `P1R.1` follow-up (decision D1 recorded, 2026-12-04)
 

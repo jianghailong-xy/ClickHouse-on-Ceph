@@ -14,6 +14,10 @@ if (ADD_COMPACT_SYMBOLS_SECTION)
     add_subdirectory (compact-symbols)
 endif ()
 
+if (ENABLE_RADOS)
+    add_subdirectory (rados-api-test)
+endif ()
+
 # P1R.1 throwaway spike
 if (ENABLE_LIBRADOS_SPIKE)
     add_subdirectory (librados-spike)
