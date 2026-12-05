@@ -8,7 +8,7 @@
 # Usage: run_baseline.sh <phase> [<phase> ...]
 #   env       record hardware, OS, binary and commit into $OUT/env.txt
 #   setup     download MinIO, the hits partitions and TPC-H SF1; install the Python modules perf.py needs
-#   start     start MinIO and clickhouse-server; stop: stop both
+#   start     start MinIO and clickhouse-server; stop: stop both; cleanup: kill any leftover server and MinIO
 #   load      create the tables of both configurations and load hits and TPC-H (bulk insert timings)
 #   queries   ClickBench and TPC-H: per query one cold run and $RUNS hot runs per configuration
 #   perfpy    ClickBench through tests/performance/scripts/perf.py (TSV comparable with compare_perf_tsv.py)
@@ -180,6 +180,13 @@ stop_server() {
 
 phase_start() { start_minio; start_server; log "server and MinIO are up"; }
 phase_stop() { stop_server; pkill -f "$WORK/bin/minio" || true; }
+# Kill every clickhouse server and MinIO on the machine, e.g. left over from an interrupted run.
+phase_cleanup() {
+    pkill -f "[c]lickhouse server" || true
+    pkill -f "bin/[m]inio server" || true
+    while pgrep -f "[c]lickhouse server" >/dev/null || pgrep -f "bin/[m]inio server" >/dev/null; do sleep 0.2; done
+    rm -f "$WORK/ch/server.pid"
+}
 
 create_hits() {
     local db=$1 name=$2

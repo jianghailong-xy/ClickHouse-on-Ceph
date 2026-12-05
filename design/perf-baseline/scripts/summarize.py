@@ -199,7 +199,7 @@ def startup(out):
     print("### Startup with many parts {#startup-many-parts}\n")
     print("Restart of the whole server. Ready: from process start until `SELECT 1` answers. "
           "Tables loaded: until `SELECT count()` of every startup table answers (databases load asynchronously). "
-          "Table load: `elapsed` of the `load table` job in `system.asynchronous_loader`. "
+          "Table load: the `Loaded data parts (N items) took X seconds` line of `MergeTreeData::loadDataParts` in the server log (debug level during this phase). "
           "Cold: the filesystem cache was dropped before the restart, so `rmt_s3` reads part metadata from MinIO.\n")
     print("| Mode | Configuration | Parts | Reps | Ready s (median, min-max) | All startup tables loaded s (median, min-max) | Table load s (median, min-max) |")
     print("|---|---|---|---|---|---|---|")
