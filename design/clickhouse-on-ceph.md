@@ -1414,6 +1414,9 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   `SUPPORT_IS_DISABLED`.
 - `USE_RADOS` lifts the `dlopen` stub of `programs/main.cpp` and `programs/keeper/keeper_main.cpp`; every other build keeps it.
 - `ObjectStorageType::Rados` is not added yet (`P1R.5`); `radosLibraryVersion` is the probe that loads librados in the server.
+- Finding: `programs/server/config.xml` enables `filesystem_isolation` (`best_effort`), and the isolated server cannot `dlopen` librados
+  (`CANNOT_DLOPEN`, `ENOENT`) unless the library directory is listed in `filesystem_isolation_paths`. The `rados` disk needs the library
+  directory, the Ceph plugin directory and the directory of `ceph.conf` there; the sample configuration says so.
 - Tested against the distribution `librados2` 18.2.7+ds-1+deb13u1 (Reef), x86_64, glibc; `rados_version` reports the API version 3.0.0.
 - Requirements of the `P1R.1` result, section 4: item 1 (glibc only) by `ENABLE_RADOS`; item 2 (`updatePHDRCache`, no `dlclose`, no
   `RTLD_DEEPBIND`) by `RadosAPI`; item 3 (`SymbolIndex` after a late load) and item 4 (objects loaded after connect) are moved to `P1R.5`,
