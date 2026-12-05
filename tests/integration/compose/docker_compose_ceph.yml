@@ -7,9 +7,10 @@ services:
     hostname: ceph1
     volumes:
       - ${CEPH_EXPORT_DIR}:/export
+    # Monitor and RADOS Gateway. The OSD and the manager listen on 6800-7300, which is not listed: `docker inspect`
+    # (27.0) fails on a container with an exposed port range, and the compose network reaches every port anyway.
     expose:
       - "3300"
-      - "6800-7300"
       - "8080"
     stop_grace_period: 5s
     cpus: 2

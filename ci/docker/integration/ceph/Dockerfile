@@ -16,7 +16,8 @@ FROM ${CEPH_IMAGE}
 COPY start_ceph.sh /usr/local/bin/start_ceph.sh
 RUN chmod +x /usr/local/bin/start_ceph.sh
 
-# Monitor (msgr2), OSD and manager, RADOS Gateway.
-EXPOSE 3300 6800-7300 8080
+# Monitor (msgr2) and RADOS Gateway. The OSD and the manager use 6800-7300, not listed: `docker inspect` (27.0) fails
+# on a container with an exposed port range.
+EXPOSE 3300 8080
 
 ENTRYPOINT ["/usr/local/bin/start_ceph.sh"]
