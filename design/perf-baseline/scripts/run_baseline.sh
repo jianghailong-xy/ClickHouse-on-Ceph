@@ -21,12 +21,13 @@
 #   REPO          repository root (for the query sets and perf.py) [two levels above this script's directory]
 #   WORK          working directory for data, server and MinIO [/work/perf]
 #   OUT           results directory [$WORK/results]
-#   HITS_PARTS    number of ClickBench `hits_N.parquet` partitions to load, about 1M rows each [20]
+#   HITS_PARTS    number of ClickBench `hits_N.parquet` partitions to load, about 1M rows each [10]
 #   RUNS          hot runs per query [5]
 #   REPS          repetitions of the insert and merge measurements [3]
 #   STARTUP_PARTS parts of the startup table [10000]
 #   STARTUP_REPS  restarts per startup measurement [3]
-#   S3_CACHE_SIZE filesystem cache size [8Gi]
+#   S3_CACHE_SIZE filesystem cache size [2Gi]
+#   MAX_SERVER_MEMORY max_server_memory_usage in bytes [5000000000]
 #   MERGE_PARTS   parts merged by the merge measurement [10]
 #   INSERT_DIVISOR divide the INSERT counts of the insert workloads (for dry runs) [1]
 set -euo pipefail
@@ -36,12 +37,13 @@ REPO="${REPO:-$(cd "$SCRIPT_DIR/../../.." && pwd)}"
 WORK="${WORK:-/work/perf}"
 OUT="${OUT:-$WORK/results}"
 CH="${CH:-$WORK/bin/clickhouse}"
-HITS_PARTS="${HITS_PARTS:-20}"
+HITS_PARTS="${HITS_PARTS:-10}"
 RUNS="${RUNS:-5}"
 REPS="${REPS:-3}"
 STARTUP_PARTS="${STARTUP_PARTS:-10000}"
 STARTUP_REPS="${STARTUP_REPS:-3}"
-S3_CACHE_SIZE="${S3_CACHE_SIZE:-8Gi}"
+S3_CACHE_SIZE="${S3_CACHE_SIZE:-2Gi}"
+MAX_SERVER_MEMORY="${MAX_SERVER_MEMORY:-5000000000}"
 INSERT_DIVISOR="${INSERT_DIVISOR:-1}"
 CONFIGS=(mt_local rmt_s3)
 
@@ -102,7 +104,7 @@ phase_env() {
         echo "disk_write_1GiB_direct:"; dd if=/dev/zero of="$WORK/dd.test" bs=1M count=1024 oflag=direct 2>&1 | tail -1 | sed 's/^/  /'
         echo "disk_read_1GiB_direct:"; dd if="$WORK/dd.test" of=/dev/null bs=1M iflag=direct 2>&1 | tail -1 | sed 's/^/  /'
         rm -f "$WORK/dd.test"
-        echo "parameters: HITS_PARTS=$HITS_PARTS RUNS=$RUNS REPS=$REPS STARTUP_PARTS=$STARTUP_PARTS STARTUP_REPS=$STARTUP_REPS S3_CACHE_SIZE=$S3_CACHE_SIZE"
+        echo "parameters: HITS_PARTS=$HITS_PARTS RUNS=$RUNS REPS=$REPS STARTUP_PARTS=$STARTUP_PARTS STARTUP_REPS=$STARTUP_REPS MERGE_PARTS=$MERGE_PARTS S3_CACHE_SIZE=$S3_CACHE_SIZE MAX_SERVER_MEMORY=$MAX_SERVER_MEMORY"
     } > "$OUT/env.txt" 2>&1
     cat "$OUT/env.txt"
 }
@@ -140,7 +142,7 @@ wait_ready() {
 start_minio() {
     if ! curl -fs http://127.0.0.1:11111/minio/health/live >/dev/null 2>&1; then
         mkdir -p "$WORK/minio/data/perf-baseline"
-        MINIO_ROOT_USER=clickhouse MINIO_ROOT_PASSWORD=clickhouse nohup "$WORK/bin/minio" server --address 127.0.0.1:11111 \
+        GOMEMLIMIT=1GiB MINIO_ROOT_USER=clickhouse MINIO_ROOT_PASSWORD=clickhouse nohup "$WORK/bin/minio" server --address 127.0.0.1:11111 \
             --console-address 127.0.0.1:11112 "$WORK/minio/data" > "$WORK/minio/minio.log" 2>&1 &
         until curl -fs http://127.0.0.1:11111/minio/health/live >/dev/null 2>&1; do sleep 0.2; done
     fi
@@ -154,7 +156,7 @@ start_server() {
     fi
     mkdir -p "$WORK/ch/etc/config.d" "$WORK/ch/log"
     cp "$REPO/programs/server/config.xml" "$REPO/programs/server/users.xml" "$WORK/ch/etc/"
-    sed -e "s|\${WORK}|$WORK|g" -e "s|\${S3_CACHE_SIZE}|$S3_CACHE_SIZE|g" \
+    sed -e "s|\${WORK}|$WORK|g" -e "s|\${S3_CACHE_SIZE}|$S3_CACHE_SIZE|g" -e "s|\${MAX_SERVER_MEMORY}|$MAX_SERVER_MEMORY|g" \
         "$SCRIPT_DIR/server/config.d/perf_baseline.xml" > "$WORK/ch/etc/config.d/perf_baseline.xml"
     rm -f "$WORK/ch/server.pid"
     cd "$WORK/ch"
@@ -225,7 +227,6 @@ PY
             end=$(now)
             client -q "SELECT '$db', '$t', sum(rows), $end - $start, sum(rows) / ($end - $start), sum(bytes_on_disk), sum(data_uncompressed_bytes) FROM system.parts WHERE database = '$db' AND table = '$t' AND active" >> "$OUT/load.tsv"
         done
-        client -q "OPTIMIZE TABLE $db.hits FINAL" 2>/dev/null || true
     done
     cat "$OUT/load.tsv"
 }

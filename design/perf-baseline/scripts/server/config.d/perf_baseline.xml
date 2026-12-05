@@ -15,7 +15,14 @@
     <format_schema_path>${WORK}/ch/format_schemas/</format_schema_path>
     <custom_cached_disks_base_directory>${WORK}/ch/caches/</custom_cached_disks_base_directory>
 
-    <max_server_memory_usage_to_ram_ratio>0.75</max_server_memory_usage_to_ram_ratio>
+    <!-- The Orbit sandbox keeps files in memory too: leave room for the data and MinIO. -->
+    <max_server_memory_usage>${MAX_SERVER_MEMORY}</max_server_memory_usage>
+    <mark_cache_size>1073741824</mark_cache_size>
+
+    <merge_tree>
+        <!-- Remove merged-away parts soon, so that the merge measurement does not hold two copies for 8 minutes. -->
+        <old_parts_lifetime>30</old_parts_lifetime>
+    </merge_tree>
 
     <!-- Keep the system logs that the report reads, flushed promptly. -->
     <query_log replace="1">
