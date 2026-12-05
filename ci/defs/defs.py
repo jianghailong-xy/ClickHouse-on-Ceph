@@ -335,6 +335,13 @@ DOCKERS = [
         depends_on=[],
     ),
     Docker.Config(
+        # Single-host Ceph cluster for the tests of the `rados` disk (`docker_compose_ceph.yml`).
+        name="clickhouse/ceph-single-host",
+        path="./ci/docker/integration/ceph",
+        platforms=Docker.Platforms.arm_amd,
+        depends_on=[],
+    ),
+    Docker.Config(
         name="clickhouse/nginx-dav",
         path="./ci/docker/integration/nginx_dav",
         platforms=Docker.Platforms.arm_amd,
