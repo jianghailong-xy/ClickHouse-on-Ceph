@@ -124,7 +124,7 @@ MutableDataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::
     if (it == projection_files.end())
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "No projection {} in manifest of part {}", projection_name, fullPath());
 
-    return std::make_shared<DataPartStorageFromManifest>(fullPath(), name, it->second, manifest_key, object_storage);
+    return std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(fullPath(), name, it->second, manifest_key, object_storage));
 }
 
 DataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::string & name) const

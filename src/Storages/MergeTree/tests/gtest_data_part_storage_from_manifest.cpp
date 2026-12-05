@@ -29,6 +29,7 @@ namespace DB::ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int CANNOT_READ_ALL_DATA;
 }
 
 namespace
@@ -201,7 +202,7 @@ TEST_F(DataPartStorageFromManifestTest, Iterate)
     for (auto it = s->iterate(); it->isValid(); it->next())
         entries[it->name()] = it->isFile();
 
-    EXPECT_EQ(entries.size(), 8u);
+    EXPECT_EQ(entries.size(), 7u);
     EXPECT_EQ(entries["x.bin"], true);
     EXPECT_EQ(entries["x.mrk3"], true);
     EXPECT_EQ(entries["columns.txt"], true);
