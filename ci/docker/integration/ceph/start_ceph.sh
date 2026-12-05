@@ -15,7 +15,7 @@
 #   ready                                      - written last, when the pools serve reads and writes.
 #
 # Environment (all optional):
-#   CEPH_BIND_ADDR     address the daemons listen on (default: the address of the container's host name)
+#   CEPH_BIND_ADDR     IPv4 address the daemons listen on (default: the address of the container's host name)
 #   CEPH_MON_PORT      msgr2 port of the monitor (default 3300)
 #   CEPH_OSD_PORTS     port range of the OSD and manager, "min-max" (default 6800-7300)
 #   CEPH_OSD_SIZE      size of the sparse BlueStore block file (default 8G)
@@ -30,7 +30,8 @@
 
 set -euo pipefail
 
-BIND_ADDR="${CEPH_BIND_ADDR:-$(hostname -i | awk '{print $1}')}"
+# The IPv4 address of the host name: a network with IPv6 lists that address as well.
+BIND_ADDR="${CEPH_BIND_ADDR:-$(hostname -i | tr ' ' '\n' | grep -m1 -E '^[0-9]+(\.[0-9]+){3}$' || true)}"
 MON_PORT="${CEPH_MON_PORT:-3300}"
 OSD_PORTS="${CEPH_OSD_PORTS:-6800-7300}"
 OSD_SIZE="${CEPH_OSD_SIZE:-8G}"
