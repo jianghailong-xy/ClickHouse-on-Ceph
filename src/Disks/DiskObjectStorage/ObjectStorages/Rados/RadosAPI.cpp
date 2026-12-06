@@ -5,6 +5,8 @@
 
 #if USE_RADOS
 #    include <base/phdr_cache.h>
+#    include <Common/SymbolIndex.h>
+#    include <Common/logger_useful.h>
 
 #    include <dlfcn.h>
 
@@ -44,10 +46,13 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
 
     bind(api.version, "rados_version");
     bind(api.create, "rados_create");
+    bind(api.create2, "rados_create2");
     bind(api.conf_read_file, "rados_conf_read_file");
     bind(api.conf_set, "rados_conf_set");
+    bind(api.conf_get, "rados_conf_get");
     bind(api.connect, "rados_connect");
     bind(api.shutdown, "rados_shutdown");
+    bind(api.cluster_fsid, "rados_cluster_fsid");
     bind(api.ioctx_create, "rados_ioctx_create");
     bind(api.ioctx_destroy, "rados_ioctx_destroy");
     bind(api.ioctx_set_namespace, "rados_ioctx_set_namespace");
@@ -55,6 +60,15 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.read, "rados_read");
     bind(api.remove, "rados_remove");
     bind(api.stat, "rados_stat");
+    bind(api.getxattr, "rados_getxattr");
+
+    bind(api.create_write_op, "rados_create_write_op");
+    bind(api.release_write_op, "rados_release_write_op");
+    bind(api.write_op_create, "rados_write_op_create");
+    bind(api.write_op_write_full, "rados_write_op_write_full");
+    bind(api.write_op_setxattr, "rados_write_op_setxattr");
+    bind(api.write_op_remove, "rados_write_op_remove");
+    bind(api.write_op_operate, "rados_write_op_operate");
 
     if (!missing.empty())
         throw Exception(
@@ -83,11 +97,25 @@ const RadosAPI & RadosAPI::instance(const String & library)
         throw Exception(ErrorCodes::CANNOT_DLOPEN, "Cannot load {}: {}", name, reason ? reason : "unknown error");
     }
 
-    /// Make the new objects visible to the lock-free `dl_iterate_phdr` that C++ exception unwinding uses.
-    updatePHDRCache();
+    /// Make the new objects visible to the lock-free `dl_iterate_phdr` that C++ exception unwinding uses, and to
+    /// the symbol index.
+    refreshLoadedObjects();
 
     api = fromResolver([](void * h, const char * symbol) { return dlsym(h, symbol); }, handle);
     return api;
+}
+
+void RadosAPI::refreshLoadedObjects()
+{
+    updatePHDRCache();
+    const SymbolIndex * before = SymbolIndex::instanceIfInitialized();
+    SymbolIndex::reload();
+    const SymbolIndex * after = SymbolIndex::instanceIfInitialized();
+    LOG_DEBUG(
+        getLogger("RadosAPI"),
+        "Refreshed the loaded objects: the symbol index is {}",
+        !after ? "not built yet" : (after == before ? fmt::format("unchanged, {} objects", after->objects().size())
+                                                    : fmt::format("rebuilt, {} objects", after->objects().size())));
 }
 
 String RadosAPI::versionString() const
@@ -121,6 +149,10 @@ const RadosAPI & RadosAPI::instance(const String &)
 String RadosAPI::versionString() const
 {
     return {};
+}
+
+void RadosAPI::refreshLoadedObjects()
+{
 }
 
 #endif

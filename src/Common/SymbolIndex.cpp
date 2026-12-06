@@ -17,6 +17,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -325,10 +326,13 @@ void collectSymbolsFromProgramHeaders(
                 for (uint32_t i = 0; i < hash[0]; ++i)
                     sym_cnt = std::max<size_t>(sym_cnt, buckets[i]);
 
+                /// `sym_cnt` is the index of the first symbol of the last chain; walking to the end of that chain
+                /// gives the index past the last symbol, the number of symbols. The array of chain values starts
+                /// at symbol `hash[1]` (`symoffset`), so only the position in it is relative to `hash[1]`: the
+                /// count is not, or the last `hash[1]` symbols would be lost.
                 if (sym_cnt)
                 {
-                    sym_cnt -= hash[1];
-                    hashval = buckets + hash[0] + sym_cnt;
+                    hashval = buckets + hash[0] + (sym_cnt - hash[1]);
 
                     do
                     {
@@ -1156,9 +1160,26 @@ const SymbolIndex::Object * find(const void * address, const std::vector<SymbolI
 }
 
 
+#if defined(__ELF__)
+namespace
+{
+size_t countLoadedObjects()
+{
+    size_t count = 0;
+    dl_iterate_phdr([](DynamicLinkingProgramHeaderInfo *, size_t, void * count_ptr)
+    {
+        ++*static_cast<size_t *>(count_ptr);
+        return 0;
+    }, &count);
+    return count;
+}
+}
+#endif
+
 void SymbolIndex::load()
 {
 #if defined(__ELF__)
+    loaded_object_count = countLoadedObjects();
     CollectSymbolsContext context{data, {}};
     dl_iterate_phdr(collectSymbols, &context);
     if (context.exception)
@@ -1494,6 +1515,9 @@ String SymbolIndex::getSelfBuildIDHex()
 namespace
 {
     std::atomic<const SymbolIndex *> initialized_instance{nullptr};
+    /// Serializes the first build with `reload`, so that a reload never misses a build that started before the
+    /// objects it was called for were loaded.
+    std::mutex build_mutex;
 }
 
 const SymbolIndex & SymbolIndex::instance()
@@ -1515,16 +1539,37 @@ const SymbolIndex & SymbolIndex::instance()
     [[maybe_unused]] MemoryTrackerUntrackedAllocationsBlockerInThread blocker;
     /// Intentionally leaked: an exception can be logged with its stack trace at any point of the shutdown,
     /// after the destructors of the objects with static storage duration have run.
-    static const SymbolIndex & instance = []() -> const SymbolIndex &
+    if (const SymbolIndex * current = initialized_instance.load(std::memory_order_acquire))
+        return *current;
+    static const SymbolIndex & first = []() -> const SymbolIndex &
     {
+        std::lock_guard lock(build_mutex);
         /// Lives as long as the process, not the query that first needs it.
         ServerOwnedMemoryScope not_charged_to_the_query;
-        return *new SymbolIndex;
+        const SymbolIndex * index = new SymbolIndex;
+        /// Published only after the constructor has finished, which is what lets `instanceIfInitialized`
+        /// hand out the object without touching the static's guard.
+        initialized_instance.store(index, std::memory_order_release);
+        return *index;
     }();
-    /// Published only after the constructor has finished, which is what lets `instanceIfInitialized`
-    /// hand out the object without touching the static's guard.
-    initialized_instance.store(&instance, std::memory_order_release);
-    return instance;
+    /// A `reload` may have published a newer index since.
+    if (const SymbolIndex * current = initialized_instance.load(std::memory_order_acquire))
+        return *current;
+    return first;
+}
+
+void SymbolIndex::reload()
+{
+#if defined(__ELF__)
+    std::lock_guard lock(build_mutex);
+    const SymbolIndex * current = initialized_instance.load(std::memory_order_acquire);
+    if (!current || current->loaded_object_count == countLoadedObjects())
+        return;
+    [[maybe_unused]] MemoryTrackerUntrackedAllocationsBlockerInThread blocker;
+    ServerOwnedMemoryScope not_charged_to_the_query;
+    /// The previous index is leaked on purpose, see the declaration.
+    initialized_instance.store(new SymbolIndex, std::memory_order_release);
+#endif
 }
 
 const SymbolIndex * SymbolIndex::instanceIfInitialized()

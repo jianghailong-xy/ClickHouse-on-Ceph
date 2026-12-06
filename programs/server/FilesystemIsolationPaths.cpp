@@ -729,6 +729,10 @@ private:
                 addKey(fmt::format("named_collections.{}.path", config.getString(prefix + ".cache_name")), Access::ReadWrite, caches_base);
             addKey(prefix + ".metadata_path", Access::ReadWrite, runtime_directory);
 
+            /// The same keys for the type as in `ObjectStorageFactory::create`.
+            if (type == "object_storage" && config.getString(prefix + ".object_storage_type", "") == "rados")
+                addRadosDisk(prefix, disk);
+
             /// An object storage disk with several locations, each of them a separate object storage, as in
             /// `registerDiskObjectStorage`. A local one keeps its objects in its own `path`.
             Poco::Util::AbstractConfiguration::Keys locations;
@@ -742,6 +746,32 @@ private:
                     addKey(location_prefix + ".path", Access::ReadWrite, runtime_directory);
             }
         }
+    }
+
+    /// A `rados` disk loads `librados.so.2`, its dependencies and the plugins of `libceph-common` with `dlopen` when it is
+    /// created, which is after the isolation, and reads the Ceph configuration and the keyring then
+    /// (design/clickhouse-on-ceph.md section 4.2). So the directories of the shared libraries the dynamic loader searches,
+    /// its cache, the directory of `ceph.conf` and the one of the keyring are visible, read-only. A `rados` disk created
+    /// by a query rather than in the configuration is not known here: it needs the paths in `filesystem_isolation_paths`.
+    void addRadosDisk(const std::string & prefix, const std::string & disk)
+    {
+        const std::string source = fmt::format("the rados disk `{}`", disk);
+        for (const char * directory : {"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"})
+        {
+            std::error_code error;
+            if (fs::is_directory(directory, error))
+                addLocation(directory, Access::ReadOnly, source);
+        }
+        add("/etc/ld.so.cache", Access::ReadOnly, source);
+        /// The defaults of `RadosSettings::fromConfig` and of Ceph's own keyring search.
+        const std::string ceph_conf = config.getString(prefix + ".ceph_conf", config.has(prefix + ".mon_host") ? "" : "/etc/ceph/ceph.conf");
+        if (!ceph_conf.empty())
+            addLocation(absolute(ceph_conf, runtime_directory), Access::ReadOnly, source);
+        const std::string keyring = config.getString(prefix + ".keyring", "");
+        if (keyring.empty())
+            add("/etc/ceph", Access::ReadOnly, source);
+        else
+            addLocation(absolute(keyring, runtime_directory), Access::ReadOnly, source);
     }
 
     void addKeeper()

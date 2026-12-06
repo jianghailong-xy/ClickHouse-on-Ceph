@@ -63,6 +63,8 @@ std::shared_ptr<PlainRewritableMetrics> createPlainRewritableMetrics(ObjectStora
         case ObjectStorageType::None:
         case ObjectStorageType::HDFS:
         case ObjectStorageType::Web:
+        /// `plain_rewritable` relies on prefix listing, which `rados` does not have (design section 4.6).
+        case ObjectStorageType::Rados:
         case ObjectStorageType::Max:
         {
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Not Implemented");
