@@ -178,7 +178,7 @@ Rules that follow from loading a foreign shared library into the process:
   `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/etc/ld.so.cache`; librados, its dependencies and the Ceph plugins
   are there), the directory of `ceph_conf` and the one of the keyring visible, read-only. Loading librados before the
   isolation was rejected: the isolation needs a single-threaded process, and the plugins and the configuration files
-  are read later anyway. A `rados` disk created by a query needs the paths in `filesystem_isolation_paths`. (`P1R.5`)
+  are read later anyway. A `rados` disk created by a query needs the paths in `filesystem_isolation_paths`; a clear exception for it is open in `P1R.12`. (`P1R.5`)
 - **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
   (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
   plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
