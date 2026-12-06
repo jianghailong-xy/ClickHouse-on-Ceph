@@ -6,6 +6,7 @@
 #if USE_RADOS
 #    include <base/phdr_cache.h>
 #    include <Common/SymbolIndex.h>
+#    include <Common/logger_useful.h>
 
 #    include <dlfcn.h>
 
@@ -107,7 +108,14 @@ const RadosAPI & RadosAPI::instance(const String & library)
 void RadosAPI::refreshLoadedObjects()
 {
     updatePHDRCache();
+    const SymbolIndex * before = SymbolIndex::instanceIfInitialized();
     SymbolIndex::reload();
+    const SymbolIndex * after = SymbolIndex::instanceIfInitialized();
+    LOG_DEBUG(
+        getLogger("RadosAPI"),
+        "Refreshed the loaded objects: the symbol index is {}",
+        !after ? "not built yet" : (after == before ? fmt::format("unchanged, {} objects", after->objects().size())
+                                                    : fmt::format("rebuilt, {} objects", after->objects().size())));
 }
 
 String RadosAPI::versionString() const
