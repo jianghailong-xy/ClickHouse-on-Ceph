@@ -180,7 +180,14 @@ stop_server() {
     fi
 }
 
-phase_start() { start_minio; start_server; log "server and MinIO are up"; }
+# Tables load asynchronously after the server answers; DDL in a database that is still loading waits for it
+# (10,000 parts of `rmt_s3.startup_t` take minutes). Measurements other than startup begin once loading is done.
+wait_tables_loaded() {
+    until [ "$(client -q "SELECT count() FROM system.asynchronous_loader")" = 0 ]; do
+        sleep 1
+    done
+}
+phase_start() { start_minio; start_server; wait_tables_loaded; log "server and MinIO are up, tables loaded"; }
 phase_stop() { stop_server; pkill -f "$WORK/bin/minio" || true; }
 # Kill every clickhouse server and MinIO on the machine, e.g. left over from an interrupted run.
 phase_cleanup() {
@@ -398,7 +405,7 @@ phase_startup() {
         # INSERT short on `ReplicatedMergeTree`; partitions already present are skipped.
         local first
         for ((first = 0; first < STARTUP_PARTS; first += 500)); do
-            client -q "INSERT INTO $db.startup_t SELECT number, number FROM numbers($first, least(500, $STARTUP_PARTS - $first))
+            client --receive_timeout 3600 -q "INSERT INTO $db.startup_t SELECT number, number FROM numbers($first, least(500, $STARTUP_PARTS - $first))
                        WHERE number NOT IN (SELECT p FROM $db.startup_t)
                        SETTINGS max_partitions_per_insert_block = 0, throw_on_max_partitions_per_insert_block = 0, max_insert_threads = 1"
         done
@@ -419,9 +426,10 @@ phase_startup() {
             start_server
             t_ready=$(awk -v a="$(now)" -v b="$t0" "BEGIN { printf \"%.3f\", a - b }")
             for db in "${CONFIGS[@]}"; do
-                client -q "SELECT count() FROM $db.startup_t" >/dev/null
+                client --receive_timeout 7200 -q "SELECT count() FROM $db.startup_t" >/dev/null
             done
             t_loaded=$(awk -v a="$(now)" -v b="$t0" "BEGIN { printf \"%.3f\", a - b }")
+            wait_tables_loaded
             # Per-table part loading time from the server log (`MergeTreeData::loadDataParts`, debug level).
             for db in "${CONFIGS[@]}"; do
                 local secs
