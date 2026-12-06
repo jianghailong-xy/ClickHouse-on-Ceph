@@ -50,6 +50,15 @@ struct RadosAPI
     rados_object_list_fn object_list = nullptr;
     rados_object_list_free_fn object_list_free = nullptr;
 
+    rados_aio_create_completion2_fn aio_create_completion2 = nullptr;
+    rados_aio_release_fn aio_release = nullptr;
+    rados_aio_get_return_value_fn aio_get_return_value = nullptr;
+    rados_aio_read_fn aio_read = nullptr;
+    rados_aio_write_op_operate_fn aio_write_op_operate = nullptr;
+    /// Optional (design section 4.2): null if the library does not export it. Then abandoned operations are not
+    /// cancelled, and the reaper releases them when they complete or time out.
+    rados_aio_cancel_fn aio_cancel = nullptr;
+
     /// Loads `library` (default `librados.so.2`) on the first call and returns the table.
     /// Throws `SUPPORT_IS_DISABLED` in unsupported builds, `CANNOT_DLOPEN` if the library does not load, and
     /// `CANNOT_DLSYM` naming all missing symbols if the library lacks any function of the table.

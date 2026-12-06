@@ -78,6 +78,15 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.object_list, "rados_object_list");
     bind(api.object_list_free, "rados_object_list_free");
 
+    bind(api.aio_create_completion2, "rados_aio_create_completion2");
+    bind(api.aio_release, "rados_aio_release");
+    bind(api.aio_get_return_value, "rados_aio_get_return_value");
+    bind(api.aio_read, "rados_aio_read");
+    bind(api.aio_write_op_operate, "rados_aio_write_op_operate");
+
+    /// Not required: checked at load time, and used where present (present on Reef, `P1R.4`).
+    api.aio_cancel = reinterpret_cast<rados_aio_cancel_fn>(resolve(context, "rados_aio_cancel"));
+
     if (!missing.empty())
         throw Exception(
             ErrorCodes::CANNOT_DLSYM,

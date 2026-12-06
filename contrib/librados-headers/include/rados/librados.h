@@ -1,4 +1,4 @@
-/// P1R.3, P1R.5, P1R.7: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
+/// P1R.3, P1R.5, P1R.6, P1R.7: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
 /// with the declarations as in `src/include/rados/librados.h` of Ceph v18.2 (Reef, the minimum release).
 /// Only declarations: nothing is linked. The functions are resolved with `dlsym` by `RadosAPI`.
 #pragma once
@@ -95,6 +95,17 @@ typedef int (*rados_object_list_fn)(
     rados_object_list_item * results,
     rados_object_list_cursor * next);
 typedef void (*rados_object_list_free_fn)(const size_t result_size, rados_object_list_item * results);
+
+/// Asynchronous operations (P1R.6, design section 4.2). The callback of a completion runs on a librados finisher
+/// thread. `rados_aio_read` reads into the caller's buffer when the reply arrives, so the buffer must stay valid until
+/// the completion completes, also after `rados_aio_cancel`, which completes the operation with `-ECANCELED`.
+typedef int (*rados_aio_create_completion2_fn)(void * cb_arg, rados_callback_t cb_complete, rados_completion_t * pc);
+typedef void (*rados_aio_release_fn)(rados_completion_t c);
+typedef int (*rados_aio_get_return_value_fn)(rados_completion_t c);
+typedef int (*rados_aio_read_fn)(rados_ioctx_t io, const char * oid, rados_completion_t completion, char * buf, size_t len, uint64_t off);
+typedef int (*rados_aio_write_op_operate_fn)(
+    rados_write_op_t write_op, rados_ioctx_t io, rados_completion_t completion, const char * oid, time_t * mtime, int flags);
+typedef int (*rados_aio_cancel_fn)(rados_ioctx_t io, rados_completion_t completion);
 
 #ifdef __cplusplus
 }
