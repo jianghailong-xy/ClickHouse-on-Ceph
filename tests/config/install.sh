@@ -43,6 +43,7 @@ LLVM_COVERAGE=0
 BUILD_TYPE_CONFIGS_ONLY=0
 DEFAULT_COMPRESSION_CODEC=""
 USE_PARALLEL_REPLICAS_PLAN_BASED=0
+USE_RADOS_CONFIG=0
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -59,6 +60,7 @@ while [[ "$#" -gt 0 ]]; do
         --db-ordinary) USE_DATABASE_ORDINARY=1 ;;
 
         --azure) USE_AZURE_STORAGE_FOR_MERGE_TREE=1 ;;
+        --rados) USE_RADOS_CONFIG=1 ;;
         --no-azure) NO_AZURE=1 ;;
 
         --async-insert) USE_ASYNC_INSERT=1 ;;
@@ -623,6 +625,11 @@ elif [[ "$USE_AZURE_STORAGE_FOR_MERGE_TREE" == "1" ]]; then
         ln -sf $SRC_PATH/config.d/azure_storage_policy_by_default.xml $DEST_SERVER_PATH/config.d/
     fi
     ln -sf $SRC_PATH/config.d/azure_storage_connection_limits.xml $DEST_SERVER_PATH/config.d/
+fi
+
+# The optional Ceph configuration (`--rados`): it needs the cluster of ci/jobs/scripts/functional_tests/setup_ceph.sh.
+if [[ "$USE_RADOS_CONFIG" == "1" ]]; then
+    ln -sf $SRC_PATH/config.d/rados.xml $DEST_SERVER_PATH/config.d/
 fi
 
 if [[ "$EXPORT_S3_STORAGE_POLICIES" == "1" ]]; then

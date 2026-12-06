@@ -7,6 +7,7 @@ FROM clickhouse/test-base:$FROM_TAG
 
 SHELL ["/bin/bash", "-c"]
 
+# librados2: glibc builds with the `rados` disk (`ENABLE_RADOS`) load it with `dlopen` (test_rados_disk).
 RUN apt-get update \
     && env DEBIAN_FRONTEND=noninteractive apt-get -y install \
         bsdutils \
@@ -29,6 +30,7 @@ RUN apt-get update \
         unixodbc \
         libcurl4-openssl-dev \
         libssl-dev \
+        librados2 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf /tmp/*
 

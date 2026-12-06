@@ -250,6 +250,7 @@ OPTIONS_TO_INSTALL_ARGUMENTS = {
     "plan-based": "--parallel-rep-plan-based",
     "distributed plan": "--distributed-plan",
     "azure": "--azure",
+    "rados": "--rados",
     "AsyncInsert": " --async-insert",
     "BugfixValidation": " --bugfix-validation",
     "db disk": "--remote-database-disk",
@@ -271,6 +272,8 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "AsyncInsert": " --no-async-insert",
     "DBReplicated": " --no-stateful --replicated-database",
     "azure": " --azure-blob-storage --no-random-settings --no-random-merge-tree-settings",  # azurite is slow, with randomization it can be super slow
+    # The optional Ceph configuration (plan item P1R.2); the job that runs the suite on the `rados` disk is P3.3.
+    "rados": "--rados",
     "parallel": "--no-sequential",
     "sequential": "--no-parallel",
     "flaky check": "--flaky-check",
@@ -523,6 +526,7 @@ def main():
     is_bugfix_validation = False
     is_s3_storage = False
     is_azure_storage = False
+    is_rados = False
     is_database_replicated = False
     is_shared_catalog = False
     is_encrypted_storage = random.choice([True, False])
@@ -582,6 +586,8 @@ def main():
             is_s3_storage = True
         if "azure" in to:
             is_azure_storage = True
+        if to == "rados":
+            is_rados = True
         if "DBReplicated" in to:
             is_database_replicated = True
         if "SharedCatalog" in to:
@@ -1256,6 +1262,11 @@ def main():
             # wait_ready / kafka / stateful) instead of one bucket.
             if not (CH.start_seaweedfs(test_type="stateless") and CH.start_azurite()):
                 print("SETUP FAILURE: seaweedfs/azurite did not start")
+                return False
+            if is_rados and not Shell.check(
+                f"./ci/jobs/scripts/functional_tests/setup_ceph.sh {temp_dir}/ceph.log", verbose=True
+            ):
+                print("SETUP FAILURE: ceph did not start")
                 return False
             # Only the initial setup boot is retried; the per-build-type
             # binary-swap boot below stays fail-closed.
