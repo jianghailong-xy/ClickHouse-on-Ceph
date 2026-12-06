@@ -142,7 +142,7 @@ same machine and give both TSVs to `compare_perf_tsv.py`:
 
 ```bash
 python3 tests/performance/scripts/compare_perf_tsv.py \
-    <baseline results>/perfpy_clickbench_mt_local.tsv <new results>/perfpy_clickbench_mt_local.tsv
+    --baseline <baseline results>/perfpy_clickbench_mt_local.tsv --contender <new results>/perfpy_clickbench_mt_local.tsv
 ```
 
 For the re-run on Ceph through RGW, point the `endpoint` of the `s3` disk in
