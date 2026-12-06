@@ -258,8 +258,7 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
 - `supportsPrefixListing` and `supportsDelimitedListing` keep their default `false`. `listObjects` / `iterate` are
   only used by the pool-wide orphan scan (section 5.6) and `clickhouse disks`.
 - The orphan scan is one pool-wide scan for all tables (`LIBRADOS_ALL_NSPACES`), parallelized over PG slices with
-  `rados_object_list_slice`, not a scan per table. (Whether slicing honours `LIBRADOS_ALL_NSPACES` is verified in
-  P1R; otherwise one sliced scan per namespace, which costs the same per namespace.)
+  `rados_object_list_slice`, not a scan per table. (Verified in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES`.)
 - Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`. Supported:
   `local` (for plain `MergeTree` / `ReplicatedMergeTree` on RADOS) and the shared catalog.
 
@@ -272,8 +271,8 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
 - On a full pool or an exceeded quota, write operations block by default. Write operations are therefore issued
   with `LIBRADOS_OPERATION_FULL_TRY`, so that they fail with `-ENOSPC` / `-EDQUOT`, which map to
   `NOT_ENOUGH_SPACE`. Removals are issued with the same flag, otherwise garbage collection could not free a full
-  pool. (Both to be verified in P1R; without the flag the result is the timeout above.) A pool quota is the way to
-  cap a cluster's usage.
+  pool. (Verified in `P1R.4`: writes with the flag fail fast with `-EDQUOT`, removals with it succeed on a full
+  pool, and both block without it.) A pool quota is the way to cap a cluster's usage.
 - Inserts are rejected early when the pool's used ratio exceeds a disk setting `max_pool_used_ratio`, so that
   merges, which need temporary headroom, can still finish. `rados_ioctx_pool_stat` returns usage but not capacity
   or quota; the ratio is computed from usage and the pool quota (mon command `osd pool get-quota`) or, without a
@@ -456,8 +455,8 @@ attribute every manifest to a blobset by its key.
   several operations, `h` in the last one; a manifest without a valid `h` is incomplete, and it cannot be
   referenced anyway because it is committed to the catalog only after it is complete. Reads use
   `rados_read_op_omap_get_vals2`, paginated (the OSD caps entries per request); loading only some files uses
-  `rados_read_op_omap_get_vals_by_keys2`. The exact C API symbols are verified against the minimum Ceph release
-  in P1R.
+  `rados_read_op_omap_get_vals_by_keys2`. The C API symbols are verified against the minimum Ceph release
+  in `P1R.4`.
 
   Why omap rather than a plain object: atomic multi-key writes in one operation, reading only the keys needed
   (part loading needs `columns.txt`, `checksums.txt`, `count.txt`, the minmax index, and not the full file list of a
@@ -1406,6 +1405,19 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1R.4` (verification of open librados items, 2026-12-06)
+
+- All four open librados items verified against the `P1R.2` Reef 18.2.8 cluster with the in-tree harness
+  `utils/rados-verify` (113 checks passed, 0 failed); the written result is section 8 of
+  `design/clickhouse-on-ceph-load-spike.md`. No design change resulted; the notes "to be verified in P1R" of
+  sections 4.6 and 4.7 and the verification table below are updated to the results.
+- New facts for later items: a removal without `LIBRADOS_OPERATION_FULL_TRY` blocks on a full pool just like a
+  write (section 4.7 stands as written); the OSD quota statistics lag a few seconds, so `P1R.8` should expect both
+  `-EDQUOT` and `-ENOSPC` and transient overshoot; `rados_object_list_slice` requires pre-allocated output cursors
+  and the batched `rados_object_list` idiom iterates a slice correctly (`P1R.7`); `rados_omap_get_next2` returns
+  borrowed pointers valid only until `rados_omap_get_end` (`P1R.13`, `P1R.14`); `rados_aio_cancel` is present on
+  Reef and cancels a blocked operation (`P1R.6`).
+
 ### Changes in `P1R.2` (Ceph in CI, 2026-12-05)
 
 - Section 10: the Ceph test cluster is `clickhouse/ceph-single-host` (`ci/docker/integration/ceph`): one container with
@@ -1677,10 +1689,10 @@ Gaps found while writing the project plan:
 | Item | Section | When |
 |------|---------|------|
 | Load-time behaviour of `librados.so.2` (static TLS, tcmalloc, exported `malloc`, unwinding) | 4.2 | done in `P1R.1` on x86_64; aarch64 open |
-| `rados_aio_cancel` availability | 4.2 | P1R |
-| `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` | 4.6 | P1R |
-| `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | 4.7 | P1R |
-| Omap C API symbols (`omap_set2`, `omap_get_vals2`, `omap_get_vals_by_keys2`, `omap_cmp`) on the minimum release | 5.3, 5.15 | P1R |
+| `rados_aio_cancel` availability | 4.2 | done in `P1R.4`: present and cancels a blocked operation on Reef 18.2.8 |
+| `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` | 4.6 | done in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES` |
+| `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | 4.7 | done in `P1R.4`: writes fail fast with `-EDQUOT`, removals succeed on a full pool and block without the flag |
+| Omap C API symbols (`omap_set2`, `omap_get_vals2`, `omap_get_vals_by_keys2`, `omap_cmp`) on the minimum release | 5.3, 5.15 | done in `P1R.4`: all present and working on Reef 18.2.8 |
 | MinIO honours `If-None-Match` on `PutObject` | 5.15 | P1 |
 | `quay.io/ceph/demo` maintenance status | 10 | done in `P1R.2`: not maintained (last tags 2024-12-10), not used |
 | Keeper memory and operations per second at the target part count | 6 | P0 (synthetic), P1 |

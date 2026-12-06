@@ -103,7 +103,8 @@ Exit:
         default `-DCMAKE_BUILD_TYPE=Release`; then `ninja librados_spike` in each) and run
         `utils/librados-spike/run.sh <glibc release build dir> <glibc ASan build dir> <musl build dir>`. It must
         report 0 failed checks; record the output in section 7 of the result document and tick this box.
-- [ ] Every "to be verified" librados item of §4 has a written result (`P1R.4`).
+- [x] Every "to be verified" librados item of §4 has a written result (`P1R.4`: section 8 of
+      `design/clickhouse-on-ceph-load-spike.md`, 113 checks passed on Reef 18.2.8).
 - [ ] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados`.
 - [ ] Manifest conformance suite passes on the omap layout.
 - [ ] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an

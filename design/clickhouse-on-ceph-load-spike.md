@@ -201,3 +201,79 @@ utils/librados-spike/run.sh build_spike_rel build_spike_asan build_spike_musl
 
 Expected: `0 failed` checks (x86_64: 61 passed). Record the output and the `librados2` version here, then tick the
 box in the plan. The export list of a full aarch64 `clickhouse` binary can be compared in the same way as in section 6.
+
+## 8. Open librados items (`P1R.4`, 2026-12-06)
+
+Written result of plan item `P1R.4`: the four open librados items of design sections 4.2, 4.6, 4.7 and 5.3/5.15,
+verified against a live cluster. All four hold on Reef; the design is unchanged. **113 checks passed, 0 failed.**
+
+### 8.1 Setup
+
+- Cluster: the single-host Ceph of `P1R.2` (`clickhouse/ceph-single-host`, `quay.io/ceph/ceph:v18.2.8`), Reef 18.2.8,
+  `librados2-18.2.8-0.el9`, one BlueStore OSD, the `clickhouse-data` and `clickhouse-meta` pools of design section 4.3,
+  plus a throwaway pool with a `max_bytes` quota of 1 MiB for the full-pool test.
+- Harness: `utils/rados-verify/rados_verify.c`, built in-tree with `-DENABLE_RADOS_VERIFY=1` (plain C, links only
+  libc and libdl). Like `RadosAPI` it `dlopen`s `librados.so.2` and resolves every symbol with `dlsym`, so the same
+  binary runs inside the cluster's container against the cluster's own Reef library. The needed declarations beyond
+  the `P1R.3` subset are copied from `src/include/rados/librados.h` and `rados_types.h` of Ceph v18.2.8 into the
+  harness; `P1R.5`, `P1R.6`, `P1R.13` and `P1R.14` move the ones they need into `contrib/librados-headers/`.
+- Run: `utils/rados-verify/run.sh build p1r4-ceph` (creates the quota pool, copies the binary in, runs it, deletes
+  the pool). Everything the harness creates has the `p1r4/` prefix or lives in the throwaway pool.
+- Break-check: with one listing expectation inverted, the harness reported 3 FAILs and exited 1 (reverted, not
+  committed). The full-pool checks also failed as designed while the quota propagation was still being worked out
+  (section 8.3).
+
+### 8.2 `LIBRADOS_OPERATION_FULL_TRY` on writes and removals (design section 4.7)
+
+On a pool over its quota:
+
+- A write with `LIBRADOS_OPERATION_FULL_TRY` fails fast: `-EDQUOT` (-122) after 20 x 64 KiB on a 1 MiB quota, the
+  failing write took 3 ms. **Confirmed.**
+- The same write **without** the flag blocks (still incomplete after 3 s). **Confirmed** — the flag is what turns
+  a full pool into `NOT_ENOUGH_SPACE` instead of a hang.
+- A removal **with** the flag succeeds on the full pool (returned 0; the object is gone). **Confirmed.**
+- A removal **without** the flag blocks on the full pool (still incomplete after 3 s, cancelled). **Confirmed** —
+  garbage collection must issue removals with the flag, exactly as section 4.7 says.
+- After removing objects below the quota, writes with the flag succeed again.
+
+One operational note: the OSD enforces the quota against its usage statistics, which lag a few seconds, so a fast
+writer overshoots a small quota before it trips, and the first write after freeing space can still see the pool as
+full. `P1R.8` owns the `NOT_ENOUGH_SPACE` mapping and should expect both `-EDQUOT` and `-ENOSPC` and this lag.
+
+### 8.3 `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` (design section 4.6)
+
+**Confirmed: slicing honours `LIBRADOS_ALL_NSPACES`.** 11 objects in two namespaces and the default namespace were
+listed with the ioctx namespace set to `LIBRADOS_ALL_NSPACES` (`"\001"`, `rados_types.h`), sliced into 1, 4 and 16
+PG slices with `rados_object_list_slice`: every slice set was complete and free of duplicates, and a listing of one
+namespace returned only that namespace. One sliced pool-wide scan per PG slice set (the orphan scan of section 5.6)
+works as designed; the fallback of one scan per namespace is not needed.
+
+Two API pitfalls for `P1R.7`:
+
+- `rados_object_list_slice` dereferences `*split_start` / `*split_finish` unconditionally
+  (`librados_c.cc`): the output cursors must already exist (`rados_object_list_begin` / `rados_object_list_end`),
+  passing uninitialised cursors segfaults inside librados.
+- The batched `rados_object_list(io, start, finish, ...)` idiom of `src/test/librados/list.cc` iterates a slice
+  directly between two cursors; driving `rados_nobjects_list_*` with `seek_cursor` overruns slice boundaries.
+
+### 8.4 Omap C symbols on Reef (design sections 5.3 and 5.15)
+
+**All present and working on Reef 18.2.8** (`nm -D` and `dlsym`): `rados_write_op_omap_set2`,
+`rados_read_op_omap_get_vals2`, `rados_read_op_omap_get_vals_by_keys2`, `rados_write_op_omap_cmp` (and the iteration
+pair `rados_omap_get_next2` / `rados_omap_get_end`). Functional results on the meta pool:
+
+- one write operation with `omap_set2` writes all 3 keys atomically (the manifest write of section 5.3);
+- `omap_get_vals2` with `max_return = 1` paginates through all keys in key order (the OSD-side cap of section 5.3);
+- `omap_get_vals_by_keys2` returns exactly the requested keys with their values (part loading of selected files);
+- `omap_cmp` with `LIBRADOS_CMPXATTR_OP_EQ` passes with the current value and fails the whole operation with
+  `-ECANCELED` (-125) on a stale value (the `gc_state` compare-and-set of section 5.15).
+
+One API pitfall: `rados_omap_get_next2` returns pointers **into** the iterator, valid only until
+`rados_omap_get_end`; they must never be freed by the caller (unlike the old `rados_omap_get_next`). `P1R.13` and
+`P1R.14` must copy what they keep.
+
+### 8.5 `rados_aio_cancel` availability (design section 4.2)
+
+**Present on Reef 18.2.8** (`nm -D`, `dlsym`) and working: it cancelled the genuinely blocked asynchronous write of
+section 8.2 (returned 0) and the completion was released cleanly. The load-time check of `RadosAPI` can treat it as
+required on the minimum release; the reaper of `P1R.6` still exists for completions that finish after cancellation.

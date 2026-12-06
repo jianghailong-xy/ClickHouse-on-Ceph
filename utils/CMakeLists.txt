@@ -23,6 +23,11 @@ if (ENABLE_LIBRADOS_SPIKE)
     add_subdirectory (librados-spike)
 endif ()
 
+# P1R.4: verification of the open librados items against a live cluster
+if (ENABLE_RADOS_VERIFY)
+    add_subdirectory (rados-verify)
+endif ()
+
 # Not used in packages
 if (ENABLE_UTILS)
     add_subdirectory (corrector_utf8)
