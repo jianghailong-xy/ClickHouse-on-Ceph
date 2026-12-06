@@ -1,0 +1,13 @@
+round trip
+1
+0	1
+12345	1
+99999	1
+objects fill the window: 1
+insert: one write per stripe, head included; every byte once; nothing abandoned
+1	1	0	0	1
+select: every byte of every object, at least one read per stripe; nothing abandoned
+1	1	0	0	1
+readBigAt under the page cache
+1
+1	1	0	0
