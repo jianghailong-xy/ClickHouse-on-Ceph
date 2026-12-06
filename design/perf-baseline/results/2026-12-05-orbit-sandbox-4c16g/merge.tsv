@@ -1,0 +1,2 @@
+config	rep	parts_before	rows	optimize_seconds	merge_duration_ms	merge_rows	merge_read_bytes	result_bytes_on_disk	rows_per_second	uncompressed_mib_per_second
+mt_local	1	10	4998648	28.57441258430481	28456	4998648	3097900555	538201610	175662.35591790834	103.82303184158587
