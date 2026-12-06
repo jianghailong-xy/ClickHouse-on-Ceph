@@ -976,6 +976,17 @@ The server successfully detected this situation and will download merged part fr
     M(DiskS3PutObject, "Number of DiskS3 API PutObject calls.", ValueType::Number) \
     M(DiskS3GetObject, "Number of DiskS3 API GetObject calls.", ValueType::Number) \
     \
+    M(RadosReadRequests, "Number of RADOS read requests of `rados` disks, one per stripe read.", ValueType::Number) \
+    M(RadosWriteRequests, "Number of RADOS write requests of `rados` disks: stripes, heads, and the stripe-size record of a namespace.", ValueType::Number) \
+    M(RadosRemoveRequests, "Number of RADOS remove requests of `rados` disks, one per stripe.", ValueType::Number) \
+    M(RadosMetadataRequests, "Number of RADOS stat and xattr read requests of `rados` disks.", ValueType::Number) \
+    M(RadosListRequests, "Number of RADOS object listing requests (`rados_object_list` batches) of `rados` disks.", ValueType::Number) \
+    M(RadosReadBytes, "Bytes read from RADOS by `rados` disks.", ValueType::Bytes) \
+    M(RadosWriteBytes, "Bytes written to RADOS by `rados` disks.", ValueType::Bytes) \
+    M(RadosRequestErrors, "Number of RADOS requests of `rados` disks that failed; a missing object, or an existing one on an exclusive creation, is an answer and not counted.", ValueType::Number) \
+    M(RadosTimeouts, "Number of RADOS requests of `rados` disks that timed out (`op_timeout_ms`); also counted in `RadosRequestErrors`.", ValueType::Number) \
+    M(RadosRequestMicroseconds, "Total time of the RADOS requests of `rados` disks.", ValueType::Microseconds) \
+    \
     M(DiskPlainRewritableAzureDirectoryCreated, "Number of directories created by the 'plain_rewritable' metadata storage for AzureObjectStorage.", ValueType::Number) \
     M(DiskPlainRewritableAzureDirectoryRemoved, "Number of directories removed by the 'plain_rewritable' metadata storage for AzureObjectStorage.", ValueType::Number) \
     M(DiskPlainRewritableLocalDirectoryCreated, "Number of directories created by the 'plain_rewritable' metadata storage for LocalObjectStorage.", ValueType::Number) \

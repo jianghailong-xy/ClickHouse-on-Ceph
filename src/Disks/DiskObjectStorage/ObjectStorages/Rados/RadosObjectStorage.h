@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.h>
 #include <Common/MapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 #include <mutex>
 
@@ -107,6 +108,11 @@ public:
 
     static String getStripeKey(const String & key, UInt64 index);
 
+    /// Whether `key` can be the key of a logical object (of its head): not empty, not starting with a dot (the object
+    /// `.ch.layout`), and not ending with a dot and a number, which is how the keys of stripes 1..N-1 end. Writes of
+    /// other keys are refused, so that a listing tells heads from stripes by the key alone (`P1R.7`).
+    static bool isHeadKey(const String & key);
+
     /// A random ID for `ch.id`, which identifies one write of a head.
     static String generateObjectID();
 
@@ -139,6 +145,8 @@ public:
 
     const RadosClusterPtr & getCluster() const { return cluster; }
 
+    rados_ioctx_t getIoCtx() const { return ioctx; }
+
 private:
     [[noreturn]] void throwError(int code, const String & operation, const String & key) const;
 
@@ -147,6 +155,42 @@ private:
     rados_ioctx_t ioctx;
     const UInt64 stripe_size;
     const String description;
+};
+
+/// One RADOS object found by a listing.
+struct RadosListedObject
+{
+    /// The namespace of the object; it matters only for a listing of all namespaces.
+    String nspace;
+    String key;
+};
+
+/// Lists the RADOS objects of one of `slice_count` PG slices of a pool, in the namespace of the I/O context or, with
+/// `LIBRADOS_ALL_NSPACES` as its namespace, in all namespaces (design section 4.6). The slices of one `slice_count`
+/// partition the pool: every object is in exactly one of them, so they can be listed in parallel, one lister each.
+/// Objects come in hash order, in batches of one request each. Every RADOS object is listed: heads, stripes, and
+/// the object `.ch.layout`. Not thread-safe.
+class RadosObjectLister
+{
+public:
+    RadosObjectLister(RadosClusterPtr cluster_, rados_ioctx_t ioctx_, size_t slice_index, size_t slice_count, String description_);
+    ~RadosObjectLister();
+
+    RadosObjectLister(const RadosObjectLister &) = delete;
+    RadosObjectLister & operator=(const RadosObjectLister &) = delete;
+
+    /// Appends at least one and at most `max_objects` objects to `out`, unless the slice is exhausted: then it
+    /// appends nothing and returns false.
+    bool nextBatch(VectorWithMemoryTracking<RadosListedObject> & out, size_t max_objects);
+
+private:
+    RadosClusterPtr cluster;
+    const RadosAPI & rados;
+    rados_ioctx_t ioctx;
+    const String description;
+    /// Created by librados and released with `rados_object_list_cursor_free`. `current` is advanced in place.
+    rados_object_list_cursor current = nullptr;
+    rados_object_list_cursor finish = nullptr;
 };
 
 /// `IObjectStorage` on RADOS through the librados C API loaded at run time (design section 4).
@@ -201,6 +245,29 @@ public:
         const ReadSettings & read_settings,
         const WriteSettings & write_settings,
         std::optional<ObjectAttributes> object_to_attributes = {}) override;
+
+    /// The logical objects (heads) whose key starts with `path`, without their metadata, which takes requests per
+    /// object (`getObjectMetadata`). A listing walks every PG of the data pool, whatever the prefix (section 4.6), and
+    /// its order is the hash order of RADOS, so `supportsPrefixListing` keeps its default `false`. `max_keys` = 0 lists
+    /// all objects.
+    void listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const override;
+
+    /// Lazily, as `listObjects`, in batches of `max_keys` objects (0: 1000). `start_after` is refused: there is no order
+    /// of keys to resume in.
+    ObjectStorageIteratorPtr iterate(
+        const std::string & path_prefix,
+        size_t max_keys,
+        bool with_tags,
+        const std::optional<std::string> & start_after) const override;
+
+    /// As `iterate`, but only the logical objects of PG slice `slice_index` of `slice_count`, so that a caller lists
+    /// the data pool in parallel, one slice per thread.
+    ObjectStorageIteratorPtr iterateSlice(const std::string & path_prefix, size_t slice_index, size_t slice_count, size_t batch_size) const;
+
+    /// Every RADOS object of PG slice `slice_index` of `slice_count` of the data pool, stripes and `.ch.layout`
+    /// included: in the namespace of the disk, or with `all_namespaces` in every namespace of the pool (the orphan
+    /// scan of section 5.6 and the leaked stripes of section 4.4).
+    std::unique_ptr<RadosObjectLister> createLister(size_t slice_index, size_t slice_count, bool all_namespaces) const;
 
     void shutdown() override {}
 

@@ -277,6 +277,15 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
   `rados_object_list_slice`, not a scan per table. (Verified in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES`.)
 - Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`. Supported:
   `local` (for plain `MergeTree` / `ReplicatedMergeTree` on RADOS) and the shared catalog.
+- Implemented in `P1R.7`. `RadosObjectLister` lists every RADOS object of one of `M` PG slices (`rados_object_list_slice`,
+  then batches of `rados_object_list` between the slice cursors), in the namespace of the disk or in all namespaces;
+  it is the primitive of the orphan scan and of `P1R.10`. `listObjects` / `iterate` return only logical objects
+  (heads) with the key prefix, without metadata (a head needs a stat and xattr reads), in hash order; `iterate`
+  refuses `start_after`, and `iterateSlice` lists one PG slice for parallel callers. A listing tells heads from
+  stripes by the key: the key of a logical object must not be empty, start with a dot or end with `.<number>`, and
+  `writeObject` refuses other keys (the key generators never produce them). `clickhouse disks list-objects` exposes
+  all of it (`--prefix`, `--metadata`, `--slice`/`--slices`, `--raw`, `--all-namespaces`) for the conformance suite
+  (`P1R.9`).
 
 ### 4.7 Timeouts, errors, full pool
 
@@ -349,9 +358,13 @@ and its meta store (section 5.15) uses the meta pool. `meta_pool` is optional fo
 - `copyObject` (pure virtual in `IObjectStorage`): a streaming read and write into a new key. Copies are rare
   (`ALTER ... FREEZE`, backups, `MOVE PARTITION`, cross-tenant or cross-Keeper `ATTACH PARTITION FROM`), so no
   server-side copy is needed.
-- Throttling: the existing remote read/write throttlers and `IOSchedulingSettings`.
+- Throttling: the existing remote read/write throttlers and `IOSchedulingSettings`: every stripe read and write takes
+  the workload's I/O resource for its bytes and then passes the server and query throttlers (`P1R.7`; `copyObject`
+  goes through the same buffers).
 - Profile events: `RadosReadRequests`, `RadosWriteRequests`, `RadosRemoveRequests`, `RadosReadBytes`,
-  `RadosWriteBytes`, `RadosRequestErrors`, `RadosRequestMicroseconds`, `RadosTimeouts`.
+  `RadosWriteBytes`, `RadosRequestErrors`, `RadosRequestMicroseconds`, `RadosTimeouts`, and (added in `P1R.7`)
+  `RadosMetadataRequests` (stat and xattr reads) and `RadosListRequests` (`rados_object_list` batches). A missing
+  object (`-ENOENT`) and an existing one on an exclusive creation (`-EEXIST`) are answers, not counted as errors.
 
 ### 4.10 Security
 
@@ -1427,6 +1440,20 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.7` (remaining `IObjectStorage` surface, 2026-12-06)
+
+- Section 4.6 is implemented: `RadosObjectLister` over PG slices (`rados_object_list_slice` into pre-created cursors,
+  the batched `rados_object_list` idiom of `P1R.4`), in one namespace or all; `listObjects`, `iterate` and
+  `iterateSlice` of logical objects. New: the keys of logical objects must not end with `.<number>` (nor be empty
+  or start with a dot), enforced by `writeObject`, so that a listing tells heads from stripes without a request per
+  object; `start_after` is refused, because RADOS lists in hash order.
+- Section 4.9: profile events and throttlers are implemented; two profile events are added to the list,
+  `RadosMetadataRequests` and `RadosListRequests`. `getObjectMetadata`, `copyObject` and the key generator stay as
+  in `P1R.5`; `copyObject` is now throttled, because `writeObject` applies the write settings it was given.
+- `clickhouse disks list-objects` lists the objects of a disk's object storage (on `rados` also by PG slice, raw,
+  and over all namespaces), for the conformance suite of `P1R.9` and the unreferenced-object listing of `P1R.10`.
+  Test `05972_rados_disk_listing`.
 
 ### Changes in `P1R.5` (`RadosObjectStorage` core, 2026-12-06)
 

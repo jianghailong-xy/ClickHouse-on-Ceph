@@ -1,4 +1,4 @@
-/// P1R.3, P1R.5: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
+/// P1R.3, P1R.5, P1R.7: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
 /// with the declarations as in `src/include/rados/librados.h` of Ceph v18.2 (Reef, the minimum release).
 /// Only declarations: nothing is linked. The functions are resolved with `dlsym` by `RadosAPI`.
 #pragma once
@@ -17,7 +17,23 @@ typedef void * rados_ioctx_t;
 typedef void * rados_completion_t;
 typedef void * rados_write_op_t;
 typedef void * rados_read_op_t;
+typedef void * rados_object_list_cursor;
 typedef void (*rados_callback_t)(rados_completion_t cb, void * arg);
+
+/// One entry of `rados_object_list`. The strings are not null-terminated and belong to librados until
+/// `rados_object_list_free`.
+typedef struct
+{
+    size_t oid_length;
+    char * oid;
+    size_t nspace_length;
+    char * nspace;
+    size_t locator_length;
+    char * locator;
+} rados_object_list_item;
+
+/// The namespace of an I/O context that lists the objects of all namespaces (`rados_types.h`; verified in P1R.4).
+#define LIBRADOS_ALL_NSPACES "\001"
 
 /// Flags of `rados_write_op_operate` and `rados_read_op_operate`.
 #define LIBRADOS_OPERATION_NOFLAG 0
@@ -54,6 +70,31 @@ typedef void (*rados_write_op_write_full_fn)(rados_write_op_t write_op, const ch
 typedef void (*rados_write_op_setxattr_fn)(rados_write_op_t write_op, const char * name, const char * value, size_t value_len);
 typedef void (*rados_write_op_remove_fn)(rados_write_op_t write_op);
 typedef int (*rados_write_op_operate_fn)(rados_write_op_t write_op, rados_ioctx_t io, const char * oid, time_t * mtime, int flags);
+
+/// Listing by PG slices (design section 4.6). `rados_object_list_slice` writes into existing cursors, so the output
+/// cursors must be created first (P1R.4); `rados_object_list` likewise updates the existing cursor `*next` in place.
+typedef rados_object_list_cursor (*rados_object_list_begin_fn)(rados_ioctx_t io);
+typedef rados_object_list_cursor (*rados_object_list_end_fn)(rados_ioctx_t io);
+typedef void (*rados_object_list_cursor_free_fn)(rados_ioctx_t io, rados_object_list_cursor cur);
+typedef int (*rados_object_list_cursor_cmp_fn)(rados_ioctx_t io, rados_object_list_cursor lhs, rados_object_list_cursor rhs);
+typedef void (*rados_object_list_slice_fn)(
+    rados_ioctx_t io,
+    const rados_object_list_cursor start,
+    const rados_object_list_cursor finish,
+    const size_t n,
+    const size_t m,
+    rados_object_list_cursor * split_start,
+    rados_object_list_cursor * split_finish);
+typedef int (*rados_object_list_fn)(
+    rados_ioctx_t io,
+    const rados_object_list_cursor start,
+    const rados_object_list_cursor finish,
+    const size_t result_size,
+    const char * filter_buf,
+    const size_t filter_buf_len,
+    rados_object_list_item * results,
+    rados_object_list_cursor * next);
+typedef void (*rados_object_list_free_fn)(const size_t result_size, rados_object_list_item * results);
 
 #ifdef __cplusplus
 }

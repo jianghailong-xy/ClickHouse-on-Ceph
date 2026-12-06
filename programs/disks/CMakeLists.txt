@@ -7,6 +7,7 @@ set (CLICKHOUSE_DISKS_SOURCES
     CommandLink.cpp
     CommandList.cpp
     CommandListDisks.cpp
+    CommandListObjects.cpp
     CommandMkDir.cpp
     CommandMove.cpp
     CommandRead.cpp

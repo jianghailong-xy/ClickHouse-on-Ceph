@@ -42,6 +42,14 @@ struct RadosAPI
     rados_write_op_remove_fn write_op_remove = nullptr;
     rados_write_op_operate_fn write_op_operate = nullptr;
 
+    rados_object_list_begin_fn object_list_begin = nullptr;
+    rados_object_list_end_fn object_list_end = nullptr;
+    rados_object_list_cursor_free_fn object_list_cursor_free = nullptr;
+    rados_object_list_cursor_cmp_fn object_list_cursor_cmp = nullptr;
+    rados_object_list_slice_fn object_list_slice = nullptr;
+    rados_object_list_fn object_list = nullptr;
+    rados_object_list_free_fn object_list_free = nullptr;
+
     /// Loads `library` (default `librados.so.2`) on the first call and returns the table.
     /// Throws `SUPPORT_IS_DISABLED` in unsupported builds, `CANNOT_DLOPEN` if the library does not load, and
     /// `CANNOT_DLSYM` naming all missing symbols if the library lacks any function of the table.

@@ -1,7 +1,12 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
+#include <Common/Scheduler/ResourceGuard.h>
+#include <Common/Stopwatch.h>
+#include <Common/Throttler.h>
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/PODArray.h>
 #include <Common/logger_useful.h>
@@ -15,14 +20,30 @@
 #include <Poco/Util/AbstractConfiguration.h>
 
 #include <base/errnoToString.h>
+#include <base/scope_guard.h>
 #include <Common/Hex.h>
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <random>
+
+namespace ProfileEvents
+{
+    extern const Event RadosReadRequests;
+    extern const Event RadosWriteRequests;
+    extern const Event RadosRemoveRequests;
+    extern const Event RadosMetadataRequests;
+    extern const Event RadosListRequests;
+    extern const Event RadosReadBytes;
+    extern const Event RadosWriteBytes;
+    extern const Event RadosRequestErrors;
+    extern const Event RadosTimeouts;
+    extern const Event RadosRequestMicroseconds;
+}
 
 namespace DB
 {
@@ -63,6 +84,28 @@ constexpr auto xattr_id = "ch.id";
 
 /// The object that records the stripe size of a namespace. Keys of logical objects never start with a dot.
 constexpr auto layout_key = ".ch.layout";
+
+/// Objects per request of a listing without an explicit batch size.
+constexpr size_t default_list_batch_size = 1000;
+
+/// Makes one librados request `call` (returning a librados result: negative errno or a non-negative value) and
+/// counts it in the profile events: the request in `requests`, its time, and its failure. A missing object
+/// (`-ENOENT`) and an existing one on an exclusive creation (`-EEXIST`) are answers, not failures.
+template <typename Call>
+int radosRequest(ProfileEvents::Event requests, Call && call)
+{
+    ProfileEvents::increment(requests);
+    Stopwatch watch;
+    const int rc = call();
+    ProfileEvents::increment(ProfileEvents::RadosRequestMicroseconds, watch.elapsedMicroseconds());
+    if (rc < 0 && rc != -ENOENT && rc != -EEXIST)
+    {
+        ProfileEvents::increment(ProfileEvents::RadosRequestErrors);
+        if (rc == -ETIMEDOUT)
+            ProfileEvents::increment(ProfileEvents::RadosTimeouts);
+    }
+    return rc;
+}
 
 int errorCodeFor(int rados_code)
 {
@@ -107,7 +150,7 @@ private:
 std::optional<String> tryGetXattr(const RadosAPI & rados, rados_ioctx_t ioctx, const String & key, const char * name, int & error)
 {
     char buffer[256];
-    int rc = rados.getxattr(ioctx, key.c_str(), name, buffer, sizeof(buffer));
+    int rc = radosRequest(ProfileEvents::RadosMetadataRequests, [&] { return rados.getxattr(ioctx, key.c_str(), name, buffer, sizeof(buffer)); });
     if (rc < 0)
     {
         error = rc;
@@ -296,6 +339,16 @@ String RadosStripedObjects::getStripeKey(const String & key, UInt64 index)
     return index == 0 ? key : fmt::format("{}.{}", key, index);
 }
 
+bool RadosStripedObjects::isHeadKey(const String & key)
+{
+    if (key.empty() || key.front() == '.')
+        return false;
+    const size_t dot = key.rfind('.');
+    if (dot == String::npos || dot + 1 == key.size())
+        return true;
+    return !std::all_of(key.begin() + dot + 1, key.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 String RadosStripedObjects::generateObjectID()
 {
     std::uniform_int_distribution<UInt64> distribution;
@@ -317,7 +370,10 @@ void RadosStripedObjects::writeStripe(const String & key, UInt64 index, const ch
     {
         WriteOperation op(rados);
         rados.write_op_write_full(op.get(), data, size);
-        rc = rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
+            { return rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
+        if (rc == 0)
+            ProfileEvents::increment(ProfileEvents::RadosWriteBytes, size);
         if (rc != -ETIMEDOUT)
             break;
         LOG_INFO(getLogger("RadosObjectStorage"), "The write of {} in {} timed out, attempt {}", stripe_key, description, attempt + 1);
@@ -351,7 +407,10 @@ void RadosStripedObjects::writeHead(
         rados.write_op_setxattr(op.get(), xattr_stripe, stripe_value.data(), stripe_value.size());
         rados.write_op_setxattr(op.get(), xattr_count, count_value.data(), count_value.size());
         rados.write_op_setxattr(op.get(), xattr_id, attempt_id.data(), attempt_id.size());
-        rc = rados.write_op_operate(op.get(), ioctx, key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
+            { return rados.write_op_operate(op.get(), ioctx, key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
+        if (rc == 0)
+            ProfileEvents::increment(ProfileEvents::RadosWriteBytes, size);
 
         if (attempt_id != id && rc == 0)
             rc = -ETIMEDOUT;
@@ -392,9 +451,10 @@ void RadosStripedObjects::read(const String & key, char * to, size_t n, UInt64 o
         const size_t length = std::min<UInt64>(n, stripe_size - offset_in_stripe);
         const String stripe_key = getStripeKey(key, index);
 
-        int rc = rados.read(ioctx, stripe_key.c_str(), to, length, offset_in_stripe);
+        int rc = radosRequest(ProfileEvents::RadosReadRequests, [&] { return rados.read(ioctx, stripe_key.c_str(), to, length, offset_in_stripe); });
         if (rc < 0)
             throwError(rc, "read", stripe_key);
+        ProfileEvents::increment(ProfileEvents::RadosReadBytes, rc);
         if (static_cast<size_t>(rc) != length)
             throw Exception(
                 ErrorCodes::CANNOT_READ_ALL_DATA,
@@ -411,7 +471,7 @@ std::optional<RadosHeadAttributes> RadosStripedObjects::tryReadHead(const String
 {
     RadosHeadAttributes result;
     UInt64 size = 0;
-    if (int rc = rados.stat(ioctx, key.c_str(), &size, &result.mtime); rc < 0)
+    if (int rc = radosRequest(ProfileEvents::RadosMetadataRequests, [&] { return rados.stat(ioctx, key.c_str(), &size, &result.mtime); }); rc < 0)
     {
         if (rc == -ENOENT)
             return std::nullopt;
@@ -445,7 +505,7 @@ bool RadosStripedObjects::exists(const String & key) const
 {
     UInt64 size = 0;
     time_t mtime = 0;
-    int rc = rados.stat(ioctx, key.c_str(), &size, &mtime);
+    int rc = radosRequest(ProfileEvents::RadosMetadataRequests, [&] { return rados.stat(ioctx, key.c_str(), &size, &mtime); });
     if (rc == -ENOENT)
         return false;
     if (rc < 0)
@@ -481,7 +541,8 @@ bool RadosStripedObjects::remove(const String & key, std::optional<UInt64> size)
         WriteOperation op(rados);
         rados.write_op_remove(op.get());
         /// Without the flag a removal blocks on a full pool, and nothing could free it (`P1R.4`).
-        int rc = rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+        int rc = radosRequest(ProfileEvents::RadosRemoveRequests, [&]
+            { return rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
         if (rc < 0 && rc != -ENOENT)
             throwError(rc, "removal", stripe_key);
         if (index == 0)
@@ -499,7 +560,8 @@ void RadosStripedObjects::checkLayout(bool read_only) const
         WriteOperation op(rados);
         rados.write_op_create(op.get(), LIBRADOS_CREATE_EXCLUSIVE, nullptr);
         rados.write_op_setxattr(op.get(), xattr_stripe, stripe_value.data(), stripe_value.size());
-        rc = rados.write_op_operate(op.get(), ioctx, layout_key, nullptr, LIBRADOS_OPERATION_FULL_TRY);
+        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
+            { return rados.write_op_operate(op.get(), ioctx, layout_key, nullptr, LIBRADOS_OPERATION_FULL_TRY); });
     }
     if (rc == 0)
         return;
@@ -524,8 +586,170 @@ void RadosStripedObjects::checkLayout(bool read_only) const
 }
 
 
+RadosObjectLister::RadosObjectLister(
+    RadosClusterPtr cluster_, rados_ioctx_t ioctx_, size_t slice_index, size_t slice_count, String description_)
+    : cluster(std::move(cluster_))
+    , rados(cluster->api())
+    , ioctx(ioctx_)
+    , description(std::move(description_))
+{
+    if (slice_count == 0 || slice_index >= slice_count)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid PG slice {} of {} for a listing of {}", slice_index, slice_count, description);
+
+    /// The cursors of the whole pool, needed only to compute the slice.
+    rados_object_list_cursor pool_begin = rados.object_list_begin(ioctx);
+    SCOPE_EXIT(rados.object_list_cursor_free(ioctx, pool_begin));
+    rados_object_list_cursor pool_end = rados.object_list_end(ioctx);
+    SCOPE_EXIT(rados.object_list_cursor_free(ioctx, pool_end));
+
+    /// `rados_object_list_slice` writes into existing cursors: uninitialised ones crash librados (`P1R.4`).
+    current = rados.object_list_begin(ioctx);
+    finish = rados.object_list_end(ioctx);
+    rados.object_list_slice(ioctx, pool_begin, pool_end, slice_index, slice_count, &current, &finish);
+}
+
+RadosObjectLister::~RadosObjectLister()
+{
+    rados.object_list_cursor_free(ioctx, current);
+    rados.object_list_cursor_free(ioctx, finish);
+}
+
+bool RadosObjectLister::nextBatch(VectorWithMemoryTracking<RadosListedObject> & out, size_t max_objects)
+{
+    if (max_objects == 0)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A listing batch of {} must have a positive size", description);
+
+    VectorWithMemoryTracking<rados_object_list_item> items(max_objects);
+    /// A request returns no object when the PGs it walked hold no object of the namespace, but it always advances
+    /// `current`, until it reaches `finish`.
+    while (rados.object_list_cursor_cmp(ioctx, current, finish) < 0)
+    {
+        std::memset(items.data(), 0, items.size() * sizeof(rados_object_list_item));
+        const int count = radosRequest(ProfileEvents::RadosListRequests, [&]
+            { return rados.object_list(ioctx, current, finish, items.size(), nullptr, 0, items.data(), &current); });
+        if (count < 0)
+            throw Exception(errorCodeFor(count), "RADOS listing of {} failed: {}", description, errnoToString(-count));
+        /// The strings of the items belong to librados.
+        SCOPE_EXIT(rados.object_list_free(static_cast<size_t>(count), items.data()));
+
+        if (count == 0)
+            continue;
+        out.reserve(out.size() + count);
+        for (int i = 0; i < count; ++i)
+        {
+            const auto & item = items[i];
+            out.push_back(RadosListedObject{
+                .nspace = String(item.nspace ? item.nspace : "", item.nspace_length),
+                .key = String(item.oid, item.oid_length)});
+        }
+        return true;
+    }
+    return false;
+}
+
+
 namespace
 {
+
+/// The logical objects (heads) with a key prefix, of a range of PG slices listed one after another.
+class RadosObjectStorageIterator final : public IObjectStorageIterator
+{
+public:
+    RadosObjectStorageIterator(
+        const RadosStripedObjects & objects_,
+        String prefix_,
+        size_t first_slice_,
+        size_t end_slice_,
+        size_t slice_count_,
+        size_t batch_size_)
+        : cluster(objects_.getCluster())
+        , ioctx(objects_.getIoCtx())
+        , description(objects_.getDescription())
+        , prefix(std::move(prefix_))
+        , next_slice(first_slice_)
+        , end_slice(end_slice_)
+        , slice_count(slice_count_)
+        , batch_size(batch_size_ ? batch_size_ : default_list_batch_size)
+    {
+        loadNextBatch();
+    }
+
+    void next() override
+    {
+        if (!isValid())
+            return;
+        ++position;
+        if (position == batch.size())
+            loadNextBatch();
+    }
+
+    bool isValid() override { return position < batch.size(); }
+
+    RelativePathWithMetadataPtr current() override
+    {
+        if (!isValid())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Trying to access an invalid iterator over {}", description);
+        return batch[position];
+    }
+
+    std::optional<RelativePathsWithMetadata> getCurrentBatchAndScheduleNext() override
+    {
+        if (!isValid())
+            return std::nullopt;
+        RelativePathsWithMetadata result(batch.begin() + position, batch.end());
+        loadNextBatch();
+        return result;
+    }
+
+    size_t getAccumulatedSize() const override { return accumulated_size; }
+
+private:
+    void nextBatch() override { loadNextBatch(); }
+
+    RelativePathsWithMetadata currentBatch() override { return batch; }
+
+    /// Replaces the batch with the next logical objects with the prefix; leaves it empty at the end.
+    void loadNextBatch()
+    {
+        batch.clear();
+        position = 0;
+        VectorWithMemoryTracking<RadosListedObject> listed;
+        while (batch.empty())
+        {
+            if (!lister)
+            {
+                if (next_slice == end_slice)
+                    return;
+                lister = std::make_unique<RadosObjectLister>(cluster, ioctx, next_slice, slice_count, description);
+                ++next_slice;
+            }
+            listed.clear();
+            if (!lister->nextBatch(listed, batch_size))
+            {
+                lister.reset();
+                continue;
+            }
+            for (auto & object : listed)
+                if (object.key.starts_with(prefix) && RadosStripedObjects::isHeadKey(object.key))
+                    batch.push_back(std::make_shared<RelativePathWithMetadata>(std::move(object.key)));
+        }
+        accumulated_size += batch.size();
+    }
+
+    const RadosClusterPtr cluster;
+    const rados_ioctx_t ioctx;
+    const String description;
+    const String prefix;
+    size_t next_slice;
+    const size_t end_slice;
+    const size_t slice_count;
+    const size_t batch_size;
+
+    std::unique_ptr<RadosObjectLister> lister;
+    RelativePathsWithMetadata batch;
+    size_t position = 0;
+    size_t accumulated_size = 0;
+};
 
 /// Reads a striped object one buffer at a time, synchronously. Replaced by `ReadBufferFromRados` of `P1R.6`.
 class RadosSyncReadBuffer : public ReadBufferFromFileBase
@@ -542,6 +766,8 @@ public:
         , key(std::move(key_))
         , size(size_)
         , use_external_buffer(use_external_buffer_)
+        , io_scheduling(read_settings.io_scheduling)
+        , throttler(read_settings.remote_throttler)
     {
     }
 
@@ -593,7 +819,7 @@ public:
         if (range_begin >= size)
             return 0;
         n = std::min<size_t>(n, size - range_begin);
-        objects.read(key, to, n, range_begin);
+        readWithLimits(to, n, range_begin);
         if (progress_callback)
             progress_callback(n);
         return n;
@@ -612,7 +838,7 @@ private:
             working_buffer = Buffer(memory.data(), memory.data() + memory.size());
 
         const size_t n = std::min<size_t>(working_buffer.size(), end - offset);
-        objects.read(key, working_buffer.begin(), n, offset);
+        readWithLimits(working_buffer.begin(), n, offset);
         working_buffer.resize(n);
         offset += n;
         return true;
@@ -624,10 +850,23 @@ private:
         pos = working_buffer.end();
     }
 
+    /// The I/O scheduling of the workload of the query and the server and query read throttlers (section 4.9).
+    void readWithLimits(char * to, size_t n, UInt64 from) const
+    {
+        ResourceGuard guard(ResourceGuard::Metrics::getIORead(), io_scheduling.read_resource_link, n);
+        objects.read(key, to, n, from);
+        /// Not holding the resource while the throttler sleeps.
+        guard.unlock(n);
+        if (throttler)
+            throttler->throttle(n);
+    }
+
     const RadosStripedObjects & objects;
     const String key;
     const UInt64 size;
     const bool use_external_buffer;
+    const IOSchedulingSettings io_scheduling;
+    const ThrottlerPtr throttler;
     /// The position in the object after the end of `working_buffer`.
     size_t offset = 0;
     std::optional<size_t> read_until_position;
@@ -638,11 +877,13 @@ private:
 class RadosSyncWriteBuffer : public WriteBufferFromFileBase
 {
 public:
-    RadosSyncWriteBuffer(const RadosStripedObjects & objects_, String key_, size_t buf_size)
+    RadosSyncWriteBuffer(const RadosStripedObjects & objects_, String key_, size_t buf_size, const WriteSettings & write_settings)
         : WriteBufferFromFileBase(std::min<size_t>(buf_size, objects_.getStripeSize()), nullptr, 0)
         , objects(objects_)
         , key(std::move(key_))
         , id(RadosStripedObjects::generateObjectID())
+        , io_scheduling(write_settings.io_scheduling)
+        , throttler(write_settings.remote_throttler)
     {
     }
 
@@ -672,7 +913,7 @@ private:
         next();
         if (!current.empty() || stripes_emitted == 0)
             emitCurrent();
-        objects.writeHead(key, head.data(), head.size(), total_size, stripes_emitted, id);
+        withLimits(head.size(), [&] { objects.writeHead(key, head.data(), head.size(), total_size, stripes_emitted, id); });
     }
 
     void emitCurrent()
@@ -680,14 +921,28 @@ private:
         if (stripes_emitted == 0)
             head.swap(current);
         else
-            objects.writeStripe(key, stripes_emitted, current.data(), current.size());
+            withLimits(current.size(), [&] { objects.writeStripe(key, stripes_emitted, current.data(), current.size()); });
         current.clear();
         ++stripes_emitted;
+    }
+
+    /// The I/O scheduling of the workload and the server and query write throttlers (section 4.9).
+    template <typename Write>
+    void withLimits(size_t write_size, Write && write)
+    {
+        ResourceGuard guard(ResourceGuard::Metrics::getIOWrite(), io_scheduling.write_resource_link, write_size);
+        write();
+        /// Not holding the resource while the throttler sleeps.
+        guard.unlock(write_size);
+        if (throttler)
+            throttler->throttle(write_size);
     }
 
     const RadosStripedObjects & objects;
     const String key;
     const String id;
+    const IOSchedulingSettings io_scheduling;
+    const ThrottlerPtr throttler;
     PODArray<char> head;
     PODArray<char> current;
     UInt64 stripes_emitted = 0;
@@ -762,13 +1017,19 @@ std::unique_ptr<WriteBufferFromFileBase> RadosObjectStorage::writeObject( /// NO
     WriteMode mode,
     std::optional<ObjectAttributes> /* attributes */,
     size_t buf_size,
-    const WriteSettings & /* write_settings */)
+    const WriteSettings & write_settings)
 {
     if (settings.read_only)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The rados disk {} is read-only", disk_name);
     if (mode != WriteMode::Rewrite)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Objects of a rados disk are written once and never appended to");
-    return std::make_unique<RadosSyncWriteBuffer>(objects, object.remote_path, buf_size);
+    if (!RadosStripedObjects::isHeadKey(object.remote_path))
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "The key '{}' cannot be the key of an object of the rados disk {}: keys must not be empty, start with a dot, or "
+            "end with a dot and a number, as the keys of stripes do",
+            object.remote_path, disk_name);
+    return std::make_unique<RadosSyncWriteBuffer>(objects, object.remote_path, buf_size, patchSettings(write_settings));
 }
 
 void RadosObjectStorage::removeObjectIfExists(const StoredObject & object)
@@ -824,6 +1085,49 @@ void RadosObjectStorage::copyObject( /// NOLINT
     auto out = writeObject(object_to, WriteMode::Rewrite, object_to_attributes, DBMS_DEFAULT_BUFFER_SIZE, write_settings);
     copyData(*in, *out);
     out->finalize();
+}
+
+void RadosObjectStorage::listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const
+{
+    auto it = iterate(path, max_keys, /* with_tags= */ false, /* start_after= */ std::nullopt);
+    for (; it->isValid(); it->next())
+    {
+        if (max_keys && children.size() >= max_keys)
+            return;
+        children.push_back(it->current());
+    }
+}
+
+ObjectStorageIteratorPtr RadosObjectStorage::iterate(
+    const std::string & path_prefix,
+    size_t max_keys,
+    bool /* with_tags */,
+    const std::optional<std::string> & start_after) const
+{
+    if (start_after)
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "A listing of the rados disk {} cannot start after a key: RADOS lists objects in hash order (section 4.6)",
+            disk_name);
+    return std::make_shared<RadosObjectStorageIterator>(objects, path_prefix, 0, 1, 1, max_keys);
+}
+
+ObjectStorageIteratorPtr RadosObjectStorage::iterateSlice(
+    const std::string & path_prefix, size_t slice_index, size_t slice_count, size_t batch_size) const
+{
+    if (slice_count == 0 || slice_index >= slice_count)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid PG slice {} of {} for a listing of the rados disk {}", slice_index, slice_count, disk_name);
+    return std::make_shared<RadosObjectStorageIterator>(objects, path_prefix, slice_index, slice_index + 1, slice_count, batch_size);
+}
+
+std::unique_ptr<RadosObjectLister> RadosObjectStorage::createLister(size_t slice_index, size_t slice_count, bool all_namespaces) const
+{
+    if (!all_namespaces)
+        return std::make_unique<RadosObjectLister>(objects.getCluster(), objects.getIoCtx(), slice_index, slice_count, getDescription());
+    /// Its own I/O context, because the namespace is state of the context.
+    rados_ioctx_t ioctx = objects.getCluster()->getIoCtx(settings.data_pool, LIBRADOS_ALL_NSPACES);
+    return std::make_unique<RadosObjectLister>(
+        objects.getCluster(), ioctx, slice_index, slice_count, fmt::format("rados://{}/{}/<all namespaces>", objects.getCluster()->getFSID(), settings.data_pool));
 }
 
 ObjectStorageKeyGeneratorPtr RadosObjectStorage::createKeyGenerator() const

@@ -119,6 +119,7 @@ protected:
 
 DB::CommandPtr makeCommandCopy();
 DB::CommandPtr makeCommandListDisks();
+DB::CommandPtr makeCommandListObjects();
 DB::CommandPtr makeCommandList();
 DB::CommandPtr makeCommandChangeDirectory();
 DB::CommandPtr makeCommandLink();

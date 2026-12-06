@@ -70,6 +70,14 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.write_op_remove, "rados_write_op_remove");
     bind(api.write_op_operate, "rados_write_op_operate");
 
+    bind(api.object_list_begin, "rados_object_list_begin");
+    bind(api.object_list_end, "rados_object_list_end");
+    bind(api.object_list_cursor_free, "rados_object_list_cursor_free");
+    bind(api.object_list_cursor_cmp, "rados_object_list_cursor_cmp");
+    bind(api.object_list_slice, "rados_object_list_slice");
+    bind(api.object_list, "rados_object_list");
+    bind(api.object_list_free, "rados_object_list_free");
+
     if (!missing.empty())
         throw Exception(
             ErrorCodes::CANNOT_DLSYM,
