@@ -25,7 +25,7 @@ same bytes: 1, size: 2
 logical objects: 4, raw objects: 11
 after removal: logical 0, raw .ch.layout 
 rows
-3000	300000
+1000	1
 insert
 1	1	1	0	1	1
 select

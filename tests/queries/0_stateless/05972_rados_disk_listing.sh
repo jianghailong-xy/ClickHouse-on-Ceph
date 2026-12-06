@@ -111,21 +111,22 @@ for f in f_empty f_small f_one_stripe f_big f_big.copy; do
 done
 echo "after removal: logical $(disks "list-objects" | wc -l), raw $(disks "list-objects --raw" | tr '\n' ' ')"
 
-# Profile events and throttlers of the server's `rados_small_stripes` disk.
+# Profile events and throttlers of the server's `rados_small_stripes` disk. The select must read the column from RADOS:
+# full part storage, a hash of every string (`length` may read only the sizes), and no columns cache.
 $CLICKHOUSE_CLIENT -q "
     CREATE TABLE t (s String) ENGINE = MergeTree ORDER BY tuple()
-    SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0"
-# About 300 kB that does not compress, at 100 kB/s with a burst of one second: the throttler must sleep. How long
-# depends on how long the requests took, which counts towards the rate.
+    SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
+# About 100 kB that does not compress, at 30 kB/s with a burst of one second: the throttler must sleep about 2 seconds,
+# less the time of the requests, which counts towards the rate.
 insert_id="${CLICKHOUSE_DATABASE}_insert_$RANDOM"
 # Not an asynchronous insert, whose data is written later outside the query; the settings of the insert, not of its SELECT.
-$CLICKHOUSE_CLIENT --query_id "$insert_id" --async_insert 0 --max_remote_write_network_bandwidth 100000 -q "
-    INSERT INTO t SELECT randomString(100) FROM numbers(3000)"
+$CLICKHOUSE_CLIENT --query_id "$insert_id" --async_insert 0 --max_remote_write_network_bandwidth 30000 -q "
+    INSERT INTO t SELECT randomString(100) FROM numbers(1000)"
 select_id="${CLICKHOUSE_DATABASE}_select_$RANDOM"
 echo "rows"
 $CLICKHOUSE_CLIENT --query_id "$select_id" -q "
-    SELECT count(), sum(length(s)) FROM t
-    SETTINGS max_remote_read_network_bandwidth = 100000, max_threads = 1, use_uncompressed_cache = 0,
+    SELECT count(), sum(cityHash64(s)) != 0 FROM t
+    SETTINGS max_remote_read_network_bandwidth = 30000, max_threads = 1, use_uncompressed_cache = 0, use_columns_cache = 0,
         use_page_cache_for_disks_without_file_cache = 0, use_page_cache_for_object_storage = 0"
 removes_before=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 'RadosRemoveRequests'")
 $CLICKHOUSE_CLIENT -q "DROP TABLE t SYNC"
@@ -133,7 +134,7 @@ $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS query_log"
 
 echo "insert"
 $CLICKHOUSE_CLIENT -q "
-    SELECT ProfileEvents['RadosWriteRequests'] > 300, ProfileEvents['RadosWriteBytes'] >= 300000,
+    SELECT ProfileEvents['RadosWriteRequests'] > 90, ProfileEvents['RadosWriteBytes'] >= 100000,
         ProfileEvents['RadosRequestMicroseconds'] > 0, ProfileEvents['RadosRequestErrors'],
         ProfileEvents['QueryRemoteWriteThrottlerBytes'] = ProfileEvents['RadosWriteBytes'],
         ProfileEvents['QueryRemoteWriteThrottlerSleepMicroseconds'] > 0
@@ -141,7 +142,7 @@ $CLICKHOUSE_CLIENT -q "
     WHERE event_date >= yesterday() AND current_database = currentDatabase() AND query_id = '$insert_id' AND type = 'QueryFinish'"
 echo "select"
 $CLICKHOUSE_CLIENT -q "
-    SELECT ProfileEvents['RadosReadRequests'] > 300, ProfileEvents['RadosReadBytes'] >= 300000,
+    SELECT ProfileEvents['RadosReadRequests'] > 90, ProfileEvents['RadosReadBytes'] >= 100000,
         ProfileEvents['RadosRequestErrors'],
         ProfileEvents['QueryRemoteReadThrottlerBytes'] = ProfileEvents['RadosReadBytes'],
         ProfileEvents['QueryRemoteReadThrottlerSleepMicroseconds'] > 0
