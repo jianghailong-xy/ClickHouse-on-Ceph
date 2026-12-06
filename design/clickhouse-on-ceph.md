@@ -150,9 +150,10 @@ Rules that follow from loading a foreign shared library into the process:
   never with `free`. Memory allocated inside librados is counted in the server total of `MemoryTracker`, but is never
   refused; it is bounded by the in-flight operation window. `RTLD_DEEPBIND` is not used.
 - **Threads and callbacks.** librados completion callbacks run on librados' own finisher threads, which have no
-  `ThreadStatus` and no `MemoryTracker`. Callbacks only store the result and signal a `std::promise` / eventfd;
-  they never allocate through ClickHouse code, throw, or block. All further processing happens on ClickHouse
-  threads. Every function handed to librados is `noexcept`: an exception that propagates into a librados C++ frame
+  `ThreadStatus` and no `MemoryTracker`. Callbacks only record the completion time, mark the operation record
+  complete and signal its condition variable, under the record's own mutex; they never allocate, call ClickHouse code,
+  throw, or wait for anything but that mutex. The result (`rados_aio_get_return_value`), the profile events and the
+  release happen on ClickHouse threads. (`P1R.6`: `RadosAioOperation` in `ObjectStorages/Rados/RadosAio.*`.) Every function handed to librados is `noexcept`: an exception that propagates into a librados C++ frame
   kills the process even with an updated unwinder cache, because the two unwinders do not mix.
 - **Buffer lifetime and cancellation.** An aio operation may complete after the query that issued it was
   cancelled. Each in-flight operation's buffer is owned by an operation record on the ClickHouse side. The librados
@@ -161,6 +162,18 @@ Rules that follow from loading a foreign shared library into the process:
   cancelled, by a reaper task that drains completed records of cancelled operations. Cancellation never frees
   buffers of in-flight operations. `rados_aio_cancel` is used where the linked Ceph version provides it (checked at
   load time).
+  Implemented in `P1R.6`: each buffer keeps its operations in a window of at most `max_inflight_ops`, and an
+  operation enters the window before it is started, so no started operation is ever without an owner. A wait for an
+  operation checks every 100 ms whether the query of the thread was cancelled, because nothing else wakes it: a killed
+  query ends at once even while an OSD does not answer, instead of after `op_timeout_ms`. When a buffer gives up its
+  operations (a cancelled query, an error of another operation, a progress callback of `readBigAt` that stops the
+  read, `WriteBuffer::cancel`, the destruction of an unfinalized write buffer), it cancels them and hands them to the
+  reaper of the cluster handle (`RadosAioReaper`, one thread per handle, an intrusive queue so that handing over never
+  allocates), which releases each one after its callback ran; the handle is shut down only after the reaper drained.
+  Reads therefore go into the records' own buffers and are copied to the destination in order once complete (one
+  copy, the price of never letting librados write into memory the caller may free). The head of a write is written
+  asynchronously too, so that its wait can be interrupted. Metrics `RadosAioOperations` and
+  `RadosAbandonedAioOperations`, profile event `RadosAbandonedOperations`.
 - **Unwinder cache.** ClickHouse caches program headers and replaces `dl_iterate_phdr` with a cached version
   (`base/base/phdr_cache.h`). Unless `updatePHDRCache` is called after loading a shared library, ClickHouse's own
   unwinding (stack traces, the query profiler interrupting a thread inside a librados call, the fatal-signal handler)
@@ -234,7 +247,8 @@ The head is written last, after all other stripes completed, as one compound `ra
   attempt succeeded and the write is complete; otherwise it is an exception (key collision, never expected with
   random keys).
 - **Reads** take the logical size from the caller (the `StoredObject` size from the disk metadata, or the manifest),
-  so mapping an offset range to stripes needs no xattr round trip. They issue parallel `rados_aio_read` calls.
+  so mapping an offset range to stripes needs no xattr round trip. They issue parallel `rados_aio_read` calls, one per
+  stripe the range touches, at most `max_inflight_ops` at once (`P1R.6`).
 - **Removal** computes the stripe count from the logical size given by the caller, deletes stripes `1..N-1`, then the
   head. It needs no probing, and works for objects whose head is missing. (A caller without the size, which the local
   metadata never is, gets the count from `ch.count` of the head; without a head nothing is removed.)
@@ -1440,6 +1454,27 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
+
+- Sections 4.1, 4.2 and 4.4 are implemented: `ReadBufferFromRados` (sequential reads, seeks, right-bounded and
+  external-buffer reads, and `readBigAt`, used by the userspace page cache and `ParallelReadBuffer`) and
+  `WriteBufferFromRados` replace the synchronous buffers of `P1R.5`. Both run asynchronous operations
+  (`rados_aio_read`, `rados_aio_write_op_operate` with `LIBRADOS_OPERATION_FULL_TRY`) in operation records owned on
+  the ClickHouse side, with at most `max_inflight_ops` in flight per buffer (per call of `readBigAt`); a write buffer
+  holds the head, the stripe it fills and up to `max_inflight_ops` stripes, and writes the head last, after all other
+  stripes completed. `RadosAPI` gains the aio functions; `rados_aio_cancel` is optional.
+- Refined in section 4.2: callbacks signal a condition variable of the record instead of a `std::promise` / eventfd;
+  waits check query cancellation every 100 ms; the reaper is a thread of the cluster handle; reads copy from the
+  records' buffers. The head write became asynchronous, and its `-EEXIST` + `ch.id` rule is unchanged.
+- Tests: `05973_rados_disk_async_buffers` (stripes and windows, `readBigAt` under the page cache) and
+  `05974_rados_disk_query_cancellation` (a `SELECT` and an `INSERT` killed while `ceph osd pause` keeps their operations
+  in flight, with and without `rados_aio_cancel`, failpoint `rados_aio_skip_cancel`). `05970_rados_disk_librados_symbols`
+  now looks for `rados_aio_read` in the samples of a reading query: a reading thread is inside librados while it starts
+  a read.
+- Not covered: a cancelled `INSERT` returns only after the cleanup of its transaction removed the objects it wrote, and
+  removals (`removeObjects`) are still synchronous requests, so while the cluster is unavailable each waits up to
+  `op_timeout_ms`. The buffers themselves no longer wait. Bounding that wait is left to the timeout work of `P1R.8`.
 
 ### Changes in `P1R.7` (remaining `IObjectStorage` surface, 2026-12-06)
 
