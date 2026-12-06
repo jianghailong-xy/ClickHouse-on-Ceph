@@ -1,14 +1,14 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/ReadBufferFromRados.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/WriteBufferFromRados.h>
+
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
-#include <Common/Scheduler/ResourceGuard.h>
 #include <Common/Stopwatch.h>
-#include <Common/Throttler.h>
 #include <Common/ObjectStorageKeyGenerator.h>
-#include <Common/PODArray.h>
 #include <Common/logger_useful.h>
 #include <Common/thread_local_rng.h>
 #include <IO/ReadBufferFromFileBase.h>
@@ -72,10 +72,6 @@ namespace FailPoints
 
 namespace
 {
-
-/// Attempts of one write when the operation times out (`-ETIMEDOUT`, with `op_timeout_ms`). A timed out write may
-/// have been applied, which the head write recognizes by `ch.id` (design section 4.4).
-constexpr size_t max_write_attempts = 3;
 
 constexpr auto xattr_size = "ch.size";
 constexpr auto xattr_stripe = "ch.stripe";
@@ -275,10 +271,22 @@ RadosCluster::RadosCluster(const RadosSettings & settings)
 
     /// `libceph-common` loads its plugins itself while connecting (load-spike result, section 4, item 4).
     RadosAPI::refreshLoadedObjects();
+
+    try
+    {
+        reaper = std::make_unique<RadosAioReaper>();
+    }
+    catch (...)
+    {
+        rados.shutdown(cluster);
+        throw;
+    }
 }
 
 RadosCluster::~RadosCluster()
 {
+    /// Waits for the operations that buffers gave up on: their completions need the handle and the I/O contexts.
+    reaper.reset();
     for (const auto & [_, ioctx] : ioctxs)
         rados.ioctx_destroy(ioctx);
     rados.shutdown(cluster);
@@ -365,31 +373,64 @@ void RadosStripedObjects::throwError(int code, const String & operation, const S
     throw Exception(errorCodeFor(code), "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
 }
 
-void RadosStripedObjects::writeStripe(const String & key, UInt64 index, const char * data, size_t size) const
+void RadosStripedObjects::startRead(
+    RadosAioOperation & operation, const String & key, UInt64 index, UInt64 offset_in_stripe, size_t length) const
+{
+    if (offset_in_stripe + length > stripe_size)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR, "A read of {} bytes at offset {} of stripe {} of {} crosses the stripe size {}",
+            length, offset_in_stripe, index, key, stripe_size);
+    operation.object_key = getStripeKey(key, index);
+    operation.stripe_index = index;
+    operation.offset_in_stripe = offset_in_stripe;
+    operation.buffer.resize(length);
+    operation.start(ProfileEvents::RadosReadRequests, [&](rados_completion_t completion)
+    {
+        return rados.aio_read(ioctx, operation.object_key.c_str(), completion, operation.buffer.data(), length, offset_in_stripe);
+    });
+}
+
+void RadosStripedObjects::checkRead(const RadosAioOperation & operation, int rc) const
+{
+    if (rc < 0)
+        throwError(rc, "read", operation.object_key);
+    ProfileEvents::increment(ProfileEvents::RadosReadBytes, rc);
+    if (static_cast<size_t>(rc) != operation.buffer.size())
+        throw Exception(
+            ErrorCodes::CANNOT_READ_ALL_DATA,
+            "The RADOS object {} in {} is shorter than expected: read {} of {} bytes at offset {}",
+            operation.object_key, description, rc, operation.buffer.size(), operation.offset_in_stripe);
+}
+
+void RadosStripedObjects::startStripeWrite(RadosAioOperation & operation, const String & key, UInt64 index) const
 {
     if (index == 0)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Stripe 0 of {} is written with the head", key);
-    const String stripe_key = getStripeKey(key, index);
-    int rc = 0;
-    for (size_t attempt = 0; attempt < max_write_attempts; ++attempt)
+    if (operation.buffer.size() > stripe_size)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Stripe {} of {} has {} bytes, more than the stripe size {}", index, key, operation.buffer.size(), stripe_size);
+    operation.object_key = getStripeKey(key, index);
+    operation.stripe_index = index;
+    operation.offset_in_stripe = 0;
+    rados_write_op_t write_op = operation.newWriteOperation();
+    rados.write_op_write_full(write_op, operation.buffer.data(), operation.buffer.size());
+    operation.start(ProfileEvents::RadosWriteRequests, [&](rados_completion_t completion)
     {
-        WriteOperation op(rados);
-        rados.write_op_write_full(op.get(), data, size);
-        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
-            { return rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
-        if (rc == 0)
-            ProfileEvents::increment(ProfileEvents::RadosWriteBytes, size);
-        if (rc != -ETIMEDOUT)
-            break;
-        LOG_INFO(getLogger("RadosObjectStorage"), "The write of {} in {} timed out, attempt {}", stripe_key, description, attempt + 1);
-    }
+        return rados.aio_write_op_operate(write_op, ioctx, completion, operation.object_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+    });
+}
+
+void RadosStripedObjects::checkStripeWrite(const RadosAioOperation & operation, int rc) const
+{
     if (rc < 0)
-        throwError(rc, "write", stripe_key);
+        throwError(rc, "write", operation.object_key);
+    ProfileEvents::increment(ProfileEvents::RadosWriteBytes, operation.buffer.size());
 }
 
 void RadosStripedObjects::writeHead(
-    const String & key, const char * data, size_t size, UInt64 total_size, UInt64 stripe_count, const String & id) const
+    RadosAioOperation & operation, const String & key, UInt64 total_size, UInt64 stripe_count, const String & id) const
 {
+    const char * data = operation.buffer.data();
+    const size_t size = operation.buffer.size();
     if (stripe_count != getStripeCount(total_size) || size > stripe_size)
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "Inconsistent head of {}: {} bytes of {} in {} stripes of {}", key, size, total_size, stripe_count, stripe_size);
@@ -397,6 +438,9 @@ void RadosStripedObjects::writeHead(
     const String size_value = std::to_string(total_size);
     const String stripe_value = std::to_string(stripe_size);
     const String count_value = std::to_string(stripe_count);
+    operation.object_key = key;
+    operation.stripe_index = 0;
+    operation.offset_in_stripe = 0;
 
     int rc = 0;
     for (size_t attempt = 0; attempt < max_write_attempts; ++attempt)
@@ -405,15 +449,18 @@ void RadosStripedObjects::writeHead(
         /// As if another writer had created the same key, and the reply to this attempt was lost.
         fiu_do_on(FailPoints::rados_head_write_retry_with_other_id, { attempt_id = generateObjectID(); });
 
-        WriteOperation op(rados);
-        rados.write_op_create(op.get(), LIBRADOS_CREATE_EXCLUSIVE, nullptr);
-        rados.write_op_write_full(op.get(), data, size);
-        rados.write_op_setxattr(op.get(), xattr_size, size_value.data(), size_value.size());
-        rados.write_op_setxattr(op.get(), xattr_stripe, stripe_value.data(), stripe_value.size());
-        rados.write_op_setxattr(op.get(), xattr_count, count_value.data(), count_value.size());
-        rados.write_op_setxattr(op.get(), xattr_id, attempt_id.data(), attempt_id.size());
-        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
-            { return rados.write_op_operate(op.get(), ioctx, key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
+        rados_write_op_t write_op = operation.newWriteOperation();
+        rados.write_op_create(write_op, LIBRADOS_CREATE_EXCLUSIVE, nullptr);
+        rados.write_op_write_full(write_op, data, size);
+        rados.write_op_setxattr(write_op, xattr_size, size_value.data(), size_value.size());
+        rados.write_op_setxattr(write_op, xattr_stripe, stripe_value.data(), stripe_value.size());
+        rados.write_op_setxattr(write_op, xattr_count, count_value.data(), count_value.size());
+        rados.write_op_setxattr(write_op, xattr_id, attempt_id.data(), attempt_id.size());
+        operation.start(ProfileEvents::RadosWriteRequests, [&](rados_completion_t completion)
+        {
+            return rados.aio_write_op_operate(write_op, ioctx, completion, key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+        });
+        rc = operation.wait();
         if (rc == 0)
             ProfileEvents::increment(ProfileEvents::RadosWriteBytes, size);
 
@@ -445,31 +492,6 @@ void RadosStripedObjects::writeHead(
     }
     if (rc < 0)
         throwError(rc, "head write", key);
-}
-
-void RadosStripedObjects::read(const String & key, char * to, size_t n, UInt64 offset) const
-{
-    while (n > 0)
-    {
-        const UInt64 index = offset / stripe_size;
-        const UInt64 offset_in_stripe = offset % stripe_size;
-        const size_t length = std::min<UInt64>(n, stripe_size - offset_in_stripe);
-        const String stripe_key = getStripeKey(key, index);
-
-        int rc = radosRequest(ProfileEvents::RadosReadRequests, [&] { return rados.read(ioctx, stripe_key.c_str(), to, length, offset_in_stripe); });
-        if (rc < 0)
-            throwError(rc, "read", stripe_key);
-        ProfileEvents::increment(ProfileEvents::RadosReadBytes, rc);
-        if (static_cast<size_t>(rc) != length)
-            throw Exception(
-                ErrorCodes::CANNOT_READ_ALL_DATA,
-                "The RADOS object {} in {} is shorter than expected: read {} of {} bytes at offset {}",
-                stripe_key, description, rc, length, offset_in_stripe);
-
-        to += length;
-        n -= length;
-        offset += length;
-    }
 }
 
 std::optional<RadosHeadAttributes> RadosStripedObjects::tryReadHead(const String & key) const
@@ -756,204 +778,6 @@ private:
     size_t accumulated_size = 0;
 };
 
-/// Reads a striped object one buffer at a time, synchronously. Replaced by `ReadBufferFromRados` of `P1R.6`.
-class RadosSyncReadBuffer : public ReadBufferFromFileBase
-{
-public:
-    RadosSyncReadBuffer(
-        const RadosStripedObjects & objects_,
-        String key_,
-        UInt64 size_,
-        const ReadSettings & read_settings,
-        bool use_external_buffer_)
-        : ReadBufferFromFileBase(use_external_buffer_ ? 0 : read_settings.remote_fs_settings.buffer_size, nullptr, 0, size_)
-        , objects(objects_)
-        , key(std::move(key_))
-        , size(size_)
-        , use_external_buffer(use_external_buffer_)
-        , io_scheduling(read_settings.io_scheduling)
-        , throttler(read_settings.remote_throttler)
-    {
-    }
-
-    String getFileName() const override { return key; }
-
-    off_t getPosition() override { return static_cast<off_t>(offset - available()); }
-
-    off_t seek(off_t off, int whence) override
-    {
-        if (whence != SEEK_SET)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only SEEK_SET is supported by the reads of a rados disk");
-        if (off < 0)
-            throw Exception(ErrorCodes::ARGUMENT_OUT_OF_BOUND, "Seek position {} is negative", off);
-
-        /// Inside the current buffer.
-        const size_t buffer_begin = offset - working_buffer.size();
-        if (!working_buffer.empty() && static_cast<size_t>(off) >= buffer_begin && static_cast<size_t>(off) <= offset)
-        {
-            pos = working_buffer.begin() + (off - buffer_begin);
-            return off;
-        }
-        resetWorkingBuffer();
-        offset = static_cast<size_t>(off);
-        return off;
-    }
-
-    void setReadUntilPosition(size_t position) override
-    {
-        read_until_position = position;
-        if (offset > position)
-        {
-            /// Drop what was read past the new bound, keeping the position.
-            const size_t current = getPosition();
-            resetWorkingBuffer();
-            offset = current;
-        }
-    }
-
-    void setReadUntilEnd() override { read_until_position.reset(); }
-
-    bool supportsRightBoundedReads() const override { return true; }
-
-    bool supportsExternalBufferMode() const override { return use_external_buffer; }
-
-    bool supportsReadAt() override { return true; }
-
-    size_t readBigAt(char * to, size_t n, size_t range_begin, const std::function<bool(size_t)> & progress_callback) const override
-    {
-        if (range_begin >= size)
-            return 0;
-        n = std::min<size_t>(n, size - range_begin);
-        readWithLimits(to, n, range_begin);
-        if (progress_callback)
-            progress_callback(n);
-        return n;
-    }
-
-private:
-    bool nextImpl() override
-    {
-        const size_t end = std::min<size_t>(size, read_until_position.value_or(size));
-        if (offset >= end)
-            return false;
-
-        if (use_external_buffer)
-            working_buffer = internal_buffer;
-        else
-            working_buffer = Buffer(memory.data(), memory.data() + memory.size());
-
-        const size_t n = std::min<size_t>(working_buffer.size(), end - offset);
-        readWithLimits(working_buffer.begin(), n, offset);
-        working_buffer.resize(n);
-        offset += n;
-        return true;
-    }
-
-    void resetWorkingBuffer()
-    {
-        working_buffer.resize(0);
-        pos = working_buffer.end();
-    }
-
-    /// The I/O scheduling of the workload of the query and the server and query read throttlers (section 4.9).
-    void readWithLimits(char * to, size_t n, UInt64 from) const
-    {
-        ResourceGuard guard(ResourceGuard::Metrics::getIORead(), io_scheduling.read_resource_link, n);
-        objects.read(key, to, n, from);
-        /// Not holding the resource while the throttler sleeps.
-        guard.unlock(n);
-        if (throttler)
-            throttler->throttle(n);
-    }
-
-    const RadosStripedObjects & objects;
-    const String key;
-    const UInt64 size;
-    const bool use_external_buffer;
-    const IOSchedulingSettings io_scheduling;
-    const ThrottlerPtr throttler;
-    /// The position in the object after the end of `working_buffer`.
-    size_t offset = 0;
-    std::optional<size_t> read_until_position;
-};
-
-/// Writes a striped object synchronously: stripes 1..N-1 when they are full, then the head with stripe 0.
-/// Memory grows with the data, up to two stripes. Replaced by `WriteBufferFromRados` of `P1R.6`.
-class RadosSyncWriteBuffer : public WriteBufferFromFileBase
-{
-public:
-    RadosSyncWriteBuffer(const RadosStripedObjects & objects_, String key_, size_t buf_size, const WriteSettings & write_settings)
-        : WriteBufferFromFileBase(std::min<size_t>(buf_size, objects_.getStripeSize()), nullptr, 0)
-        , objects(objects_)
-        , key(std::move(key_))
-        , id(RadosStripedObjects::generateObjectID())
-        , io_scheduling(write_settings.io_scheduling)
-        , throttler(write_settings.remote_throttler)
-    {
-    }
-
-    std::string getFileName() const override { return key; }
-
-    void sync() override { next(); }
-
-private:
-    void nextImpl() override
-    {
-        const char * data = working_buffer.begin();
-        size_t remaining = offset();
-        while (remaining > 0)
-        {
-            if (current.size() == objects.getStripeSize())
-                emitCurrent();
-            const size_t n = std::min<size_t>(remaining, objects.getStripeSize() - current.size());
-            current.insert(data, data + n);
-            data += n;
-            remaining -= n;
-            total_size += n;
-        }
-    }
-
-    void finalizeImpl() override
-    {
-        next();
-        if (!current.empty() || stripes_emitted == 0)
-            emitCurrent();
-        withLimits(head.size(), [&] { objects.writeHead(key, head.data(), head.size(), total_size, stripes_emitted, id); });
-    }
-
-    void emitCurrent()
-    {
-        if (stripes_emitted == 0)
-            head.swap(current);
-        else
-            withLimits(current.size(), [&] { objects.writeStripe(key, stripes_emitted, current.data(), current.size()); });
-        current.clear();
-        ++stripes_emitted;
-    }
-
-    /// The I/O scheduling of the workload and the server and query write throttlers (section 4.9).
-    template <typename Write>
-    void withLimits(size_t write_size, Write && write)
-    {
-        ResourceGuard guard(ResourceGuard::Metrics::getIOWrite(), io_scheduling.write_resource_link, write_size);
-        write();
-        /// Not holding the resource while the throttler sleeps.
-        guard.unlock(write_size);
-        if (throttler)
-            throttler->throttle(write_size);
-    }
-
-    const RadosStripedObjects & objects;
-    const String key;
-    const String id;
-    const IOSchedulingSettings io_scheduling;
-    const ThrottlerPtr throttler;
-    PODArray<char> head;
-    PODArray<char> current;
-    UInt64 stripes_emitted = 0;
-    UInt64 total_size = 0;
-};
-
 }
 
 
@@ -1014,7 +838,8 @@ std::unique_ptr<ReadBufferFromFileBase> RadosObjectStorage::readObject( /// NOLI
             throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "The RADOS object {} does not exist in {}", object.remote_path, getDescription());
         size = head->size;
     }
-    return std::make_unique<RadosSyncReadBuffer>(objects, object.remote_path, size, patchSettings(read_settings), use_external_buffer);
+    return std::make_unique<ReadBufferFromRados>(
+        objects, object.remote_path, size, patchSettings(read_settings), use_external_buffer, settings.max_inflight_ops);
 }
 
 std::unique_ptr<WriteBufferFromFileBase> RadosObjectStorage::writeObject( /// NOLINT
@@ -1034,7 +859,8 @@ std::unique_ptr<WriteBufferFromFileBase> RadosObjectStorage::writeObject( /// NO
             "The key '{}' cannot be the key of an object of the rados disk {}: keys must not be empty, start with a dot, or "
             "end with a dot and a number, as the keys of stripes do",
             object.remote_path, disk_name);
-    return std::make_unique<RadosSyncWriteBuffer>(objects, object.remote_path, buf_size, patchSettings(write_settings));
+    return std::make_unique<WriteBufferFromRados>(
+        objects, object.remote_path, buf_size, patchSettings(write_settings), settings.max_inflight_ops);
 }
 
 void RadosObjectStorage::removeObjectIfExists(const StoredObject & object)

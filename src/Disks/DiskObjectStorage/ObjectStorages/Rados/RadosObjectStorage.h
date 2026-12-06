@@ -2,6 +2,7 @@
 
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAio.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
@@ -34,7 +35,9 @@ struct RadosSettings
     /// Size of one stripe of a logical object (section 4.4). Fixed for a namespace: reads and removals compute the
     /// stripes from it, so a disk refuses to start with a stripe size other than the one recorded in the namespace.
     UInt64 stripe_size = 4 * 1024 * 1024;
-    /// Bound of the in-flight asynchronous operations of one buffer (`P1R.6`).
+    /// Bound of the in-flight asynchronous operations of one read or write buffer (`P1R.6`): stripe reads of one read
+    /// call, stripe writes of one object. A write buffer holds up to this many stripes, plus the head and the stripe
+    /// it fills.
     UInt64 max_inflight_ops = 64;
     /// Applied before `rados_connect` as `rados_osd_op_timeout`, `rados_mon_op_timeout` and `client_mount_timeout`
     /// (section 4.7); 0 waits forever.
@@ -70,9 +73,14 @@ public:
     /// The value of a configuration option of the handle, as librados reports it.
     String getConfigValue(const String & option) const;
 
+    /// Releases the asynchronous operations that the buffers gave up while they were in flight (`P1R.6`).
+    RadosAioReaper & getReaper() { return *reaper; }
+
 private:
     const RadosAPI & rados;
     rados_t cluster = nullptr;
+    /// Destroyed first in the destructor: it waits for the abandoned operations, which need the handle.
+    std::unique_ptr<RadosAioReaper> reaper;
 
     std::mutex mutex;
     MapWithMemoryTracking<std::pair<String, String>, rados_ioctx_t> ioctxs;
@@ -116,17 +124,34 @@ public:
     /// A random ID for `ch.id`, which identifies one write of a head.
     static String generateObjectID();
 
-    /// Writes stripe `index` >= 1 of `key`. Idempotent, so a timed out write is retried.
-    void writeStripe(const String & key, UInt64 index, const char * data, size_t size) const;
+    /// Attempts of one write when the operation times out (`-ETIMEDOUT`, with `op_timeout_ms`). A timed out write may
+    /// have been applied, which the head write recognizes by `ch.id` (design section 4.4).
+    static constexpr size_t max_write_attempts = 3;
 
-    /// Writes the head of `key` with stripe 0 and the xattrs. A timed out write is retried; if a retry finds the
-    /// head existing (`-EEXIST`), the head is read back: with `ch.id` equal to `id`, an earlier attempt was applied
-    /// and the write is complete; otherwise it is a key collision, and an exception.
-    void writeHead(const String & key, const char * data, size_t size, UInt64 total_size, UInt64 stripe_count, const String & id) const;
+    /// The asynchronous operations (`P1R.6`) run in records owned by the caller (`RadosAioOperation`), which keep the
+    /// buffers alive while librados uses them. The callers bound how many are in flight (`RadosAioWindow`).
 
-    /// Reads `n` bytes from `offset` of the logical object `key`; the range must be inside the object, whose size the
-    /// caller knows, so no attribute is read. Throws `CANNOT_READ_ALL_DATA` if the object has fewer bytes.
-    void read(const String & key, char * to, size_t n, UInt64 offset) const;
+    /// Starts reading `length` bytes at `offset_in_stripe` of stripe `index` of `key` into `operation.buffer`. The range
+    /// must be inside the object, whose size the caller knows, so no attribute is read.
+    void startRead(RadosAioOperation & operation, const String & key, UInt64 index, UInt64 offset_in_stripe, size_t length) const;
+
+    /// Checks the result `rc` of a completed `startRead`: throws on an error, and `CANNOT_READ_ALL_DATA` if the object
+    /// has fewer bytes. Counts the bytes read.
+    void checkRead(const RadosAioOperation & operation, int rc) const;
+
+    /// Starts writing `operation.buffer` as stripe `index` >= 1 of `key`, with one full write. Idempotent, so the caller
+    /// starts it again if it times out (`max_write_attempts`).
+    void startStripeWrite(RadosAioOperation & operation, const String & key, UInt64 index) const;
+
+    /// Checks the result `rc` of a completed `startStripeWrite`: throws on an error. Counts the bytes written.
+    void checkStripeWrite(const RadosAioOperation & operation, int rc) const;
+
+    /// Writes the head of `key` with stripe 0 from `operation.buffer` and the xattrs, and waits for it. A timed out write
+    /// is retried; if a retry finds the head existing (`-EEXIST`), the head is read back: with `ch.id` equal to `id`, an
+    /// earlier attempt was applied and the write is complete; otherwise it is a key collision, and an exception. The
+    /// wait throws if the query is cancelled, with the operation in flight, so `operation` must be owned by a window
+    /// that hands it to the reaper then.
+    void writeHead(RadosAioOperation & operation, const String & key, UInt64 total_size, UInt64 stripe_count, const String & id) const;
 
     /// The attributes of the head, or nullopt if there is no head.
     std::optional<RadosHeadAttributes> tryReadHead(const String & key) const;
@@ -196,8 +221,8 @@ private:
 /// `IObjectStorage` on RADOS through the librados C API loaded at run time (design section 4).
 /// Supported only in builds with `USE_RADOS`: elsewhere the creation throws `SUPPORT_IS_DISABLED`.
 ///
-/// The read and write buffers here are synchronous, one stripe at a time; `P1R.6` replaces them by
-/// `ReadBufferFromRados` and `WriteBufferFromRados` with a bounded window of asynchronous operations.
+/// Objects are read by `ReadBufferFromRados` and written by `WriteBufferFromRados`, with a bounded window of
+/// asynchronous operations each (`P1R.6`).
 class RadosObjectStorage : public IObjectStorage
 {
 public:

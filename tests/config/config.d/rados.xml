@@ -40,6 +40,8 @@
                 <namespace_prefix>stateless</namespace_prefix>
                 <tenant>small_stripes</tenant>
                 <stripe_size>1000</stripe_size>
+                <!-- A small window, so that objects of a few stripes already wait for it (P1R.6). -->
+                <max_inflight_ops>4</max_inflight_ops>
                 <op_timeout_ms>30000</op_timeout_ms>
             </rados_small_stripes>
         </disks>
