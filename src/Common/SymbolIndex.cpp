@@ -326,10 +326,13 @@ void collectSymbolsFromProgramHeaders(
                 for (uint32_t i = 0; i < hash[0]; ++i)
                     sym_cnt = std::max<size_t>(sym_cnt, buckets[i]);
 
+                /// `sym_cnt` is the index of the first symbol of the last chain; walking to the end of that chain
+                /// gives the index past the last symbol, the number of symbols. The array of chain values starts
+                /// at symbol `hash[1]` (`symoffset`), so only the position in it is relative to `hash[1]`: the
+                /// count is not, or the last `hash[1]` symbols would be lost.
                 if (sym_cnt)
                 {
-                    sym_cnt -= hash[1];
-                    hashval = buckets + hash[0] + sym_cnt;
+                    hashval = buckets + hash[0] + (sym_cnt - hash[1]);
 
                     do
                     {
