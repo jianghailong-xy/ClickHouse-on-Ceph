@@ -18,10 +18,13 @@ struct RadosAPI
 {
     rados_version_fn version = nullptr;
     rados_create_fn create = nullptr;
+    rados_create2_fn create2 = nullptr;
     rados_conf_read_file_fn conf_read_file = nullptr;
     rados_conf_set_fn conf_set = nullptr;
+    rados_conf_get_fn conf_get = nullptr;
     rados_connect_fn connect = nullptr;
     rados_shutdown_fn shutdown = nullptr;
+    rados_cluster_fsid_fn cluster_fsid = nullptr;
     rados_ioctx_create_fn ioctx_create = nullptr;
     rados_ioctx_destroy_fn ioctx_destroy = nullptr;
     rados_ioctx_set_namespace_fn ioctx_set_namespace = nullptr;
@@ -29,6 +32,15 @@ struct RadosAPI
     rados_read_fn read = nullptr;
     rados_remove_fn remove = nullptr;
     rados_stat_fn stat = nullptr;
+    rados_getxattr_fn getxattr = nullptr;
+
+    rados_create_write_op_fn create_write_op = nullptr;
+    rados_release_write_op_fn release_write_op = nullptr;
+    rados_write_op_create_fn write_op_create = nullptr;
+    rados_write_op_write_full_fn write_op_write_full = nullptr;
+    rados_write_op_setxattr_fn write_op_setxattr = nullptr;
+    rados_write_op_remove_fn write_op_remove = nullptr;
+    rados_write_op_operate_fn write_op_operate = nullptr;
 
     /// Loads `library` (default `librados.so.2`) on the first call and returns the table.
     /// Throws `SUPPORT_IS_DISABLED` in unsupported builds, `CANNOT_DLOPEN` if the library does not load, and
@@ -38,6 +50,11 @@ struct RadosAPI
 
     /// `major.minor.extra` of the loaded library.
     String versionString() const;
+
+    /// Makes the objects loaded since the start (`librados.so.2` and its dependencies, and the plugins that
+    /// `libceph-common` loads itself when it connects) visible to the unwinder (`updatePHDRCache`) and to
+    /// `SymbolIndex` (load-spike result, section 4, items 3 and 4). Called after the load and after each connect.
+    static void refreshLoadedObjects();
 
     using SymbolResolver = void * (*)(void * context, const char * name);
 
