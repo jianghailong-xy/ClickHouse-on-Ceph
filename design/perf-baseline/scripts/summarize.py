@@ -181,7 +181,8 @@ def merge(out):
     if not rows:
         return
     print("### Merge throughput {#merge-throughput}\n")
-    print("`OPTIMIZE TABLE ... FINAL` of a `hits` table built from separate `INSERT`s with merges stopped; "
+    print("`OPTIMIZE TABLE ... FINAL` of a `hits` table built from separate `INSERT`s that background merges cannot "
+          "combine (`max_bytes_to_merge_at_max_space_in_pool = 1`); "
           "duration, rows and read bytes from `system.part_log` (`MergeParts`).\n")
     print("| Configuration | Reps | Parts merged | Rows | Merge s (median, min-max) | Rows/s (median) | Uncompressed MiB/s (median, min-max) | Spread % |")
     print("|---|---|---|---|---|---|---|---|")

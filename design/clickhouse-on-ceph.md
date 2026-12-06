@@ -1405,6 +1405,17 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P0.11` (performance baseline, 2026-12-06)
+
+- Section 10 "Performance": the baseline exists in `design/perf-baseline/` (report, harness `run_baseline.sh`,
+  raw results). It is the code of the fork base (`f13004719`) on `MergeTree` (local disk) and `ReplicatedMergeTree`
+  on `s3` (MinIO, filesystem cache), measured in a 4-core, 16 GiB gVisor sandbox rather than on dedicated NVMe
+  hardware; `P0.12` targets should be stated as ratios against it until the re-run on fixed hardware and on Ceph
+  through RGW.
+- Finding for the startup target: the server answers before its tables are loaded, and DDL in a database whose
+  table of 10,000 parts is still loading waits for it (more than 5 minutes in the sandbox, the client's receive
+  timeout); the report gives "ready", "all tables loaded" and the per-table load time separately.
+
 ### Changes in `P1R.3` (`RadosAPI` function table, 2026-12-05)
 
 - Section 4.2 is implemented as: build option `ENABLE_RADOS` (default off, refused with `USE_MUSL`, `cmake/rados.cmake`)
