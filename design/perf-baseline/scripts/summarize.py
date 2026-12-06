@@ -59,7 +59,13 @@ def geomean(values):
 
 def query_set(out, name, title):
     runs = read_tsv(os.path.join(out, f"{name}_runs.tsv"))
-    log = {r["query_id"]: r for r in read_tsv(os.path.join(out, f"{name}_query_log.tsv"))}
+    # A query of several statements (TPC-H Q15: CREATE VIEW, SELECT, DROP VIEW) shares one query_id:
+    # its time and bytes are the sums over the statements.
+    log = {}
+    for r in read_tsv(os.path.join(out, f"{name}_query_log.tsv")):
+        acc = log.setdefault(r["query_id"], {"query_duration_ms": 0.0, "s3_bytes": 0.0})
+        acc["query_duration_ms"] += fnum(r["query_duration_ms"]) or 0.0
+        acc["s3_bytes"] += fnum(r.get("s3_bytes")) or 0.0
     if not runs:
         return
     # (config, query) -> {"cold": ms, "hot": [ms...], "error": str}
