@@ -27,8 +27,8 @@ after removal: logical 0, raw .ch.layout
 rows
 1000	1
 insert
-1	1	1	0	1	1
+1	1	1	0	1
 select
-1	1	0	1	1
+1	1	0	1
 removal and metadata requests of the server
 1	1
