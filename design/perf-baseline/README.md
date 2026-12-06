@@ -118,12 +118,12 @@ Full per-query tables: [`summary.md`](results/2026-12-06-gcp-n2-standard-16-nvme
 ## Reproduce {#reproduce}
 
 On the fixed benchmark machine (or a Linux machine with at least 4 cores and 16 GiB of memory), with the pinned
-binary at `$WORK/bin/clickhouse`, its commit in `$WORK/bin/COMMIT`, and a MinIO server binary at `$WORK/bin/minio`:
+binary at `$WORK/bin/clickhouse`, its commit in `$WORK/bin/COMMIT`, and Docker available (`setup` takes MinIO out of an image):
 
 ```bash
 export WORK=/work/perf REPO=<repository root> CH=$WORK/bin/clickhouse
 S=$REPO/design/perf-baseline/scripts/run_baseline.sh
-bash $S setup                       # downloads hits_0..9.parquet and TPC-H SF1, installs clickhouse-driver and scipy
+bash $S setup                       # installs MinIO from the image, downloads hits_0..9.parquet and TPC-H SF1, installs clickhouse-driver and scipy
 bash $S env start load              # records env.txt, starts MinIO and the server, loads both configurations
 rm -rf $WORK/data/hits $WORK/data/tpch   # optional: frees the space of the source files
 bash $S queries insert merge perfpy startup
@@ -134,8 +134,10 @@ python3 $REPO/design/perf-baseline/scripts/summarize.py $WORK/results > $WORK/re
 Parameters (`HITS_PARTS`, `RUNS`, `REPS`, `MERGE_PARTS`, `STARTUP_PARTS`, `STARTUP_REPS`, `S3_CACHE_SIZE`,
 `MAX_SERVER_MEMORY`) are listed at the top of `run_baseline.sh`; the values of this result set are in `env.txt`.
 
-The pinned MinIO release is no longer served by `dl.min.io` (410 Gone as of 2026-12-06); take the binary from the
-`clickhouse/minio-minio` image instead and place it at `$WORK/bin/minio` before `setup`.
+`setup` obtains the pinned MinIO `RELEASE.2026-08-04T00-00-00Z` (`dl.min.io` no longer serves it, 410 Gone as of
+2026-12-06) by copying `/usr/bin/minio` out of the `clickhouse/minio-minio` image with `docker create` and
+`docker cp`, then checks `minio --version`; it fails with a clear message if Docker is not available. The phase
+`minio` does only this step. An existing executable `$WORK/bin/minio` is kept but its version is still checked.
 
 To compare a later build with the baseline commit query by query, run the `perfpy` phase once with each binary on the
 same machine and give both TSVs to `compare_perf_tsv.py`:

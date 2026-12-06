@@ -7,7 +7,8 @@
 #
 # Usage: run_baseline.sh <phase> [<phase> ...]
 #   env       record hardware, OS, binary and commit into $OUT/env.txt
-#   setup     download MinIO, the hits partitions and TPC-H SF1; install the Python modules perf.py needs
+#   minio     take the pinned MinIO out of the `clickhouse/minio-minio` image (needs Docker) into $WORK/bin/minio
+#   setup     run `minio`; download the hits partitions and TPC-H SF1; install the Python modules perf.py needs
 #   start     start MinIO and clickhouse-server; stop: stop both; cleanup: kill any leftover server and MinIO
 #   load      create the tables of both configurations and load hits and TPC-H (bulk insert timings)
 #   queries   ClickBench and TPC-H: per query one cold run and $RUNS hot runs per configuration
@@ -109,12 +110,42 @@ phase_env() {
     cat "$OUT/env.txt"
 }
 
-phase_setup() {
-    mkdir -p "$WORK/bin" "$WORK/data/hits" "$WORK/data/tpch"
+# The pinned MinIO release is taken out of the `clickhouse/minio-minio` image (the mirror the integration tests use).
+MINIO_RELEASE="${MINIO_RELEASE:-RELEASE.2026-08-04T00-00-00Z}"
+MINIO_IMAGE="clickhouse/minio-minio:$MINIO_RELEASE"
+
+install_minio() {
+    mkdir -p "$WORK/bin"
     if [ ! -x "$WORK/bin/minio" ]; then
-        curl -fsSL -o "$WORK/bin/minio" https://dl.min.io/server/minio/release/linux-amd64/minio
-        chmod +x "$WORK/bin/minio"
+        if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+            echo "error: Docker is required to obtain MinIO $MINIO_RELEASE from the image $MINIO_IMAGE, but it is not available." >&2
+            echo "       Install Docker, or place that MinIO binary at $WORK/bin/minio and re-run." >&2
+            return 1
+        fi
+        local cid
+        cid="$(docker create "$MINIO_IMAGE")"
+        if ! docker cp "$cid:/usr/bin/minio" "$WORK/bin/minio.tmp"; then
+            docker rm "$cid" >/dev/null
+            return 1
+        fi
+        docker rm "$cid" >/dev/null
+        chmod +x "$WORK/bin/minio.tmp"
+        mv "$WORK/bin/minio.tmp" "$WORK/bin/minio"
     fi
+    local version
+    version="$("$WORK/bin/minio" --version | head -1)"
+    case "$version" in
+        *"$MINIO_RELEASE"*) ;;
+        *) echo "error: $WORK/bin/minio is '$version', expected $MINIO_RELEASE" >&2; return 1 ;;
+    esac
+    echo "MinIO installed: $version"
+}
+
+phase_minio() { install_minio; }
+
+phase_setup() {
+    mkdir -p "$WORK/data/hits" "$WORK/data/tpch"
+    install_minio
     local i
     for ((i = 0; i < HITS_PARTS; i++)); do
         [ -s "$WORK/data/hits/hits_$i.parquet" ] && continue
