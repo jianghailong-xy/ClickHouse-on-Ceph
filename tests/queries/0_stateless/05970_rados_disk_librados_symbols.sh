@@ -26,7 +26,8 @@ for i in $(seq 50); do
     $CLICKHOUSE_CLIENT --query_id "$prefix$i" -q "
         SELECT sum(cityHash64(s)) = (SELECT sum(cityHash64(toString(cityHash64(number)))) FROM numbers(20000)) FROM t
         SETTINGS query_profiler_real_time_period_ns = 1000000, query_profiler_cpu_time_period_ns = 0, max_threads = 1,
-            use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0" > "$CLICKHOUSE_TMP/${prefix}result"
+            use_uncompressed_cache = 0, use_columns_cache = 0, use_page_cache_for_disks_without_file_cache = 0" \
+        > "$CLICKHOUSE_TMP/${prefix}result"
     $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS trace_log"
     found=$($CLICKHOUSE_CLIENT -q "
         SELECT countIf(arrayExists(x -> x LIKE '%rados_aio_read%', symbols)) > 0

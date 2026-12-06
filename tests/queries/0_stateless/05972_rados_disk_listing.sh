@@ -146,10 +146,15 @@ $CLICKHOUSE_CLIENT -q "
         ProfileEvents['QueryRemoteReadThrottlerBytes'] = ProfileEvents['RadosReadBytes']
     FROM system.query_log
     WHERE event_date >= yesterday() AND current_database = currentDatabase() AND query_id = '$select_id' AND type = 'QueryFinish'"
-echo "removal and metadata requests of the server"
+echo "removal requests of the server, metadata requests of a disk"
+# The metadata requests of a disk that opens the namespace the commands above created: it reads the stripe size recorded
+# there (`checkLayout`). Not of the server, whose metadata requests depend on what ran before: on a namespace that
+# nothing has written to yet its disks create the layout object instead (a write), as on a fresh cluster in CI.
 $CLICKHOUSE_CLIENT -q "
     SELECT
         (SELECT value FROM system.events WHERE event = 'RadosRemoveRequests') > $removes_before,
-        (SELECT value FROM system.events WHERE event = 'RadosMetadataRequests') > 0"
+        $($CLICKHOUSE_LOCAL --config-file "$config" -q "
+            SELECT count() FROM system.disks WHERE name = 'rados_listing' FORMAT Null;
+            SELECT value > 0 FROM system.events WHERE event = 'RadosMetadataRequests'" 2>&1 | grep -v '^Logging ')"
 
 rm -rf "$WORK"

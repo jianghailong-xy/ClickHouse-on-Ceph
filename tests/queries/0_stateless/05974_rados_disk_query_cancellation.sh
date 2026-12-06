@@ -2,39 +2,84 @@
 # Tags: rados, no-fasttest, no-parallel
 # rados: needs the Ceph cluster of the optional `rados` configuration (`tests/config/install.sh --rados`,
 # `clickhouse-test --rados`, ci/jobs/scripts/functional_tests/setup_ceph.sh) and a glibc build with ENABLE_RADOS.
-# no-parallel: it stops the OSD of that cluster, which all `rados` tests use, and it reads server-wide metrics.
+# no-parallel: it makes the data pool of that cluster, which all `rados` tests use, unavailable for a while, and it
+# reads server-wide metrics.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
 # Query cancellation with RADOS operations in flight (design/clickhouse-on-ceph.md section 4.2, "Buffer lifetime and
-# cancellation", plan item P1R.6). While the cluster is paused (its only OSD stopped with SIGSTOP: `ceph osd pause` is
-# not enough, because a client that has not received the new OSD map yet keeps sending), the operations of a query wait
-# in librados. A killed query ends at once with QUERY_WAS_CANCELLED, not after `op_timeout_ms` (30 s here): its buffers
-# give the operations in flight to the reaper of the disk, which releases each one only when librados has completed it.
-# With `rados_aio_cancel` they complete at once with -ECANCELED; without it (the failpoint `rados_aio_skip_cancel`, as
-# with a library that lacks the function) the reaper holds them until the cluster resumes. While the cluster is paused
-# nothing completes, so the requests a killed query started are the most it had in flight: at most `max_inflight_ops`
-# (4 for the disk `rados_small_stripes`) per buffer, with one buffer per file of the part. Under ASan, a buffer
-# released before its operation completed would be written to by librados after it was freed.
+# cancellation", plan item P1R.6). While the cluster is paused, the operations of a query wait in librados. A killed
+# query ends at once with QUERY_WAS_CANCELLED, not after `op_timeout_ms` (30 s here): its buffers give the operations in
+# flight to the reaper of the disk, which releases each one only when librados has completed it. With
+# `rados_aio_cancel` they complete at once with -ECANCELED; without it (the failpoint `rados_aio_skip_cancel`, as with a
+# library that lacks the function) the reaper holds them until the cluster resumes. While the cluster is paused nothing
+# completes, so the requests a killed query started are the most it had in flight: at most `max_inflight_ops` (4 for
+# the disk `rados_small_stripes`) per buffer, with one buffer per file of the part. Under ASan, a buffer released before
+# its operation completed would be written to by librados after it was freed.
+#
+# The cluster is paused by requiring two replicas of the data pool on a cluster with one OSD: its placement groups
+# become inactive, and the OSD holds every operation on them until they are active again. Other ways do not work here:
+# `ceph osd pause` is enforced only by a client that has the new OSD map, so operations go through until it gets it;
+# after SIGSTOP and SIGCONT of the OSD its placement groups can stay `laggy` (expired read leases) with every operation
+# waiting for good; and an OSD marked down more than `osd_max_markdown_count` times in 10 minutes shuts down.
 
+CEPH_CONF_DIR="${CEPH_EXPORT_DIR:-/etc/ceph}"
 ROWS=50000
 
-# Sends the signal `$1` to the OSD of that cluster: it runs on this host or in a container, as in 05968_rados_disk_core.sh.
-function signal_osd()
+# The `ceph` command of that cluster, chosen as in 05968_rados_disk_core.sh.
+function ceph_cli()
 {
     if command -v ceph-mon > /dev/null; then
-        pkill "-$1" -x ceph-osd
+        ceph -c "$CEPH_CONF_DIR/ceph.conf" -k "$CEPH_CONF_DIR/ceph.client.admin.keyring" "$@"
     else
-        docker exec "${CEPH_CONTAINER_NAME:-clickhouse-stateless-ceph}" pkill "-$1" -x ceph-osd
+        docker exec "${CEPH_CONTAINER_NAME:-clickhouse-stateless-ceph}" \
+            ceph -c /export/ceph.conf -k /export/ceph.client.admin.keyring "$@"
     fi
 }
 
-# Never leave the cluster paused or the failpoint on.
+DATA_POOL=clickhouse-data
+
+# Returns when no placement group of the data pool is active any more, as the OSD reports: from then on it holds the
+# operations of every client, whatever OSD map the client has.
+function pause_cluster()
+{
+    ceph_cli osd pool set "$DATA_POOL" size 2 > /dev/null 2>&1
+    ceph_cli osd pool set "$DATA_POOL" min_size 2 > /dev/null 2>&1
+    for _ in $(seq 300); do
+        [ "$(ceph_cli pg ls-by-pool "$DATA_POOL" active 2> /dev/null | grep -c '^[0-9]')" = 0 ] && return 0
+        sleep 0.2
+    done
+    echo "the placement groups of $DATA_POOL are still active"
+}
+
+# The pool of setup_ceph.sh has one replica.
+function resume_cluster()
+{
+    ceph_cli osd pool set "$DATA_POOL" min_size 1 > /dev/null 2>&1
+    ceph_cli osd pool set "$DATA_POOL" size 1 --yes-i-really-mean-it > /dev/null 2>&1
+}
+
+# Resumes the cluster and returns when its placement groups are active again, so that the next pause does not see
+# their old state.
+function resume_cluster_and_wait()
+{
+    resume_cluster
+    for _ in $(seq 300); do
+        [ "$(ceph_cli pg ls-by-pool "$DATA_POOL" peered 2> /dev/null | grep -c '^[0-9]')" = 0 ] && return 0
+        sleep 0.2
+    done
+    echo "the placement groups of $DATA_POOL are still inactive"
+}
+
+# Never leave the cluster paused or the failpoint on. The trap does not run if the script is killed (a timeout), so a
+# watchdog in its own session also resumes the cluster once the script is gone: other `rados` tests run after this one.
+setsid bash -c "while kill -0 $$ 2> /dev/null; do sleep 1; done; CEPH_CONF_DIR='$CEPH_CONF_DIR'; DATA_POOL='$DATA_POOL';
+    $(declare -f ceph_cli resume_cluster); resume_cluster" > /dev/null 2>&1 < /dev/null &
 function cleanup()
 {
-    signal_osd CONT
+    resume_cluster
     $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel" > /dev/null 2>&1
 }
 trap cleanup EXIT
@@ -55,16 +100,26 @@ function wait_metric()
 function start_while_paused()
 {
     local query_id=$1 query=$2
-    signal_osd STOP
-    $CLICKHOUSE_CLIENT --query_id "$query_id" --async_insert 0 --max_threads 1 --max_insert_threads 1 --use_uncompressed_cache 0 \
-        --use_page_cache_for_disks_without_file_cache 0 -q "$query" > "$CLICKHOUSE_TMP/$query_id.out" 2>&1 &
+    pause_cluster
+    # No cache may serve the reads: the columns cache, which `clickhouse-test` enables at random, would after `OPTIMIZE`.
+    $CLICKHOUSE_CLIENT --query_id "$query_id" --async_insert 0 --max_threads 1 --max_insert_threads 1 \
+        --use_uncompressed_cache 0 --use_columns_cache 0 --use_page_cache_for_disks_without_file_cache 0 \
+        -q "$query" > "$CLICKHOUSE_TMP/$query_id.out" 2>&1 &
     client=$!
     wait_metric RadosAioOperations "> 0"
 }
 
-# Waits for the client of `start_while_paused` and prints whether its query ended cancelled.
+# Waits up to 60 s for the client of `start_while_paused` and prints whether its query ended cancelled.
 function wait_cancelled()
 {
+    for _ in $(seq 600); do
+        kill -0 "$client" 2> /dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$client" 2> /dev/null; then
+        echo "cancelled: the query did not end within 60 s"
+        kill "$client"
+    fi
     wait "$client"
     echo "cancelled: $(grep -q 'QUERY_WAS_CANCELLED' "$CLICKHOUSE_TMP/$1.out" && echo 1 || cat "$CLICKHOUSE_TMP/$1.out")"
     rm -f "$CLICKHOUSE_TMP/$1.out"
@@ -73,7 +128,7 @@ function wait_cancelled()
 # Kills the query of `start_while_paused` and waits until it ended, with the cluster still paused.
 function kill_while_paused()
 {
-    $CLICKHOUSE_CLIENT -q "KILL QUERY WHERE query_id = '$1' SYNC FORMAT Null"
+    $CLICKHOUSE_CLIENT -q "KILL QUERY WHERE query_id = '$1' ASYNC FORMAT Null"
     wait_cancelled "$1"
 }
 
@@ -111,7 +166,7 @@ start_while_paused "$select_id" "SELECT sum(cityHash64(s)) FROM t"
 kill_while_paused "$select_id"
 # `rados_aio_cancel` completes them although the cluster is still paused.
 wait_metric RadosAioOperations "= 0" && echo "cancelled operations released while paused: 1"
-signal_osd CONT
+resume_cluster_and_wait
 query_log "$select_id"
 
 echo "an INSERT killed while its stripe writes wait in librados, without rados_aio_cancel"
@@ -122,7 +177,7 @@ start_while_paused "$insert_id" "INSERT INTO t SELECT number + $ROWS, toString(n
 # are synchronous requests, which wait for the cluster (at most `op_timeout_ms` each).
 $CLICKHOUSE_CLIENT -q "KILL QUERY WHERE query_id = '$insert_id' ASYNC FORMAT Null"
 wait_metric RadosAbandonedAioOperations "> 0" && echo "the reaper holds them while paused: 1"
-signal_osd CONT
+resume_cluster_and_wait
 wait_cancelled "$insert_id"
 wait_metric RadosAbandonedAioOperations "= 0" && wait_metric RadosAioOperations "= 0" && echo "released when they completed: 1"
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel"
@@ -134,7 +189,7 @@ select_id="${CLICKHOUSE_DATABASE}_select_skip_$RANDOM"
 start_while_paused "$select_id" "SELECT sum(cityHash64(s)) FROM t"
 kill_while_paused "$select_id"
 echo "the reaper holds them while paused: $($CLICKHOUSE_CLIENT -q "SELECT value > 0 FROM system.metrics WHERE metric = 'RadosAbandonedAioOperations'")"
-signal_osd CONT
+resume_cluster_and_wait
 wait_metric RadosAbandonedAioOperations "= 0" && wait_metric RadosAioOperations "= 0" && echo "released when they completed: 1"
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel"
 query_log "$select_id"

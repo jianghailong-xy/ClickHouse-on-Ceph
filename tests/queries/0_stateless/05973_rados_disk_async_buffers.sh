@@ -12,8 +12,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # read starts one read per stripe it touches, with the same bound, and copies them in order; nothing is abandoned when
 # nothing fails. The disk `rados_small_stripes` of tests/config/config.d/rados.xml has 1000-byte stripes and
 # `max_inflight_ops` = 4, so the objects here fill the window many times over.
-# `readBigAt` (parallel ranged reads) runs under the userspace page cache, which reads its blocks with it; the server of
-# the tests has no page cache, so that part runs in clickhouse-local with its own configuration and the same Ceph cluster.
+# The userspace page cache reads its blocks into its own cells, an external buffer of the read buffer; the server of the
+# tests has no page cache, so that part runs in clickhouse-local with its own configuration and the same Ceph cluster.
+# `readBigAt` is not reached from SQL here: the SST probe of UNIQUE KEY, which calls it on files of the table's disk,
+# needs RocksDB, and the reader of temporary data, which also calls it, reads only from local disks.
 
 CEPH_CONF_DIR="${CEPH_EXPORT_DIR:-/etc/ceph}"
 ROWS=30000
@@ -33,7 +35,8 @@ select_id="${CLICKHOUSE_DATABASE}_select_$RANDOM"
 $CLICKHOUSE_CLIENT --query_id "$select_id" -q "
     SELECT (SELECT (count(), sum(n), sum(cityHash64(s))) FROM t)
         = (SELECT (count(), sum(number), sum(cityHash64(toString(cityHash64(number))))) FROM numbers($ROWS))
-    SETTINGS max_remote_read_network_bandwidth = 1000000000, use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0"
+    SETTINGS max_remote_read_network_bandwidth = 1000000000, use_uncompressed_cache = 0, use_columns_cache = 0,
+        use_page_cache_for_disks_without_file_cache = 0"
 # Point reads seek into the middle of objects of many stripes.
 $CLICKHOUSE_CLIENT -q "SELECT n, s = toString(cityHash64(n)) FROM t WHERE n IN (0, 12345, 29999) ORDER BY n"
 
@@ -66,7 +69,7 @@ $CLICKHOUSE_CLIENT -q "
 
 $CLICKHOUSE_CLIENT -q "DROP TABLE t SYNC"
 
-echo "readBigAt under the page cache"
+echo "reads into the external buffers of the page cache"
 CONFIG="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_rados_page_cache.xml"
 cat > "$CONFIG" <<XML
 <clickhouse>
@@ -108,7 +111,8 @@ $CLICKHOUSE_LOCAL --config-file "$CONFIG" --path "$LOCAL_PATH" --multiquery "
     CREATE TABLE before ENGINE = Memory AS SELECT event, value FROM system.events;
     SELECT (SELECT (count(), sum(n), sum(cityHash64(s))) FROM t)
         = (SELECT (count(), sum(number), sum(cityHash64(toString(cityHash64(number))))) FROM numbers($ROWS))
-    SETTINGS use_page_cache_for_disks_without_file_cache = 1, use_uncompressed_cache = 0, page_cache_block_size = 65536;
+    SETTINGS use_page_cache_for_disks_without_file_cache = 1, use_uncompressed_cache = 0, use_columns_cache = 0,
+        page_cache_block_size = 65536;
     SELECT
         sumIf(e.value - b.value, e.event = 'PageCacheMisses') > 0,
         sumIf(e.value - b.value, e.event = 'RadosReadRequests') > 100,

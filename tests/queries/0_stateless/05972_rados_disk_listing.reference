@@ -30,5 +30,5 @@ insert
 1	1	1	0	1
 select
 1	1	0	1
-removal and metadata requests of the server
+removal requests of the server, metadata requests of a disk
 1	1

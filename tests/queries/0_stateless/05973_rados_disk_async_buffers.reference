@@ -8,6 +8,6 @@ insert: one write per stripe, head included; every byte once; nothing abandoned
 1	1	0	0	1
 select: every byte of the data files it reads, at least one read per stripe; nothing abandoned
 1	1	0	0	1
-readBigAt under the page cache
+reads into the external buffers of the page cache
 1
 1	1	0	0
