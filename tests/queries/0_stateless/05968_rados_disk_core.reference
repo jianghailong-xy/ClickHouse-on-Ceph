@@ -1,0 +1,24 @@
+round trip
+1
+0	000
+7777	777777777777
+19999	199991999919999
+layout of an object of several stripes
+more than 3 stripes: 1
+ch.size: OK
+ch.stripe: 1000
+ch.count: OK
+ch.id: 1
+head holds stripe 0: 1
+last stripe: 1
+no stripe after the last: 1
+layout of an object of one stripe
+ch.count: 1
+head: 1, stripe 1: 0
+after DROP TABLE
+stripes 1 and N-1 of the object without head: 0 0
+head of the small object: 0
+another stripe size in the same namespace
+The objects in <namespace> are striped with stripe_size = 1000, but the disk has stripe_size = 2000
+plain metadata
+The metadata type `plain` is not supported with the `rados` object storage

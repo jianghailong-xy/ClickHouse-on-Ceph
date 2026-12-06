@@ -1,0 +1,6 @@
+the reply of an applied head write is lost
+1000	499500
+1
+another writer created the key
+already exists with another ch.id (<id>, this write has <id>): a key collision
+1000	499500
