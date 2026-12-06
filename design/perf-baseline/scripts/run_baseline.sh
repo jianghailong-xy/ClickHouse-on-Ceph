@@ -191,8 +191,8 @@ phase_cleanup() {
 }
 
 create_hits() {
-    local db=$1 name=$2
-    client -q "CREATE TABLE IF NOT EXISTS $db.$name $(grep -v '^--' "$SCRIPT_DIR/sql/hits_columns.sql") $(engine_for "$db") $(join_settings "$(settings_for "$db")")"
+    local db=$1 name=$2 extra=${3:-}
+    client -q "CREATE TABLE IF NOT EXISTS $db.$name $(grep -v '^--' "$SCRIPT_DIR/sql/hits_columns.sql") $(engine_for "$db") $(join_settings "$(settings_for "$db")" "$extra")"
 }
 
 phase_load() {
@@ -368,13 +368,13 @@ phase_merge() {
     for db in "${CONFIGS[@]}"; do
         for ((rep = 1; rep <= REPS; rep++)); do
             client -q "DROP TABLE IF EXISTS $db.merge_t SYNC"
-            create_hits "$db" merge_t
-            client -q "SYSTEM STOP MERGES $db.merge_t"
+            # No background merge may combine the inserted parts before the measured `OPTIMIZE FINAL`,
+            # which is not bound by this limit and merges all of them at once.
+            create_hits "$db" merge_t "max_bytes_to_merge_at_max_space_in_pool = 1"
             for ((j = 0; j < MERGE_PARTS; j++)); do
                 client -q "INSERT INTO $db.merge_t SELECT * FROM $db.hits WHERE WatchID % 20 = $j SETTINGS max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 0, max_threads = 1"
             done
             drop_caches
-            client -q "SYSTEM START MERGES $db.merge_t"
             start=$(now)
             client -q "OPTIMIZE TABLE $db.merge_t FINAL"
             end=$(now)
