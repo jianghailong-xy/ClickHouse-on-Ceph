@@ -16,7 +16,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # the tests has no page cache, so that part runs in clickhouse-local with its own configuration and the same Ceph cluster.
 
 CEPH_CONF_DIR="${CEPH_EXPORT_DIR:-/etc/ceph}"
-ROWS=100000
+ROWS=30000
 
 $CLICKHOUSE_CLIENT -q "
     CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
@@ -35,13 +35,15 @@ $CLICKHOUSE_CLIENT --query_id "$select_id" -q "
         = (SELECT (count(), sum(number), sum(cityHash64(toString(cityHash64(number))))) FROM numbers($ROWS))
     SETTINGS max_remote_read_network_bandwidth = 1000000000, use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0"
 # Point reads seek into the middle of objects of many stripes.
-$CLICKHOUSE_CLIENT -q "SELECT n, s = toString(cityHash64(n)) FROM t WHERE n IN (0, 12345, 99999) ORDER BY n"
+$CLICKHOUSE_CLIENT -q "SELECT n, s = toString(cityHash64(n)) FROM t WHERE n IN (0, 12345, 29999) ORDER BY n"
 
 # The objects of the parts, without `format_version.txt` of the table, which `CREATE TABLE` wrote.
 objects="
-    SELECT remote_path, size FROM system.remote_data_paths
+    SELECT local_path, remote_path, size FROM system.remote_data_paths
     WHERE disk_name = 'rados_small_stripes'
         AND local_path LIKE concat('%', (SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 't'), '/%/%')"
+# The data files of the columns the SELECT reads: random MergeTree settings add others (`_block_number`, ...).
+read_objects="SELECT * FROM ($objects) WHERE match(local_path, '/[ns][.]bin\$')"
 echo "objects fill the window: $($CLICKHOUSE_CLIENT -q "SELECT max(size) > 10 * 1000 FROM ($objects)")"
 
 $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS query_log"
@@ -53,10 +55,10 @@ $CLICKHOUSE_CLIENT -q "
         ProfileEvents['QueryRemoteWriteThrottlerBytes'] = ProfileEvents['RadosWriteBytes']
     FROM system.query_log
     WHERE event_date >= yesterday() AND current_database = currentDatabase() AND query_id = '$insert_id' AND type = 'QueryFinish'"
-echo "select: every byte of every object, at least one read per stripe; nothing abandoned"
+echo "select: every byte of the data files it reads, at least one read per stripe; nothing abandoned"
 $CLICKHOUSE_CLIENT -q "
-    WITH (SELECT (sum(intDiv(size + 999, 1000)), sum(size)) FROM ($objects)) AS whole
-    SELECT ProfileEvents['RadosReadRequests'] >= whole.1 * 0.9, ProfileEvents['RadosReadBytes'] >= whole.2 * 0.9,
+    WITH (SELECT (sum(intDiv(size + 999, 1000)), sum(size)) FROM ($read_objects)) AS whole
+    SELECT ProfileEvents['RadosReadRequests'] >= whole.1, ProfileEvents['RadosReadBytes'] >= whole.2,
         ProfileEvents['RadosRequestErrors'], ProfileEvents['RadosAbandonedOperations'],
         ProfileEvents['QueryRemoteReadThrottlerBytes'] = ProfileEvents['RadosReadBytes']
     FROM system.query_log

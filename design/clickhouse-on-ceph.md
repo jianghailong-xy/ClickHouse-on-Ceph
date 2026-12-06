@@ -1468,10 +1468,12 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   waits check query cancellation every 100 ms; the reaper is a thread of the cluster handle; reads copy from the
   records' buffers. The head write became asynchronous, and its `-EEXIST` + `ch.id` rule is unchanged.
 - Tests: `05973_rados_disk_async_buffers` (stripes and windows, `readBigAt` under the page cache) and
-  `05974_rados_disk_query_cancellation` (a `SELECT` and an `INSERT` killed while `ceph osd pause` keeps their operations
-  in flight, with and without `rados_aio_cancel`, failpoint `rados_aio_skip_cancel`). `05970_rados_disk_librados_symbols`
-  now looks for `rados_aio_read` in the samples of a reading query: a reading thread is inside librados while it starts
-  a read.
+  `05974_rados_disk_query_cancellation` (a `SELECT` and an `INSERT` killed while a stopped OSD keeps their operations
+  in flight, with and without `rados_aio_cancel`, failpoint `rados_aio_skip_cancel`, and the window bound: with nothing
+  completing, a killed query started at most `max_inflight_ops` requests per file). `ceph osd pause` does not hold
+  operations reliably for such a test: the client enforces the flag only once it has the new OSD map, and until then it
+  keeps sending. `05970_rados_disk_librados_symbols` now looks for `rados_aio_read` in the samples of reading queries,
+  repeated until one sample is there: a reading thread is inside librados only while it starts a read.
 - Not covered: a cancelled `INSERT` returns only after the cleanup of its transaction removed the objects it wrote, and
   removals (`removeObjects`) are still synchronous requests, so while the cluster is unavailable each waits up to
   `op_timeout_ms`. The buffers themselves no longer wait. Bounding that wait is left to the timeout work of `P1R.8`.

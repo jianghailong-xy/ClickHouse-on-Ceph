@@ -1,16 +1,16 @@
 a SELECT killed while its reads wait in librados
 cancelled: 1
 cancelled operations released while paused: 1
-394	1
+394	1	1
 an INSERT killed while its stripe writes wait in librados, without rados_aio_cancel
-cancelled: 1
 the reaper holds them while paused: 1
+cancelled: 1
 released when they completed: 1
-394	1
+394	1	1
 a SELECT killed while its reads wait in librados, without rados_aio_cancel
 cancelled: 1
 the reaper holds them while paused: 1
 released when they completed: 1
-394	1
+394	1	1
 the table is intact
 1
