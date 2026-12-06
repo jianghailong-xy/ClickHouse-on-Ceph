@@ -180,10 +180,10 @@ stop_server() {
     fi
 }
 
-# Tables load asynchronously after the server answers; DDL in a database that is still loading waits for it
+# Tables load asynchronously after the server answers (finished jobs stay in `system.asynchronous_loader` as `OK`); DDL in a database that is still loading waits for it
 # (10,000 parts of `rmt_s3.startup_t` take minutes). Measurements other than startup begin once loading is done.
 wait_tables_loaded() {
-    until [ "$(client -q "SELECT count() FROM system.asynchronous_loader")" = 0 ]; do
+    until [ "$(client -q "SELECT count() FROM system.asynchronous_loader WHERE status = 'PENDING'")" = 0 ]; do
         sleep 1
     done
 }
