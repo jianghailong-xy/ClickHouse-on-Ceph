@@ -986,6 +986,7 @@ The server successfully detected this situation and will download merged part fr
     M(RadosRequestErrors, "Number of RADOS requests of `rados` disks that failed; a missing object, or an existing one on an exclusive creation, is an answer and not counted.", ValueType::Number) \
     M(RadosTimeouts, "Number of RADOS requests of `rados` disks that timed out (`op_timeout_ms`); also counted in `RadosRequestErrors`.", ValueType::Number) \
     M(RadosRequestMicroseconds, "Total time of the RADOS requests of `rados` disks.", ValueType::Microseconds) \
+    M(RadosAbandonedOperations, "Number of asynchronous RADOS operations of `rados` disks that their read or write buffer gave up while they were in flight (a cancelled query, an error of another operation, a cancelled write); the reaper releases their buffers when they complete.", ValueType::Number) \
     \
     M(DiskPlainRewritableAzureDirectoryCreated, "Number of directories created by the 'plain_rewritable' metadata storage for AzureObjectStorage.", ValueType::Number) \
     M(DiskPlainRewritableAzureDirectoryRemoved, "Number of directories removed by the 'plain_rewritable' metadata storage for AzureObjectStorage.", ValueType::Number) \

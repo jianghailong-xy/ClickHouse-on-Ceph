@@ -142,6 +142,7 @@ namespace DB
     M(QUERY_ASYNC_EXECUTOR, "QueryPipelineEx") \
     M(QUERY_PROFILER, "QueryProfiler") \
     M(QUERY_RUNNER, "QueryRunner") \
+    M(RADOS_AIO_REAPER, "RadosAioReaper") \
     M(READER_POOL, "Reader") \
     M(READ_TASK_ITERATOR, "ReadTaskIteratr") \
     M(READ_THREAD_POOL, "ThreadPoolRead") \
