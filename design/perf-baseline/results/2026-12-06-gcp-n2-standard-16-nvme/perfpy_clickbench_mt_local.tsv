@@ -1,0 +1,1471 @@
+stage	start	0.001	0.001
+stage	parse	0.001	0.002
+stage	before-connect	0.002	0.004
+server	0	localhost	9000	default	no-SSL
+stage	connect	0.000	0.004
+stage	settings	0.009	0.013
+purging jemalloc arenas	0	0.005949735641479492	after-fill
+stage	sync	0.132	0.146
+display-name	0	SELECT COUNT(*) FROM mt_local.hits
+purging jemalloc arenas	0	0.0013544559478759766	before-query-0
+prewarm	0	clickbench_mt_local.query0.prewarm0	0	0.003838777542114258
+purging jemalloc arenas	0	0.0007627010345458984	before-clickbench_mt_local.query0.run0
+purging jemalloc arenas	0	0.0005903244018554688	before-clickbench_mt_local.query0.run1
+purging jemalloc arenas	0	0.0006000995635986328	before-clickbench_mt_local.query0.run2
+purging jemalloc arenas	0	0.0005671977996826172	before-clickbench_mt_local.query0.run3
+purging jemalloc arenas	0	0.0016853809356689453	before-clickbench_mt_local.query0.run4
+purging jemalloc arenas	0	0.0006785392761230469	before-clickbench_mt_local.query0.run5
+purging jemalloc arenas	0	0.0006072521209716797	before-clickbench_mt_local.query0.run6
+purging jemalloc arenas	0	0.0005664825439453125	before-clickbench_mt_local.query0.run7
+purging jemalloc arenas	0	0.0005593299865722656	before-clickbench_mt_local.query0.run8
+purging jemalloc arenas	0	0.0005834102630615234	before-clickbench_mt_local.query0.run9
+purging jemalloc arenas	0	0.0005908012390136719	before-clickbench_mt_local.query0.run10
+purging jemalloc arenas	0	0.0005826950073242188	before-clickbench_mt_local.query0.run11
+purging jemalloc arenas	0	0.0005576610565185547	before-clickbench_mt_local.query0.run12
+purging jemalloc arenas	0	0.000629425048828125	before-clickbench_mt_local.query0.run13
+purging jemalloc arenas	0	0.0010433197021484375	before-clickbench_mt_local.query0.run14
+purging jemalloc arenas	0	0.0005385875701904297	before-clickbench_mt_local.query0.run15
+purging jemalloc arenas	0	0.0006084442138671875	before-clickbench_mt_local.query0.run16
+purging jemalloc arenas	0	0.0005736351013183594	before-clickbench_mt_local.query0.run17
+purging jemalloc arenas	0	0.0006413459777832031	before-clickbench_mt_local.query0.run18
+purging jemalloc arenas	0	0.0005793571472167969	before-clickbench_mt_local.query0.run19
+purging jemalloc arenas	0	0.0005815029144287109	before-clickbench_mt_local.query0.run20
+purging jemalloc arenas	0	0.00061798095703125	before-clickbench_mt_local.query0.run21
+purging jemalloc arenas	0	0.0006556510925292969	before-clickbench_mt_local.query0.run22
+purging jemalloc arenas	0	0.0005879402160644531	before-clickbench_mt_local.query0.run23
+purging jemalloc arenas	0	0.0006380081176757812	before-clickbench_mt_local.query0.run24
+purging jemalloc arenas	0	0.0005447864532470703	before-clickbench_mt_local.query0.run25
+purging jemalloc arenas	0	0.0005757808685302734	before-clickbench_mt_local.query0.run26
+purging jemalloc arenas	0	0.0006518363952636719	before-clickbench_mt_local.query0.run27
+purging jemalloc arenas	0	0.0005743503570556641	before-clickbench_mt_local.query0.run28
+purging jemalloc arenas	0	0.0005514621734619141	before-clickbench_mt_local.query0.run29
+query	0	clickbench_mt_local.query0.run0	0	0.002252340316772461
+query	0	clickbench_mt_local.query0.run1	0	0.0020825862884521484
+query	0	clickbench_mt_local.query0.run2	0	0.0019795894622802734
+query	0	clickbench_mt_local.query0.run3	0	0.0019981861114501953
+query	0	clickbench_mt_local.query0.run4	0	0.002055644989013672
+query	0	clickbench_mt_local.query0.run5	0	0.002071857452392578
+query	0	clickbench_mt_local.query0.run6	0	0.002161741256713867
+query	0	clickbench_mt_local.query0.run7	0	0.0020542144775390625
+query	0	clickbench_mt_local.query0.run8	0	0.0020606517791748047
+query	0	clickbench_mt_local.query0.run9	0	0.0020596981048583984
+query	0	clickbench_mt_local.query0.run10	0	0.002051115036010742
+query	0	clickbench_mt_local.query0.run11	0	0.0020813941955566406
+query	0	clickbench_mt_local.query0.run12	0	0.0020761489868164062
+query	0	clickbench_mt_local.query0.run13	0	0.002043008804321289
+query	0	clickbench_mt_local.query0.run14	0	0.0020678043365478516
+query	0	clickbench_mt_local.query0.run15	0	0.002057790756225586
+query	0	clickbench_mt_local.query0.run16	0	0.0021080970764160156
+query	0	clickbench_mt_local.query0.run17	0	0.0021102428436279297
+query	0	clickbench_mt_local.query0.run18	0	0.0021009445190429688
+query	0	clickbench_mt_local.query0.run19	0	0.002084016799926758
+query	0	clickbench_mt_local.query0.run20	0	0.002020120620727539
+query	0	clickbench_mt_local.query0.run21	0	0.0021173954010009766
+query	0	clickbench_mt_local.query0.run22	0	0.0020530223846435547
+query	0	clickbench_mt_local.query0.run23	0	0.0020809173583984375
+query	0	clickbench_mt_local.query0.run24	0	0.002046346664428711
+query	0	clickbench_mt_local.query0.run25	0	0.001977682113647461
+query	0	clickbench_mt_local.query0.run26	0	0.002060413360595703
+query	0	clickbench_mt_local.query0.run27	0	0.002035379409790039
+query	0	clickbench_mt_local.query0.run28	0	0.0020492076873779297
+query	0	clickbench_mt_local.query0.run29	0	0.0020105838775634766
+client-time	0	0.08531482500029597	0.06200814247131348
+median	0	0.0020600557327270508
+display-name	1	SELECT COUNT(*) FROM mt_local.hits WHERE AdvEngineID <> 0
+purging jemalloc arenas	0	0.0005605220794677734	before-query-1
+prewarm	1	clickbench_mt_local.query1.prewarm0	0	0.0023043155670166016
+purging jemalloc arenas	0	0.0005898475646972656	before-clickbench_mt_local.query1.run0
+purging jemalloc arenas	0	0.002223968505859375	before-clickbench_mt_local.query1.run1
+purging jemalloc arenas	0	0.0005669593811035156	before-clickbench_mt_local.query1.run2
+purging jemalloc arenas	0	0.0005624294281005859	before-clickbench_mt_local.query1.run3
+purging jemalloc arenas	0	0.0005767345428466797	before-clickbench_mt_local.query1.run4
+purging jemalloc arenas	0	0.0005884170532226562	before-clickbench_mt_local.query1.run5
+purging jemalloc arenas	0	0.0005853176116943359	before-clickbench_mt_local.query1.run6
+purging jemalloc arenas	0	0.0005745887756347656	before-clickbench_mt_local.query1.run7
+purging jemalloc arenas	0	0.0006983280181884766	before-clickbench_mt_local.query1.run8
+purging jemalloc arenas	0	0.0007185935974121094	before-clickbench_mt_local.query1.run9
+purging jemalloc arenas	0	0.0005414485931396484	before-clickbench_mt_local.query1.run10
+purging jemalloc arenas	0	0.0006048679351806641	before-clickbench_mt_local.query1.run11
+purging jemalloc arenas	0	0.0005948543548583984	before-clickbench_mt_local.query1.run12
+purging jemalloc arenas	0	0.0005519390106201172	before-clickbench_mt_local.query1.run13
+purging jemalloc arenas	0	0.0006110668182373047	before-clickbench_mt_local.query1.run14
+purging jemalloc arenas	0	0.000568389892578125	before-clickbench_mt_local.query1.run15
+purging jemalloc arenas	0	0.0005397796630859375	before-clickbench_mt_local.query1.run16
+purging jemalloc arenas	0	0.0005686283111572266	before-clickbench_mt_local.query1.run17
+purging jemalloc arenas	0	0.0006268024444580078	before-clickbench_mt_local.query1.run18
+purging jemalloc arenas	0	0.0005712509155273438	before-clickbench_mt_local.query1.run19
+purging jemalloc arenas	0	0.0011606216430664062	before-clickbench_mt_local.query1.run20
+purging jemalloc arenas	0	0.0006039142608642578	before-clickbench_mt_local.query1.run21
+purging jemalloc arenas	0	0.0006310939788818359	before-clickbench_mt_local.query1.run22
+purging jemalloc arenas	0	0.0006756782531738281	before-clickbench_mt_local.query1.run23
+purging jemalloc arenas	0	0.0006198883056640625	before-clickbench_mt_local.query1.run24
+purging jemalloc arenas	0	0.0006289482116699219	before-clickbench_mt_local.query1.run25
+purging jemalloc arenas	0	0.0005910396575927734	before-clickbench_mt_local.query1.run26
+purging jemalloc arenas	0	0.0006124973297119141	before-clickbench_mt_local.query1.run27
+purging jemalloc arenas	0	0.0005776882171630859	before-clickbench_mt_local.query1.run28
+purging jemalloc arenas	0	0.0005283355712890625	before-clickbench_mt_local.query1.run29
+query	1	clickbench_mt_local.query1.run0	0	0.002025604248046875
+query	1	clickbench_mt_local.query1.run1	0	0.002048492431640625
+query	1	clickbench_mt_local.query1.run2	0	0.0020227432250976562
+query	1	clickbench_mt_local.query1.run3	0	0.002034902572631836
+query	1	clickbench_mt_local.query1.run4	0	0.0019910335540771484
+query	1	clickbench_mt_local.query1.run5	0	0.001970052719116211
+query	1	clickbench_mt_local.query1.run6	0	0.0020346641540527344
+query	1	clickbench_mt_local.query1.run7	0	0.0021436214447021484
+query	1	clickbench_mt_local.query1.run8	0	0.002064228057861328
+query	1	clickbench_mt_local.query1.run9	0	0.0020029544830322266
+query	1	clickbench_mt_local.query1.run10	0	0.0019807815551757812
+query	1	clickbench_mt_local.query1.run11	0	0.001985311508178711
+query	1	clickbench_mt_local.query1.run12	0	0.0020096302032470703
+query	1	clickbench_mt_local.query1.run13	0	0.0020363330841064453
+query	1	clickbench_mt_local.query1.run14	0	0.0019648075103759766
+query	1	clickbench_mt_local.query1.run15	0	0.0019369125366210938
+query	1	clickbench_mt_local.query1.run16	0	0.0018732547760009766
+query	1	clickbench_mt_local.query1.run17	0	0.001970529556274414
+query	1	clickbench_mt_local.query1.run18	0	0.0019199848175048828
+query	1	clickbench_mt_local.query1.run19	0	0.0019991397857666016
+query	1	clickbench_mt_local.query1.run20	0	0.0022194385528564453
+query	1	clickbench_mt_local.query1.run21	0	0.0021119117736816406
+query	1	clickbench_mt_local.query1.run22	0	0.002101421356201172
+query	1	clickbench_mt_local.query1.run23	0	0.0020189285278320312
+query	1	clickbench_mt_local.query1.run24	0	0.002019166946411133
+query	1	clickbench_mt_local.query1.run25	0	0.0019249916076660156
+query	1	clickbench_mt_local.query1.run26	0	0.0018820762634277344
+query	1	clickbench_mt_local.query1.run27	0	0.0018668174743652344
+query	1	clickbench_mt_local.query1.run28	0	0.0019750595092773438
+query	1	clickbench_mt_local.query1.run29	0	0.0020279884338378906
+client-time	1	0.08406132800018895	0.06016278266906738
+median	1	0.0020062923431396484
+display-name	2	SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM mt_local.hits
+purging jemalloc arenas	0	0.0005629062652587891	before-query-2
+prewarm	2	clickbench_mt_local.query2.prewarm0	0	0.0031630992889404297
+purging jemalloc arenas	0	0.0005953311920166016	before-clickbench_mt_local.query2.run0
+purging jemalloc arenas	0	0.0006670951843261719	before-clickbench_mt_local.query2.run1
+purging jemalloc arenas	0	0.0005724430084228516	before-clickbench_mt_local.query2.run2
+purging jemalloc arenas	0	0.0005478858947753906	before-clickbench_mt_local.query2.run3
+purging jemalloc arenas	0	0.0006020069122314453	before-clickbench_mt_local.query2.run4
+purging jemalloc arenas	0	0.0005965232849121094	before-clickbench_mt_local.query2.run5
+purging jemalloc arenas	0	0.0010008811950683594	before-clickbench_mt_local.query2.run6
+purging jemalloc arenas	0	0.0006253719329833984	before-clickbench_mt_local.query2.run7
+purging jemalloc arenas	0	0.0005118846893310547	before-clickbench_mt_local.query2.run8
+purging jemalloc arenas	0	0.0005908012390136719	before-clickbench_mt_local.query2.run9
+purging jemalloc arenas	0	0.0006434917449951172	before-clickbench_mt_local.query2.run10
+purging jemalloc arenas	0	0.0005877017974853516	before-clickbench_mt_local.query2.run11
+purging jemalloc arenas	0	0.0005977153778076172	before-clickbench_mt_local.query2.run12
+purging jemalloc arenas	0	0.0005881786346435547	before-clickbench_mt_local.query2.run13
+purging jemalloc arenas	0	0.0006341934204101562	before-clickbench_mt_local.query2.run14
+purging jemalloc arenas	0	0.0005741119384765625	before-clickbench_mt_local.query2.run15
+purging jemalloc arenas	0	0.0005714893341064453	before-clickbench_mt_local.query2.run16
+purging jemalloc arenas	0	0.0005602836608886719	before-clickbench_mt_local.query2.run17
+purging jemalloc arenas	0	0.0006701946258544922	before-clickbench_mt_local.query2.run18
+purging jemalloc arenas	0	0.0005724430084228516	before-clickbench_mt_local.query2.run19
+purging jemalloc arenas	0	0.0006248950958251953	before-clickbench_mt_local.query2.run20
+purging jemalloc arenas	0	0.0024309158325195312	before-clickbench_mt_local.query2.run21
+purging jemalloc arenas	0	0.000644683837890625	before-clickbench_mt_local.query2.run22
+purging jemalloc arenas	0	0.000598907470703125	before-clickbench_mt_local.query2.run23
+purging jemalloc arenas	0	0.0007061958312988281	before-clickbench_mt_local.query2.run24
+purging jemalloc arenas	0	0.0006110668182373047	before-clickbench_mt_local.query2.run25
+purging jemalloc arenas	0	0.0005681514739990234	before-clickbench_mt_local.query2.run26
+purging jemalloc arenas	0	0.0006272792816162109	before-clickbench_mt_local.query2.run27
+purging jemalloc arenas	0	0.0005631446838378906	before-clickbench_mt_local.query2.run28
+purging jemalloc arenas	0	0.0005698204040527344	before-clickbench_mt_local.query2.run29
+query	2	clickbench_mt_local.query2.run0	0	0.002811908721923828
+query	2	clickbench_mt_local.query2.run1	0	0.0027077198028564453
+query	2	clickbench_mt_local.query2.run2	0	0.0027070045471191406
+query	2	clickbench_mt_local.query2.run3	0	0.0026056766510009766
+query	2	clickbench_mt_local.query2.run4	0	0.002523183822631836
+query	2	clickbench_mt_local.query2.run5	0	0.0026624202728271484
+query	2	clickbench_mt_local.query2.run6	0	0.0026531219482421875
+query	2	clickbench_mt_local.query2.run7	0	0.002599954605102539
+query	2	clickbench_mt_local.query2.run8	0	0.002590656280517578
+query	2	clickbench_mt_local.query2.run9	0	0.002593994140625
+query	2	clickbench_mt_local.query2.run10	0	0.002609729766845703
+query	2	clickbench_mt_local.query2.run11	0	0.0026879310607910156
+query	2	clickbench_mt_local.query2.run12	0	0.0026726722717285156
+query	2	clickbench_mt_local.query2.run13	0	0.0026581287384033203
+query	2	clickbench_mt_local.query2.run14	0	0.0027456283569335938
+query	2	clickbench_mt_local.query2.run15	0	0.002626180648803711
+query	2	clickbench_mt_local.query2.run16	0	0.0026197433471679688
+query	2	clickbench_mt_local.query2.run17	0	0.002791881561279297
+query	2	clickbench_mt_local.query2.run18	0	0.0025932788848876953
+query	2	clickbench_mt_local.query2.run19	0	0.0026493072509765625
+query	2	clickbench_mt_local.query2.run20	0	0.002648591995239258
+query	2	clickbench_mt_local.query2.run21	0	0.0026013851165771484
+query	2	clickbench_mt_local.query2.run22	0	0.0026319026947021484
+query	2	clickbench_mt_local.query2.run23	0	0.0026171207427978516
+query	2	clickbench_mt_local.query2.run24	0	0.0025348663330078125
+query	2	clickbench_mt_local.query2.run25	0	0.0025763511657714844
+query	2	clickbench_mt_local.query2.run26	0	0.0025758743286132812
+query	2	clickbench_mt_local.query2.run27	0	0.0025713443756103516
+query	2	clickbench_mt_local.query2.run28	0	0.0025870800018310547
+query	2	clickbench_mt_local.query2.run29	0	0.002535581588745117
+client-time	2	0.10259504800023933	0.07899022102355957
+median	2	0.00261843204498291
+display-name	3	SELECT AVG(UserID) FROM mt_local.hits
+purging jemalloc arenas	0	0.0006570816040039062	before-query-3
+prewarm	3	clickbench_mt_local.query3.prewarm0	0	0.0025708675384521484
+purging jemalloc arenas	0	0.000621795654296875	before-clickbench_mt_local.query3.run0
+purging jemalloc arenas	0	0.0005652904510498047	before-clickbench_mt_local.query3.run1
+purging jemalloc arenas	0	0.0006444454193115234	before-clickbench_mt_local.query3.run2
+purging jemalloc arenas	0	0.0005364418029785156	before-clickbench_mt_local.query3.run3
+purging jemalloc arenas	0	0.0005743503570556641	before-clickbench_mt_local.query3.run4
+purging jemalloc arenas	0	0.0005192756652832031	before-clickbench_mt_local.query3.run5
+purging jemalloc arenas	0	0.001026153564453125	before-clickbench_mt_local.query3.run6
+purging jemalloc arenas	0	0.0005786418914794922	before-clickbench_mt_local.query3.run7
+purging jemalloc arenas	0	0.0005524158477783203	before-clickbench_mt_local.query3.run8
+purging jemalloc arenas	0	0.0005834102630615234	before-clickbench_mt_local.query3.run9
+purging jemalloc arenas	0	0.0005528926849365234	before-clickbench_mt_local.query3.run10
+purging jemalloc arenas	0	0.0005671977996826172	before-clickbench_mt_local.query3.run11
+purging jemalloc arenas	0	0.000514984130859375	before-clickbench_mt_local.query3.run12
+purging jemalloc arenas	0	0.0005426406860351562	before-clickbench_mt_local.query3.run13
+purging jemalloc arenas	0	0.0005574226379394531	before-clickbench_mt_local.query3.run14
+purging jemalloc arenas	0	0.0006070137023925781	before-clickbench_mt_local.query3.run15
+purging jemalloc arenas	0	0.0005617141723632812	before-clickbench_mt_local.query3.run16
+purging jemalloc arenas	0	0.0005366802215576172	before-clickbench_mt_local.query3.run17
+purging jemalloc arenas	0	0.0005414485931396484	before-clickbench_mt_local.query3.run18
+purging jemalloc arenas	0	0.0006310939788818359	before-clickbench_mt_local.query3.run19
+purging jemalloc arenas	0	0.0006256103515625	before-clickbench_mt_local.query3.run20
+purging jemalloc arenas	0	0.0005755424499511719	before-clickbench_mt_local.query3.run21
+purging jemalloc arenas	0	0.0008428096771240234	before-clickbench_mt_local.query3.run22
+purging jemalloc arenas	0	0.0007698535919189453	before-clickbench_mt_local.query3.run23
+purging jemalloc arenas	0	0.0005750656127929688	before-clickbench_mt_local.query3.run24
+purging jemalloc arenas	0	0.0007047653198242188	before-clickbench_mt_local.query3.run25
+purging jemalloc arenas	0	0.0005776882171630859	before-clickbench_mt_local.query3.run26
+purging jemalloc arenas	0	0.0005609989166259766	before-clickbench_mt_local.query3.run27
+purging jemalloc arenas	0	0.0006110668182373047	before-clickbench_mt_local.query3.run28
+purging jemalloc arenas	0	0.0005645751953125	before-clickbench_mt_local.query3.run29
+query	3	clickbench_mt_local.query3.run0	0	0.0023810863494873047
+query	3	clickbench_mt_local.query3.run1	0	0.002409696578979492
+query	3	clickbench_mt_local.query3.run2	0	0.002355813980102539
+query	3	clickbench_mt_local.query3.run3	0	0.002390146255493164
+query	3	clickbench_mt_local.query3.run4	0	0.002410888671875
+query	3	clickbench_mt_local.query3.run5	0	0.002425670623779297
+query	3	clickbench_mt_local.query3.run6	0	0.0025479793548583984
+query	3	clickbench_mt_local.query3.run7	0	0.0023984909057617188
+query	3	clickbench_mt_local.query3.run8	0	0.002376079559326172
+query	3	clickbench_mt_local.query3.run9	0	0.002325773239135742
+query	3	clickbench_mt_local.query3.run10	0	0.002359151840209961
+query	3	clickbench_mt_local.query3.run11	0	0.0023679733276367188
+query	3	clickbench_mt_local.query3.run12	0	0.0022950172424316406
+query	3	clickbench_mt_local.query3.run13	0	0.002368927001953125
+query	3	clickbench_mt_local.query3.run14	0	0.0023851394653320312
+query	3	clickbench_mt_local.query3.run15	0	0.002359151840209961
+query	3	clickbench_mt_local.query3.run16	0	0.0024013519287109375
+query	3	clickbench_mt_local.query3.run17	0	0.0023965835571289062
+query	3	clickbench_mt_local.query3.run18	0	0.002368927001953125
+query	3	clickbench_mt_local.query3.run19	0	0.002371072769165039
+query	3	clickbench_mt_local.query3.run20	0	0.0023963451385498047
+query	3	clickbench_mt_local.query3.run21	0	0.0028069019317626953
+query	3	clickbench_mt_local.query3.run22	0	0.003007173538208008
+query	3	clickbench_mt_local.query3.run23	0	0.002489328384399414
+query	3	clickbench_mt_local.query3.run24	0	0.002445697784423828
+query	3	clickbench_mt_local.query3.run25	0	0.002477884292602539
+query	3	clickbench_mt_local.query3.run26	0	0.0023369789123535156
+query	3	clickbench_mt_local.query3.run27	0	0.0023398399353027344
+query	3	clickbench_mt_local.query3.run28	0	0.0024352073669433594
+query	3	clickbench_mt_local.query3.run29	0	0.0023877620697021484
+client-time	3	0.0943619269996816	0.07281804084777832
+median	3	0.0023889541625976562
+display-name	4	SELECT COUNT(DISTINCT UserID) FROM mt_local.hits
+purging jemalloc arenas	0	0.0005154609680175781	before-query-4
+prewarm	4	clickbench_mt_local.query4.prewarm0	0	0.041517019271850586
+purging jemalloc arenas	0	0.0024230480194091797	before-clickbench_mt_local.query4.run0
+purging jemalloc arenas	0	0.0029060840606689453	before-clickbench_mt_local.query4.run1
+purging jemalloc arenas	0	0.0027627944946289062	before-clickbench_mt_local.query4.run2
+purging jemalloc arenas	0	0.002944469451904297	before-clickbench_mt_local.query4.run3
+purging jemalloc arenas	0	0.0030040740966796875	before-clickbench_mt_local.query4.run4
+purging jemalloc arenas	0	0.003075838088989258	before-clickbench_mt_local.query4.run5
+purging jemalloc arenas	0	0.0028531551361083984	before-clickbench_mt_local.query4.run6
+query	4	clickbench_mt_local.query4.run0	0	0.03293466567993164
+query	4	clickbench_mt_local.query4.run1	0	0.03272819519042969
+query	4	clickbench_mt_local.query4.run2	0	0.03250002861022949
+query	4	clickbench_mt_local.query4.run3	0	0.033133745193481445
+query	4	clickbench_mt_local.query4.run4	0	0.033530235290527344
+query	4	clickbench_mt_local.query4.run5	0	0.033843278884887695
+query	4	clickbench_mt_local.query4.run6	0	0.03256726264953613
+client-time	4	0.252678251999896	0.23123741149902344
+median	4	0.03293466567993164
+display-name	5	SELECT COUNT(DISTINCT SearchPhrase) FROM mt_local.hits
+purging jemalloc arenas	0	0.002769947052001953	before-query-5
+prewarm	5	clickbench_mt_local.query5.prewarm0	0	0.10645937919616699
+purging jemalloc arenas	0	0.004722118377685547	before-clickbench_mt_local.query5.run0
+purging jemalloc arenas	0	0.003610372543334961	before-clickbench_mt_local.query5.run1
+purging jemalloc arenas	0	0.005680561065673828	before-clickbench_mt_local.query5.run2
+purging jemalloc arenas	0	0.0045659542083740234	before-clickbench_mt_local.query5.run3
+purging jemalloc arenas	0	0.004601478576660156	before-clickbench_mt_local.query5.run4
+purging jemalloc arenas	0	0.004815816879272461	before-clickbench_mt_local.query5.run5
+purging jemalloc arenas	0	0.0044841766357421875	before-clickbench_mt_local.query5.run6
+query	5	clickbench_mt_local.query5.run0	0	0.09644293785095215
+query	5	clickbench_mt_local.query5.run1	0	0.09740686416625977
+query	5	clickbench_mt_local.query5.run2	0	0.09670448303222656
+query	5	clickbench_mt_local.query5.run3	0	0.09807229042053223
+query	5	clickbench_mt_local.query5.run4	0	0.0969839096069336
+query	5	clickbench_mt_local.query5.run5	0	0.09620237350463867
+query	5	clickbench_mt_local.query5.run6	0	0.09659790992736816
+client-time	5	0.7125771380001424	0.6784107685089111
+median	5	0.09670448303222656
+display-name	6	SELECT MIN(EventDate), MAX(EventDate) FROM mt_local.hits
+purging jemalloc arenas	0	0.004714488983154297	before-query-6
+prewarm	6	clickbench_mt_local.query6.prewarm0	0	0.0038383007049560547
+purging jemalloc arenas	0	0.0007963180541992188	before-clickbench_mt_local.query6.run0
+purging jemalloc arenas	0	0.0006220340728759766	before-clickbench_mt_local.query6.run1
+purging jemalloc arenas	0	0.0007562637329101562	before-clickbench_mt_local.query6.run2
+purging jemalloc arenas	0	0.0006806850433349609	before-clickbench_mt_local.query6.run3
+purging jemalloc arenas	0	0.0005807876586914062	before-clickbench_mt_local.query6.run4
+purging jemalloc arenas	0	0.0005340576171875	before-clickbench_mt_local.query6.run5
+purging jemalloc arenas	0	0.0006060600280761719	before-clickbench_mt_local.query6.run6
+purging jemalloc arenas	0	0.0005817413330078125	before-clickbench_mt_local.query6.run7
+purging jemalloc arenas	0	0.0005526542663574219	before-clickbench_mt_local.query6.run8
+purging jemalloc arenas	0	0.0007030963897705078	before-clickbench_mt_local.query6.run9
+purging jemalloc arenas	0	0.0005812644958496094	before-clickbench_mt_local.query6.run10
+purging jemalloc arenas	0	0.0006213188171386719	before-clickbench_mt_local.query6.run11
+purging jemalloc arenas	0	0.0005614757537841797	before-clickbench_mt_local.query6.run12
+purging jemalloc arenas	0	0.0006251335144042969	before-clickbench_mt_local.query6.run13
+purging jemalloc arenas	0	0.0005984306335449219	before-clickbench_mt_local.query6.run14
+purging jemalloc arenas	0	0.0005831718444824219	before-clickbench_mt_local.query6.run15
+purging jemalloc arenas	0	0.0006196498870849609	before-clickbench_mt_local.query6.run16
+purging jemalloc arenas	0	0.0006537437438964844	before-clickbench_mt_local.query6.run17
+purging jemalloc arenas	0	0.0006995201110839844	before-clickbench_mt_local.query6.run18
+purging jemalloc arenas	0	0.0006520748138427734	before-clickbench_mt_local.query6.run19
+purging jemalloc arenas	0	0.0006897449493408203	before-clickbench_mt_local.query6.run20
+purging jemalloc arenas	0	0.0006270408630371094	before-clickbench_mt_local.query6.run21
+purging jemalloc arenas	0	0.0006017684936523438	before-clickbench_mt_local.query6.run22
+purging jemalloc arenas	0	0.0006000995635986328	before-clickbench_mt_local.query6.run23
+purging jemalloc arenas	0	0.0005993843078613281	before-clickbench_mt_local.query6.run24
+purging jemalloc arenas	0	0.0006906986236572266	before-clickbench_mt_local.query6.run25
+purging jemalloc arenas	0	0.0006499290466308594	before-clickbench_mt_local.query6.run26
+purging jemalloc arenas	0	0.0006322860717773438	before-clickbench_mt_local.query6.run27
+purging jemalloc arenas	0	0.0006515979766845703	before-clickbench_mt_local.query6.run28
+purging jemalloc arenas	0	0.0008122920989990234	before-clickbench_mt_local.query6.run29
+query	6	clickbench_mt_local.query6.run0	0	0.0030982494354248047
+query	6	clickbench_mt_local.query6.run1	0	0.0028913021087646484
+query	6	clickbench_mt_local.query6.run2	0	0.002767801284790039
+query	6	clickbench_mt_local.query6.run3	0	0.0027170181274414062
+query	6	clickbench_mt_local.query6.run4	0	0.0026786327362060547
+query	6	clickbench_mt_local.query6.run5	0	0.002686023712158203
+query	6	clickbench_mt_local.query6.run6	0	0.0026526451110839844
+query	6	clickbench_mt_local.query6.run7	0	0.0028870105743408203
+query	6	clickbench_mt_local.query6.run8	0	0.0027043819427490234
+query	6	clickbench_mt_local.query6.run9	0	0.0027794837951660156
+query	6	clickbench_mt_local.query6.run10	0	0.0026845932006835938
+query	6	clickbench_mt_local.query6.run11	0	0.0026388168334960938
+query	6	clickbench_mt_local.query6.run12	0	0.002656221389770508
+query	6	clickbench_mt_local.query6.run13	0	0.002673625946044922
+query	6	clickbench_mt_local.query6.run14	0	0.002833843231201172
+query	6	clickbench_mt_local.query6.run15	0	0.002844572067260742
+query	6	clickbench_mt_local.query6.run16	0	0.0027680397033691406
+query	6	clickbench_mt_local.query6.run17	0	0.003592252731323242
+query	6	clickbench_mt_local.query6.run18	0	0.0030934810638427734
+query	6	clickbench_mt_local.query6.run19	0	0.002895355224609375
+query	6	clickbench_mt_local.query6.run20	0	0.002967357635498047
+query	6	clickbench_mt_local.query6.run21	0	0.0029020309448242188
+query	6	clickbench_mt_local.query6.run22	0	0.0028612613677978516
+query	6	clickbench_mt_local.query6.run23	0	0.002867460250854492
+query	6	clickbench_mt_local.query6.run24	0	0.0028467178344726562
+query	6	clickbench_mt_local.query6.run25	0	0.002818584442138672
+query	6	clickbench_mt_local.query6.run26	0	0.0027649402618408203
+query	6	clickbench_mt_local.query6.run27	0	0.0027778148651123047
+query	6	clickbench_mt_local.query6.run28	0	0.002756357192993164
+query	6	clickbench_mt_local.query6.run29	0	0.0027475357055664062
+client-time	6	0.10767398300004061	0.0848534107208252
+median	6	0.00277864933013916
+display-name	7	SELECT AdvEngineID, COUNT(*) FROM mt_local.hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC
+purging jemalloc arenas	0	0.0006418228149414062	before-query-7
+prewarm	7	clickbench_mt_local.query7.prewarm0	0	0.01344752311706543
+purging jemalloc arenas	0	0.0010919570922851562	before-clickbench_mt_local.query7.run0
+purging jemalloc arenas	0	0.0009908676147460938	before-clickbench_mt_local.query7.run1
+purging jemalloc arenas	0	0.0009558200836181641	before-clickbench_mt_local.query7.run2
+purging jemalloc arenas	0	0.0008463859558105469	before-clickbench_mt_local.query7.run3
+purging jemalloc arenas	0	0.0008749961853027344	before-clickbench_mt_local.query7.run4
+purging jemalloc arenas	0	0.0009202957153320312	before-clickbench_mt_local.query7.run5
+purging jemalloc arenas	0	0.0009932518005371094	before-clickbench_mt_local.query7.run6
+purging jemalloc arenas	0	0.0010597705841064453	before-clickbench_mt_local.query7.run7
+purging jemalloc arenas	0	0.0009369850158691406	before-clickbench_mt_local.query7.run8
+purging jemalloc arenas	0	0.0009121894836425781	before-clickbench_mt_local.query7.run9
+purging jemalloc arenas	0	0.0009033679962158203	before-clickbench_mt_local.query7.run10
+purging jemalloc arenas	0	0.0009207725524902344	before-clickbench_mt_local.query7.run11
+purging jemalloc arenas	0	0.0009229183197021484	before-clickbench_mt_local.query7.run12
+purging jemalloc arenas	0	0.0010173320770263672	before-clickbench_mt_local.query7.run13
+purging jemalloc arenas	0	0.0011949539184570312	before-clickbench_mt_local.query7.run14
+purging jemalloc arenas	0	0.0011055469512939453	before-clickbench_mt_local.query7.run15
+purging jemalloc arenas	0	0.0010421276092529297	before-clickbench_mt_local.query7.run16
+purging jemalloc arenas	0	0.0009436607360839844	before-clickbench_mt_local.query7.run17
+purging jemalloc arenas	0	0.000985860824584961	before-clickbench_mt_local.query7.run18
+purging jemalloc arenas	0	0.0009696483612060547	before-clickbench_mt_local.query7.run19
+purging jemalloc arenas	0	0.001007080078125	before-clickbench_mt_local.query7.run20
+purging jemalloc arenas	0	0.0008988380432128906	before-clickbench_mt_local.query7.run21
+purging jemalloc arenas	0	0.0009839534759521484	before-clickbench_mt_local.query7.run22
+purging jemalloc arenas	0	0.0009715557098388672	before-clickbench_mt_local.query7.run23
+purging jemalloc arenas	0	0.0009958744049072266	before-clickbench_mt_local.query7.run24
+purging jemalloc arenas	0	0.0017285346984863281	before-clickbench_mt_local.query7.run25
+purging jemalloc arenas	0	0.0009448528289794922	before-clickbench_mt_local.query7.run26
+purging jemalloc arenas	0	0.0009970664978027344	before-clickbench_mt_local.query7.run27
+purging jemalloc arenas	0	0.0009493827819824219	before-clickbench_mt_local.query7.run28
+purging jemalloc arenas	0	0.0009646415710449219	before-clickbench_mt_local.query7.run29
+query	7	clickbench_mt_local.query7.run0	0	0.008818387985229492
+query	7	clickbench_mt_local.query7.run1	0	0.008338451385498047
+query	7	clickbench_mt_local.query7.run2	0	0.008112907409667969
+query	7	clickbench_mt_local.query7.run3	0	0.008464336395263672
+query	7	clickbench_mt_local.query7.run4	0	0.008480310440063477
+query	7	clickbench_mt_local.query7.run5	0	0.008813619613647461
+query	7	clickbench_mt_local.query7.run6	0	0.00858306884765625
+query	7	clickbench_mt_local.query7.run7	0	0.008591413497924805
+query	7	clickbench_mt_local.query7.run8	0	0.008967161178588867
+query	7	clickbench_mt_local.query7.run9	0	0.00863790512084961
+query	7	clickbench_mt_local.query7.run10	0	0.008378744125366211
+query	7	clickbench_mt_local.query7.run11	0	0.008323192596435547
+query	7	clickbench_mt_local.query7.run12	0	0.008280038833618164
+query	7	clickbench_mt_local.query7.run13	0	0.008743524551391602
+query	7	clickbench_mt_local.query7.run14	0	0.009012222290039062
+query	7	clickbench_mt_local.query7.run15	0	0.008763313293457031
+query	7	clickbench_mt_local.query7.run16	0	0.008460044860839844
+query	7	clickbench_mt_local.query7.run17	0	0.008251428604125977
+query	7	clickbench_mt_local.query7.run18	0	0.008565664291381836
+query	7	clickbench_mt_local.query7.run19	0	0.008349180221557617
+query	7	clickbench_mt_local.query7.run20	0	0.00858616828918457
+query	7	clickbench_mt_local.query7.run21	0	0.008436203002929688
+query	7	clickbench_mt_local.query7.run22	0	0.008797645568847656
+query	7	clickbench_mt_local.query7.run23	0	0.008474349975585938
+query	7	clickbench_mt_local.query7.run24	0	0.00843048095703125
+query	7	clickbench_mt_local.query7.run25	0	0.008769512176513672
+query	7	clickbench_mt_local.query7.run26	0	0.008418560028076172
+query	7	clickbench_mt_local.query7.run27	0	0.008444070816040039
+query	7	clickbench_mt_local.query7.run28	0	0.008401632308959961
+query	7	clickbench_mt_local.query7.run29	0	0.008531332015991211
+client-time	7	0.29112094499987506	0.2562248706817627
+median	7	0.008477330207824707
+display-name	8	SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM mt_local.hits GROUP BY RegionID ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.0009632110595703125	before-query-8
+prewarm	8	clickbench_mt_local.query8.prewarm0	0	0.1128225326538086
+purging jemalloc arenas	0	0.013255119323730469	before-clickbench_mt_local.query8.run0
+purging jemalloc arenas	0	0.01851677894592285	before-clickbench_mt_local.query8.run1
+purging jemalloc arenas	0	0.011271476745605469	before-clickbench_mt_local.query8.run2
+purging jemalloc arenas	0	0.011678218841552734	before-clickbench_mt_local.query8.run3
+purging jemalloc arenas	0	0.011062145233154297	before-clickbench_mt_local.query8.run4
+purging jemalloc arenas	0	0.009764432907104492	before-clickbench_mt_local.query8.run5
+purging jemalloc arenas	0	0.009139776229858398	before-clickbench_mt_local.query8.run6
+query	8	clickbench_mt_local.query8.run0	0	0.1070718765258789
+query	8	clickbench_mt_local.query8.run1	0	0.10517024993896484
+query	8	clickbench_mt_local.query8.run2	0	0.10378456115722656
+query	8	clickbench_mt_local.query8.run3	0	0.10364580154418945
+query	8	clickbench_mt_local.query8.run4	0	0.10371637344360352
+query	8	clickbench_mt_local.query8.run5	0	0.10406851768493652
+query	8	clickbench_mt_local.query8.run6	0	0.1041269302368164
+client-time	8	0.818102166999779	0.7315843105316162
+median	8	0.10406851768493652
+display-name	9	SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM mt_local.hits GROUP BY RegionID ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.009084463119506836	before-query-9
+prewarm	9	clickbench_mt_local.query9.prewarm0	0	0.13180875778198242
+purging jemalloc arenas	0	0.009836912155151367	before-clickbench_mt_local.query9.run0
+purging jemalloc arenas	0	0.009576797485351562	before-clickbench_mt_local.query9.run1
+purging jemalloc arenas	0	0.009260416030883789	before-clickbench_mt_local.query9.run2
+purging jemalloc arenas	0	0.009296655654907227	before-clickbench_mt_local.query9.run3
+purging jemalloc arenas	0	0.011726856231689453	before-clickbench_mt_local.query9.run4
+purging jemalloc arenas	0	0.010914802551269531	before-clickbench_mt_local.query9.run5
+purging jemalloc arenas	0	0.011766195297241211	before-clickbench_mt_local.query9.run6
+query	9	clickbench_mt_local.query9.run0	0	0.12947630882263184
+query	9	clickbench_mt_local.query9.run1	0	0.12695813179016113
+query	9	clickbench_mt_local.query9.run2	0	0.12751507759094238
+query	9	clickbench_mt_local.query9.run3	0	0.13175058364868164
+query	9	clickbench_mt_local.query9.run4	0	0.1340489387512207
+query	9	clickbench_mt_local.query9.run5	0	0.12823820114135742
+query	9	clickbench_mt_local.query9.run6	0	0.12688183784484863
+client-time	9	0.9790535739998631	0.9048690795898438
+median	9	0.12823820114135742
+display-name	10	SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM mt_local.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.009086370468139648	before-query-10
+prewarm	10	clickbench_mt_local.query10.prewarm0	0	0.03226828575134277
+purging jemalloc arenas	0	0.005427360534667969	before-clickbench_mt_local.query10.run0
+purging jemalloc arenas	0	0.0036563873291015625	before-clickbench_mt_local.query10.run1
+purging jemalloc arenas	0	0.003349781036376953	before-clickbench_mt_local.query10.run2
+purging jemalloc arenas	0	0.004793882369995117	before-clickbench_mt_local.query10.run3
+purging jemalloc arenas	0	0.003312349319458008	before-clickbench_mt_local.query10.run4
+purging jemalloc arenas	0	0.003217458724975586	before-clickbench_mt_local.query10.run5
+purging jemalloc arenas	0	0.0029654502868652344	before-clickbench_mt_local.query10.run6
+query	10	clickbench_mt_local.query10.run0	0	0.036065101623535156
+query	10	clickbench_mt_local.query10.run1	0	0.029575824737548828
+query	10	clickbench_mt_local.query10.run2	0	0.029211759567260742
+query	10	clickbench_mt_local.query10.run3	0	0.02818894386291504
+query	10	clickbench_mt_local.query10.run4	0	0.028128623962402344
+query	10	clickbench_mt_local.query10.run5	0	0.027798175811767578
+query	10	clickbench_mt_local.query10.run6	0	0.027896642684936523
+client-time	10	0.23528261799992833	0.2068650722503662
+median	10	0.02818894386291504
+display-name	11	SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM mt_local.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.0032715797424316406	before-query-11
+prewarm	11	clickbench_mt_local.query11.prewarm0	0	0.03753995895385742
+purging jemalloc arenas	0	0.003507852554321289	before-clickbench_mt_local.query11.run0
+purging jemalloc arenas	0	0.003312349319458008	before-clickbench_mt_local.query11.run1
+purging jemalloc arenas	0	0.0032105445861816406	before-clickbench_mt_local.query11.run2
+purging jemalloc arenas	0	0.0034339427947998047	before-clickbench_mt_local.query11.run3
+purging jemalloc arenas	0	0.004097938537597656	before-clickbench_mt_local.query11.run4
+purging jemalloc arenas	0	0.003516674041748047	before-clickbench_mt_local.query11.run5
+purging jemalloc arenas	0	0.0035822391510009766	before-clickbench_mt_local.query11.run6
+query	11	clickbench_mt_local.query11.run0	0	0.03378796577453613
+query	11	clickbench_mt_local.query11.run1	0	0.03285408020019531
+query	11	clickbench_mt_local.query11.run2	0	0.03321981430053711
+query	11	clickbench_mt_local.query11.run3	0	0.032280921936035156
+query	11	clickbench_mt_local.query11.run4	0	0.032160043716430664
+query	11	clickbench_mt_local.query11.run5	0	0.03214764595031738
+query	11	clickbench_mt_local.query11.run6	0	0.03182244300842285
+client-time	11	0.25457736699991074	0.2282729148864746
+median	11	0.032280921936035156
+display-name	12	SELECT SearchPhrase, COUNT(*) AS c FROM mt_local.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.0033321380615234375	before-query-12
+prewarm	12	clickbench_mt_local.query12.prewarm0	0	0.12809348106384277
+purging jemalloc arenas	0	0.013343334197998047	before-clickbench_mt_local.query12.run0
+purging jemalloc arenas	0	0.012871742248535156	before-clickbench_mt_local.query12.run1
+purging jemalloc arenas	0	0.012652397155761719	before-clickbench_mt_local.query12.run2
+purging jemalloc arenas	0	0.013183355331420898	before-clickbench_mt_local.query12.run3
+purging jemalloc arenas	0	0.013315677642822266	before-clickbench_mt_local.query12.run4
+purging jemalloc arenas	0	0.0129547119140625	before-clickbench_mt_local.query12.run5
+purging jemalloc arenas	0	0.012717962265014648	before-clickbench_mt_local.query12.run6
+query	12	clickbench_mt_local.query12.run0	0	0.1271686553955078
+query	12	clickbench_mt_local.query12.run1	0	0.12720298767089844
+query	12	clickbench_mt_local.query12.run2	0	0.12766122817993164
+query	12	clickbench_mt_local.query12.run3	0	0.12699389457702637
+query	12	clickbench_mt_local.query12.run4	0	0.1259164810180664
+query	12	clickbench_mt_local.query12.run5	0	0.12475013732910156
+query	12	clickbench_mt_local.query12.run6	0	0.1299610137939453
+client-time	12	0.9825353790001827	0.8896543979644775
+median	12	0.1271686553955078
+display-name	13	SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM mt_local.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.013787984848022461	before-query-13
+prewarm	13	clickbench_mt_local.query13.prewarm0	0	0.16492247581481934
+purging jemalloc arenas	0	0.016030311584472656	before-clickbench_mt_local.query13.run0
+purging jemalloc arenas	0	0.018386363983154297	before-clickbench_mt_local.query13.run1
+purging jemalloc arenas	0	0.017101526260375977	before-clickbench_mt_local.query13.run2
+purging jemalloc arenas	0	0.01626873016357422	before-clickbench_mt_local.query13.run3
+purging jemalloc arenas	0	0.017780542373657227	before-clickbench_mt_local.query13.run4
+purging jemalloc arenas	0	0.014481306076049805	before-clickbench_mt_local.query13.run5
+purging jemalloc arenas	0	0.017763137817382812	before-clickbench_mt_local.query13.run6
+query	13	clickbench_mt_local.query13.run0	0	0.17296195030212402
+query	13	clickbench_mt_local.query13.run1	0	0.16748499870300293
+query	13	clickbench_mt_local.query13.run2	0	0.16429734230041504
+query	13	clickbench_mt_local.query13.run3	0	0.1625359058380127
+query	13	clickbench_mt_local.query13.run4	0	0.2300887107849121
+query	13	clickbench_mt_local.query13.run5	0	0.16474294662475586
+query	13	clickbench_mt_local.query13.run6	0	0.16509151458740234
+client-time	13	1.3469285700002729	1.227203369140625
+median	13	0.16509151458740234
+display-name	14	SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM mt_local.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.016824960708618164	before-query-14
+prewarm	14	clickbench_mt_local.query14.prewarm0	0	0.15010452270507812
+purging jemalloc arenas	0	0.013711214065551758	before-clickbench_mt_local.query14.run0
+purging jemalloc arenas	0	0.013498306274414062	before-clickbench_mt_local.query14.run1
+purging jemalloc arenas	0	0.012993574142456055	before-clickbench_mt_local.query14.run2
+purging jemalloc arenas	0	0.01310276985168457	before-clickbench_mt_local.query14.run3
+purging jemalloc arenas	0	0.013637781143188477	before-clickbench_mt_local.query14.run4
+purging jemalloc arenas	0	0.014121055603027344	before-clickbench_mt_local.query14.run5
+purging jemalloc arenas	0	0.013086318969726562	before-clickbench_mt_local.query14.run6
+query	14	clickbench_mt_local.query14.run0	0	0.14661145210266113
+query	14	clickbench_mt_local.query14.run1	0	0.16064023971557617
+query	14	clickbench_mt_local.query14.run2	0	0.14904022216796875
+query	14	clickbench_mt_local.query14.run3	0	0.14834284782409668
+query	14	clickbench_mt_local.query14.run4	0	0.1515355110168457
+query	14	clickbench_mt_local.query14.run5	0	0.14891672134399414
+query	14	clickbench_mt_local.query14.run6	0	0.14723849296569824
+client-time	14	1.1482052599999406	1.0523254871368408
+median	14	0.14891672134399414
+display-name	15	SELECT UserID, COUNT(*) FROM mt_local.hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.012855291366577148	before-query-15
+prewarm	15	clickbench_mt_local.query15.prewarm0	0	0.05126762390136719
+purging jemalloc arenas	0	0.004938364028930664	before-clickbench_mt_local.query15.run0
+purging jemalloc arenas	0	0.004448413848876953	before-clickbench_mt_local.query15.run1
+purging jemalloc arenas	0	0.004164218902587891	before-clickbench_mt_local.query15.run2
+purging jemalloc arenas	0	0.004277229309082031	before-clickbench_mt_local.query15.run3
+purging jemalloc arenas	0	0.004079103469848633	before-clickbench_mt_local.query15.run4
+purging jemalloc arenas	0	0.0040051937103271484	before-clickbench_mt_local.query15.run5
+purging jemalloc arenas	0	0.0051424503326416016	before-clickbench_mt_local.query15.run6
+query	15	clickbench_mt_local.query15.run0	0	0.049726009368896484
+query	15	clickbench_mt_local.query15.run1	0	0.04915118217468262
+query	15	clickbench_mt_local.query15.run2	0	0.04961585998535156
+query	15	clickbench_mt_local.query15.run3	0	0.04926776885986328
+query	15	clickbench_mt_local.query15.run4	0	0.048618316650390625
+query	15	clickbench_mt_local.query15.run5	0	0.05412483215332031
+query	15	clickbench_mt_local.query15.run6	0	0.0486140251159668
+client-time	15	0.38180070499993235	0.3491179943084717
+median	15	0.04926776885986328
+display-name	16	SELECT UserID, SearchPhrase, COUNT(*) FROM mt_local.hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.005126476287841797	before-query-16
+prewarm	16	clickbench_mt_local.query16.prewarm0	0	0.175917387008667
+purging jemalloc arenas	0	0.015500783920288086	before-clickbench_mt_local.query16.run0
+purging jemalloc arenas	0	0.015242576599121094	before-clickbench_mt_local.query16.run1
+purging jemalloc arenas	0	0.01572275161743164	before-clickbench_mt_local.query16.run2
+purging jemalloc arenas	0	0.01246023178100586	before-clickbench_mt_local.query16.run3
+purging jemalloc arenas	0	0.014065980911254883	before-clickbench_mt_local.query16.run4
+purging jemalloc arenas	0	0.016300678253173828	before-clickbench_mt_local.query16.run5
+purging jemalloc arenas	0	0.014407873153686523	before-clickbench_mt_local.query16.run6
+query	16	clickbench_mt_local.query16.run0	0	0.16617751121520996
+query	16	clickbench_mt_local.query16.run1	0	0.16445088386535645
+query	16	clickbench_mt_local.query16.run2	0	0.16699600219726562
+query	16	clickbench_mt_local.query16.run3	0	0.16656851768493652
+query	16	clickbench_mt_local.query16.run4	0	0.1667027473449707
+query	16	clickbench_mt_local.query16.run5	0	0.1673448085784912
+query	16	clickbench_mt_local.query16.run6	0	0.1680154800415039
+client-time	16	1.271688710000035	1.1662559509277344
+median	16	0.1667027473449707
+display-name	17	SELECT UserID, SearchPhrase, COUNT(*) FROM mt_local.hits GROUP BY UserID, SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.013896942138671875	before-query-17
+prewarm	17	clickbench_mt_local.query17.prewarm0	0	0.012548685073852539
+purging jemalloc arenas	0	0.0014657974243164062	before-clickbench_mt_local.query17.run0
+purging jemalloc arenas	0	0.0014553070068359375	before-clickbench_mt_local.query17.run1
+purging jemalloc arenas	0	0.001402139663696289	before-clickbench_mt_local.query17.run2
+purging jemalloc arenas	0	0.0014262199401855469	before-clickbench_mt_local.query17.run3
+purging jemalloc arenas	0	0.0013720989227294922	before-clickbench_mt_local.query17.run4
+purging jemalloc arenas	0	0.0014827251434326172	before-clickbench_mt_local.query17.run5
+purging jemalloc arenas	0	0.0017018318176269531	before-clickbench_mt_local.query17.run6
+purging jemalloc arenas	0	0.0014719963073730469	before-clickbench_mt_local.query17.run7
+purging jemalloc arenas	0	0.0014216899871826172	before-clickbench_mt_local.query17.run8
+purging jemalloc arenas	0	0.0015354156494140625	before-clickbench_mt_local.query17.run9
+purging jemalloc arenas	0	0.0015480518341064453	before-clickbench_mt_local.query17.run10
+purging jemalloc arenas	0	0.0016202926635742188	before-clickbench_mt_local.query17.run11
+purging jemalloc arenas	0	0.0015151500701904297	before-clickbench_mt_local.query17.run12
+purging jemalloc arenas	0	0.0016295909881591797	before-clickbench_mt_local.query17.run13
+purging jemalloc arenas	0	0.0015377998352050781	before-clickbench_mt_local.query17.run14
+purging jemalloc arenas	0	0.0015685558319091797	before-clickbench_mt_local.query17.run15
+purging jemalloc arenas	0	0.0014650821685791016	before-clickbench_mt_local.query17.run16
+purging jemalloc arenas	0	0.001524209976196289	before-clickbench_mt_local.query17.run17
+purging jemalloc arenas	0	0.001539468765258789	before-clickbench_mt_local.query17.run18
+purging jemalloc arenas	0	0.0015325546264648438	before-clickbench_mt_local.query17.run19
+purging jemalloc arenas	0	0.0013723373413085938	before-clickbench_mt_local.query17.run20
+purging jemalloc arenas	0	0.0014004707336425781	before-clickbench_mt_local.query17.run21
+purging jemalloc arenas	0	0.0013742446899414062	before-clickbench_mt_local.query17.run22
+purging jemalloc arenas	0	0.00148773193359375	before-clickbench_mt_local.query17.run23
+purging jemalloc arenas	0	0.0024149417877197266	before-clickbench_mt_local.query17.run24
+purging jemalloc arenas	0	0.0014646053314208984	before-clickbench_mt_local.query17.run25
+purging jemalloc arenas	0	0.0015482902526855469	before-clickbench_mt_local.query17.run26
+purging jemalloc arenas	0	0.0015549659729003906	before-clickbench_mt_local.query17.run27
+purging jemalloc arenas	0	0.001605987548828125	before-clickbench_mt_local.query17.run28
+purging jemalloc arenas	0	0.0016875267028808594	before-clickbench_mt_local.query17.run29
+query	17	clickbench_mt_local.query17.run0	0	0.00969076156616211
+query	17	clickbench_mt_local.query17.run1	0	0.009618282318115234
+query	17	clickbench_mt_local.query17.run2	0	0.00973057746887207
+query	17	clickbench_mt_local.query17.run3	0	0.009502887725830078
+query	17	clickbench_mt_local.query17.run4	0	0.009644746780395508
+query	17	clickbench_mt_local.query17.run5	0	0.009661436080932617
+query	17	clickbench_mt_local.query17.run6	0	0.00965261459350586
+query	17	clickbench_mt_local.query17.run7	0	0.009515047073364258
+query	17	clickbench_mt_local.query17.run8	0	0.009776115417480469
+query	17	clickbench_mt_local.query17.run9	0	0.009896039962768555
+query	17	clickbench_mt_local.query17.run10	0	0.009864330291748047
+query	17	clickbench_mt_local.query17.run11	0	0.010079383850097656
+query	17	clickbench_mt_local.query17.run12	0	0.009921073913574219
+query	17	clickbench_mt_local.query17.run13	0	0.010224580764770508
+query	17	clickbench_mt_local.query17.run14	0	0.01009511947631836
+query	17	clickbench_mt_local.query17.run15	0	0.010010004043579102
+query	17	clickbench_mt_local.query17.run16	0	0.009755849838256836
+query	17	clickbench_mt_local.query17.run17	0	0.009969472885131836
+query	17	clickbench_mt_local.query17.run18	0	0.01033926010131836
+query	17	clickbench_mt_local.query17.run19	0	0.009584426879882812
+query	17	clickbench_mt_local.query17.run20	0	0.009387731552124023
+query	17	clickbench_mt_local.query17.run21	0	0.009498357772827148
+query	17	clickbench_mt_local.query17.run22	0	0.009371042251586914
+query	17	clickbench_mt_local.query17.run23	0	0.009447574615478516
+query	17	clickbench_mt_local.query17.run24	0	0.009839773178100586
+query	17	clickbench_mt_local.query17.run25	0	0.009715080261230469
+query	17	clickbench_mt_local.query17.run26	0	0.009637117385864258
+query	17	clickbench_mt_local.query17.run27	0	0.009748697280883789
+query	17	clickbench_mt_local.query17.run28	0	0.010081291198730469
+query	17	clickbench_mt_local.query17.run29	0	0.0101470947265625
+client-time	17	0.34509704999982205	0.29340577125549316
+median	17	0.00973963737487793
+display-name	18	SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM mt_local.hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.001566171646118164	before-query-18
+prewarm	18	clickbench_mt_local.query18.prewarm0	0	0.30796074867248535
+purging jemalloc arenas	0	0.02070307731628418	before-clickbench_mt_local.query18.run0
+purging jemalloc arenas	0	0.020669937133789062	before-clickbench_mt_local.query18.run1
+purging jemalloc arenas	0	0.018052339553833008	before-clickbench_mt_local.query18.run2
+purging jemalloc arenas	0	0.015978336334228516	before-clickbench_mt_local.query18.run3
+purging jemalloc arenas	0	0.01867842674255371	before-clickbench_mt_local.query18.run4
+purging jemalloc arenas	0	0.01787710189819336	before-clickbench_mt_local.query18.run5
+purging jemalloc arenas	0	0.01787281036376953	before-clickbench_mt_local.query18.run6
+query	18	clickbench_mt_local.query18.run0	0	0.2995903491973877
+query	18	clickbench_mt_local.query18.run1	0	0.2964057922363281
+query	18	clickbench_mt_local.query18.run2	0	0.29913973808288574
+query	18	clickbench_mt_local.query18.run3	0	0.29254984855651855
+query	18	clickbench_mt_local.query18.run4	0	0.29178547859191895
+query	18	clickbench_mt_local.query18.run5	0	0.2938578128814697
+query	18	clickbench_mt_local.query18.run6	0	0.29964160919189453
+client-time	18	2.2045361959999354	2.0729706287384033
+median	18	0.2964057922363281
+display-name	19	SELECT UserID FROM mt_local.hits WHERE UserID = 435090932899640449
+purging jemalloc arenas	0	0.019420385360717773	before-query-19
+prewarm	19	clickbench_mt_local.query19.prewarm0	0	0.009787321090698242
+purging jemalloc arenas	0	0.001287698745727539	before-clickbench_mt_local.query19.run0
+purging jemalloc arenas	0	0.0005970001220703125	before-clickbench_mt_local.query19.run1
+purging jemalloc arenas	0	0.0005609989166259766	before-clickbench_mt_local.query19.run2
+purging jemalloc arenas	0	0.0006148815155029297	before-clickbench_mt_local.query19.run3
+purging jemalloc arenas	0	0.000576019287109375	before-clickbench_mt_local.query19.run4
+purging jemalloc arenas	0	0.0005431175231933594	before-clickbench_mt_local.query19.run5
+purging jemalloc arenas	0	0.0006337165832519531	before-clickbench_mt_local.query19.run6
+purging jemalloc arenas	0	0.0005810260772705078	before-clickbench_mt_local.query19.run7
+purging jemalloc arenas	0	0.000545501708984375	before-clickbench_mt_local.query19.run8
+purging jemalloc arenas	0	0.00057220458984375	before-clickbench_mt_local.query19.run9
+purging jemalloc arenas	0	0.0005774497985839844	before-clickbench_mt_local.query19.run10
+purging jemalloc arenas	0	0.002101421356201172	before-clickbench_mt_local.query19.run11
+purging jemalloc arenas	0	0.0005259513854980469	before-clickbench_mt_local.query19.run12
+purging jemalloc arenas	0	0.0006349086761474609	before-clickbench_mt_local.query19.run13
+purging jemalloc arenas	0	0.0005192756652832031	before-clickbench_mt_local.query19.run14
+purging jemalloc arenas	0	0.0005753040313720703	before-clickbench_mt_local.query19.run15
+purging jemalloc arenas	0	0.0005946159362792969	before-clickbench_mt_local.query19.run16
+purging jemalloc arenas	0	0.0005409717559814453	before-clickbench_mt_local.query19.run17
+purging jemalloc arenas	0	0.0005650520324707031	before-clickbench_mt_local.query19.run18
+purging jemalloc arenas	0	0.0005390644073486328	before-clickbench_mt_local.query19.run19
+purging jemalloc arenas	0	0.000614166259765625	before-clickbench_mt_local.query19.run20
+purging jemalloc arenas	0	0.0006780624389648438	before-clickbench_mt_local.query19.run21
+purging jemalloc arenas	0	0.0005586147308349609	before-clickbench_mt_local.query19.run22
+purging jemalloc arenas	0	0.0005300045013427734	before-clickbench_mt_local.query19.run23
+purging jemalloc arenas	0	0.0006024837493896484	before-clickbench_mt_local.query19.run24
+purging jemalloc arenas	0	0.000545501708984375	before-clickbench_mt_local.query19.run25
+purging jemalloc arenas	0	0.0005278587341308594	before-clickbench_mt_local.query19.run26
+purging jemalloc arenas	0	0.000606536865234375	before-clickbench_mt_local.query19.run27
+purging jemalloc arenas	0	0.0005247592926025391	before-clickbench_mt_local.query19.run28
+purging jemalloc arenas	0	0.0005753040313720703	before-clickbench_mt_local.query19.run29
+query	19	clickbench_mt_local.query19.run0	0	0.0035262107849121094
+query	19	clickbench_mt_local.query19.run1	0	0.003110170364379883
+query	19	clickbench_mt_local.query19.run2	0	0.0031278133392333984
+query	19	clickbench_mt_local.query19.run3	0	0.0029845237731933594
+query	19	clickbench_mt_local.query19.run4	0	0.002976655960083008
+query	19	clickbench_mt_local.query19.run5	0	0.0029332637786865234
+query	19	clickbench_mt_local.query19.run6	0	0.003031015396118164
+query	19	clickbench_mt_local.query19.run7	0	0.0029332637786865234
+query	19	clickbench_mt_local.query19.run8	0	0.002920389175415039
+query	19	clickbench_mt_local.query19.run9	0	0.002975940704345703
+query	19	clickbench_mt_local.query19.run10	0	0.0028798580169677734
+query	19	clickbench_mt_local.query19.run11	0	0.0029430389404296875
+query	19	clickbench_mt_local.query19.run12	0	0.0029032230377197266
+query	19	clickbench_mt_local.query19.run13	0	0.002906322479248047
+query	19	clickbench_mt_local.query19.run14	0	0.0028536319732666016
+query	19	clickbench_mt_local.query19.run15	0	0.002948284149169922
+query	19	clickbench_mt_local.query19.run16	0	0.0028502941131591797
+query	19	clickbench_mt_local.query19.run17	0	0.0028543472290039062
+query	19	clickbench_mt_local.query19.run18	0	0.002889394760131836
+query	19	clickbench_mt_local.query19.run19	0	0.0029306411743164062
+query	19	clickbench_mt_local.query19.run20	0	0.002876758575439453
+query	19	clickbench_mt_local.query19.run21	0	0.0028955936431884766
+query	19	clickbench_mt_local.query19.run22	0	0.002886056900024414
+query	19	clickbench_mt_local.query19.run23	0	0.0028672218322753906
+query	19	clickbench_mt_local.query19.run24	0	0.0028603076934814453
+query	19	clickbench_mt_local.query19.run25	0	0.0029435157775878906
+query	19	clickbench_mt_local.query19.run26	0	0.0029594898223876953
+query	19	clickbench_mt_local.query19.run27	0	0.002869129180908203
+query	19	clickbench_mt_local.query19.run28	0	0.002872467041015625
+query	19	clickbench_mt_local.query19.run29	0	0.0028498172760009766
+client-time	19	0.11092703799977244	0.08835864067077637
+median	19	0.002913355827331543
+display-name	20	SELECT COUNT(*) FROM mt_local.hits WHERE URL LIKE '%google%'
+purging jemalloc arenas	0	0.0005359649658203125	before-query-20
+prewarm	20	clickbench_mt_local.query20.prewarm0	0	0.3107733726501465
+purging jemalloc arenas	0	0.002391338348388672	before-clickbench_mt_local.query20.run0
+purging jemalloc arenas	0	0.0022144317626953125	before-clickbench_mt_local.query20.run1
+purging jemalloc arenas	0	0.0021157264709472656	before-clickbench_mt_local.query20.run2
+purging jemalloc arenas	0	0.0022096633911132812	before-clickbench_mt_local.query20.run3
+purging jemalloc arenas	0	0.002244710922241211	before-clickbench_mt_local.query20.run4
+purging jemalloc arenas	0	0.0028002262115478516	before-clickbench_mt_local.query20.run5
+purging jemalloc arenas	0	0.001969575881958008	before-clickbench_mt_local.query20.run6
+query	20	clickbench_mt_local.query20.run0	0	0.08617019653320312
+query	20	clickbench_mt_local.query20.run1	0	0.08705615997314453
+query	20	clickbench_mt_local.query20.run2	0	0.08651614189147949
+query	20	clickbench_mt_local.query20.run3	0	0.08781147003173828
+query	20	clickbench_mt_local.query20.run4	0	0.08614921569824219
+query	20	clickbench_mt_local.query20.run5	0	0.08663105964660645
+query	20	clickbench_mt_local.query20.run6	0	0.08624529838562012
+client-time	20	0.624014132999946	0.6065795421600342
+median	20	0.08651614189147949
+display-name	21	SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM mt_local.hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.002250194549560547	before-query-21
+prewarm	21	clickbench_mt_local.query21.prewarm0	0	0.3469839096069336
+purging jemalloc arenas	0	0.0024962425231933594	before-clickbench_mt_local.query21.run0
+purging jemalloc arenas	0	0.0020122528076171875	before-clickbench_mt_local.query21.run1
+purging jemalloc arenas	0	0.0017521381378173828	before-clickbench_mt_local.query21.run2
+purging jemalloc arenas	0	0.001748800277709961	before-clickbench_mt_local.query21.run3
+purging jemalloc arenas	0	0.0016779899597167969	before-clickbench_mt_local.query21.run4
+purging jemalloc arenas	0	0.0016565322875976562	before-clickbench_mt_local.query21.run5
+purging jemalloc arenas	0	0.002031087875366211	before-clickbench_mt_local.query21.run6
+query	21	clickbench_mt_local.query21.run0	0	0.02651667594909668
+query	21	clickbench_mt_local.query21.run1	0	0.025784730911254883
+query	21	clickbench_mt_local.query21.run2	0	0.024792909622192383
+query	21	clickbench_mt_local.query21.run3	0	0.024770021438598633
+query	21	clickbench_mt_local.query21.run4	0	0.024813175201416016
+query	21	clickbench_mt_local.query21.run5	0	0.025206804275512695
+query	21	clickbench_mt_local.query21.run6	0	0.02633810043334961
+client-time	21	0.1930620610000915	0.1782224178314209
+median	21	0.025206804275512695
+display-name	22	SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM mt_local.hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.002049684524536133	before-query-22
+prewarm	22	clickbench_mt_local.query22.prewarm0	0	0.5638930797576904
+purging jemalloc arenas	0	0.0044939517974853516	before-clickbench_mt_local.query22.run0
+purging jemalloc arenas	0	0.003385782241821289	before-clickbench_mt_local.query22.run1
+purging jemalloc arenas	0	0.004642009735107422	before-clickbench_mt_local.query22.run2
+purging jemalloc arenas	0	0.004797697067260742	before-clickbench_mt_local.query22.run3
+purging jemalloc arenas	0	0.0044782161712646484	before-clickbench_mt_local.query22.run4
+purging jemalloc arenas	0	0.0036025047302246094	before-clickbench_mt_local.query22.run5
+purging jemalloc arenas	0	0.004187345504760742	before-clickbench_mt_local.query22.run6
+query	22	clickbench_mt_local.query22.run0	0	0.292893648147583
+query	22	clickbench_mt_local.query22.run1	0	0.2993431091308594
+query	22	clickbench_mt_local.query22.run2	0	0.3023695945739746
+query	22	clickbench_mt_local.query22.run3	0	0.2984929084777832
+query	22	clickbench_mt_local.query22.run4	0	0.30153918266296387
+query	22	clickbench_mt_local.query22.run5	0	0.29975366592407227
+query	22	clickbench_mt_local.query22.run6	0	0.2947874069213867
+client-time	22	2.1203776670004117	2.089179515838623
+median	22	0.2993431091308594
+display-name	23	SELECT * FROM mt_local.hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
+purging jemalloc arenas	0	0.003515958786010742	before-query-23
+prewarm	23	clickbench_mt_local.query23.prewarm0	0	0.24918556213378906
+purging jemalloc arenas	0	0.011460542678833008	before-clickbench_mt_local.query23.run0
+purging jemalloc arenas	0	0.009208440780639648	before-clickbench_mt_local.query23.run1
+purging jemalloc arenas	0	0.01031494140625	before-clickbench_mt_local.query23.run2
+purging jemalloc arenas	0	0.008308887481689453	before-clickbench_mt_local.query23.run3
+purging jemalloc arenas	0	0.010632991790771484	before-clickbench_mt_local.query23.run4
+purging jemalloc arenas	0	0.014402389526367188	before-clickbench_mt_local.query23.run5
+purging jemalloc arenas	0	0.007164716720581055	before-clickbench_mt_local.query23.run6
+query	23	clickbench_mt_local.query23.run0	0	0.08101868629455566
+query	23	clickbench_mt_local.query23.run1	0	0.07704901695251465
+query	23	clickbench_mt_local.query23.run2	0	0.07490921020507812
+query	23	clickbench_mt_local.query23.run3	0	0.07653617858886719
+query	23	clickbench_mt_local.query23.run4	0	0.07697868347167969
+query	23	clickbench_mt_local.query23.run5	0	0.07646393775939941
+query	23	clickbench_mt_local.query23.run6	0	0.07494258880615234
+client-time	23	0.6111233960000391	0.5378983020782471
+median	23	0.07653617858886719
+display-name	24	SELECT SearchPhrase FROM mt_local.hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10
+purging jemalloc arenas	0	0.008862972259521484	before-query-24
+prewarm	24	clickbench_mt_local.query24.prewarm0	0	0.04540085792541504
+purging jemalloc arenas	0	0.0038878917694091797	before-clickbench_mt_local.query24.run0
+purging jemalloc arenas	0	0.0024487972259521484	before-clickbench_mt_local.query24.run1
+purging jemalloc arenas	0	0.001977205276489258	before-clickbench_mt_local.query24.run2
+purging jemalloc arenas	0	0.0018208026885986328	before-clickbench_mt_local.query24.run3
+purging jemalloc arenas	0	0.0023462772369384766	before-clickbench_mt_local.query24.run4
+purging jemalloc arenas	0	0.002406597137451172	before-clickbench_mt_local.query24.run5
+purging jemalloc arenas	0	0.0022449493408203125	before-clickbench_mt_local.query24.run6
+purging jemalloc arenas	0	0.002168893814086914	before-clickbench_mt_local.query24.run7
+purging jemalloc arenas	0	0.0024454593658447266	before-clickbench_mt_local.query24.run8
+purging jemalloc arenas	0	0.0023169517517089844	before-clickbench_mt_local.query24.run9
+purging jemalloc arenas	0	0.002402067184448242	before-clickbench_mt_local.query24.run10
+purging jemalloc arenas	0	0.002440214157104492	before-clickbench_mt_local.query24.run11
+purging jemalloc arenas	0	0.0024886131286621094	before-clickbench_mt_local.query24.run12
+purging jemalloc arenas	0	0.002298116683959961	before-clickbench_mt_local.query24.run13
+purging jemalloc arenas	0	0.002266407012939453	before-clickbench_mt_local.query24.run14
+purging jemalloc arenas	0	0.0027151107788085938	before-clickbench_mt_local.query24.run15
+purging jemalloc arenas	0	0.0021295547485351562	before-clickbench_mt_local.query24.run16
+purging jemalloc arenas	0	0.002103567123413086	before-clickbench_mt_local.query24.run17
+purging jemalloc arenas	0	0.0020575523376464844	before-clickbench_mt_local.query24.run18
+purging jemalloc arenas	0	0.002120494842529297	before-clickbench_mt_local.query24.run19
+purging jemalloc arenas	0	0.002094268798828125	before-clickbench_mt_local.query24.run20
+purging jemalloc arenas	0	0.0021295547485351562	before-clickbench_mt_local.query24.run21
+purging jemalloc arenas	0	0.0021376609802246094	before-clickbench_mt_local.query24.run22
+purging jemalloc arenas	0	0.002162456512451172	before-clickbench_mt_local.query24.run23
+purging jemalloc arenas	0	0.002103090286254883	before-clickbench_mt_local.query24.run24
+purging jemalloc arenas	0	0.0021147727966308594	before-clickbench_mt_local.query24.run25
+purging jemalloc arenas	0	0.0021066665649414062	before-clickbench_mt_local.query24.run26
+purging jemalloc arenas	0	0.002057313919067383	before-clickbench_mt_local.query24.run27
+purging jemalloc arenas	0	0.0020749568939208984	before-clickbench_mt_local.query24.run28
+purging jemalloc arenas	0	0.001972198486328125	before-clickbench_mt_local.query24.run29
+query	24	clickbench_mt_local.query24.run0	0	0.011056900024414062
+query	24	clickbench_mt_local.query24.run1	0	0.01210927963256836
+query	24	clickbench_mt_local.query24.run2	0	0.011763334274291992
+query	24	clickbench_mt_local.query24.run3	0	0.011905908584594727
+query	24	clickbench_mt_local.query24.run4	0	0.011999368667602539
+query	24	clickbench_mt_local.query24.run5	0	0.01214146614074707
+query	24	clickbench_mt_local.query24.run6	0	0.01166987419128418
+query	24	clickbench_mt_local.query24.run7	0	0.011703252792358398
+query	24	clickbench_mt_local.query24.run8	0	0.012149810791015625
+query	24	clickbench_mt_local.query24.run9	0	0.011743783950805664
+query	24	clickbench_mt_local.query24.run10	0	0.011431217193603516
+query	24	clickbench_mt_local.query24.run11	0	0.01205587387084961
+query	24	clickbench_mt_local.query24.run12	0	0.011905670166015625
+query	24	clickbench_mt_local.query24.run13	0	0.011708259582519531
+query	24	clickbench_mt_local.query24.run14	0	0.011742591857910156
+query	24	clickbench_mt_local.query24.run15	0	0.011762857437133789
+query	24	clickbench_mt_local.query24.run16	0	0.011594295501708984
+query	24	clickbench_mt_local.query24.run17	0	0.01185917854309082
+query	24	clickbench_mt_local.query24.run18	0	0.011698007583618164
+query	24	clickbench_mt_local.query24.run19	0	0.011731386184692383
+query	24	clickbench_mt_local.query24.run20	0	0.011621475219726562
+query	24	clickbench_mt_local.query24.run21	0	0.011843681335449219
+query	24	clickbench_mt_local.query24.run22	0	0.01263427734375
+query	24	clickbench_mt_local.query24.run23	0	0.012103080749511719
+query	24	clickbench_mt_local.query24.run24	0	0.01199030876159668
+query	24	clickbench_mt_local.query24.run25	0	0.012100458145141602
+query	24	clickbench_mt_local.query24.run26	0	0.011629343032836914
+query	24	clickbench_mt_local.query24.run27	0	0.011717796325683594
+query	24	clickbench_mt_local.query24.run28	0	0.011368513107299805
+query	24	clickbench_mt_local.query24.run29	0	0.011777639389038086
+client-time	24	0.4287087679999786	0.3545188903808594
+median	24	0.01176309585571289
+display-name	25	SELECT SearchPhrase FROM mt_local.hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.0020711421966552734	before-query-25
+prewarm	25	clickbench_mt_local.query25.prewarm0	0	0.07370305061340332
+purging jemalloc arenas	0	0.00330352783203125	before-clickbench_mt_local.query25.run0
+purging jemalloc arenas	0	0.0018057823181152344	before-clickbench_mt_local.query25.run1
+purging jemalloc arenas	0	0.0016133785247802734	before-clickbench_mt_local.query25.run2
+purging jemalloc arenas	0	0.0016307830810546875	before-clickbench_mt_local.query25.run3
+purging jemalloc arenas	0	0.0015811920166015625	before-clickbench_mt_local.query25.run4
+purging jemalloc arenas	0	0.0016832351684570312	before-clickbench_mt_local.query25.run5
+purging jemalloc arenas	0	0.001470327377319336	before-clickbench_mt_local.query25.run6
+purging jemalloc arenas	0	0.0014295578002929688	before-clickbench_mt_local.query25.run7
+purging jemalloc arenas	0	0.0014109611511230469	before-clickbench_mt_local.query25.run8
+purging jemalloc arenas	0	0.0013539791107177734	before-clickbench_mt_local.query25.run9
+purging jemalloc arenas	0	0.0014064311981201172	before-clickbench_mt_local.query25.run10
+purging jemalloc arenas	0	0.0017132759094238281	before-clickbench_mt_local.query25.run11
+purging jemalloc arenas	0	0.0013883113861083984	before-clickbench_mt_local.query25.run12
+purging jemalloc arenas	0	0.0015821456909179688	before-clickbench_mt_local.query25.run13
+purging jemalloc arenas	0	0.0022149085998535156	before-clickbench_mt_local.query25.run14
+purging jemalloc arenas	0	0.0015261173248291016	before-clickbench_mt_local.query25.run15
+purging jemalloc arenas	0	0.0016493797302246094	before-clickbench_mt_local.query25.run16
+purging jemalloc arenas	0	0.0016341209411621094	before-clickbench_mt_local.query25.run17
+purging jemalloc arenas	0	0.001573801040649414	before-clickbench_mt_local.query25.run18
+purging jemalloc arenas	0	0.0014729499816894531	before-clickbench_mt_local.query25.run19
+purging jemalloc arenas	0	0.001394033432006836	before-clickbench_mt_local.query25.run20
+purging jemalloc arenas	0	0.0014274120330810547	before-clickbench_mt_local.query25.run21
+purging jemalloc arenas	0	0.0014812946319580078	before-clickbench_mt_local.query25.run22
+purging jemalloc arenas	0	0.0014679431915283203	before-clickbench_mt_local.query25.run23
+purging jemalloc arenas	0	0.0015993118286132812	before-clickbench_mt_local.query25.run24
+purging jemalloc arenas	0	0.001508474349975586	before-clickbench_mt_local.query25.run25
+purging jemalloc arenas	0	0.0015330314636230469	before-clickbench_mt_local.query25.run26
+purging jemalloc arenas	0	0.0014438629150390625	before-clickbench_mt_local.query25.run27
+purging jemalloc arenas	0	0.0014405250549316406	before-clickbench_mt_local.query25.run28
+purging jemalloc arenas	0	0.0014903545379638672	before-clickbench_mt_local.query25.run29
+query	25	clickbench_mt_local.query25.run0	0	0.01405477523803711
+query	25	clickbench_mt_local.query25.run1	0	0.010384798049926758
+query	25	clickbench_mt_local.query25.run2	0	0.009583711624145508
+query	25	clickbench_mt_local.query25.run3	0	0.009628057479858398
+query	25	clickbench_mt_local.query25.run4	0	0.009223222732543945
+query	25	clickbench_mt_local.query25.run5	0	0.009717702865600586
+query	25	clickbench_mt_local.query25.run6	0	0.00883340835571289
+query	25	clickbench_mt_local.query25.run7	0	0.008481979370117188
+query	25	clickbench_mt_local.query25.run8	0	0.008645772933959961
+query	25	clickbench_mt_local.query25.run9	0	0.008453607559204102
+query	25	clickbench_mt_local.query25.run10	0	0.008743524551391602
+query	25	clickbench_mt_local.query25.run11	0	0.008559942245483398
+query	25	clickbench_mt_local.query25.run12	0	0.00982213020324707
+query	25	clickbench_mt_local.query25.run13	0	0.008975505828857422
+query	25	clickbench_mt_local.query25.run14	0	0.00846552848815918
+query	25	clickbench_mt_local.query25.run15	0	0.008767843246459961
+query	25	clickbench_mt_local.query25.run16	0	0.00914621353149414
+query	25	clickbench_mt_local.query25.run17	0	0.009075403213500977
+query	25	clickbench_mt_local.query25.run18	0	0.00899052619934082
+query	25	clickbench_mt_local.query25.run19	0	0.008584737777709961
+query	25	clickbench_mt_local.query25.run20	0	0.00853729248046875
+query	25	clickbench_mt_local.query25.run21	0	0.008433341979980469
+query	25	clickbench_mt_local.query25.run22	0	0.00861978530883789
+query	25	clickbench_mt_local.query25.run23	0	0.008882522583007812
+query	25	clickbench_mt_local.query25.run24	0	0.008925199508666992
+query	25	clickbench_mt_local.query25.run25	0	0.008910417556762695
+query	25	clickbench_mt_local.query25.run26	0	0.008675336837768555
+query	25	clickbench_mt_local.query25.run27	0	0.008653640747070312
+query	25	clickbench_mt_local.query25.run28	0	0.008715629577636719
+query	25	clickbench_mt_local.query25.run29	0	0.009089946746826172
+client-time	25	0.327642712999932	0.27358150482177734
+median	25	0.008857965469360352
+display-name	26	SELECT SearchPhrase FROM mt_local.hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.001608133316040039	before-query-26
+prewarm	26	clickbench_mt_local.query26.prewarm0	0	0.04342484474182129
+purging jemalloc arenas	0	0.002774477005004883	before-clickbench_mt_local.query26.run0
+purging jemalloc arenas	0	0.0018382072448730469	before-clickbench_mt_local.query26.run1
+purging jemalloc arenas	0	0.002232074737548828	before-clickbench_mt_local.query26.run2
+purging jemalloc arenas	0	0.0021026134490966797	before-clickbench_mt_local.query26.run3
+purging jemalloc arenas	0	0.002132415771484375	before-clickbench_mt_local.query26.run4
+purging jemalloc arenas	0	0.0021173954010009766	before-clickbench_mt_local.query26.run5
+purging jemalloc arenas	0	0.002096414566040039	before-clickbench_mt_local.query26.run6
+purging jemalloc arenas	0	0.0021920204162597656	before-clickbench_mt_local.query26.run7
+purging jemalloc arenas	0	0.00212860107421875	before-clickbench_mt_local.query26.run8
+purging jemalloc arenas	0	0.0021376609802246094	before-clickbench_mt_local.query26.run9
+purging jemalloc arenas	0	0.0022253990173339844	before-clickbench_mt_local.query26.run10
+purging jemalloc arenas	0	0.0023381710052490234	before-clickbench_mt_local.query26.run11
+purging jemalloc arenas	0	0.0021653175354003906	before-clickbench_mt_local.query26.run12
+purging jemalloc arenas	0	0.002033233642578125	before-clickbench_mt_local.query26.run13
+purging jemalloc arenas	0	0.002097606658935547	before-clickbench_mt_local.query26.run14
+purging jemalloc arenas	0	0.0021517276763916016	before-clickbench_mt_local.query26.run15
+purging jemalloc arenas	0	0.0021729469299316406	before-clickbench_mt_local.query26.run16
+purging jemalloc arenas	0	0.002269744873046875	before-clickbench_mt_local.query26.run17
+purging jemalloc arenas	0	0.002084493637084961	before-clickbench_mt_local.query26.run18
+purging jemalloc arenas	0	0.002019166946411133	before-clickbench_mt_local.query26.run19
+purging jemalloc arenas	0	0.002173185348510742	before-clickbench_mt_local.query26.run20
+purging jemalloc arenas	0	0.0020956993103027344	before-clickbench_mt_local.query26.run21
+purging jemalloc arenas	0	0.002112150192260742	before-clickbench_mt_local.query26.run22
+purging jemalloc arenas	0	0.0022373199462890625	before-clickbench_mt_local.query26.run23
+purging jemalloc arenas	0	0.002119302749633789	before-clickbench_mt_local.query26.run24
+purging jemalloc arenas	0	0.0020880699157714844	before-clickbench_mt_local.query26.run25
+purging jemalloc arenas	0	0.0020933151245117188	before-clickbench_mt_local.query26.run26
+purging jemalloc arenas	0	0.0020470619201660156	before-clickbench_mt_local.query26.run27
+purging jemalloc arenas	0	0.002049684524536133	before-clickbench_mt_local.query26.run28
+purging jemalloc arenas	0	0.0020134449005126953	before-clickbench_mt_local.query26.run29
+query	26	clickbench_mt_local.query26.run0	0	0.011799812316894531
+query	26	clickbench_mt_local.query26.run1	0	0.012345552444458008
+query	26	clickbench_mt_local.query26.run2	0	0.011933088302612305
+query	26	clickbench_mt_local.query26.run3	0	0.011646747589111328
+query	26	clickbench_mt_local.query26.run4	0	0.011848688125610352
+query	26	clickbench_mt_local.query26.run5	0	0.011550426483154297
+query	26	clickbench_mt_local.query26.run6	0	0.011636495590209961
+query	26	clickbench_mt_local.query26.run7	0	0.011636734008789062
+query	26	clickbench_mt_local.query26.run8	0	0.011866569519042969
+query	26	clickbench_mt_local.query26.run9	0	0.011834144592285156
+query	26	clickbench_mt_local.query26.run10	0	0.012274980545043945
+query	26	clickbench_mt_local.query26.run11	0	0.01229405403137207
+query	26	clickbench_mt_local.query26.run12	0	0.011706113815307617
+query	26	clickbench_mt_local.query26.run13	0	0.011492013931274414
+query	26	clickbench_mt_local.query26.run14	0	0.011719942092895508
+query	26	clickbench_mt_local.query26.run15	0	0.01214289665222168
+query	26	clickbench_mt_local.query26.run16	0	0.012096166610717773
+query	26	clickbench_mt_local.query26.run17	0	0.011988639831542969
+query	26	clickbench_mt_local.query26.run18	0	0.011577129364013672
+query	26	clickbench_mt_local.query26.run19	0	0.01154470443725586
+query	26	clickbench_mt_local.query26.run20	0	0.01201629638671875
+query	26	clickbench_mt_local.query26.run21	0	0.011646509170532227
+query	26	clickbench_mt_local.query26.run22	0	0.012068033218383789
+query	26	clickbench_mt_local.query26.run23	0	0.01183176040649414
+query	26	clickbench_mt_local.query26.run24	0	0.011996746063232422
+query	26	clickbench_mt_local.query26.run25	0	0.01176595687866211
+query	26	clickbench_mt_local.query26.run26	0	0.011862993240356445
+query	26	clickbench_mt_local.query26.run27	0	0.011610746383666992
+query	26	clickbench_mt_local.query26.run28	0	0.011590719223022461
+query	26	clickbench_mt_local.query26.run29	0	0.01172494888305664
+client-time	26	0.4257522389998485	0.35504961013793945
+median	26	0.011815786361694336
+display-name	27	SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM mt_local.hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25
+purging jemalloc arenas	0	0.002069234848022461	before-query-27
+prewarm	27	clickbench_mt_local.query27.prewarm0	0	0.06347179412841797
+purging jemalloc arenas	0	0.0019450187683105469	before-clickbench_mt_local.query27.run0
+purging jemalloc arenas	0	0.0018091201782226562	before-clickbench_mt_local.query27.run1
+purging jemalloc arenas	0	0.0018622875213623047	before-clickbench_mt_local.query27.run2
+purging jemalloc arenas	0	0.0018496513366699219	before-clickbench_mt_local.query27.run3
+purging jemalloc arenas	0	0.0019621849060058594	before-clickbench_mt_local.query27.run4
+purging jemalloc arenas	0	0.002923727035522461	before-clickbench_mt_local.query27.run5
+purging jemalloc arenas	0	0.0022954940795898438	before-clickbench_mt_local.query27.run6
+query	27	clickbench_mt_local.query27.run0	0	0.06221485137939453
+query	27	clickbench_mt_local.query27.run1	0	0.062238216400146484
+query	27	clickbench_mt_local.query27.run2	0	0.06257081031799316
+query	27	clickbench_mt_local.query27.run3	0	0.06262898445129395
+query	27	clickbench_mt_local.query27.run4	0	0.06266140937805176
+query	27	clickbench_mt_local.query27.run5	0	0.06226801872253418
+query	27	clickbench_mt_local.query27.run6	0	0.06217622756958008
+client-time	27	0.4531876290002401	0.43675851821899414
+median	27	0.06226801872253418
+display-name	28	SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM mt_local.hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25
+purging jemalloc arenas	0	0.0018687248229980469	before-query-28
+prewarm	28	clickbench_mt_local.query28.prewarm0	0	0.7957217693328857
+purging jemalloc arenas	0	0.02527141571044922	before-clickbench_mt_local.query28.run0
+purging jemalloc arenas	0	0.025763511657714844	before-clickbench_mt_local.query28.run1
+purging jemalloc arenas	0	0.024094343185424805	before-clickbench_mt_local.query28.run2
+purging jemalloc arenas	0	0.028110742568969727	before-clickbench_mt_local.query28.run3
+purging jemalloc arenas	0	0.018543004989624023	before-clickbench_mt_local.query28.run4
+purging jemalloc arenas	0	0.02169632911682129	before-clickbench_mt_local.query28.run5
+purging jemalloc arenas	0	0.030027151107788086	before-clickbench_mt_local.query28.run6
+query	28	clickbench_mt_local.query28.run0	0	0.7299823760986328
+query	28	clickbench_mt_local.query28.run1	0	0.7346856594085693
+query	28	clickbench_mt_local.query28.run2	0	0.7428488731384277
+query	28	clickbench_mt_local.query28.run3	0	1.0809736251831055
+query	28	clickbench_mt_local.query28.run4	0	0.7189812660217285
+query	28	clickbench_mt_local.query28.run5	0	0.7150208950042725
+query	28	clickbench_mt_local.query28.run6	0	0.7304801940917969
+client-time	28	5.628346203000092	5.452972888946533
+median	28	0.7304801940917969
+display-name	29	SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(Reso...(29)
+purging jemalloc arenas	0	0.03281593322753906	before-query-29
+prewarm	29	clickbench_mt_local.query29.prewarm0	0	0.01735663414001465
+purging jemalloc arenas	0	0.0009360313415527344	before-clickbench_mt_local.query29.run0
+purging jemalloc arenas	0	0.0009129047393798828	before-clickbench_mt_local.query29.run1
+purging jemalloc arenas	0	0.00081634521484375	before-clickbench_mt_local.query29.run2
+purging jemalloc arenas	0	0.0007746219635009766	before-clickbench_mt_local.query29.run3
+purging jemalloc arenas	0	0.0007588863372802734	before-clickbench_mt_local.query29.run4
+purging jemalloc arenas	0	0.0007519721984863281	before-clickbench_mt_local.query29.run5
+purging jemalloc arenas	0	0.0007946491241455078	before-clickbench_mt_local.query29.run6
+purging jemalloc arenas	0	0.0007877349853515625	before-clickbench_mt_local.query29.run7
+purging jemalloc arenas	0	0.0007519721984863281	before-clickbench_mt_local.query29.run8
+purging jemalloc arenas	0	0.001096963882446289	before-clickbench_mt_local.query29.run9
+purging jemalloc arenas	0	0.0006880760192871094	before-clickbench_mt_local.query29.run10
+purging jemalloc arenas	0	0.0007503032684326172	before-clickbench_mt_local.query29.run11
+purging jemalloc arenas	0	0.0007798671722412109	before-clickbench_mt_local.query29.run12
+purging jemalloc arenas	0	0.0009720325469970703	before-clickbench_mt_local.query29.run13
+purging jemalloc arenas	0	0.0012586116790771484	before-clickbench_mt_local.query29.run14
+purging jemalloc arenas	0	0.0007660388946533203	before-clickbench_mt_local.query29.run15
+purging jemalloc arenas	0	0.0007398128509521484	before-clickbench_mt_local.query29.run16
+purging jemalloc arenas	0	0.0007202625274658203	before-clickbench_mt_local.query29.run17
+purging jemalloc arenas	0	0.0007421970367431641	before-clickbench_mt_local.query29.run18
+purging jemalloc arenas	0	0.0013740062713623047	before-clickbench_mt_local.query29.run19
+purging jemalloc arenas	0	0.001165151596069336	before-clickbench_mt_local.query29.run20
+purging jemalloc arenas	0	0.0007910728454589844	before-clickbench_mt_local.query29.run21
+purging jemalloc arenas	0	0.0007767677307128906	before-clickbench_mt_local.query29.run22
+purging jemalloc arenas	0	0.0007073879241943359	before-clickbench_mt_local.query29.run23
+purging jemalloc arenas	0	0.0007071495056152344	before-clickbench_mt_local.query29.run24
+purging jemalloc arenas	0	0.0007498264312744141	before-clickbench_mt_local.query29.run25
+purging jemalloc arenas	0	0.0007236003875732422	before-clickbench_mt_local.query29.run26
+purging jemalloc arenas	0	0.0007135868072509766	before-clickbench_mt_local.query29.run27
+purging jemalloc arenas	0	0.001447916030883789	before-clickbench_mt_local.query29.run28
+purging jemalloc arenas	0	0.0008096694946289062	before-clickbench_mt_local.query29.run29
+query	29	clickbench_mt_local.query29.run0	0	0.015872716903686523
+query	29	clickbench_mt_local.query29.run1	0	0.016356468200683594
+query	29	clickbench_mt_local.query29.run2	0	0.015359640121459961
+query	29	clickbench_mt_local.query29.run3	0	0.015161275863647461
+query	29	clickbench_mt_local.query29.run4	0	0.015035152435302734
+query	29	clickbench_mt_local.query29.run5	0	0.015064239501953125
+query	29	clickbench_mt_local.query29.run6	0	0.015058279037475586
+query	29	clickbench_mt_local.query29.run7	0	0.015123605728149414
+query	29	clickbench_mt_local.query29.run8	0	0.015056848526000977
+query	29	clickbench_mt_local.query29.run9	0	0.015128850936889648
+query	29	clickbench_mt_local.query29.run10	0	0.015488147735595703
+query	29	clickbench_mt_local.query29.run11	0	0.015824079513549805
+query	29	clickbench_mt_local.query29.run12	0	0.016098499298095703
+query	29	clickbench_mt_local.query29.run13	0	0.01639533042907715
+query	29	clickbench_mt_local.query29.run14	0	0.015721559524536133
+query	29	clickbench_mt_local.query29.run15	0	0.015443086624145508
+query	29	clickbench_mt_local.query29.run16	0	0.014988183975219727
+query	29	clickbench_mt_local.query29.run17	0	0.014933109283447266
+query	29	clickbench_mt_local.query29.run18	0	0.015547990798950195
+query	29	clickbench_mt_local.query29.run19	0	0.015515327453613281
+query	29	clickbench_mt_local.query29.run20	0	0.015041828155517578
+query	29	clickbench_mt_local.query29.run21	0	0.014920711517333984
+query	29	clickbench_mt_local.query29.run22	0	0.01483464241027832
+query	29	clickbench_mt_local.query29.run23	0	0.014813661575317383
+query	29	clickbench_mt_local.query29.run24	0	0.015018939971923828
+query	29	clickbench_mt_local.query29.run25	0	0.014845132827758789
+query	29	clickbench_mt_local.query29.run26	0	0.014763355255126953
+query	29	clickbench_mt_local.query29.run27	0	0.015649080276489258
+query	29	clickbench_mt_local.query29.run28	0	0.015438079833984375
+query	29	clickbench_mt_local.query29.run29	0	0.015375375747680664
+client-time	29	0.49028480000015406	0.4598731994628906
+median	29	0.015145063400268555
+display-name	30	SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM mt_local.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.0007693767547607422	before-query-30
+prewarm	30	clickbench_mt_local.query30.prewarm0	0	0.09102416038513184
+purging jemalloc arenas	0	0.0055501461029052734	before-clickbench_mt_local.query30.run0
+purging jemalloc arenas	0	0.004685878753662109	before-clickbench_mt_local.query30.run1
+purging jemalloc arenas	0	0.004973888397216797	before-clickbench_mt_local.query30.run2
+purging jemalloc arenas	0	0.004775285720825195	before-clickbench_mt_local.query30.run3
+purging jemalloc arenas	0	0.004984855651855469	before-clickbench_mt_local.query30.run4
+purging jemalloc arenas	0	0.006099700927734375	before-clickbench_mt_local.query30.run5
+purging jemalloc arenas	0	0.006234645843505859	before-clickbench_mt_local.query30.run6
+query	30	clickbench_mt_local.query30.run0	0	0.08529996871948242
+query	30	clickbench_mt_local.query30.run1	0	0.0873270034790039
+query	30	clickbench_mt_local.query30.run2	0	0.08501791954040527
+query	30	clickbench_mt_local.query30.run3	0	0.08677983283996582
+query	30	clickbench_mt_local.query30.run4	0	0.08708882331848145
+query	30	clickbench_mt_local.query30.run5	0	0.08586573600769043
+query	30	clickbench_mt_local.query30.run6	0	0.08603549003601074
+client-time	30	0.6424525049997101	0.60341477394104
+median	30	0.08603549003601074
+display-name	31	SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM mt_local.hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.009695291519165039	before-query-31
+prewarm	31	clickbench_mt_local.query31.prewarm0	0	0.16527128219604492
+purging jemalloc arenas	0	0.009422779083251953	before-clickbench_mt_local.query31.run0
+purging jemalloc arenas	0	0.006219387054443359	before-clickbench_mt_local.query31.run1
+purging jemalloc arenas	0	0.0070879459381103516	before-clickbench_mt_local.query31.run2
+purging jemalloc arenas	0	0.00707244873046875	before-clickbench_mt_local.query31.run3
+purging jemalloc arenas	0	0.008319854736328125	before-clickbench_mt_local.query31.run4
+purging jemalloc arenas	0	0.0072765350341796875	before-clickbench_mt_local.query31.run5
+purging jemalloc arenas	0	0.0075359344482421875	before-clickbench_mt_local.query31.run6
+query	31	clickbench_mt_local.query31.run0	0	0.10985946655273438
+query	31	clickbench_mt_local.query31.run1	0	0.10906457901000977
+query	31	clickbench_mt_local.query31.run2	0	0.10850858688354492
+query	31	clickbench_mt_local.query31.run3	0	0.10600662231445312
+query	31	clickbench_mt_local.query31.run4	0	0.10915899276733398
+query	31	clickbench_mt_local.query31.run5	0	0.11932587623596191
+query	31	clickbench_mt_local.query31.run6	0	0.1080777645111084
+client-time	31	0.8245087949999288	0.7700018882751465
+median	31	0.10906457901000977
+display-name	32	SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM mt_local.hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.008366584777832031	before-query-32
+prewarm	32	clickbench_mt_local.query32.prewarm0	0	0.25042128562927246
+purging jemalloc arenas	0	0.022833585739135742	before-clickbench_mt_local.query32.run0
+purging jemalloc arenas	0	0.021045207977294922	before-clickbench_mt_local.query32.run1
+purging jemalloc arenas	0	0.01976943016052246	before-clickbench_mt_local.query32.run2
+purging jemalloc arenas	0	0.022159099578857422	before-clickbench_mt_local.query32.run3
+purging jemalloc arenas	0	0.022176504135131836	before-clickbench_mt_local.query32.run4
+purging jemalloc arenas	0	0.01968073844909668	before-clickbench_mt_local.query32.run5
+purging jemalloc arenas	0	0.019414663314819336	before-clickbench_mt_local.query32.run6
+query	32	clickbench_mt_local.query32.run0	0	0.25017452239990234
+query	32	clickbench_mt_local.query32.run1	0	0.3549468517303467
+query	32	clickbench_mt_local.query32.run2	0	0.2521500587463379
+query	32	clickbench_mt_local.query32.run3	0	0.25588393211364746
+query	32	clickbench_mt_local.query32.run4	0	0.25631260871887207
+query	32	clickbench_mt_local.query32.run5	0	0.24927306175231934
+query	32	clickbench_mt_local.query32.run6	0	0.24811816215515137
+client-time	32	2.0158692929999233	1.8668591976165771
+median	32	0.2521500587463379
+display-name	33	SELECT URL, COUNT(*) AS c FROM mt_local.hits GROUP BY URL ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.01949286460876465	before-query-33
+prewarm	33	clickbench_mt_local.query33.prewarm0	0	0.5927646160125732
+purging jemalloc arenas	0	0.05089282989501953	before-clickbench_mt_local.query33.run0
+purging jemalloc arenas	0	0.05043482780456543	before-clickbench_mt_local.query33.run1
+purging jemalloc arenas	0	0.02564263343811035	before-clickbench_mt_local.query33.run2
+purging jemalloc arenas	0	0.07576656341552734	before-clickbench_mt_local.query33.run3
+purging jemalloc arenas	0	0.04727315902709961	before-clickbench_mt_local.query33.run4
+purging jemalloc arenas	0	0.04932594299316406	before-clickbench_mt_local.query33.run5
+purging jemalloc arenas	0	0.03434157371520996	before-clickbench_mt_local.query33.run6
+query	33	clickbench_mt_local.query33.run0	0	0.5913283824920654
+query	33	clickbench_mt_local.query33.run1	0	0.8790688514709473
+query	33	clickbench_mt_local.query33.run2	0	0.5905542373657227
+query	33	clickbench_mt_local.query33.run3	0	0.8579926490783691
+query	33	clickbench_mt_local.query33.run4	0	0.5766966342926025
+query	33	clickbench_mt_local.query33.run5	0	0.5837893486022949
+query	33	clickbench_mt_local.query33.run6	0	0.5750620365142822
+client-time	33	4.99013370900002	4.654492139816284
+median	33	0.5905542373657227
+display-name	34	SELECT 1, URL, COUNT(*) AS c FROM mt_local.hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.05347847938537598	before-query-34
+prewarm	34	clickbench_mt_local.query34.prewarm0	0	0.5936400890350342
+purging jemalloc arenas	0	0.048160552978515625	before-clickbench_mt_local.query34.run0
+purging jemalloc arenas	0	0.046930789947509766	before-clickbench_mt_local.query34.run1
+purging jemalloc arenas	0	0.04833722114562988	before-clickbench_mt_local.query34.run2
+purging jemalloc arenas	0	0.04866385459899902	before-clickbench_mt_local.query34.run3
+purging jemalloc arenas	0	0.04660344123840332	before-clickbench_mt_local.query34.run4
+purging jemalloc arenas	0	0.049890995025634766	before-clickbench_mt_local.query34.run5
+purging jemalloc arenas	0	0.04883575439453125	before-clickbench_mt_local.query34.run6
+query	34	clickbench_mt_local.query34.run0	0	0.8722455501556396
+query	34	clickbench_mt_local.query34.run1	0	0.5852940082550049
+query	34	clickbench_mt_local.query34.run2	0	0.5804204940795898
+query	34	clickbench_mt_local.query34.run3	0	0.8695447444915771
+query	34	clickbench_mt_local.query34.run4	0	0.8725974559783936
+query	34	clickbench_mt_local.query34.run5	0	0.8811941146850586
+query	34	clickbench_mt_local.query34.run6	0	0.8718268871307373
+client-time	34	5.87257659900024	5.533123254776001
+median	34	0.8718268871307373
+display-name	35	SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM mt_local.hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.047733306884765625	before-query-35
+prewarm	35	clickbench_mt_local.query35.prewarm0	0	0.04367828369140625
+purging jemalloc arenas	0	0.003923892974853516	before-clickbench_mt_local.query35.run0
+purging jemalloc arenas	0	0.003848552703857422	before-clickbench_mt_local.query35.run1
+purging jemalloc arenas	0	0.003968238830566406	before-clickbench_mt_local.query35.run2
+purging jemalloc arenas	0	0.0038673877716064453	before-clickbench_mt_local.query35.run3
+purging jemalloc arenas	0	0.004029035568237305	before-clickbench_mt_local.query35.run4
+purging jemalloc arenas	0	0.0038623809814453125	before-clickbench_mt_local.query35.run5
+purging jemalloc arenas	0	0.004025459289550781	before-clickbench_mt_local.query35.run6
+query	35	clickbench_mt_local.query35.run0	0	0.042321205139160156
+query	35	clickbench_mt_local.query35.run1	0	0.04281115531921387
+query	35	clickbench_mt_local.query35.run2	0	0.04241371154785156
+query	35	clickbench_mt_local.query35.run3	0	0.04200935363769531
+query	35	clickbench_mt_local.query35.run4	0	0.04175901412963867
+query	35	clickbench_mt_local.query35.run5	0	0.042574405670166016
+query	35	clickbench_mt_local.query35.run6	0	0.04192781448364258
+client-time	35	0.32499569700030406	0.29581665992736816
+median	35	0.042321205139160156
+display-name	36	SELECT URL, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10
+purging jemalloc arenas	0	0.003929615020751953	before-query-36
+prewarm	36	clickbench_mt_local.query36.prewarm0	0	0.0705718994140625
+purging jemalloc arenas	0	0.007436990737915039	before-clickbench_mt_local.query36.run0
+purging jemalloc arenas	0	0.0074481964111328125	before-clickbench_mt_local.query36.run1
+purging jemalloc arenas	0	0.007721424102783203	before-clickbench_mt_local.query36.run2
+purging jemalloc arenas	0	0.008670330047607422	before-clickbench_mt_local.query36.run3
+purging jemalloc arenas	0	0.008594274520874023	before-clickbench_mt_local.query36.run4
+purging jemalloc arenas	0	0.008509159088134766	before-clickbench_mt_local.query36.run5
+purging jemalloc arenas	0	0.007999420166015625	before-clickbench_mt_local.query36.run6
+query	36	clickbench_mt_local.query36.run0	0	0.07046866416931152
+query	36	clickbench_mt_local.query36.run1	0	0.06910276412963867
+query	36	clickbench_mt_local.query36.run2	0	0.07085227966308594
+query	36	clickbench_mt_local.query36.run3	0	0.0704343318939209
+query	36	clickbench_mt_local.query36.run4	0	0.06876373291015625
+query	36	clickbench_mt_local.query36.run5	0	0.06980133056640625
+query	36	clickbench_mt_local.query36.run6	0	0.07033610343933105
+client-time	36	0.5479618829999708	0.4897592067718506
+median	36	0.07033610343933105
+display-name	37	SELECT Title, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10
+purging jemalloc arenas	0	0.01147770881652832	before-query-37
+prewarm	37	clickbench_mt_local.query37.prewarm0	0	0.043912649154663086
+purging jemalloc arenas	0	0.011890649795532227	before-clickbench_mt_local.query37.run0
+purging jemalloc arenas	0	0.004052639007568359	before-clickbench_mt_local.query37.run1
+purging jemalloc arenas	0	0.002782583236694336	before-clickbench_mt_local.query37.run2
+purging jemalloc arenas	0	0.0025911331176757812	before-clickbench_mt_local.query37.run3
+purging jemalloc arenas	0	0.0026650428771972656	before-clickbench_mt_local.query37.run4
+purging jemalloc arenas	0	0.0032546520233154297	before-clickbench_mt_local.query37.run5
+purging jemalloc arenas	0	0.0031769275665283203	before-clickbench_mt_local.query37.run6
+query	37	clickbench_mt_local.query37.run0	0	0.04009389877319336
+query	37	clickbench_mt_local.query37.run1	0	0.04015493392944336
+query	37	clickbench_mt_local.query37.run2	0	0.0389251708984375
+query	37	clickbench_mt_local.query37.run3	0	0.03891563415527344
+query	37	clickbench_mt_local.query37.run4	0	0.039376020431518555
+query	37	clickbench_mt_local.query37.run5	0	0.04000449180603027
+query	37	clickbench_mt_local.query37.run6	0	0.039839744567871094
+client-time	37	0.3093334979998872	0.2773098945617676
+median	37	0.039839744567871094
+display-name	38	SELECT URL, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.0032150745391845703	before-query-38
+prewarm	38	clickbench_mt_local.query38.prewarm0	0	0.03930068016052246
+purging jemalloc arenas	0	0.002336740493774414	before-clickbench_mt_local.query38.run0
+purging jemalloc arenas	0	0.0022826194763183594	before-clickbench_mt_local.query38.run1
+purging jemalloc arenas	0	0.0024378299713134766	before-clickbench_mt_local.query38.run2
+purging jemalloc arenas	0	0.0022728443145751953	before-clickbench_mt_local.query38.run3
+purging jemalloc arenas	0	0.0024161338806152344	before-clickbench_mt_local.query38.run4
+purging jemalloc arenas	0	0.0023114681243896484	before-clickbench_mt_local.query38.run5
+purging jemalloc arenas	0	0.0021822452545166016	before-clickbench_mt_local.query38.run6
+query	38	clickbench_mt_local.query38.run0	0	0.038896799087524414
+query	38	clickbench_mt_local.query38.run1	0	0.037900686264038086
+query	38	clickbench_mt_local.query38.run2	0	0.03823208808898926
+query	38	clickbench_mt_local.query38.run3	0	0.03831005096435547
+query	38	clickbench_mt_local.query38.run4	0	0.03945565223693848
+query	38	clickbench_mt_local.query38.run5	0	0.03767800331115723
+query	38	clickbench_mt_local.query38.run6	0	0.03884100914001465
+client-time	38	0.2870702769996569	0.2693142890930176
+median	38	0.03831005096435547
+display-name	39	SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.002394437789916992	before-query-39
+prewarm	39	clickbench_mt_local.query39.prewarm0	0	0.165938138961792
+purging jemalloc arenas	0	0.016043901443481445	before-clickbench_mt_local.query39.run0
+purging jemalloc arenas	0	0.015740633010864258	before-clickbench_mt_local.query39.run1
+purging jemalloc arenas	0	0.015006065368652344	before-clickbench_mt_local.query39.run2
+purging jemalloc arenas	0	0.015676498413085938	before-clickbench_mt_local.query39.run3
+purging jemalloc arenas	0	0.015336990356445312	before-clickbench_mt_local.query39.run4
+purging jemalloc arenas	0	0.015390396118164062	before-clickbench_mt_local.query39.run5
+purging jemalloc arenas	0	0.015199422836303711	before-clickbench_mt_local.query39.run6
+query	39	clickbench_mt_local.query39.run0	0	0.1670091152191162
+query	39	clickbench_mt_local.query39.run1	0	0.16144227981567383
+query	39	clickbench_mt_local.query39.run2	0	0.15807127952575684
+query	39	clickbench_mt_local.query39.run3	0	0.15951299667358398
+query	39	clickbench_mt_local.query39.run4	0	0.1600635051727295
+query	39	clickbench_mt_local.query39.run5	0	0.16168808937072754
+query	39	clickbench_mt_local.query39.run6	0	0.22701144218444824
+client-time	39	1.3049957190000896	1.1947987079620361
+median	39	0.16144227981567383
+display-name	40	SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100
+purging jemalloc arenas	0	0.014294862747192383	before-query-40
+prewarm	40	clickbench_mt_local.query40.prewarm0	0	0.02993631362915039
+purging jemalloc arenas	0	0.00272369384765625	before-clickbench_mt_local.query40.run0
+purging jemalloc arenas	0	0.002752542495727539	before-clickbench_mt_local.query40.run1
+purging jemalloc arenas	0	0.002567768096923828	before-clickbench_mt_local.query40.run2
+purging jemalloc arenas	0	0.002889394760131836	before-clickbench_mt_local.query40.run3
+purging jemalloc arenas	0	0.0025289058685302734	before-clickbench_mt_local.query40.run4
+purging jemalloc arenas	0	0.0037577152252197266	before-clickbench_mt_local.query40.run5
+purging jemalloc arenas	0	0.0026311874389648438	before-clickbench_mt_local.query40.run6
+query	40	clickbench_mt_local.query40.run0	0	0.022903919219970703
+query	40	clickbench_mt_local.query40.run1	0	0.02247452735900879
+query	40	clickbench_mt_local.query40.run2	0	0.022615432739257812
+query	40	clickbench_mt_local.query40.run3	0	0.022571086883544922
+query	40	clickbench_mt_local.query40.run4	0	0.0221097469329834
+query	40	clickbench_mt_local.query40.run5	0	0.02254772186279297
+query	40	clickbench_mt_local.query40.run6	0	0.022835254669189453
+client-time	40	0.179362774999845	0.15805768966674805
+median	40	0.022571086883544922
+display-name	41	SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000
+purging jemalloc arenas	0	0.0038809776306152344	before-query-41
+prewarm	41	clickbench_mt_local.query41.prewarm0	0	0.019690990447998047
+purging jemalloc arenas	0	0.001787424087524414	before-clickbench_mt_local.query41.run0
+purging jemalloc arenas	0	0.001737356185913086	before-clickbench_mt_local.query41.run1
+purging jemalloc arenas	0	0.0016567707061767578	before-clickbench_mt_local.query41.run2
+purging jemalloc arenas	0	0.00160980224609375	before-clickbench_mt_local.query41.run3
+purging jemalloc arenas	0	0.0016095638275146484	before-clickbench_mt_local.query41.run4
+purging jemalloc arenas	0	0.0017704963684082031	before-clickbench_mt_local.query41.run5
+purging jemalloc arenas	0	0.0017032623291015625	before-clickbench_mt_local.query41.run6
+purging jemalloc arenas	0	0.0028836727142333984	before-clickbench_mt_local.query41.run7
+purging jemalloc arenas	0	0.0018186569213867188	before-clickbench_mt_local.query41.run8
+purging jemalloc arenas	0	0.0015530586242675781	before-clickbench_mt_local.query41.run9
+purging jemalloc arenas	0	0.0015861988067626953	before-clickbench_mt_local.query41.run10
+purging jemalloc arenas	0	0.0016026496887207031	before-clickbench_mt_local.query41.run11
+purging jemalloc arenas	0	0.0015716552734375	before-clickbench_mt_local.query41.run12
+purging jemalloc arenas	0	0.0016074180603027344	before-clickbench_mt_local.query41.run13
+purging jemalloc arenas	0	0.0015785694122314453	before-clickbench_mt_local.query41.run14
+purging jemalloc arenas	0	0.0016009807586669922	before-clickbench_mt_local.query41.run15
+purging jemalloc arenas	0	0.001651763916015625	before-clickbench_mt_local.query41.run16
+purging jemalloc arenas	0	0.002155780792236328	before-clickbench_mt_local.query41.run17
+purging jemalloc arenas	0	0.0023314952850341797	before-clickbench_mt_local.query41.run18
+purging jemalloc arenas	0	0.0016024112701416016	before-clickbench_mt_local.query41.run19
+purging jemalloc arenas	0	0.001501321792602539	before-clickbench_mt_local.query41.run20
+purging jemalloc arenas	0	0.0015397071838378906	before-clickbench_mt_local.query41.run21
+purging jemalloc arenas	0	0.0015363693237304688	before-clickbench_mt_local.query41.run22
+purging jemalloc arenas	0	0.0016829967498779297	before-clickbench_mt_local.query41.run23
+purging jemalloc arenas	0	0.0017743110656738281	before-clickbench_mt_local.query41.run24
+purging jemalloc arenas	0	0.001638650894165039	before-clickbench_mt_local.query41.run25
+purging jemalloc arenas	0	0.0016369819641113281	before-clickbench_mt_local.query41.run26
+purging jemalloc arenas	0	0.0018718242645263672	before-clickbench_mt_local.query41.run27
+purging jemalloc arenas	0	0.0016016960144042969	before-clickbench_mt_local.query41.run28
+purging jemalloc arenas	0	0.0022966861724853516	before-clickbench_mt_local.query41.run29
+query	41	clickbench_mt_local.query41.run0	0	0.01729583740234375
+query	41	clickbench_mt_local.query41.run1	0	0.0175936222076416
+query	41	clickbench_mt_local.query41.run2	0	0.01713848114013672
+query	41	clickbench_mt_local.query41.run3	0	0.01677417755126953
+query	41	clickbench_mt_local.query41.run4	0	0.017007112503051758
+query	41	clickbench_mt_local.query41.run5	0	0.0171201229095459
+query	41	clickbench_mt_local.query41.run6	0	0.018126487731933594
+query	41	clickbench_mt_local.query41.run7	0	0.01808762550354004
+query	41	clickbench_mt_local.query41.run8	0	0.01729297637939453
+query	41	clickbench_mt_local.query41.run9	0	0.0172574520111084
+query	41	clickbench_mt_local.query41.run10	0	0.016854524612426758
+query	41	clickbench_mt_local.query41.run11	0	0.01718759536743164
+query	41	clickbench_mt_local.query41.run12	0	0.017761707305908203
+query	41	clickbench_mt_local.query41.run13	0	0.01653575897216797
+query	41	clickbench_mt_local.query41.run14	0	0.016716957092285156
+query	41	clickbench_mt_local.query41.run15	0	0.01775646209716797
+query	41	clickbench_mt_local.query41.run16	0	0.016900300979614258
+query	41	clickbench_mt_local.query41.run17	0	0.017363548278808594
+query	41	clickbench_mt_local.query41.run18	0	0.017076492309570312
+query	41	clickbench_mt_local.query41.run19	0	0.016751527786254883
+query	41	clickbench_mt_local.query41.run20	0	0.016831398010253906
+query	41	clickbench_mt_local.query41.run21	0	0.01681232452392578
+query	41	clickbench_mt_local.query41.run22	0	0.017138004302978516
+query	41	clickbench_mt_local.query41.run23	0	0.018545150756835938
+query	41	clickbench_mt_local.query41.run24	0	0.0169064998626709
+query	41	clickbench_mt_local.query41.run25	0	0.016889333724975586
+query	41	clickbench_mt_local.query41.run26	0	0.018665075302124023
+query	41	clickbench_mt_local.query41.run27	0	0.017112016677856445
+query	41	clickbench_mt_local.query41.run28	0	0.017197132110595703
+query	41	clickbench_mt_local.query41.run29	0	0.0168607234954834
+client-time	41	0.5756934380001439	0.5175564289093018
+median	41	0.017129063606262207
+display-name	42	SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM mt_local.hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.0015833377838134766	before-query-42
+prewarm	42	clickbench_mt_local.query42.prewarm0	0	0.014216184616088867
+purging jemalloc arenas	0	0.0014040470123291016	before-clickbench_mt_local.query42.run0
+purging jemalloc arenas	0	0.0015304088592529297	before-clickbench_mt_local.query42.run1
+purging jemalloc arenas	0	0.0014529228210449219	before-clickbench_mt_local.query42.run2
+purging jemalloc arenas	0	0.0014984607696533203	before-clickbench_mt_local.query42.run3
+purging jemalloc arenas	0	0.0015609264373779297	before-clickbench_mt_local.query42.run4
+purging jemalloc arenas	0	0.001528024673461914	before-clickbench_mt_local.query42.run5
+purging jemalloc arenas	0	0.001483917236328125	before-clickbench_mt_local.query42.run6
+purging jemalloc arenas	0	0.0015344619750976562	before-clickbench_mt_local.query42.run7
+purging jemalloc arenas	0	0.0015950202941894531	before-clickbench_mt_local.query42.run8
+purging jemalloc arenas	0	0.0015761852264404297	before-clickbench_mt_local.query42.run9
+purging jemalloc arenas	0	0.0015995502471923828	before-clickbench_mt_local.query42.run10
+purging jemalloc arenas	0	0.0015850067138671875	before-clickbench_mt_local.query42.run11
+purging jemalloc arenas	0	0.001461029052734375	before-clickbench_mt_local.query42.run12
+purging jemalloc arenas	0	0.0014328956604003906	before-clickbench_mt_local.query42.run13
+purging jemalloc arenas	0	0.002312898635864258	before-clickbench_mt_local.query42.run14
+purging jemalloc arenas	0	0.0015761852264404297	before-clickbench_mt_local.query42.run15
+purging jemalloc arenas	0	0.0016255378723144531	before-clickbench_mt_local.query42.run16
+purging jemalloc arenas	0	0.0014119148254394531	before-clickbench_mt_local.query42.run17
+purging jemalloc arenas	0	0.0015974044799804688	before-clickbench_mt_local.query42.run18
+purging jemalloc arenas	0	0.0015575885772705078	before-clickbench_mt_local.query42.run19
+purging jemalloc arenas	0	0.001615285873413086	before-clickbench_mt_local.query42.run20
+purging jemalloc arenas	0	0.0015380382537841797	before-clickbench_mt_local.query42.run21
+purging jemalloc arenas	0	0.0015635490417480469	before-clickbench_mt_local.query42.run22
+purging jemalloc arenas	0	0.0017366409301757812	before-clickbench_mt_local.query42.run23
+purging jemalloc arenas	0	0.001497030258178711	before-clickbench_mt_local.query42.run24
+purging jemalloc arenas	0	0.0014455318450927734	before-clickbench_mt_local.query42.run25
+purging jemalloc arenas	0	0.0013995170593261719	before-clickbench_mt_local.query42.run26
+purging jemalloc arenas	0	0.0014276504516601562	before-clickbench_mt_local.query42.run27
+purging jemalloc arenas	0	0.001336812973022461	before-clickbench_mt_local.query42.run28
+purging jemalloc arenas	0	0.0013027191162109375	before-clickbench_mt_local.query42.run29
+query	42	clickbench_mt_local.query42.run0	0	0.0143280029296875
+query	42	clickbench_mt_local.query42.run1	0	0.013820648193359375
+query	42	clickbench_mt_local.query42.run2	0	0.013936042785644531
+query	42	clickbench_mt_local.query42.run3	0	0.013763427734375
+query	42	clickbench_mt_local.query42.run4	0	0.014692068099975586
+query	42	clickbench_mt_local.query42.run5	0	0.013993978500366211
+query	42	clickbench_mt_local.query42.run6	0	0.013905048370361328
+query	42	clickbench_mt_local.query42.run7	0	0.015163421630859375
+query	42	clickbench_mt_local.query42.run8	0	0.014322042465209961
+query	42	clickbench_mt_local.query42.run9	0	0.014370918273925781
+query	42	clickbench_mt_local.query42.run10	0	0.014061689376831055
+query	42	clickbench_mt_local.query42.run11	0	0.014133214950561523
+query	42	clickbench_mt_local.query42.run12	0	0.013855695724487305
+query	42	clickbench_mt_local.query42.run13	0	0.013666152954101562
+query	42	clickbench_mt_local.query42.run14	0	0.014762163162231445
+query	42	clickbench_mt_local.query42.run15	0	0.014576911926269531
+query	42	clickbench_mt_local.query42.run16	0	0.013796806335449219
+query	42	clickbench_mt_local.query42.run17	0	0.014896392822265625
+query	42	clickbench_mt_local.query42.run18	0	0.014759063720703125
+query	42	clickbench_mt_local.query42.run19	0	0.014592885971069336
+query	42	clickbench_mt_local.query42.run20	0	0.015348672866821289
+query	42	clickbench_mt_local.query42.run21	0	0.014110326766967773
+query	42	clickbench_mt_local.query42.run22	0	0.014095783233642578
+query	42	clickbench_mt_local.query42.run23	0	0.014496326446533203
+query	42	clickbench_mt_local.query42.run24	0	0.014428138732910156
+query	42	clickbench_mt_local.query42.run25	0	0.013596773147583008
+query	42	clickbench_mt_local.query42.run26	0	0.013718843460083008
+query	42	clickbench_mt_local.query42.run27	0	0.013741254806518555
+query	42	clickbench_mt_local.query42.run28	0	0.013478755950927734
+query	42	clickbench_mt_local.query42.run29	0	0.013561487197875977
+client-time	42	0.47735879300034867	0.42597293853759766
+median	42	0.014103055000305176
+profile-total	0
+stage	run	47.957	48.102

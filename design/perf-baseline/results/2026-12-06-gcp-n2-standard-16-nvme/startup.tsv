@@ -1,0 +1,13 @@
+mode	rep	ready_seconds	startup_tables_loaded_seconds	config	parts	table_load_seconds
+cold	1	3.467	18.596	mt_local	10000	14.130
+cold	1	3.467	18.596	rmt_s3	10000	14.518
+cold	2	3.694	18.593	mt_local	10000	13.855
+cold	2	3.694	18.593	rmt_s3	10000	14.367
+cold	3	4.206	19.193	mt_local	10000	13.696
+cold	3	4.206	19.193	rmt_s3	10000	14.471
+warm	1	4.775	9.081	mt_local	10000	3.941
+warm	1	4.775	9.081	rmt_s3	10000	4.045
+warm	2	4.830	8.986	mt_local	10000	3.969
+warm	2	4.830	8.986	rmt_s3	10000	4.048
+warm	3	4.963	9.202	mt_local	10000	4.008
+warm	3	4.963	9.202	rmt_s3	10000	4.041

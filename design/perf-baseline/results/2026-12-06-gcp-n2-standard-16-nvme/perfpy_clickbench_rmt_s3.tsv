@@ -1,0 +1,1471 @@
+stage	start	0.001	0.001
+stage	parse	0.000	0.002
+stage	before-connect	0.002	0.004
+server	0	localhost	9000	default	no-SSL
+stage	connect	0.000	0.004
+stage	settings	0.006	0.010
+purging jemalloc arenas	0	0.0035734176635742188	after-fill
+stage	sync	0.120	0.130
+display-name	0	SELECT COUNT(*) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.0013704299926757812	before-query-0
+prewarm	0	clickbench_rmt_s3.query0.prewarm0	0	0.0031642913818359375
+purging jemalloc arenas	0	0.0007836818695068359	before-clickbench_rmt_s3.query0.run0
+purging jemalloc arenas	0	0.0007262229919433594	before-clickbench_rmt_s3.query0.run1
+purging jemalloc arenas	0	0.0006191730499267578	before-clickbench_rmt_s3.query0.run2
+purging jemalloc arenas	0	0.0006158351898193359	before-clickbench_rmt_s3.query0.run3
+purging jemalloc arenas	0	0.0006048679351806641	before-clickbench_rmt_s3.query0.run4
+purging jemalloc arenas	0	0.0008118152618408203	before-clickbench_rmt_s3.query0.run5
+purging jemalloc arenas	0	0.0005788803100585938	before-clickbench_rmt_s3.query0.run6
+purging jemalloc arenas	0	0.0006215572357177734	before-clickbench_rmt_s3.query0.run7
+purging jemalloc arenas	0	0.0006153583526611328	before-clickbench_rmt_s3.query0.run8
+purging jemalloc arenas	0	0.000606536865234375	before-clickbench_rmt_s3.query0.run9
+purging jemalloc arenas	0	0.0007016658782958984	before-clickbench_rmt_s3.query0.run10
+purging jemalloc arenas	0	0.0006308555603027344	before-clickbench_rmt_s3.query0.run11
+purging jemalloc arenas	0	0.0006577968597412109	before-clickbench_rmt_s3.query0.run12
+purging jemalloc arenas	0	0.0006151199340820312	before-clickbench_rmt_s3.query0.run13
+purging jemalloc arenas	0	0.0006544589996337891	before-clickbench_rmt_s3.query0.run14
+purging jemalloc arenas	0	0.0006430149078369141	before-clickbench_rmt_s3.query0.run15
+purging jemalloc arenas	0	0.0006093978881835938	before-clickbench_rmt_s3.query0.run16
+purging jemalloc arenas	0	0.0005357265472412109	before-clickbench_rmt_s3.query0.run17
+purging jemalloc arenas	0	0.0006091594696044922	before-clickbench_rmt_s3.query0.run18
+purging jemalloc arenas	0	0.0006670951843261719	before-clickbench_rmt_s3.query0.run19
+purging jemalloc arenas	0	0.0006213188171386719	before-clickbench_rmt_s3.query0.run20
+purging jemalloc arenas	0	0.0005891323089599609	before-clickbench_rmt_s3.query0.run21
+purging jemalloc arenas	0	0.0005648136138916016	before-clickbench_rmt_s3.query0.run22
+purging jemalloc arenas	0	0.0006177425384521484	before-clickbench_rmt_s3.query0.run23
+purging jemalloc arenas	0	0.0006015300750732422	before-clickbench_rmt_s3.query0.run24
+purging jemalloc arenas	0	0.0006506443023681641	before-clickbench_rmt_s3.query0.run25
+purging jemalloc arenas	0	0.0005705356597900391	before-clickbench_rmt_s3.query0.run26
+purging jemalloc arenas	0	0.0005664825439453125	before-clickbench_rmt_s3.query0.run27
+purging jemalloc arenas	0	0.0006492137908935547	before-clickbench_rmt_s3.query0.run28
+purging jemalloc arenas	0	0.0006132125854492188	before-clickbench_rmt_s3.query0.run29
+query	0	clickbench_rmt_s3.query0.run0	0	0.0025408267974853516
+query	0	clickbench_rmt_s3.query0.run1	0	0.0024156570434570312
+query	0	clickbench_rmt_s3.query0.run2	0	0.002214670181274414
+query	0	clickbench_rmt_s3.query0.run3	0	0.002201557159423828
+query	0	clickbench_rmt_s3.query0.run4	0	0.0021865367889404297
+query	0	clickbench_rmt_s3.query0.run5	0	0.0022156238555908203
+query	0	clickbench_rmt_s3.query0.run6	0	0.0022649765014648438
+query	0	clickbench_rmt_s3.query0.run7	0	0.0022194385528564453
+query	0	clickbench_rmt_s3.query0.run8	0	0.002142190933227539
+query	0	clickbench_rmt_s3.query0.run9	0	0.0021262168884277344
+query	0	clickbench_rmt_s3.query0.run10	0	0.0021741390228271484
+query	0	clickbench_rmt_s3.query0.run11	0	0.002108335494995117
+query	0	clickbench_rmt_s3.query0.run12	0	0.0020904541015625
+query	0	clickbench_rmt_s3.query0.run13	0	0.002173185348510742
+query	0	clickbench_rmt_s3.query0.run14	0	0.002093076705932617
+query	0	clickbench_rmt_s3.query0.run15	0	0.0021500587463378906
+query	0	clickbench_rmt_s3.query0.run16	0	0.0021355152130126953
+query	0	clickbench_rmt_s3.query0.run17	0	0.002064943313598633
+query	0	clickbench_rmt_s3.query0.run18	0	0.0020782947540283203
+query	0	clickbench_rmt_s3.query0.run19	0	0.0020346641540527344
+query	0	clickbench_rmt_s3.query0.run20	0	0.0020275115966796875
+query	0	clickbench_rmt_s3.query0.run21	0	0.0020742416381835938
+query	0	clickbench_rmt_s3.query0.run22	0	0.0020914077758789062
+query	0	clickbench_rmt_s3.query0.run23	0	0.0020189285278320312
+query	0	clickbench_rmt_s3.query0.run24	0	0.002115011215209961
+query	0	clickbench_rmt_s3.query0.run25	0	0.002091646194458008
+query	0	clickbench_rmt_s3.query0.run26	0	0.002125978469848633
+query	0	clickbench_rmt_s3.query0.run27	0	0.002017974853515625
+query	0	clickbench_rmt_s3.query0.run28	0	0.0020668506622314453
+query	0	clickbench_rmt_s3.query0.run29	0	0.0020492076873779297
+client-time	0	0.08720722800035219	0.06430912017822266
+median	0	0.002120494842529297
+display-name	1	SELECT COUNT(*) FROM rmt_s3.hits WHERE AdvEngineID <> 0
+purging jemalloc arenas	0	0.0006473064422607422	before-query-1
+prewarm	1	clickbench_rmt_s3.query1.prewarm0	0	0.0022063255310058594
+purging jemalloc arenas	0	0.0013065338134765625	before-clickbench_rmt_s3.query1.run0
+purging jemalloc arenas	0	0.0006656646728515625	before-clickbench_rmt_s3.query1.run1
+purging jemalloc arenas	0	0.0005462169647216797	before-clickbench_rmt_s3.query1.run2
+purging jemalloc arenas	0	0.0005781650543212891	before-clickbench_rmt_s3.query1.run3
+purging jemalloc arenas	0	0.0005996227264404297	before-clickbench_rmt_s3.query1.run4
+purging jemalloc arenas	0	0.0006132125854492188	before-clickbench_rmt_s3.query1.run5
+purging jemalloc arenas	0	0.0005729198455810547	before-clickbench_rmt_s3.query1.run6
+purging jemalloc arenas	0	0.0005824565887451172	before-clickbench_rmt_s3.query1.run7
+purging jemalloc arenas	0	0.0005807876586914062	before-clickbench_rmt_s3.query1.run8
+purging jemalloc arenas	0	0.0005657672882080078	before-clickbench_rmt_s3.query1.run9
+purging jemalloc arenas	0	0.000640869140625	before-clickbench_rmt_s3.query1.run10
+purging jemalloc arenas	0	0.0005388259887695312	before-clickbench_rmt_s3.query1.run11
+purging jemalloc arenas	0	0.0005936622619628906	before-clickbench_rmt_s3.query1.run12
+purging jemalloc arenas	0	0.000629425048828125	before-clickbench_rmt_s3.query1.run13
+purging jemalloc arenas	0	0.0006043910980224609	before-clickbench_rmt_s3.query1.run14
+purging jemalloc arenas	0	0.0006465911865234375	before-clickbench_rmt_s3.query1.run15
+purging jemalloc arenas	0	0.0005881786346435547	before-clickbench_rmt_s3.query1.run16
+purging jemalloc arenas	0	0.0005664825439453125	before-clickbench_rmt_s3.query1.run17
+purging jemalloc arenas	0	0.002430438995361328	before-clickbench_rmt_s3.query1.run18
+purging jemalloc arenas	0	0.0006124973297119141	before-clickbench_rmt_s3.query1.run19
+purging jemalloc arenas	0	0.0005936622619628906	before-clickbench_rmt_s3.query1.run20
+purging jemalloc arenas	0	0.0005710124969482422	before-clickbench_rmt_s3.query1.run21
+purging jemalloc arenas	0	0.0005729198455810547	before-clickbench_rmt_s3.query1.run22
+purging jemalloc arenas	0	0.0005414485931396484	before-clickbench_rmt_s3.query1.run23
+purging jemalloc arenas	0	0.0006301403045654297	before-clickbench_rmt_s3.query1.run24
+purging jemalloc arenas	0	0.000560760498046875	before-clickbench_rmt_s3.query1.run25
+purging jemalloc arenas	0	0.0005576610565185547	before-clickbench_rmt_s3.query1.run26
+purging jemalloc arenas	0	0.0005600452423095703	before-clickbench_rmt_s3.query1.run27
+purging jemalloc arenas	0	0.0006568431854248047	before-clickbench_rmt_s3.query1.run28
+purging jemalloc arenas	0	0.0006496906280517578	before-clickbench_rmt_s3.query1.run29
+query	1	clickbench_rmt_s3.query1.run0	0	0.002202272415161133
+query	1	clickbench_rmt_s3.query1.run1	0	0.002158641815185547
+query	1	clickbench_rmt_s3.query1.run2	0	0.002063274383544922
+query	1	clickbench_rmt_s3.query1.run3	0	0.002074003219604492
+query	1	clickbench_rmt_s3.query1.run4	0	0.0020134449005126953
+query	1	clickbench_rmt_s3.query1.run5	0	0.002075672149658203
+query	1	clickbench_rmt_s3.query1.run6	0	0.002003908157348633
+query	1	clickbench_rmt_s3.query1.run7	0	0.0020270347595214844
+query	1	clickbench_rmt_s3.query1.run8	0	0.002111673355102539
+query	1	clickbench_rmt_s3.query1.run9	0	0.002087116241455078
+query	1	clickbench_rmt_s3.query1.run10	0	0.0020821094512939453
+query	1	clickbench_rmt_s3.query1.run11	0	0.002154827117919922
+query	1	clickbench_rmt_s3.query1.run12	0	0.002031564712524414
+query	1	clickbench_rmt_s3.query1.run13	0	0.0020940303802490234
+query	1	clickbench_rmt_s3.query1.run14	0	0.0020940303802490234
+query	1	clickbench_rmt_s3.query1.run15	0	0.002176523208618164
+query	1	clickbench_rmt_s3.query1.run16	0	0.002002716064453125
+query	1	clickbench_rmt_s3.query1.run17	0	0.001958608627319336
+query	1	clickbench_rmt_s3.query1.run18	0	0.002106904983520508
+query	1	clickbench_rmt_s3.query1.run19	0	0.0020127296447753906
+query	1	clickbench_rmt_s3.query1.run20	0	0.0020198822021484375
+query	1	clickbench_rmt_s3.query1.run21	0	0.0020020008087158203
+query	1	clickbench_rmt_s3.query1.run22	0	0.0020058155059814453
+query	1	clickbench_rmt_s3.query1.run23	0	0.001975536346435547
+query	1	clickbench_rmt_s3.query1.run24	0	0.002017498016357422
+query	1	clickbench_rmt_s3.query1.run25	0	0.0020134449005126953
+query	1	clickbench_rmt_s3.query1.run26	0	0.0019712448120117188
+query	1	clickbench_rmt_s3.query1.run27	0	0.002043485641479492
+query	1	clickbench_rmt_s3.query1.run28	0	0.0020761489868164062
+query	1	clickbench_rmt_s3.query1.run29	0	0.002217531204223633
+client-time	1	0.08604293799999141	0.061873674392700195
+median	1	0.002053380012512207
+display-name	2	SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.0006070137023925781	before-query-2
+prewarm	2	clickbench_rmt_s3.query2.prewarm0	0	0.0031697750091552734
+purging jemalloc arenas	0	0.0014157295227050781	before-clickbench_rmt_s3.query2.run0
+purging jemalloc arenas	0	0.0006518363952636719	before-clickbench_rmt_s3.query2.run1
+purging jemalloc arenas	0	0.0006444454193115234	before-clickbench_rmt_s3.query2.run2
+purging jemalloc arenas	0	0.0005795955657958984	before-clickbench_rmt_s3.query2.run3
+purging jemalloc arenas	0	0.0006432533264160156	before-clickbench_rmt_s3.query2.run4
+purging jemalloc arenas	0	0.0006384849548339844	before-clickbench_rmt_s3.query2.run5
+purging jemalloc arenas	0	0.0006623268127441406	before-clickbench_rmt_s3.query2.run6
+purging jemalloc arenas	0	0.0006277561187744141	before-clickbench_rmt_s3.query2.run7
+purging jemalloc arenas	0	0.0006113052368164062	before-clickbench_rmt_s3.query2.run8
+purging jemalloc arenas	0	0.0006659030914306641	before-clickbench_rmt_s3.query2.run9
+purging jemalloc arenas	0	0.00060272216796875	before-clickbench_rmt_s3.query2.run10
+purging jemalloc arenas	0	0.0006384849548339844	before-clickbench_rmt_s3.query2.run11
+purging jemalloc arenas	0	0.000652313232421875	before-clickbench_rmt_s3.query2.run12
+purging jemalloc arenas	0	0.0006699562072753906	before-clickbench_rmt_s3.query2.run13
+purging jemalloc arenas	0	0.0006082057952880859	before-clickbench_rmt_s3.query2.run14
+purging jemalloc arenas	0	0.0006060600280761719	before-clickbench_rmt_s3.query2.run15
+purging jemalloc arenas	0	0.00061798095703125	before-clickbench_rmt_s3.query2.run16
+purging jemalloc arenas	0	0.0008394718170166016	before-clickbench_rmt_s3.query2.run17
+purging jemalloc arenas	0	0.0026073455810546875	before-clickbench_rmt_s3.query2.run18
+purging jemalloc arenas	0	0.0007565021514892578	before-clickbench_rmt_s3.query2.run19
+purging jemalloc arenas	0	0.0006155967712402344	before-clickbench_rmt_s3.query2.run20
+purging jemalloc arenas	0	0.0006208419799804688	before-clickbench_rmt_s3.query2.run21
+purging jemalloc arenas	0	0.0006604194641113281	before-clickbench_rmt_s3.query2.run22
+purging jemalloc arenas	0	0.0006272792816162109	before-clickbench_rmt_s3.query2.run23
+purging jemalloc arenas	0	0.0006532669067382812	before-clickbench_rmt_s3.query2.run24
+purging jemalloc arenas	0	0.0006320476531982422	before-clickbench_rmt_s3.query2.run25
+purging jemalloc arenas	0	0.0006496906280517578	before-clickbench_rmt_s3.query2.run26
+purging jemalloc arenas	0	0.0006437301635742188	before-clickbench_rmt_s3.query2.run27
+purging jemalloc arenas	0	0.0006389617919921875	before-clickbench_rmt_s3.query2.run28
+purging jemalloc arenas	0	0.0006043910980224609	before-clickbench_rmt_s3.query2.run29
+query	2	clickbench_rmt_s3.query2.run0	0	0.0029077529907226562
+query	2	clickbench_rmt_s3.query2.run1	0	0.0028564929962158203
+query	2	clickbench_rmt_s3.query2.run2	0	0.0028405189514160156
+query	2	clickbench_rmt_s3.query2.run3	0	0.002898693084716797
+query	2	clickbench_rmt_s3.query2.run4	0	0.0027573108673095703
+query	2	clickbench_rmt_s3.query2.run5	0	0.002735614776611328
+query	2	clickbench_rmt_s3.query2.run6	0	0.0027637481689453125
+query	2	clickbench_rmt_s3.query2.run7	0	0.0028040409088134766
+query	2	clickbench_rmt_s3.query2.run8	0	0.0027806758880615234
+query	2	clickbench_rmt_s3.query2.run9	0	0.002840280532836914
+query	2	clickbench_rmt_s3.query2.run10	0	0.0027980804443359375
+query	2	clickbench_rmt_s3.query2.run11	0	0.002755403518676758
+query	2	clickbench_rmt_s3.query2.run12	0	0.002752542495727539
+query	2	clickbench_rmt_s3.query2.run13	0	0.002729177474975586
+query	2	clickbench_rmt_s3.query2.run14	0	0.002779245376586914
+query	2	clickbench_rmt_s3.query2.run15	0	0.002726316452026367
+query	2	clickbench_rmt_s3.query2.run16	0	0.0026979446411132812
+query	2	clickbench_rmt_s3.query2.run17	0	0.003137350082397461
+query	2	clickbench_rmt_s3.query2.run18	0	0.0030677318572998047
+query	2	clickbench_rmt_s3.query2.run19	0	0.0030133724212646484
+query	2	clickbench_rmt_s3.query2.run20	0	0.002757549285888672
+query	2	clickbench_rmt_s3.query2.run21	0	0.0027647018432617188
+query	2	clickbench_rmt_s3.query2.run22	0	0.0028798580169677734
+query	2	clickbench_rmt_s3.query2.run23	0	0.0027811527252197266
+query	2	clickbench_rmt_s3.query2.run24	0	0.0028727054595947266
+query	2	clickbench_rmt_s3.query2.run25	0	0.002796649932861328
+query	2	clickbench_rmt_s3.query2.run26	0	0.002768993377685547
+query	2	clickbench_rmt_s3.query2.run27	0	0.0027735233306884766
+query	2	clickbench_rmt_s3.query2.run28	0	0.0027923583984375
+query	2	clickbench_rmt_s3.query2.run29	0	0.0029053688049316406
+client-time	2	0.11077811800032578	0.08473515510559082
+median	2	0.0027867555618286133
+display-name	3	SELECT AVG(UserID) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.0006489753723144531	before-query-3
+prewarm	3	clickbench_rmt_s3.query3.prewarm0	0	0.0027375221252441406
+purging jemalloc arenas	0	0.0006482601165771484	before-clickbench_rmt_s3.query3.run0
+purging jemalloc arenas	0	0.0023806095123291016	before-clickbench_rmt_s3.query3.run1
+purging jemalloc arenas	0	0.0007507801055908203	before-clickbench_rmt_s3.query3.run2
+purging jemalloc arenas	0	0.0006623268127441406	before-clickbench_rmt_s3.query3.run3
+purging jemalloc arenas	0	0.0008111000061035156	before-clickbench_rmt_s3.query3.run4
+purging jemalloc arenas	0	0.0007431507110595703	before-clickbench_rmt_s3.query3.run5
+purging jemalloc arenas	0	0.0006456375122070312	before-clickbench_rmt_s3.query3.run6
+purging jemalloc arenas	0	0.0007483959197998047	before-clickbench_rmt_s3.query3.run7
+purging jemalloc arenas	0	0.0007140636444091797	before-clickbench_rmt_s3.query3.run8
+purging jemalloc arenas	0	0.0006506443023681641	before-clickbench_rmt_s3.query3.run9
+purging jemalloc arenas	0	0.0007205009460449219	before-clickbench_rmt_s3.query3.run10
+purging jemalloc arenas	0	0.00070953369140625	before-clickbench_rmt_s3.query3.run11
+purging jemalloc arenas	0	0.0007519721984863281	before-clickbench_rmt_s3.query3.run12
+purging jemalloc arenas	0	0.0007059574127197266	before-clickbench_rmt_s3.query3.run13
+purging jemalloc arenas	0	0.0006079673767089844	before-clickbench_rmt_s3.query3.run14
+purging jemalloc arenas	0	0.0006515979766845703	before-clickbench_rmt_s3.query3.run15
+purging jemalloc arenas	0	0.0006422996520996094	before-clickbench_rmt_s3.query3.run16
+purging jemalloc arenas	0	0.0006308555603027344	before-clickbench_rmt_s3.query3.run17
+purging jemalloc arenas	0	0.0006439685821533203	before-clickbench_rmt_s3.query3.run18
+purging jemalloc arenas	0	0.0006673336029052734	before-clickbench_rmt_s3.query3.run19
+purging jemalloc arenas	0	0.0006103515625	before-clickbench_rmt_s3.query3.run20
+purging jemalloc arenas	0	0.0006825923919677734	before-clickbench_rmt_s3.query3.run21
+purging jemalloc arenas	0	0.0006422996520996094	before-clickbench_rmt_s3.query3.run22
+purging jemalloc arenas	0	0.0006422996520996094	before-clickbench_rmt_s3.query3.run23
+purging jemalloc arenas	0	0.0005958080291748047	before-clickbench_rmt_s3.query3.run24
+purging jemalloc arenas	0	0.0006520748138427734	before-clickbench_rmt_s3.query3.run25
+purging jemalloc arenas	0	0.0006003379821777344	before-clickbench_rmt_s3.query3.run26
+purging jemalloc arenas	0	0.0006127357482910156	before-clickbench_rmt_s3.query3.run27
+purging jemalloc arenas	0	0.0006744861602783203	before-clickbench_rmt_s3.query3.run28
+purging jemalloc arenas	0	0.0005724430084228516	before-clickbench_rmt_s3.query3.run29
+query	3	clickbench_rmt_s3.query3.run0	0	0.0025191307067871094
+query	3	clickbench_rmt_s3.query3.run1	0	0.0028710365295410156
+query	3	clickbench_rmt_s3.query3.run2	0	0.0027399063110351562
+query	3	clickbench_rmt_s3.query3.run3	0	0.0027070045471191406
+query	3	clickbench_rmt_s3.query3.run4	0	0.002741575241088867
+query	3	clickbench_rmt_s3.query3.run5	0	0.002689361572265625
+query	3	clickbench_rmt_s3.query3.run6	0	0.0029604434967041016
+query	3	clickbench_rmt_s3.query3.run7	0	0.002719402313232422
+query	3	clickbench_rmt_s3.query3.run8	0	0.0026607513427734375
+query	3	clickbench_rmt_s3.query3.run9	0	0.0027124881744384766
+query	3	clickbench_rmt_s3.query3.run10	0	0.0026552677154541016
+query	3	clickbench_rmt_s3.query3.run11	0	0.002665281295776367
+query	3	clickbench_rmt_s3.query3.run12	0	0.0025870800018310547
+query	3	clickbench_rmt_s3.query3.run13	0	0.0025949478149414062
+query	3	clickbench_rmt_s3.query3.run14	0	0.0025048255920410156
+query	3	clickbench_rmt_s3.query3.run15	0	0.0026350021362304688
+query	3	clickbench_rmt_s3.query3.run16	0	0.0026443004608154297
+query	3	clickbench_rmt_s3.query3.run17	0	0.0025658607482910156
+query	3	clickbench_rmt_s3.query3.run18	0	0.0024709701538085938
+query	3	clickbench_rmt_s3.query3.run19	0	0.0025663375854492188
+query	3	clickbench_rmt_s3.query3.run20	0	0.002491474151611328
+query	3	clickbench_rmt_s3.query3.run21	0	0.0025691986083984375
+query	3	clickbench_rmt_s3.query3.run22	0	0.0025157928466796875
+query	3	clickbench_rmt_s3.query3.run23	0	0.0024912357330322266
+query	3	clickbench_rmt_s3.query3.run24	0	0.0024085044860839844
+query	3	clickbench_rmt_s3.query3.run25	0	0.0025544166564941406
+query	3	clickbench_rmt_s3.query3.run26	0	0.002596139907836914
+query	3	clickbench_rmt_s3.query3.run27	0	0.00249481201171875
+query	3	clickbench_rmt_s3.query3.run28	0	0.0026051998138427734
+query	3	clickbench_rmt_s3.query3.run29	0	0.0025522708892822266
+client-time	3	0.10426401399990937	0.07849001884460449
+median	3	0.00259554386138916
+display-name	4	SELECT COUNT(DISTINCT UserID) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.0005528926849365234	before-query-4
+prewarm	4	clickbench_rmt_s3.query4.prewarm0	0	0.052545785903930664
+purging jemalloc arenas	0	0.003971099853515625	before-clickbench_rmt_s3.query4.run0
+purging jemalloc arenas	0	0.003199338912963867	before-clickbench_rmt_s3.query4.run1
+purging jemalloc arenas	0	0.003094911575317383	before-clickbench_rmt_s3.query4.run2
+purging jemalloc arenas	0	0.003235340118408203	before-clickbench_rmt_s3.query4.run3
+purging jemalloc arenas	0	0.0032515525817871094	before-clickbench_rmt_s3.query4.run4
+purging jemalloc arenas	0	0.003055095672607422	before-clickbench_rmt_s3.query4.run5
+purging jemalloc arenas	0	0.0031328201293945312	before-clickbench_rmt_s3.query4.run6
+query	4	clickbench_rmt_s3.query4.run0	0	0.03504776954650879
+query	4	clickbench_rmt_s3.query4.run1	0	0.034661054611206055
+query	4	clickbench_rmt_s3.query4.run2	0	0.03451895713806152
+query	4	clickbench_rmt_s3.query4.run3	0	0.03390669822692871
+query	4	clickbench_rmt_s3.query4.run4	0	0.03489279747009277
+query	4	clickbench_rmt_s3.query4.run5	0	0.034856319427490234
+query	4	clickbench_rmt_s3.query4.run6	0	0.034012794494628906
+client-time	4	0.2665129249999154	0.241896390914917
+median	4	0.034661054611206055
+display-name	5	SELECT COUNT(DISTINCT SearchPhrase) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.002942800521850586	before-query-5
+prewarm	5	clickbench_rmt_s3.query5.prewarm0	0	0.11442279815673828
+purging jemalloc arenas	0	0.005754709243774414	before-clickbench_rmt_s3.query5.run0
+purging jemalloc arenas	0	0.004069089889526367	before-clickbench_rmt_s3.query5.run1
+purging jemalloc arenas	0	0.004415750503540039	before-clickbench_rmt_s3.query5.run2
+purging jemalloc arenas	0	0.0040781497955322266	before-clickbench_rmt_s3.query5.run3
+purging jemalloc arenas	0	0.0066187381744384766	before-clickbench_rmt_s3.query5.run4
+purging jemalloc arenas	0	0.010067224502563477	before-clickbench_rmt_s3.query5.run5
+purging jemalloc arenas	0	0.005908966064453125	before-clickbench_rmt_s3.query5.run6
+query	5	clickbench_rmt_s3.query5.run0	0	0.09652543067932129
+query	5	clickbench_rmt_s3.query5.run1	0	0.09883546829223633
+query	5	clickbench_rmt_s3.query5.run2	0	0.09923720359802246
+query	5	clickbench_rmt_s3.query5.run3	0	0.10182714462280273
+query	5	clickbench_rmt_s3.query5.run4	0	0.09808230400085449
+query	5	clickbench_rmt_s3.query5.run5	0	0.09893465042114258
+query	5	clickbench_rmt_s3.query5.run6	0	0.09734988212585449
+client-time	5	0.7334351089998563	0.6907920837402344
+median	5	0.09883546829223633
+display-name	6	SELECT MIN(EventDate), MAX(EventDate) FROM rmt_s3.hits
+purging jemalloc arenas	0	0.005175590515136719	before-query-6
+prewarm	6	clickbench_rmt_s3.query6.prewarm0	0	0.004169464111328125
+purging jemalloc arenas	0	0.0007810592651367188	before-clickbench_rmt_s3.query6.run0
+purging jemalloc arenas	0	0.0006577968597412109	before-clickbench_rmt_s3.query6.run1
+purging jemalloc arenas	0	0.0006260871887207031	before-clickbench_rmt_s3.query6.run2
+purging jemalloc arenas	0	0.0006315708160400391	before-clickbench_rmt_s3.query6.run3
+purging jemalloc arenas	0	0.0005719661712646484	before-clickbench_rmt_s3.query6.run4
+purging jemalloc arenas	0	0.0007300376892089844	before-clickbench_rmt_s3.query6.run5
+purging jemalloc arenas	0	0.0020503997802734375	before-clickbench_rmt_s3.query6.run6
+purging jemalloc arenas	0	0.0005974769592285156	before-clickbench_rmt_s3.query6.run7
+purging jemalloc arenas	0	0.0006339550018310547	before-clickbench_rmt_s3.query6.run8
+purging jemalloc arenas	0	0.0006289482116699219	before-clickbench_rmt_s3.query6.run9
+purging jemalloc arenas	0	0.000659942626953125	before-clickbench_rmt_s3.query6.run10
+purging jemalloc arenas	0	0.0006511211395263672	before-clickbench_rmt_s3.query6.run11
+purging jemalloc arenas	0	0.0005774497985839844	before-clickbench_rmt_s3.query6.run12
+purging jemalloc arenas	0	0.0006389617919921875	before-clickbench_rmt_s3.query6.run13
+purging jemalloc arenas	0	0.0006215572357177734	before-clickbench_rmt_s3.query6.run14
+purging jemalloc arenas	0	0.0006124973297119141	before-clickbench_rmt_s3.query6.run15
+purging jemalloc arenas	0	0.0006613731384277344	before-clickbench_rmt_s3.query6.run16
+purging jemalloc arenas	0	0.0006229877471923828	before-clickbench_rmt_s3.query6.run17
+purging jemalloc arenas	0	0.0006978511810302734	before-clickbench_rmt_s3.query6.run18
+purging jemalloc arenas	0	0.0006580352783203125	before-clickbench_rmt_s3.query6.run19
+purging jemalloc arenas	0	0.0005986690521240234	before-clickbench_rmt_s3.query6.run20
+purging jemalloc arenas	0	0.0006718635559082031	before-clickbench_rmt_s3.query6.run21
+purging jemalloc arenas	0	0.0006029605865478516	before-clickbench_rmt_s3.query6.run22
+purging jemalloc arenas	0	0.00063323974609375	before-clickbench_rmt_s3.query6.run23
+purging jemalloc arenas	0	0.0006346702575683594	before-clickbench_rmt_s3.query6.run24
+purging jemalloc arenas	0	0.0005967617034912109	before-clickbench_rmt_s3.query6.run25
+purging jemalloc arenas	0	0.0005812644958496094	before-clickbench_rmt_s3.query6.run26
+purging jemalloc arenas	0	0.0006356239318847656	before-clickbench_rmt_s3.query6.run27
+purging jemalloc arenas	0	0.000644683837890625	before-clickbench_rmt_s3.query6.run28
+purging jemalloc arenas	0	0.0005986690521240234	before-clickbench_rmt_s3.query6.run29
+query	6	clickbench_rmt_s3.query6.run0	0	0.003306150436401367
+query	6	clickbench_rmt_s3.query6.run1	0	0.003013134002685547
+query	6	clickbench_rmt_s3.query6.run2	0	0.002964496612548828
+query	6	clickbench_rmt_s3.query6.run3	0	0.0029692649841308594
+query	6	clickbench_rmt_s3.query6.run4	0	0.00284576416015625
+query	6	clickbench_rmt_s3.query6.run5	0	0.0028340816497802734
+query	6	clickbench_rmt_s3.query6.run6	0	0.0028486251831054688
+query	6	clickbench_rmt_s3.query6.run7	0	0.0028388500213623047
+query	6	clickbench_rmt_s3.query6.run8	0	0.0027441978454589844
+query	6	clickbench_rmt_s3.query6.run9	0	0.0027899742126464844
+query	6	clickbench_rmt_s3.query6.run10	0	0.002685070037841797
+query	6	clickbench_rmt_s3.query6.run11	0	0.0028493404388427734
+query	6	clickbench_rmt_s3.query6.run12	0	0.002701997756958008
+query	6	clickbench_rmt_s3.query6.run13	0	0.0026535987854003906
+query	6	clickbench_rmt_s3.query6.run14	0	0.002774953842163086
+query	6	clickbench_rmt_s3.query6.run15	0	0.002649068832397461
+query	6	clickbench_rmt_s3.query6.run16	0	0.0026404857635498047
+query	6	clickbench_rmt_s3.query6.run17	0	0.0027086734771728516
+query	6	clickbench_rmt_s3.query6.run18	0	0.0026793479919433594
+query	6	clickbench_rmt_s3.query6.run19	0	0.002691030502319336
+query	6	clickbench_rmt_s3.query6.run20	0	0.003335237503051758
+query	6	clickbench_rmt_s3.query6.run21	0	0.002718687057495117
+query	6	clickbench_rmt_s3.query6.run22	0	0.002710103988647461
+query	6	clickbench_rmt_s3.query6.run23	0	0.002652406692504883
+query	6	clickbench_rmt_s3.query6.run24	0	0.0026845932006835938
+query	6	clickbench_rmt_s3.query6.run25	0	0.0026955604553222656
+query	6	clickbench_rmt_s3.query6.run26	0	0.00279998779296875
+query	6	clickbench_rmt_s3.query6.run27	0	0.0028073787689208984
+query	6	clickbench_rmt_s3.query6.run28	0	0.002685070037841797
+query	6	clickbench_rmt_s3.query6.run29	0	0.0027320384979248047
+client-time	6	0.10819669500006057	0.08400917053222656
+median	6	0.0027381181716918945
+display-name	7	SELECT AdvEngineID, COUNT(*) FROM rmt_s3.hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC
+purging jemalloc arenas	0	0.0006327629089355469	before-query-7
+prewarm	7	clickbench_rmt_s3.query7.prewarm0	0	0.01725912094116211
+purging jemalloc arenas	0	0.001383066177368164	before-clickbench_rmt_s3.query7.run0
+purging jemalloc arenas	0	0.0008587837219238281	before-clickbench_rmt_s3.query7.run1
+purging jemalloc arenas	0	0.0008397102355957031	before-clickbench_rmt_s3.query7.run2
+purging jemalloc arenas	0	0.0009167194366455078	before-clickbench_rmt_s3.query7.run3
+purging jemalloc arenas	0	0.0010366439819335938	before-clickbench_rmt_s3.query7.run4
+purging jemalloc arenas	0	0.000946044921875	before-clickbench_rmt_s3.query7.run5
+purging jemalloc arenas	0	0.0009903907775878906	before-clickbench_rmt_s3.query7.run6
+purging jemalloc arenas	0	0.0009443759918212891	before-clickbench_rmt_s3.query7.run7
+purging jemalloc arenas	0	0.0008091926574707031	before-clickbench_rmt_s3.query7.run8
+purging jemalloc arenas	0	0.0008358955383300781	before-clickbench_rmt_s3.query7.run9
+purging jemalloc arenas	0	0.0008831024169921875	before-clickbench_rmt_s3.query7.run10
+purging jemalloc arenas	0	0.0008790493011474609	before-clickbench_rmt_s3.query7.run11
+purging jemalloc arenas	0	0.0010411739349365234	before-clickbench_rmt_s3.query7.run12
+purging jemalloc arenas	0	0.0011861324310302734	before-clickbench_rmt_s3.query7.run13
+purging jemalloc arenas	0	0.0011026859283447266	before-clickbench_rmt_s3.query7.run14
+purging jemalloc arenas	0	0.0010459423065185547	before-clickbench_rmt_s3.query7.run15
+purging jemalloc arenas	0	0.0012097358703613281	before-clickbench_rmt_s3.query7.run16
+purging jemalloc arenas	0	0.0012214183807373047	before-clickbench_rmt_s3.query7.run17
+purging jemalloc arenas	0	0.000997781753540039	before-clickbench_rmt_s3.query7.run18
+purging jemalloc arenas	0	0.0010166168212890625	before-clickbench_rmt_s3.query7.run19
+purging jemalloc arenas	0	0.0010559558868408203	before-clickbench_rmt_s3.query7.run20
+purging jemalloc arenas	0	0.0010709762573242188	before-clickbench_rmt_s3.query7.run21
+purging jemalloc arenas	0	0.0012123584747314453	before-clickbench_rmt_s3.query7.run22
+purging jemalloc arenas	0	0.0029206275939941406	before-clickbench_rmt_s3.query7.run23
+purging jemalloc arenas	0	0.0011866092681884766	before-clickbench_rmt_s3.query7.run24
+purging jemalloc arenas	0	0.0010998249053955078	before-clickbench_rmt_s3.query7.run25
+purging jemalloc arenas	0	0.0010666847229003906	before-clickbench_rmt_s3.query7.run26
+purging jemalloc arenas	0	0.00102996826171875	before-clickbench_rmt_s3.query7.run27
+purging jemalloc arenas	0	0.0010533332824707031	before-clickbench_rmt_s3.query7.run28
+purging jemalloc arenas	0	0.0011265277862548828	before-clickbench_rmt_s3.query7.run29
+query	7	clickbench_rmt_s3.query7.run0	0	0.011270999908447266
+query	7	clickbench_rmt_s3.query7.run1	0	0.009846687316894531
+query	7	clickbench_rmt_s3.query7.run2	0	0.009748697280883789
+query	7	clickbench_rmt_s3.query7.run3	0	0.01055765151977539
+query	7	clickbench_rmt_s3.query7.run4	0	0.010493755340576172
+query	7	clickbench_rmt_s3.query7.run5	0	0.010418415069580078
+query	7	clickbench_rmt_s3.query7.run6	0	0.010202407836914062
+query	7	clickbench_rmt_s3.query7.run7	0	0.010407447814941406
+query	7	clickbench_rmt_s3.query7.run8	0	0.009655952453613281
+query	7	clickbench_rmt_s3.query7.run9	0	0.011078834533691406
+query	7	clickbench_rmt_s3.query7.run10	0	0.010712146759033203
+query	7	clickbench_rmt_s3.query7.run11	0	0.010689020156860352
+query	7	clickbench_rmt_s3.query7.run12	0	0.010290861129760742
+query	7	clickbench_rmt_s3.query7.run13	0	0.009830713272094727
+query	7	clickbench_rmt_s3.query7.run14	0	0.011029958724975586
+query	7	clickbench_rmt_s3.query7.run15	0	0.01001739501953125
+query	7	clickbench_rmt_s3.query7.run16	0	0.00974893569946289
+query	7	clickbench_rmt_s3.query7.run17	0	0.009759902954101562
+query	7	clickbench_rmt_s3.query7.run18	0	0.010151863098144531
+query	7	clickbench_rmt_s3.query7.run19	0	0.009559392929077148
+query	7	clickbench_rmt_s3.query7.run20	0	0.010045528411865234
+query	7	clickbench_rmt_s3.query7.run21	0	0.00978994369506836
+query	7	clickbench_rmt_s3.query7.run22	0	0.009846925735473633
+query	7	clickbench_rmt_s3.query7.run23	0	0.00978708267211914
+query	7	clickbench_rmt_s3.query7.run24	0	0.010231971740722656
+query	7	clickbench_rmt_s3.query7.run25	0	0.010464906692504883
+query	7	clickbench_rmt_s3.query7.run26	0	0.010365009307861328
+query	7	clickbench_rmt_s3.query7.run27	0	0.010090351104736328
+query	7	clickbench_rmt_s3.query7.run28	0	0.010115623474121094
+query	7	clickbench_rmt_s3.query7.run29	0	0.010490179061889648
+client-time	7	0.344256150000092	0.3066985607147217
+median	7	0.010177135467529297
+display-name	8	SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM rmt_s3.hits GROUP BY RegionID ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.0010075569152832031	before-query-8
+prewarm	8	clickbench_rmt_s3.query8.prewarm0	0	0.14032196998596191
+purging jemalloc arenas	0	0.011077880859375	before-clickbench_rmt_s3.query8.run0
+purging jemalloc arenas	0	0.012224197387695312	before-clickbench_rmt_s3.query8.run1
+purging jemalloc arenas	0	0.009548187255859375	before-clickbench_rmt_s3.query8.run2
+purging jemalloc arenas	0	0.008470773696899414	before-clickbench_rmt_s3.query8.run3
+purging jemalloc arenas	0	0.0074346065521240234	before-clickbench_rmt_s3.query8.run4
+purging jemalloc arenas	0	0.008903026580810547	before-clickbench_rmt_s3.query8.run5
+purging jemalloc arenas	0	0.009593486785888672	before-clickbench_rmt_s3.query8.run6
+query	8	clickbench_rmt_s3.query8.run0	0	0.11325573921203613
+query	8	clickbench_rmt_s3.query8.run1	0	0.12800097465515137
+query	8	clickbench_rmt_s3.query8.run2	0	0.11315464973449707
+query	8	clickbench_rmt_s3.query8.run3	0	0.1145474910736084
+query	8	clickbench_rmt_s3.query8.run4	0	0.11098122596740723
+query	8	clickbench_rmt_s3.query8.run5	0	0.11073493957519531
+query	8	clickbench_rmt_s3.query8.run6	0	0.11454105377197266
+client-time	8	0.8741724970000178	0.8052160739898682
+median	8	0.11325573921203613
+display-name	9	SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM rmt_s3.hits GROUP BY RegionID ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.010159969329833984	before-query-9
+prewarm	9	clickbench_rmt_s3.query9.prewarm0	0	0.15044903755187988
+purging jemalloc arenas	0	0.00915074348449707	before-clickbench_rmt_s3.query9.run0
+purging jemalloc arenas	0	0.009999752044677734	before-clickbench_rmt_s3.query9.run1
+purging jemalloc arenas	0	0.010077714920043945	before-clickbench_rmt_s3.query9.run2
+purging jemalloc arenas	0	0.011410236358642578	before-clickbench_rmt_s3.query9.run3
+purging jemalloc arenas	0	0.009858369827270508	before-clickbench_rmt_s3.query9.run4
+purging jemalloc arenas	0	0.010490179061889648	before-clickbench_rmt_s3.query9.run5
+purging jemalloc arenas	0	0.010088205337524414	before-clickbench_rmt_s3.query9.run6
+query	9	clickbench_rmt_s3.query9.run0	0	0.13728570938110352
+query	9	clickbench_rmt_s3.query9.run1	0	0.13715219497680664
+query	9	clickbench_rmt_s3.query9.run2	0	0.16144609451293945
+query	9	clickbench_rmt_s3.query9.run3	0	0.15064644813537598
+query	9	clickbench_rmt_s3.query9.run4	0	0.13953709602355957
+query	9	clickbench_rmt_s3.query9.run5	0	0.1355607509613037
+query	9	clickbench_rmt_s3.query9.run6	0	0.14380574226379395
+client-time	9	1.078335118999803	1.0054340362548828
+median	9	0.13953709602355957
+display-name	10	SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM rmt_s3.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.010452032089233398	before-query-10
+prewarm	10	clickbench_rmt_s3.query10.prewarm0	0	0.043941497802734375
+purging jemalloc arenas	0	0.0035200119018554688	before-clickbench_rmt_s3.query10.run0
+purging jemalloc arenas	0	0.003793478012084961	before-clickbench_rmt_s3.query10.run1
+purging jemalloc arenas	0	0.0033235549926757812	before-clickbench_rmt_s3.query10.run2
+purging jemalloc arenas	0	0.0034961700439453125	before-clickbench_rmt_s3.query10.run3
+purging jemalloc arenas	0	0.003621816635131836	before-clickbench_rmt_s3.query10.run4
+purging jemalloc arenas	0	0.003489971160888672	before-clickbench_rmt_s3.query10.run5
+purging jemalloc arenas	0	0.003304004669189453	before-clickbench_rmt_s3.query10.run6
+query	10	clickbench_rmt_s3.query10.run0	0	0.03347492218017578
+query	10	clickbench_rmt_s3.query10.run1	0	0.03364133834838867
+query	10	clickbench_rmt_s3.query10.run2	0	0.03166055679321289
+query	10	clickbench_rmt_s3.query10.run3	0	0.031403303146362305
+query	10	clickbench_rmt_s3.query10.run4	0	0.03370404243469238
+query	10	clickbench_rmt_s3.query10.run5	0	0.03483748435974121
+query	10	clickbench_rmt_s3.query10.run6	0	0.033141374588012695
+client-time	10	0.2579787730001044	0.23186302185058594
+median	10	0.03347492218017578
+display-name	11	SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM rmt_s3.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.002896547317504883	before-query-11
+prewarm	11	clickbench_rmt_s3.query11.prewarm0	0	0.0447847843170166
+purging jemalloc arenas	0	0.0037071704864501953	before-clickbench_rmt_s3.query11.run0
+purging jemalloc arenas	0	0.0033257007598876953	before-clickbench_rmt_s3.query11.run1
+purging jemalloc arenas	0	0.004399299621582031	before-clickbench_rmt_s3.query11.run2
+purging jemalloc arenas	0	0.0033736228942871094	before-clickbench_rmt_s3.query11.run3
+purging jemalloc arenas	0	0.004630088806152344	before-clickbench_rmt_s3.query11.run4
+purging jemalloc arenas	0	0.003470897674560547	before-clickbench_rmt_s3.query11.run5
+purging jemalloc arenas	0	0.0033032894134521484	before-clickbench_rmt_s3.query11.run6
+query	11	clickbench_rmt_s3.query11.run0	0	0.037366628646850586
+query	11	clickbench_rmt_s3.query11.run1	0	0.038689374923706055
+query	11	clickbench_rmt_s3.query11.run2	0	0.045274972915649414
+query	11	clickbench_rmt_s3.query11.run3	0	0.036403656005859375
+query	11	clickbench_rmt_s3.query11.run4	0	0.03561067581176758
+query	11	clickbench_rmt_s3.query11.run5	0	0.03647804260253906
+query	11	clickbench_rmt_s3.query11.run6	0	0.038162946701049805
+client-time	11	0.2957366800001182	0.2679862976074219
+median	11	0.037366628646850586
+display-name	12	SELECT SearchPhrase, COUNT(*) AS c FROM rmt_s3.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.003083944320678711	before-query-12
+prewarm	12	clickbench_rmt_s3.query12.prewarm0	0	0.13012456893920898
+purging jemalloc arenas	0	0.009794950485229492	before-clickbench_rmt_s3.query12.run0
+purging jemalloc arenas	0	0.008870840072631836	before-clickbench_rmt_s3.query12.run1
+purging jemalloc arenas	0	0.013369321823120117	before-clickbench_rmt_s3.query12.run2
+purging jemalloc arenas	0	0.012927770614624023	before-clickbench_rmt_s3.query12.run3
+purging jemalloc arenas	0	0.012455224990844727	before-clickbench_rmt_s3.query12.run4
+purging jemalloc arenas	0	0.012968778610229492	before-clickbench_rmt_s3.query12.run5
+purging jemalloc arenas	0	0.012615680694580078	before-clickbench_rmt_s3.query12.run6
+query	12	clickbench_rmt_s3.query12.run0	0	0.12401390075683594
+query	12	clickbench_rmt_s3.query12.run1	0	0.12804508209228516
+query	12	clickbench_rmt_s3.query12.run2	0	0.12958574295043945
+query	12	clickbench_rmt_s3.query12.run3	0	0.12436699867248535
+query	12	clickbench_rmt_s3.query12.run4	0	0.12581419944763184
+query	12	clickbench_rmt_s3.query12.run5	0	0.12705135345458984
+query	12	clickbench_rmt_s3.query12.run6	0	0.12745046615600586
+client-time	12	0.9709782999998424	0.8863277435302734
+median	12	0.12705135345458984
+display-name	13	SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM rmt_s3.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10
+purging jemalloc arenas	0	0.01245570182800293	before-query-13
+prewarm	13	clickbench_rmt_s3.query13.prewarm0	0	0.17485451698303223
+purging jemalloc arenas	0	0.01184701919555664	before-clickbench_rmt_s3.query13.run0
+purging jemalloc arenas	0	0.012165307998657227	before-clickbench_rmt_s3.query13.run1
+purging jemalloc arenas	0	0.014540910720825195	before-clickbench_rmt_s3.query13.run2
+purging jemalloc arenas	0	0.017694950103759766	before-clickbench_rmt_s3.query13.run3
+purging jemalloc arenas	0	0.01712322235107422	before-clickbench_rmt_s3.query13.run4
+purging jemalloc arenas	0	0.012296438217163086	before-clickbench_rmt_s3.query13.run5
+purging jemalloc arenas	0	0.019286394119262695	before-clickbench_rmt_s3.query13.run6
+query	13	clickbench_rmt_s3.query13.run0	0	0.17886948585510254
+query	13	clickbench_rmt_s3.query13.run1	0	0.18050217628479004
+query	13	clickbench_rmt_s3.query13.run2	0	0.17842531204223633
+query	13	clickbench_rmt_s3.query13.run3	0	0.17682099342346191
+query	13	clickbench_rmt_s3.query13.run4	0	0.17985177040100098
+query	13	clickbench_rmt_s3.query13.run5	0	0.17537760734558105
+query	13	clickbench_rmt_s3.query13.run6	0	0.1804051399230957
+client-time	13	1.3571176499999638	1.2502524852752686
+median	13	0.17886948585510254
+display-name	14	SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM rmt_s3.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.01604175567626953	before-query-14
+prewarm	14	clickbench_rmt_s3.query14.prewarm0	0	0.1667189598083496
+purging jemalloc arenas	0	0.010741710662841797	before-clickbench_rmt_s3.query14.run0
+purging jemalloc arenas	0	0.01240396499633789	before-clickbench_rmt_s3.query14.run1
+purging jemalloc arenas	0	0.013605117797851562	before-clickbench_rmt_s3.query14.run2
+purging jemalloc arenas	0	0.012774944305419922	before-clickbench_rmt_s3.query14.run3
+purging jemalloc arenas	0	0.014786243438720703	before-clickbench_rmt_s3.query14.run4
+purging jemalloc arenas	0	0.012948036193847656	before-clickbench_rmt_s3.query14.run5
+purging jemalloc arenas	0	0.015376091003417969	before-clickbench_rmt_s3.query14.run6
+query	14	clickbench_rmt_s3.query14.run0	0	0.15682625770568848
+query	14	clickbench_rmt_s3.query14.run1	0	0.16390371322631836
+query	14	clickbench_rmt_s3.query14.run2	0	0.16559052467346191
+query	14	clickbench_rmt_s3.query14.run3	0	0.15697455406188965
+query	14	clickbench_rmt_s3.query14.run4	0	0.15739917755126953
+query	14	clickbench_rmt_s3.query14.run5	0	0.1752636432647705
+query	14	clickbench_rmt_s3.query14.run6	0	0.16128325462341309
+client-time	14	1.2317649680003342	1.1372411251068115
+median	14	0.16128325462341309
+display-name	15	SELECT UserID, COUNT(*) FROM rmt_s3.hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.01597452163696289	before-query-15
+prewarm	15	clickbench_rmt_s3.query15.prewarm0	0	0.055979013442993164
+purging jemalloc arenas	0	0.006534099578857422	before-clickbench_rmt_s3.query15.run0
+purging jemalloc arenas	0	0.006505489349365234	before-clickbench_rmt_s3.query15.run1
+purging jemalloc arenas	0	0.006980419158935547	before-clickbench_rmt_s3.query15.run2
+purging jemalloc arenas	0	0.00680851936340332	before-clickbench_rmt_s3.query15.run3
+purging jemalloc arenas	0	0.0055408477783203125	before-clickbench_rmt_s3.query15.run4
+purging jemalloc arenas	0	0.004858493804931641	before-clickbench_rmt_s3.query15.run5
+purging jemalloc arenas	0	0.004925966262817383	before-clickbench_rmt_s3.query15.run6
+query	15	clickbench_rmt_s3.query15.run0	0	0.05576753616333008
+query	15	clickbench_rmt_s3.query15.run1	0	0.055951833724975586
+query	15	clickbench_rmt_s3.query15.run2	0	0.05825662612915039
+query	15	clickbench_rmt_s3.query15.run3	0	0.07285594940185547
+query	15	clickbench_rmt_s3.query15.run4	0	0.06725502014160156
+query	15	clickbench_rmt_s3.query15.run5	0	0.0526270866394043
+query	15	clickbench_rmt_s3.query15.run6	0	0.05292177200317383
+client-time	15	0.45957240400002775	0.4156358242034912
+median	15	0.055951833724975586
+display-name	16	SELECT UserID, SearchPhrase, COUNT(*) FROM rmt_s3.hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.00551605224609375	before-query-16
+prewarm	16	clickbench_rmt_s3.query16.prewarm0	0	0.18169689178466797
+purging jemalloc arenas	0	0.012901067733764648	before-clickbench_rmt_s3.query16.run0
+purging jemalloc arenas	0	0.014806509017944336	before-clickbench_rmt_s3.query16.run1
+purging jemalloc arenas	0	0.015023469924926758	before-clickbench_rmt_s3.query16.run2
+purging jemalloc arenas	0	0.015993595123291016	before-clickbench_rmt_s3.query16.run3
+purging jemalloc arenas	0	0.014417409896850586	before-clickbench_rmt_s3.query16.run4
+purging jemalloc arenas	0	0.014768600463867188	before-clickbench_rmt_s3.query16.run5
+purging jemalloc arenas	0	0.015137434005737305	before-clickbench_rmt_s3.query16.run6
+query	16	clickbench_rmt_s3.query16.run0	0	0.17296290397644043
+query	16	clickbench_rmt_s3.query16.run1	0	0.17736387252807617
+query	16	clickbench_rmt_s3.query16.run2	0	0.17121529579162598
+query	16	clickbench_rmt_s3.query16.run3	0	0.1821742057800293
+query	16	clickbench_rmt_s3.query16.run4	0	0.17660093307495117
+query	16	clickbench_rmt_s3.query16.run5	0	0.17737555503845215
+query	16	clickbench_rmt_s3.query16.run6	0	0.17841267585754395
+client-time	16	1.3409077150004123	1.2361054420471191
+median	16	0.17736387252807617
+display-name	17	SELECT UserID, SearchPhrase, COUNT(*) FROM rmt_s3.hits GROUP BY UserID, SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.015694618225097656	before-query-17
+prewarm	17	clickbench_rmt_s3.query17.prewarm0	0	0.016309738159179688
+purging jemalloc arenas	0	0.0021860599517822266	before-clickbench_rmt_s3.query17.run0
+purging jemalloc arenas	0	0.001963376998901367	before-clickbench_rmt_s3.query17.run1
+purging jemalloc arenas	0	0.0018749237060546875	before-clickbench_rmt_s3.query17.run2
+purging jemalloc arenas	0	0.0018680095672607422	before-clickbench_rmt_s3.query17.run3
+purging jemalloc arenas	0	0.0017428398132324219	before-clickbench_rmt_s3.query17.run4
+purging jemalloc arenas	0	0.0017690658569335938	before-clickbench_rmt_s3.query17.run5
+purging jemalloc arenas	0	0.0018820762634277344	before-clickbench_rmt_s3.query17.run6
+purging jemalloc arenas	0	0.0018374919891357422	before-clickbench_rmt_s3.query17.run7
+purging jemalloc arenas	0	0.0018796920776367188	before-clickbench_rmt_s3.query17.run8
+purging jemalloc arenas	0	0.0017085075378417969	before-clickbench_rmt_s3.query17.run9
+purging jemalloc arenas	0	0.001764535903930664	before-clickbench_rmt_s3.query17.run10
+purging jemalloc arenas	0	0.0015976428985595703	before-clickbench_rmt_s3.query17.run11
+purging jemalloc arenas	0	0.0018162727355957031	before-clickbench_rmt_s3.query17.run12
+purging jemalloc arenas	0	0.0020322799682617188	before-clickbench_rmt_s3.query17.run13
+purging jemalloc arenas	0	0.0020492076873779297	before-clickbench_rmt_s3.query17.run14
+purging jemalloc arenas	0	0.0016672611236572266	before-clickbench_rmt_s3.query17.run15
+purging jemalloc arenas	0	0.0015921592712402344	before-clickbench_rmt_s3.query17.run16
+purging jemalloc arenas	0	0.0015292167663574219	before-clickbench_rmt_s3.query17.run17
+purging jemalloc arenas	0	0.0016579627990722656	before-clickbench_rmt_s3.query17.run18
+purging jemalloc arenas	0	0.0017638206481933594	before-clickbench_rmt_s3.query17.run19
+purging jemalloc arenas	0	0.0015931129455566406	before-clickbench_rmt_s3.query17.run20
+purging jemalloc arenas	0	0.0016021728515625	before-clickbench_rmt_s3.query17.run21
+purging jemalloc arenas	0	0.0016622543334960938	before-clickbench_rmt_s3.query17.run22
+purging jemalloc arenas	0	0.0016553401947021484	before-clickbench_rmt_s3.query17.run23
+purging jemalloc arenas	0	0.0015740394592285156	before-clickbench_rmt_s3.query17.run24
+purging jemalloc arenas	0	0.0016243457794189453	before-clickbench_rmt_s3.query17.run25
+purging jemalloc arenas	0	0.0016417503356933594	before-clickbench_rmt_s3.query17.run26
+purging jemalloc arenas	0	0.0016376972198486328	before-clickbench_rmt_s3.query17.run27
+purging jemalloc arenas	0	0.00156402587890625	before-clickbench_rmt_s3.query17.run28
+purging jemalloc arenas	0	0.0015025138854980469	before-clickbench_rmt_s3.query17.run29
+query	17	clickbench_rmt_s3.query17.run0	0	0.013523578643798828
+query	17	clickbench_rmt_s3.query17.run1	0	0.012086868286132812
+query	17	clickbench_rmt_s3.query17.run2	0	0.011678934097290039
+query	17	clickbench_rmt_s3.query17.run3	0	0.010708093643188477
+query	17	clickbench_rmt_s3.query17.run4	0	0.012345552444458008
+query	17	clickbench_rmt_s3.query17.run5	0	0.011314630508422852
+query	17	clickbench_rmt_s3.query17.run6	0	0.011950969696044922
+query	17	clickbench_rmt_s3.query17.run7	0	0.011082649230957031
+query	17	clickbench_rmt_s3.query17.run8	0	0.010783910751342773
+query	17	clickbench_rmt_s3.query17.run9	0	0.010182857513427734
+query	17	clickbench_rmt_s3.query17.run10	0	0.01013040542602539
+query	17	clickbench_rmt_s3.query17.run11	0	0.011877298355102539
+query	17	clickbench_rmt_s3.query17.run12	0	0.010009527206420898
+query	17	clickbench_rmt_s3.query17.run13	0	0.009819746017456055
+query	17	clickbench_rmt_s3.query17.run14	0	0.011092185974121094
+query	17	clickbench_rmt_s3.query17.run15	0	0.009849309921264648
+query	17	clickbench_rmt_s3.query17.run16	0	0.009276151657104492
+query	17	clickbench_rmt_s3.query17.run17	0	0.009070396423339844
+query	17	clickbench_rmt_s3.query17.run18	0	0.009613752365112305
+query	17	clickbench_rmt_s3.query17.run19	0	0.009553909301757812
+query	17	clickbench_rmt_s3.query17.run20	0	0.00923013687133789
+query	17	clickbench_rmt_s3.query17.run21	0	0.009472846984863281
+query	17	clickbench_rmt_s3.query17.run22	0	0.009294986724853516
+query	17	clickbench_rmt_s3.query17.run23	0	0.009282350540161133
+query	17	clickbench_rmt_s3.query17.run24	0	0.009744644165039062
+query	17	clickbench_rmt_s3.query17.run25	0	0.009111166000366211
+query	17	clickbench_rmt_s3.query17.run26	0	0.00923776626586914
+query	17	clickbench_rmt_s3.query17.run27	0	0.010377645492553711
+query	17	clickbench_rmt_s3.query17.run28	0	0.009063720703125
+query	17	clickbench_rmt_s3.query17.run29	0	0.009554624557495117
+client-time	17	0.3682831679998344	0.3103206157684326
+median	17	0.009929418563842773
+display-name	18	SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM rmt_s3.hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10
+purging jemalloc arenas	0	0.0018045902252197266	before-query-18
+prewarm	18	clickbench_rmt_s3.query18.prewarm0	0	0.33562803268432617
+purging jemalloc arenas	0	0.02160334587097168	before-clickbench_rmt_s3.query18.run0
+purging jemalloc arenas	0	0.014997482299804688	before-clickbench_rmt_s3.query18.run1
+purging jemalloc arenas	0	0.02686476707458496	before-clickbench_rmt_s3.query18.run2
+purging jemalloc arenas	0	0.0215146541595459	before-clickbench_rmt_s3.query18.run3
+purging jemalloc arenas	0	0.020879507064819336	before-clickbench_rmt_s3.query18.run4
+purging jemalloc arenas	0	0.02040386199951172	before-clickbench_rmt_s3.query18.run5
+purging jemalloc arenas	0	0.019682884216308594	before-clickbench_rmt_s3.query18.run6
+query	18	clickbench_rmt_s3.query18.run0	0	0.3160858154296875
+query	18	clickbench_rmt_s3.query18.run1	0	0.31598806381225586
+query	18	clickbench_rmt_s3.query18.run2	0	0.3309628963470459
+query	18	clickbench_rmt_s3.query18.run3	0	0.3127565383911133
+query	18	clickbench_rmt_s3.query18.run4	0	0.4445955753326416
+query	18	clickbench_rmt_s3.query18.run5	0	0.44862914085388184
+query	18	clickbench_rmt_s3.query18.run6	0	0.44202113151550293
+client-time	18	2.7588642279997657	2.611039161682129
+median	18	0.3309628963470459
+display-name	19	SELECT UserID FROM rmt_s3.hits WHERE UserID = 435090932899640449
+purging jemalloc arenas	0	0.018835783004760742	before-query-19
+prewarm	19	clickbench_rmt_s3.query19.prewarm0	0	0.011200428009033203
+purging jemalloc arenas	0	0.0016982555389404297	before-clickbench_rmt_s3.query19.run0
+purging jemalloc arenas	0	0.0007309913635253906	before-clickbench_rmt_s3.query19.run1
+purging jemalloc arenas	0	0.0006110668182373047	before-clickbench_rmt_s3.query19.run2
+purging jemalloc arenas	0	0.0005748271942138672	before-clickbench_rmt_s3.query19.run3
+purging jemalloc arenas	0	0.0005567073822021484	before-clickbench_rmt_s3.query19.run4
+purging jemalloc arenas	0	0.0005950927734375	before-clickbench_rmt_s3.query19.run5
+purging jemalloc arenas	0	0.0005805492401123047	before-clickbench_rmt_s3.query19.run6
+purging jemalloc arenas	0	0.0005269050598144531	before-clickbench_rmt_s3.query19.run7
+purging jemalloc arenas	0	0.0007917881011962891	before-clickbench_rmt_s3.query19.run8
+purging jemalloc arenas	0	0.0014612674713134766	before-clickbench_rmt_s3.query19.run9
+purging jemalloc arenas	0	0.0005962848663330078	before-clickbench_rmt_s3.query19.run10
+purging jemalloc arenas	0	0.0005528926849365234	before-clickbench_rmt_s3.query19.run11
+purging jemalloc arenas	0	0.000583648681640625	before-clickbench_rmt_s3.query19.run12
+purging jemalloc arenas	0	0.0005452632904052734	before-clickbench_rmt_s3.query19.run13
+purging jemalloc arenas	0	0.0005426406860351562	before-clickbench_rmt_s3.query19.run14
+purging jemalloc arenas	0	0.0006144046783447266	before-clickbench_rmt_s3.query19.run15
+purging jemalloc arenas	0	0.0005402565002441406	before-clickbench_rmt_s3.query19.run16
+purging jemalloc arenas	0	0.0006010532379150391	before-clickbench_rmt_s3.query19.run17
+purging jemalloc arenas	0	0.0007073879241943359	before-clickbench_rmt_s3.query19.run18
+purging jemalloc arenas	0	0.0005846023559570312	before-clickbench_rmt_s3.query19.run19
+purging jemalloc arenas	0	0.0005671977996826172	before-clickbench_rmt_s3.query19.run20
+purging jemalloc arenas	0	0.0006225109100341797	before-clickbench_rmt_s3.query19.run21
+purging jemalloc arenas	0	0.0006394386291503906	before-clickbench_rmt_s3.query19.run22
+purging jemalloc arenas	0	0.0023751258850097656	before-clickbench_rmt_s3.query19.run23
+purging jemalloc arenas	0	0.0006072521209716797	before-clickbench_rmt_s3.query19.run24
+purging jemalloc arenas	0	0.0006439685821533203	before-clickbench_rmt_s3.query19.run25
+purging jemalloc arenas	0	0.0006139278411865234	before-clickbench_rmt_s3.query19.run26
+purging jemalloc arenas	0	0.000545501708984375	before-clickbench_rmt_s3.query19.run27
+purging jemalloc arenas	0	0.0006308555603027344	before-clickbench_rmt_s3.query19.run28
+purging jemalloc arenas	0	0.0006396770477294922	before-clickbench_rmt_s3.query19.run29
+query	19	clickbench_rmt_s3.query19.run0	0	0.0038056373596191406
+query	19	clickbench_rmt_s3.query19.run1	0	0.0032634735107421875
+query	19	clickbench_rmt_s3.query19.run2	0	0.0030744075775146484
+query	19	clickbench_rmt_s3.query19.run3	0	0.002970457077026367
+query	19	clickbench_rmt_s3.query19.run4	0	0.0028769969940185547
+query	19	clickbench_rmt_s3.query19.run5	0	0.0028963088989257812
+query	19	clickbench_rmt_s3.query19.run6	0	0.0028696060180664062
+query	19	clickbench_rmt_s3.query19.run7	0	0.002850770950317383
+query	19	clickbench_rmt_s3.query19.run8	0	0.002961874008178711
+query	19	clickbench_rmt_s3.query19.run9	0	0.0028753280639648438
+query	19	clickbench_rmt_s3.query19.run10	0	0.0028259754180908203
+query	19	clickbench_rmt_s3.query19.run11	0	0.002929210662841797
+query	19	clickbench_rmt_s3.query19.run12	0	0.00287628173828125
+query	19	clickbench_rmt_s3.query19.run13	0	0.0029006004333496094
+query	19	clickbench_rmt_s3.query19.run14	0	0.002850055694580078
+query	19	clickbench_rmt_s3.query19.run15	0	0.002965211868286133
+query	19	clickbench_rmt_s3.query19.run16	0	0.002808809280395508
+query	19	clickbench_rmt_s3.query19.run17	0	0.0029942989349365234
+query	19	clickbench_rmt_s3.query19.run18	0	0.0029129981994628906
+query	19	clickbench_rmt_s3.query19.run19	0	0.0029044151306152344
+query	19	clickbench_rmt_s3.query19.run20	0	0.0028154850006103516
+query	19	clickbench_rmt_s3.query19.run21	0	0.0028176307678222656
+query	19	clickbench_rmt_s3.query19.run22	0	0.0029325485229492188
+query	19	clickbench_rmt_s3.query19.run23	0	0.002955913543701172
+query	19	clickbench_rmt_s3.query19.run24	0	0.0029108524322509766
+query	19	clickbench_rmt_s3.query19.run25	0	0.002866506576538086
+query	19	clickbench_rmt_s3.query19.run26	0	0.002846956253051758
+query	19	clickbench_rmt_s3.query19.run27	0	0.002951383590698242
+query	19	clickbench_rmt_s3.query19.run28	0	0.0029239654541015625
+query	19	clickbench_rmt_s3.query19.run29	0	0.002884387969970703
+client-time	19	0.11393334400008825	0.0883183479309082
+median	19	0.002902507781982422
+display-name	20	SELECT COUNT(*) FROM rmt_s3.hits WHERE URL LIKE '%google%'
+purging jemalloc arenas	0	0.00052642822265625	before-query-20
+prewarm	20	clickbench_rmt_s3.query20.prewarm0	0	0.3815782070159912
+purging jemalloc arenas	0	0.00792384147644043	before-clickbench_rmt_s3.query20.run0
+purging jemalloc arenas	0	0.0033791065216064453	before-clickbench_rmt_s3.query20.run1
+purging jemalloc arenas	0	0.0027010440826416016	before-clickbench_rmt_s3.query20.run2
+purging jemalloc arenas	0	0.002877473831176758	before-clickbench_rmt_s3.query20.run3
+purging jemalloc arenas	0	0.00262451171875	before-clickbench_rmt_s3.query20.run4
+purging jemalloc arenas	0	0.0026197433471679688	before-clickbench_rmt_s3.query20.run5
+purging jemalloc arenas	0	0.002655506134033203	before-clickbench_rmt_s3.query20.run6
+query	20	clickbench_rmt_s3.query20.run0	0	0.10126352310180664
+query	20	clickbench_rmt_s3.query20.run1	0	0.0942835807800293
+query	20	clickbench_rmt_s3.query20.run2	0	0.09507179260253906
+query	20	clickbench_rmt_s3.query20.run3	0	0.1000983715057373
+query	20	clickbench_rmt_s3.query20.run4	0	0.09712529182434082
+query	20	clickbench_rmt_s3.query20.run5	0	0.09736442565917969
+query	20	clickbench_rmt_s3.query20.run6	0	0.09574723243713379
+client-time	20	0.7073513410000487	0.6809542179107666
+median	20	0.09712529182434082
+display-name	21	SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM rmt_s3.hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.002749204635620117	before-query-21
+prewarm	21	clickbench_rmt_s3.query21.prewarm0	0	0.37070631980895996
+purging jemalloc arenas	0	0.007031679153442383	before-clickbench_rmt_s3.query21.run0
+purging jemalloc arenas	0	0.002836465835571289	before-clickbench_rmt_s3.query21.run1
+purging jemalloc arenas	0	0.0027086734771728516	before-clickbench_rmt_s3.query21.run2
+purging jemalloc arenas	0	0.0026602745056152344	before-clickbench_rmt_s3.query21.run3
+purging jemalloc arenas	0	0.0031120777130126953	before-clickbench_rmt_s3.query21.run4
+purging jemalloc arenas	0	0.0027551651000976562	before-clickbench_rmt_s3.query21.run5
+purging jemalloc arenas	0	0.001965761184692383	before-clickbench_rmt_s3.query21.run6
+query	21	clickbench_rmt_s3.query21.run0	0	0.028006315231323242
+query	21	clickbench_rmt_s3.query21.run1	0	0.03189826011657715
+query	21	clickbench_rmt_s3.query21.run2	0	0.026190757751464844
+query	21	clickbench_rmt_s3.query21.run3	0	0.029608488082885742
+query	21	clickbench_rmt_s3.query21.run4	0	0.03096795082092285
+query	21	clickbench_rmt_s3.query21.run5	0	0.027070283889770508
+query	21	clickbench_rmt_s3.query21.run6	0	0.025935649871826172
+client-time	21	0.22426359000019147	0.1996777057647705
+median	21	0.028006315231323242
+display-name	22	SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM rmt_s3.hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.0024290084838867188	before-query-22
+prewarm	22	clickbench_rmt_s3.query22.prewarm0	0	0.6616425514221191
+purging jemalloc arenas	0	0.012306928634643555	before-clickbench_rmt_s3.query22.run0
+purging jemalloc arenas	0	0.007723331451416016	before-clickbench_rmt_s3.query22.run1
+purging jemalloc arenas	0	0.008679628372192383	before-clickbench_rmt_s3.query22.run2
+purging jemalloc arenas	0	0.008638381958007812	before-clickbench_rmt_s3.query22.run3
+purging jemalloc arenas	0	0.008263111114501953	before-clickbench_rmt_s3.query22.run4
+purging jemalloc arenas	0	0.008607149124145508	before-clickbench_rmt_s3.query22.run5
+purging jemalloc arenas	0	0.008471012115478516	before-clickbench_rmt_s3.query22.run6
+query	22	clickbench_rmt_s3.query22.run0	0	0.3472578525543213
+query	22	clickbench_rmt_s3.query22.run1	0	0.3506166934967041
+query	22	clickbench_rmt_s3.query22.run2	0	0.34228062629699707
+query	22	clickbench_rmt_s3.query22.run3	0	0.3498084545135498
+query	22	clickbench_rmt_s3.query22.run4	0	0.35245776176452637
+query	22	clickbench_rmt_s3.query22.run5	0	0.34495997428894043
+query	22	clickbench_rmt_s3.query22.run6	0	0.33668065071105957
+client-time	22	2.4884447819999878	2.4240620136260986
+median	22	0.3472578525543213
+display-name	23	SELECT * FROM rmt_s3.hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
+purging jemalloc arenas	0	0.008523941040039062	before-query-23
+prewarm	23	clickbench_rmt_s3.query23.prewarm0	0	0.5384478569030762
+purging jemalloc arenas	0	0.017853260040283203	before-clickbench_rmt_s3.query23.run0
+purging jemalloc arenas	0	0.012300252914428711	before-clickbench_rmt_s3.query23.run1
+purging jemalloc arenas	0	0.011075496673583984	before-clickbench_rmt_s3.query23.run2
+purging jemalloc arenas	0	0.011974573135375977	before-clickbench_rmt_s3.query23.run3
+purging jemalloc arenas	0	0.012525796890258789	before-clickbench_rmt_s3.query23.run4
+purging jemalloc arenas	0	0.012526750564575195	before-clickbench_rmt_s3.query23.run5
+purging jemalloc arenas	0	0.01239919662475586	before-clickbench_rmt_s3.query23.run6
+query	23	clickbench_rmt_s3.query23.run0	0	0.09818863868713379
+query	23	clickbench_rmt_s3.query23.run1	0	0.0978555679321289
+query	23	clickbench_rmt_s3.query23.run2	0	0.09498810768127441
+query	23	clickbench_rmt_s3.query23.run3	0	0.09830474853515625
+query	23	clickbench_rmt_s3.query23.run4	0	0.08647775650024414
+query	23	clickbench_rmt_s3.query23.run5	0	0.09313750267028809
+query	23	clickbench_rmt_s3.query23.run6	0	0.09238123893737793
+client-time	23	0.7537317410001378	0.6613335609436035
+median	23	0.09498810768127441
+display-name	24	SELECT SearchPhrase FROM rmt_s3.hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10
+purging jemalloc arenas	0	0.011907815933227539	before-query-24
+prewarm	24	clickbench_rmt_s3.query24.prewarm0	0	0.04700183868408203
+purging jemalloc arenas	0	0.0044155120849609375	before-clickbench_rmt_s3.query24.run0
+purging jemalloc arenas	0	0.002125263214111328	before-clickbench_rmt_s3.query24.run1
+purging jemalloc arenas	0	0.001997709274291992	before-clickbench_rmt_s3.query24.run2
+purging jemalloc arenas	0	0.002077341079711914	before-clickbench_rmt_s3.query24.run3
+purging jemalloc arenas	0	0.002198457717895508	before-clickbench_rmt_s3.query24.run4
+purging jemalloc arenas	0	0.0020630359649658203	before-clickbench_rmt_s3.query24.run5
+purging jemalloc arenas	0	0.00209808349609375	before-clickbench_rmt_s3.query24.run6
+purging jemalloc arenas	0	0.0019316673278808594	before-clickbench_rmt_s3.query24.run7
+purging jemalloc arenas	0	0.0019481182098388672	before-clickbench_rmt_s3.query24.run8
+purging jemalloc arenas	0	0.0021619796752929688	before-clickbench_rmt_s3.query24.run9
+purging jemalloc arenas	0	0.0016722679138183594	before-clickbench_rmt_s3.query24.run10
+purging jemalloc arenas	0	0.0017864704132080078	before-clickbench_rmt_s3.query24.run11
+purging jemalloc arenas	0	0.0018115043640136719	before-clickbench_rmt_s3.query24.run12
+purging jemalloc arenas	0	0.0019855499267578125	before-clickbench_rmt_s3.query24.run13
+purging jemalloc arenas	0	0.0029990673065185547	before-clickbench_rmt_s3.query24.run14
+purging jemalloc arenas	0	0.0018525123596191406	before-clickbench_rmt_s3.query24.run15
+purging jemalloc arenas	0	0.001725912094116211	before-clickbench_rmt_s3.query24.run16
+purging jemalloc arenas	0	0.0016891956329345703	before-clickbench_rmt_s3.query24.run17
+purging jemalloc arenas	0	0.003406524658203125	before-clickbench_rmt_s3.query24.run18
+purging jemalloc arenas	0	0.0019011497497558594	before-clickbench_rmt_s3.query24.run19
+purging jemalloc arenas	0	0.0018191337585449219	before-clickbench_rmt_s3.query24.run20
+purging jemalloc arenas	0	0.0017497539520263672	before-clickbench_rmt_s3.query24.run21
+purging jemalloc arenas	0	0.0016705989837646484	before-clickbench_rmt_s3.query24.run22
+purging jemalloc arenas	0	0.0017275810241699219	before-clickbench_rmt_s3.query24.run23
+purging jemalloc arenas	0	0.0017061233520507812	before-clickbench_rmt_s3.query24.run24
+purging jemalloc arenas	0	0.0018994808197021484	before-clickbench_rmt_s3.query24.run25
+purging jemalloc arenas	0	0.002006053924560547	before-clickbench_rmt_s3.query24.run26
+purging jemalloc arenas	0	0.0018455982208251953	before-clickbench_rmt_s3.query24.run27
+purging jemalloc arenas	0	0.0016977787017822266	before-clickbench_rmt_s3.query24.run28
+purging jemalloc arenas	0	0.0018367767333984375	before-clickbench_rmt_s3.query24.run29
+query	24	clickbench_rmt_s3.query24.run0	0	0.013885021209716797
+query	24	clickbench_rmt_s3.query24.run1	0	0.011313438415527344
+query	24	clickbench_rmt_s3.query24.run2	0	0.011353492736816406
+query	24	clickbench_rmt_s3.query24.run3	0	0.010806083679199219
+query	24	clickbench_rmt_s3.query24.run4	0	0.01106882095336914
+query	24	clickbench_rmt_s3.query24.run5	0	0.0126190185546875
+query	24	clickbench_rmt_s3.query24.run6	0	0.012577533721923828
+query	24	clickbench_rmt_s3.query24.run7	0	0.010776281356811523
+query	24	clickbench_rmt_s3.query24.run8	0	0.010100364685058594
+query	24	clickbench_rmt_s3.query24.run9	0	0.010169029235839844
+query	24	clickbench_rmt_s3.query24.run10	0	0.010116815567016602
+query	24	clickbench_rmt_s3.query24.run11	0	0.011769771575927734
+query	24	clickbench_rmt_s3.query24.run12	0	0.01283717155456543
+query	24	clickbench_rmt_s3.query24.run13	0	0.01042628288269043
+query	24	clickbench_rmt_s3.query24.run14	0	0.010755538940429688
+query	24	clickbench_rmt_s3.query24.run15	0	0.010022401809692383
+query	24	clickbench_rmt_s3.query24.run16	0	0.011722803115844727
+query	24	clickbench_rmt_s3.query24.run17	0	0.010276079177856445
+query	24	clickbench_rmt_s3.query24.run18	0	0.010407447814941406
+query	24	clickbench_rmt_s3.query24.run19	0	0.01045680046081543
+query	24	clickbench_rmt_s3.query24.run20	0	0.010128498077392578
+query	24	clickbench_rmt_s3.query24.run21	0	0.009995222091674805
+query	24	clickbench_rmt_s3.query24.run22	0	0.010834455490112305
+query	24	clickbench_rmt_s3.query24.run23	0	0.010170459747314453
+query	24	clickbench_rmt_s3.query24.run24	0	0.010622024536132812
+query	24	clickbench_rmt_s3.query24.run25	0	0.011170387268066406
+query	24	clickbench_rmt_s3.query24.run26	0	0.01356053352355957
+query	24	clickbench_rmt_s3.query24.run27	0	0.010658740997314453
+query	24	clickbench_rmt_s3.query24.run28	0	0.01030278205871582
+query	24	clickbench_rmt_s3.query24.run29	0	0.010224342346191406
+client-time	24	0.39840891099993314	0.3311276435852051
+median	24	0.01070713996887207
+display-name	25	SELECT SearchPhrase FROM rmt_s3.hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.0017590522766113281	before-query-25
+prewarm	25	clickbench_rmt_s3.query25.prewarm0	0	0.07853364944458008
+purging jemalloc arenas	0	0.0037987232208251953	before-clickbench_rmt_s3.query25.run0
+purging jemalloc arenas	0	0.0018315315246582031	before-clickbench_rmt_s3.query25.run1
+purging jemalloc arenas	0	0.0016946792602539062	before-clickbench_rmt_s3.query25.run2
+purging jemalloc arenas	0	0.0016865730285644531	before-clickbench_rmt_s3.query25.run3
+purging jemalloc arenas	0	0.001535177230834961	before-clickbench_rmt_s3.query25.run4
+purging jemalloc arenas	0	0.0015192031860351562	before-clickbench_rmt_s3.query25.run5
+purging jemalloc arenas	0	0.001394033432006836	before-clickbench_rmt_s3.query25.run6
+purging jemalloc arenas	0	0.001512765884399414	before-clickbench_rmt_s3.query25.run7
+purging jemalloc arenas	0	0.0015125274658203125	before-clickbench_rmt_s3.query25.run8
+purging jemalloc arenas	0	0.0013318061828613281	before-clickbench_rmt_s3.query25.run9
+purging jemalloc arenas	0	0.0015020370483398438	before-clickbench_rmt_s3.query25.run10
+purging jemalloc arenas	0	0.0015113353729248047	before-clickbench_rmt_s3.query25.run11
+purging jemalloc arenas	0	0.001329660415649414	before-clickbench_rmt_s3.query25.run12
+purging jemalloc arenas	0	0.0013828277587890625	before-clickbench_rmt_s3.query25.run13
+purging jemalloc arenas	0	0.0013780593872070312	before-clickbench_rmt_s3.query25.run14
+purging jemalloc arenas	0	0.001384735107421875	before-clickbench_rmt_s3.query25.run15
+purging jemalloc arenas	0	0.0013265609741210938	before-clickbench_rmt_s3.query25.run16
+purging jemalloc arenas	0	0.0013821125030517578	before-clickbench_rmt_s3.query25.run17
+purging jemalloc arenas	0	0.0013403892517089844	before-clickbench_rmt_s3.query25.run18
+purging jemalloc arenas	0	0.0012731552124023438	before-clickbench_rmt_s3.query25.run19
+purging jemalloc arenas	0	0.0012249946594238281	before-clickbench_rmt_s3.query25.run20
+purging jemalloc arenas	0	0.0013620853424072266	before-clickbench_rmt_s3.query25.run21
+purging jemalloc arenas	0	0.0012271404266357422	before-clickbench_rmt_s3.query25.run22
+purging jemalloc arenas	0	0.0012547969818115234	before-clickbench_rmt_s3.query25.run23
+purging jemalloc arenas	0	0.0011801719665527344	before-clickbench_rmt_s3.query25.run24
+purging jemalloc arenas	0	0.0011594295501708984	before-clickbench_rmt_s3.query25.run25
+purging jemalloc arenas	0	0.001256704330444336	before-clickbench_rmt_s3.query25.run26
+purging jemalloc arenas	0	0.0012936592102050781	before-clickbench_rmt_s3.query25.run27
+purging jemalloc arenas	0	0.0015170574188232422	before-clickbench_rmt_s3.query25.run28
+purging jemalloc arenas	0	0.0016825199127197266	before-clickbench_rmt_s3.query25.run29
+query	25	clickbench_rmt_s3.query25.run0	0	0.015765905380249023
+query	25	clickbench_rmt_s3.query25.run1	0	0.012557029724121094
+query	25	clickbench_rmt_s3.query25.run2	0	0.010443925857543945
+query	25	clickbench_rmt_s3.query25.run3	0	0.010367155075073242
+query	25	clickbench_rmt_s3.query25.run4	0	0.010071992874145508
+query	25	clickbench_rmt_s3.query25.run5	0	0.009993553161621094
+query	25	clickbench_rmt_s3.query25.run6	0	0.010345697402954102
+query	25	clickbench_rmt_s3.query25.run7	0	0.009741783142089844
+query	25	clickbench_rmt_s3.query25.run8	0	0.010084152221679688
+query	25	clickbench_rmt_s3.query25.run9	0	0.009580373764038086
+query	25	clickbench_rmt_s3.query25.run10	0	0.009932279586791992
+query	25	clickbench_rmt_s3.query25.run11	0	0.01161503791809082
+query	25	clickbench_rmt_s3.query25.run12	0	0.010602951049804688
+query	25	clickbench_rmt_s3.query25.run13	0	0.009901762008666992
+query	25	clickbench_rmt_s3.query25.run14	0	0.009782791137695312
+query	25	clickbench_rmt_s3.query25.run15	0	0.009752035140991211
+query	25	clickbench_rmt_s3.query25.run16	0	0.009866714477539062
+query	25	clickbench_rmt_s3.query25.run17	0	0.009440422058105469
+query	25	clickbench_rmt_s3.query25.run18	0	0.009151935577392578
+query	25	clickbench_rmt_s3.query25.run19	0	0.009087800979614258
+query	25	clickbench_rmt_s3.query25.run20	0	0.00912785530090332
+query	25	clickbench_rmt_s3.query25.run21	0	0.008709192276000977
+query	25	clickbench_rmt_s3.query25.run22	0	0.00878143310546875
+query	25	clickbench_rmt_s3.query25.run23	0	0.008562326431274414
+query	25	clickbench_rmt_s3.query25.run24	0	0.008539915084838867
+query	25	clickbench_rmt_s3.query25.run25	0	0.008557558059692383
+query	25	clickbench_rmt_s3.query25.run26	0	0.008458375930786133
+query	25	clickbench_rmt_s3.query25.run27	0	0.009279489517211914
+query	25	clickbench_rmt_s3.query25.run28	0	0.010228633880615234
+query	25	clickbench_rmt_s3.query25.run29	0	0.010135173797607422
+client-time	25	0.34841284899994207	0.2984652519226074
+median	25	0.009824752807617188
+display-name	26	SELECT SearchPhrase FROM rmt_s3.hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10
+purging jemalloc arenas	0	0.0015649795532226562	before-query-26
+prewarm	26	clickbench_rmt_s3.query26.prewarm0	0	0.04354405403137207
+purging jemalloc arenas	0	0.002923727035522461	before-clickbench_rmt_s3.query26.run0
+purging jemalloc arenas	0	0.0019412040710449219	before-clickbench_rmt_s3.query26.run1
+purging jemalloc arenas	0	0.0017735958099365234	before-clickbench_rmt_s3.query26.run2
+purging jemalloc arenas	0	0.0018265247344970703	before-clickbench_rmt_s3.query26.run3
+purging jemalloc arenas	0	0.0015943050384521484	before-clickbench_rmt_s3.query26.run4
+purging jemalloc arenas	0	0.0016264915466308594	before-clickbench_rmt_s3.query26.run5
+purging jemalloc arenas	0	0.001889944076538086	before-clickbench_rmt_s3.query26.run6
+purging jemalloc arenas	0	0.0024442672729492188	before-clickbench_rmt_s3.query26.run7
+purging jemalloc arenas	0	0.001955747604370117	before-clickbench_rmt_s3.query26.run8
+purging jemalloc arenas	0	0.0017576217651367188	before-clickbench_rmt_s3.query26.run9
+purging jemalloc arenas	0	0.0027480125427246094	before-clickbench_rmt_s3.query26.run10
+purging jemalloc arenas	0	0.002477884292602539	before-clickbench_rmt_s3.query26.run11
+purging jemalloc arenas	0	0.002153158187866211	before-clickbench_rmt_s3.query26.run12
+purging jemalloc arenas	0	0.001974821090698242	before-clickbench_rmt_s3.query26.run13
+purging jemalloc arenas	0	0.0020029544830322266	before-clickbench_rmt_s3.query26.run14
+purging jemalloc arenas	0	0.002036571502685547	before-clickbench_rmt_s3.query26.run15
+purging jemalloc arenas	0	0.002064228057861328	before-clickbench_rmt_s3.query26.run16
+purging jemalloc arenas	0	0.002124309539794922	before-clickbench_rmt_s3.query26.run17
+purging jemalloc arenas	0	0.01982855796813965	before-clickbench_rmt_s3.query26.run18
+purging jemalloc arenas	0	0.0019948482513427734	before-clickbench_rmt_s3.query26.run19
+purging jemalloc arenas	0	0.0019288063049316406	before-clickbench_rmt_s3.query26.run20
+purging jemalloc arenas	0	0.0019125938415527344	before-clickbench_rmt_s3.query26.run21
+purging jemalloc arenas	0	0.0019459724426269531	before-clickbench_rmt_s3.query26.run22
+purging jemalloc arenas	0	0.0017368793487548828	before-clickbench_rmt_s3.query26.run23
+purging jemalloc arenas	0	0.0018231868743896484	before-clickbench_rmt_s3.query26.run24
+purging jemalloc arenas	0	0.0017125606536865234	before-clickbench_rmt_s3.query26.run25
+purging jemalloc arenas	0	0.0039031505584716797	before-clickbench_rmt_s3.query26.run26
+purging jemalloc arenas	0	0.0022776126861572266	before-clickbench_rmt_s3.query26.run27
+purging jemalloc arenas	0	0.002292633056640625	before-clickbench_rmt_s3.query26.run28
+purging jemalloc arenas	0	0.00507807731628418	before-clickbench_rmt_s3.query26.run29
+query	26	clickbench_rmt_s3.query26.run0	0	0.01323699951171875
+query	26	clickbench_rmt_s3.query26.run1	0	0.010946512222290039
+query	26	clickbench_rmt_s3.query26.run2	0	0.011333942413330078
+query	26	clickbench_rmt_s3.query26.run3	0	0.010696887969970703
+query	26	clickbench_rmt_s3.query26.run4	0	0.010276556015014648
+query	26	clickbench_rmt_s3.query26.run5	0	0.010106801986694336
+query	26	clickbench_rmt_s3.query26.run6	0	0.012798309326171875
+query	26	clickbench_rmt_s3.query26.run7	0	0.01082754135131836
+query	26	clickbench_rmt_s3.query26.run8	0	0.0110321044921875
+query	26	clickbench_rmt_s3.query26.run9	0	0.012017011642456055
+query	26	clickbench_rmt_s3.query26.run10	0	0.012263774871826172
+query	26	clickbench_rmt_s3.query26.run11	0	0.011164665222167969
+query	26	clickbench_rmt_s3.query26.run12	0	0.010632753372192383
+query	26	clickbench_rmt_s3.query26.run13	0	0.010931015014648438
+query	26	clickbench_rmt_s3.query26.run14	0	0.010757684707641602
+query	26	clickbench_rmt_s3.query26.run15	0	0.010678768157958984
+query	26	clickbench_rmt_s3.query26.run16	0	0.01092982292175293
+query	26	clickbench_rmt_s3.query26.run17	0	0.010950088500976562
+query	26	clickbench_rmt_s3.query26.run18	0	0.012883424758911133
+query	26	clickbench_rmt_s3.query26.run19	0	0.010909557342529297
+query	26	clickbench_rmt_s3.query26.run20	0	0.01115274429321289
+query	26	clickbench_rmt_s3.query26.run21	0	0.011044025421142578
+query	26	clickbench_rmt_s3.query26.run22	0	0.010356426239013672
+query	26	clickbench_rmt_s3.query26.run23	0	0.010306835174560547
+query	26	clickbench_rmt_s3.query26.run24	0	0.010589838027954102
+query	26	clickbench_rmt_s3.query26.run25	0	0.010793924331665039
+query	26	clickbench_rmt_s3.query26.run26	0	0.011026859283447266
+query	26	clickbench_rmt_s3.query26.run27	0	0.010907649993896484
+query	26	clickbench_rmt_s3.query26.run28	0	0.012698888778686523
+query	26	clickbench_rmt_s3.query26.run29	0	0.011597871780395508
+client-time	26	0.42742114500015305	0.3358492851257324
+median	26	0.010938763618469238
+display-name	27	SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM rmt_s3.hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25
+purging jemalloc arenas	0	0.002918243408203125	before-query-27
+prewarm	27	clickbench_rmt_s3.query27.prewarm0	0	0.07440471649169922
+purging jemalloc arenas	0	0.006964683532714844	before-clickbench_rmt_s3.query27.run0
+purging jemalloc arenas	0	0.018834829330444336	before-clickbench_rmt_s3.query27.run1
+purging jemalloc arenas	0	0.002674102783203125	before-clickbench_rmt_s3.query27.run2
+purging jemalloc arenas	0	0.002202272415161133	before-clickbench_rmt_s3.query27.run3
+purging jemalloc arenas	0	0.0022897720336914062	before-clickbench_rmt_s3.query27.run4
+purging jemalloc arenas	0	0.0026862621307373047	before-clickbench_rmt_s3.query27.run5
+purging jemalloc arenas	0	0.0023653507232666016	before-clickbench_rmt_s3.query27.run6
+query	27	clickbench_rmt_s3.query27.run0	0	0.08120226860046387
+query	27	clickbench_rmt_s3.query27.run1	0	0.07237076759338379
+query	27	clickbench_rmt_s3.query27.run2	0	0.0729975700378418
+query	27	clickbench_rmt_s3.query27.run3	0	0.07156729698181152
+query	27	clickbench_rmt_s3.query27.run4	0	0.07136058807373047
+query	27	clickbench_rmt_s3.query27.run5	0	0.07192802429199219
+query	27	clickbench_rmt_s3.query27.run6	0	0.07185673713684082
+client-time	27	0.5529445530000885	0.5132832527160645
+median	27	0.07192802429199219
+display-name	28	SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM rmt_s3.hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25
+purging jemalloc arenas	0	0.002552032470703125	before-query-28
+prewarm	28	clickbench_rmt_s3.query28.prewarm0	0	0.8196415901184082
+purging jemalloc arenas	0	0.03658604621887207	before-clickbench_rmt_s3.query28.run0
+purging jemalloc arenas	0	0.026093244552612305	before-clickbench_rmt_s3.query28.run1
+purging jemalloc arenas	0	0.02883124351501465	before-clickbench_rmt_s3.query28.run2
+purging jemalloc arenas	0	0.028690099716186523	before-clickbench_rmt_s3.query28.run3
+purging jemalloc arenas	0	0.02897047996520996	before-clickbench_rmt_s3.query28.run4
+purging jemalloc arenas	0	0.02992081642150879	before-clickbench_rmt_s3.query28.run5
+purging jemalloc arenas	0	0.028357267379760742	before-clickbench_rmt_s3.query28.run6
+query	28	clickbench_rmt_s3.query28.run0	0	1.089646339416504
+query	28	clickbench_rmt_s3.query28.run1	0	0.7386274337768555
+query	28	clickbench_rmt_s3.query28.run2	0	0.7531867027282715
+query	28	clickbench_rmt_s3.query28.run3	0	0.7463662624359131
+query	28	clickbench_rmt_s3.query28.run4	0	0.7520554065704346
+query	28	clickbench_rmt_s3.query28.run5	0	0.7522060871124268
+query	28	clickbench_rmt_s3.query28.run6	0	0.7539005279541016
+client-time	28	5.795329966999816	5.585988759994507
+median	28	0.7522060871124268
+display-name	29	SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(Reso...(29)
+purging jemalloc arenas	0	0.030002355575561523	before-query-29
+prewarm	29	clickbench_rmt_s3.query29.prewarm0	0	0.018030166625976562
+purging jemalloc arenas	0	0.0008978843688964844	before-clickbench_rmt_s3.query29.run0
+purging jemalloc arenas	0	0.0007038116455078125	before-clickbench_rmt_s3.query29.run1
+purging jemalloc arenas	0	0.0007014274597167969	before-clickbench_rmt_s3.query29.run2
+purging jemalloc arenas	0	0.0006995201110839844	before-clickbench_rmt_s3.query29.run3
+purging jemalloc arenas	0	0.0008654594421386719	before-clickbench_rmt_s3.query29.run4
+purging jemalloc arenas	0	0.0009837150573730469	before-clickbench_rmt_s3.query29.run5
+purging jemalloc arenas	0	0.0009884834289550781	before-clickbench_rmt_s3.query29.run6
+purging jemalloc arenas	0	0.0012221336364746094	before-clickbench_rmt_s3.query29.run7
+purging jemalloc arenas	0	0.0008893013000488281	before-clickbench_rmt_s3.query29.run8
+purging jemalloc arenas	0	0.0007119178771972656	before-clickbench_rmt_s3.query29.run9
+purging jemalloc arenas	0	0.0007052421569824219	before-clickbench_rmt_s3.query29.run10
+purging jemalloc arenas	0	0.0029649734497070312	before-clickbench_rmt_s3.query29.run11
+purging jemalloc arenas	0	0.007551670074462891	before-clickbench_rmt_s3.query29.run12
+purging jemalloc arenas	0	0.0015082359313964844	before-clickbench_rmt_s3.query29.run13
+purging jemalloc arenas	0	0.0011675357818603516	before-clickbench_rmt_s3.query29.run14
+purging jemalloc arenas	0	0.0009648799896240234	before-clickbench_rmt_s3.query29.run15
+purging jemalloc arenas	0	0.0012345314025878906	before-clickbench_rmt_s3.query29.run16
+purging jemalloc arenas	0	0.0007498264312744141	before-clickbench_rmt_s3.query29.run17
+purging jemalloc arenas	0	0.0008835792541503906	before-clickbench_rmt_s3.query29.run18
+purging jemalloc arenas	0	0.0012590885162353516	before-clickbench_rmt_s3.query29.run19
+purging jemalloc arenas	0	0.001226663589477539	before-clickbench_rmt_s3.query29.run20
+purging jemalloc arenas	0	0.0014545917510986328	before-clickbench_rmt_s3.query29.run21
+purging jemalloc arenas	0	0.0014224052429199219	before-clickbench_rmt_s3.query29.run22
+purging jemalloc arenas	0	0.0009658336639404297	before-clickbench_rmt_s3.query29.run23
+purging jemalloc arenas	0	0.0011758804321289062	before-clickbench_rmt_s3.query29.run24
+purging jemalloc arenas	0	0.0010483264923095703	before-clickbench_rmt_s3.query29.run25
+purging jemalloc arenas	0	0.005137443542480469	before-clickbench_rmt_s3.query29.run26
+purging jemalloc arenas	0	0.010564804077148438	before-clickbench_rmt_s3.query29.run27
+purging jemalloc arenas	0	0.0012345314025878906	before-clickbench_rmt_s3.query29.run28
+purging jemalloc arenas	0	0.003439664840698242	before-clickbench_rmt_s3.query29.run29
+query	29	clickbench_rmt_s3.query29.run0	0	0.015477180480957031
+query	29	clickbench_rmt_s3.query29.run1	0	0.01519322395324707
+query	29	clickbench_rmt_s3.query29.run2	0	0.01509857177734375
+query	29	clickbench_rmt_s3.query29.run3	0	0.016629695892333984
+query	29	clickbench_rmt_s3.query29.run4	0	0.017693758010864258
+query	29	clickbench_rmt_s3.query29.run5	0	0.01684427261352539
+query	29	clickbench_rmt_s3.query29.run6	0	0.016983747482299805
+query	29	clickbench_rmt_s3.query29.run7	0	0.01737356185913086
+query	29	clickbench_rmt_s3.query29.run8	0	0.016652822494506836
+query	29	clickbench_rmt_s3.query29.run9	0	0.0165407657623291
+query	29	clickbench_rmt_s3.query29.run10	0	0.016604185104370117
+query	29	clickbench_rmt_s3.query29.run11	0	0.02496480941772461
+query	29	clickbench_rmt_s3.query29.run12	0	0.022138595581054688
+query	29	clickbench_rmt_s3.query29.run13	0	0.015904664993286133
+query	29	clickbench_rmt_s3.query29.run14	0	0.01613020896911621
+query	29	clickbench_rmt_s3.query29.run15	0	0.015723228454589844
+query	29	clickbench_rmt_s3.query29.run16	0	0.01540374755859375
+query	29	clickbench_rmt_s3.query29.run17	0	0.015081167221069336
+query	29	clickbench_rmt_s3.query29.run18	0	0.015221118927001953
+query	29	clickbench_rmt_s3.query29.run19	0	0.015459775924682617
+query	29	clickbench_rmt_s3.query29.run20	0	0.015579700469970703
+query	29	clickbench_rmt_s3.query29.run21	0	0.015837907791137695
+query	29	clickbench_rmt_s3.query29.run22	0	0.01612067222595215
+query	29	clickbench_rmt_s3.query29.run23	0	0.015450477600097656
+query	29	clickbench_rmt_s3.query29.run24	0	0.015442848205566406
+query	29	clickbench_rmt_s3.query29.run25	0	0.015462398529052734
+query	29	clickbench_rmt_s3.query29.run26	0	0.015329599380493164
+query	29	clickbench_rmt_s3.query29.run27	0	0.01626133918762207
+query	29	clickbench_rmt_s3.query29.run28	0	0.015947580337524414
+query	29	clickbench_rmt_s3.query29.run29	0	0.01581859588623047
+client-time	29	0.5555382269999427	0.4943702220916748
+median	29	0.015871286392211914
+display-name	30	SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM rmt_s3.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.0013730525970458984	before-query-30
+prewarm	30	clickbench_rmt_s3.query30.prewarm0	0	0.12130379676818848
+purging jemalloc arenas	0	0.014737129211425781	before-clickbench_rmt_s3.query30.run0
+purging jemalloc arenas	0	0.006871223449707031	before-clickbench_rmt_s3.query30.run1
+purging jemalloc arenas	0	0.007264852523803711	before-clickbench_rmt_s3.query30.run2
+purging jemalloc arenas	0	0.008904457092285156	before-clickbench_rmt_s3.query30.run3
+purging jemalloc arenas	0	0.00786447525024414	before-clickbench_rmt_s3.query30.run4
+purging jemalloc arenas	0	0.007236957550048828	before-clickbench_rmt_s3.query30.run5
+purging jemalloc arenas	0	0.006805896759033203	before-clickbench_rmt_s3.query30.run6
+query	30	clickbench_rmt_s3.query30.run0	0	0.09398698806762695
+query	30	clickbench_rmt_s3.query30.run1	0	0.09471940994262695
+query	30	clickbench_rmt_s3.query30.run2	0	0.11211228370666504
+query	30	clickbench_rmt_s3.query30.run3	0	0.09608769416809082
+query	30	clickbench_rmt_s3.query30.run4	0	0.0966334342956543
+query	30	clickbench_rmt_s3.query30.run5	0	0.0988607406616211
+query	30	clickbench_rmt_s3.query30.run6	0	0.09847331047058105
+client-time	30	0.7522756959997423	0.6908738613128662
+median	30	0.0966334342956543
+display-name	31	SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM rmt_s3.hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.007166385650634766	before-query-31
+prewarm	31	clickbench_rmt_s3.query31.prewarm0	0	0.1404740810394287
+purging jemalloc arenas	0	0.010138273239135742	before-clickbench_rmt_s3.query31.run0
+purging jemalloc arenas	0	0.007902145385742188	before-clickbench_rmt_s3.query31.run1
+purging jemalloc arenas	0	0.009020090103149414	before-clickbench_rmt_s3.query31.run2
+purging jemalloc arenas	0	0.01056051254272461	before-clickbench_rmt_s3.query31.run3
+purging jemalloc arenas	0	0.008539915084838867	before-clickbench_rmt_s3.query31.run4
+purging jemalloc arenas	0	0.008772611618041992	before-clickbench_rmt_s3.query31.run5
+purging jemalloc arenas	0	0.009785890579223633	before-clickbench_rmt_s3.query31.run6
+query	31	clickbench_rmt_s3.query31.run0	0	0.12552142143249512
+query	31	clickbench_rmt_s3.query31.run1	0	0.12523722648620605
+query	31	clickbench_rmt_s3.query31.run2	0	0.13927578926086426
+query	31	clickbench_rmt_s3.query31.run3	0	0.13475441932678223
+query	31	clickbench_rmt_s3.query31.run4	0	0.1306447982788086
+query	31	clickbench_rmt_s3.query31.run5	0	0.13112115859985352
+query	31	clickbench_rmt_s3.query31.run6	0	0.12205004692077637
+client-time	31	0.9751459009999053	0.9086048603057861
+median	31	0.1306447982788086
+display-name	32	SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM rmt_s3.hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.00853419303894043	before-query-32
+prewarm	32	clickbench_rmt_s3.query32.prewarm0	0	0.27722644805908203
+purging jemalloc arenas	0	0.022799968719482422	before-clickbench_rmt_s3.query32.run0
+purging jemalloc arenas	0	0.02225494384765625	before-clickbench_rmt_s3.query32.run1
+purging jemalloc arenas	0	0.022680044174194336	before-clickbench_rmt_s3.query32.run2
+purging jemalloc arenas	0	0.02048182487487793	before-clickbench_rmt_s3.query32.run3
+purging jemalloc arenas	0	0.023784160614013672	before-clickbench_rmt_s3.query32.run4
+purging jemalloc arenas	0	0.02080678939819336	before-clickbench_rmt_s3.query32.run5
+purging jemalloc arenas	0	0.018779516220092773	before-clickbench_rmt_s3.query32.run6
+query	32	clickbench_rmt_s3.query32.run0	0	0.2765789031982422
+query	32	clickbench_rmt_s3.query32.run1	0	0.2670130729675293
+query	32	clickbench_rmt_s3.query32.run2	0	0.37184810638427734
+query	32	clickbench_rmt_s3.query32.run3	0	0.26129794120788574
+query	32	clickbench_rmt_s3.query32.run4	0	0.3647425174713135
+query	32	clickbench_rmt_s3.query32.run5	0	0.264193058013916
+query	32	clickbench_rmt_s3.query32.run6	0	0.2587466239929199
+client-time	32	2.2178476019998925	2.064420223236084
+median	32	0.2670130729675293
+display-name	33	SELECT URL, COUNT(*) AS c FROM rmt_s3.hits GROUP BY URL ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.0240018367767334	before-query-33
+prewarm	33	clickbench_rmt_s3.query33.prewarm0	0	0.8782210350036621
+purging jemalloc arenas	0	0.049867868423461914	before-clickbench_rmt_s3.query33.run0
+purging jemalloc arenas	0	0.052144527435302734	before-clickbench_rmt_s3.query33.run1
+purging jemalloc arenas	0	0.049844980239868164	before-clickbench_rmt_s3.query33.run2
+purging jemalloc arenas	0	0.04948091506958008	before-clickbench_rmt_s3.query33.run3
+purging jemalloc arenas	0	0.03638505935668945	before-clickbench_rmt_s3.query33.run4
+purging jemalloc arenas	0	0.046343326568603516	before-clickbench_rmt_s3.query33.run5
+purging jemalloc arenas	0	0.05174064636230469	before-clickbench_rmt_s3.query33.run6
+query	33	clickbench_rmt_s3.query33.run0	0	0.8641738891601562
+query	33	clickbench_rmt_s3.query33.run1	0	0.8790998458862305
+query	33	clickbench_rmt_s3.query33.run2	0	0.876194953918457
+query	33	clickbench_rmt_s3.query33.run3	0	0.866783618927002
+query	33	clickbench_rmt_s3.query33.run4	0	0.8597145080566406
+query	33	clickbench_rmt_s3.query33.run5	0	0.6145493984222412
+query	33	clickbench_rmt_s3.query33.run6	0	0.8668186664581299
+client-time	33	6.16515327199977	5.827334880828857
+median	33	0.866783618927002
+display-name	34	SELECT 1, URL, COUNT(*) AS c FROM rmt_s3.hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.03647613525390625	before-query-34
+prewarm	34	clickbench_rmt_s3.query34.prewarm0	0	0.8761944770812988
+purging jemalloc arenas	0	0.05121350288391113	before-clickbench_rmt_s3.query34.run0
+purging jemalloc arenas	0	0.0512542724609375	before-clickbench_rmt_s3.query34.run1
+purging jemalloc arenas	0	0.06938672065734863	before-clickbench_rmt_s3.query34.run2
+purging jemalloc arenas	0	0.0437774658203125	before-clickbench_rmt_s3.query34.run3
+purging jemalloc arenas	0	0.04829263687133789	before-clickbench_rmt_s3.query34.run4
+purging jemalloc arenas	0	0.04083895683288574	before-clickbench_rmt_s3.query34.run5
+purging jemalloc arenas	0	0.04893922805786133	before-clickbench_rmt_s3.query34.run6
+query	34	clickbench_rmt_s3.query34.run0	0	0.5977728366851807
+query	34	clickbench_rmt_s3.query34.run1	0	0.8751351833343506
+query	34	clickbench_rmt_s3.query34.run2	0	0.8725545406341553
+query	34	clickbench_rmt_s3.query34.run3	0	0.8605449199676514
+query	34	clickbench_rmt_s3.query34.run4	0	0.8636281490325928
+query	34	clickbench_rmt_s3.query34.run5	0	0.5899436473846436
+query	34	clickbench_rmt_s3.query34.run6	0	0.8652822971343994
+client-time	34	5.88065484200024	5.524861574172974
+median	34	0.8636281490325928
+display-name	35	SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM rmt_s3.hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10
+purging jemalloc arenas	0	0.049040794372558594	before-query-35
+prewarm	35	clickbench_rmt_s3.query35.prewarm0	0	0.06728291511535645
+purging jemalloc arenas	0	0.0036792755126953125	before-clickbench_rmt_s3.query35.run0
+purging jemalloc arenas	0	0.003957509994506836	before-clickbench_rmt_s3.query35.run1
+purging jemalloc arenas	0	0.005068302154541016	before-clickbench_rmt_s3.query35.run2
+purging jemalloc arenas	0	0.004087924957275391	before-clickbench_rmt_s3.query35.run3
+purging jemalloc arenas	0	0.0042345523834228516	before-clickbench_rmt_s3.query35.run4
+purging jemalloc arenas	0	0.0037283897399902344	before-clickbench_rmt_s3.query35.run5
+purging jemalloc arenas	0	0.004087924957275391	before-clickbench_rmt_s3.query35.run6
+query	35	clickbench_rmt_s3.query35.run0	0	0.049851417541503906
+query	35	clickbench_rmt_s3.query35.run1	0	0.060793399810791016
+query	35	clickbench_rmt_s3.query35.run2	0	0.047019243240356445
+query	35	clickbench_rmt_s3.query35.run3	0	0.0496518611907959
+query	35	clickbench_rmt_s3.query35.run4	0	0.04662919044494629
+query	35	clickbench_rmt_s3.query35.run5	0	0.04671430587768555
+query	35	clickbench_rmt_s3.query35.run6	0	0.05863499641418457
+client-time	35	0.3896458019999045	0.35929441452026367
+median	35	0.0496518611907959
+display-name	36	SELECT URL, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10
+purging jemalloc arenas	0	0.0042057037353515625	before-query-36
+prewarm	36	clickbench_rmt_s3.query36.prewarm0	0	0.08902359008789062
+purging jemalloc arenas	0	0.0044422149658203125	before-clickbench_rmt_s3.query36.run0
+purging jemalloc arenas	0	0.006334066390991211	before-clickbench_rmt_s3.query36.run1
+purging jemalloc arenas	0	0.005870819091796875	before-clickbench_rmt_s3.query36.run2
+purging jemalloc arenas	0	0.005851030349731445	before-clickbench_rmt_s3.query36.run3
+purging jemalloc arenas	0	0.007932186126708984	before-clickbench_rmt_s3.query36.run4
+purging jemalloc arenas	0	0.0070307254791259766	before-clickbench_rmt_s3.query36.run5
+purging jemalloc arenas	0	0.007586956024169922	before-clickbench_rmt_s3.query36.run6
+query	36	clickbench_rmt_s3.query36.run0	0	0.0709681510925293
+query	36	clickbench_rmt_s3.query36.run1	0	0.0711972713470459
+query	36	clickbench_rmt_s3.query36.run2	0	0.0704808235168457
+query	36	clickbench_rmt_s3.query36.run3	0	0.06985044479370117
+query	36	clickbench_rmt_s3.query36.run4	0	0.06962037086486816
+query	36	clickbench_rmt_s3.query36.run5	0	0.07022738456726074
+query	36	clickbench_rmt_s3.query36.run6	0	0.06999850273132324
+client-time	36	0.5390615329997672	0.4923429489135742
+median	36	0.07022738456726074
+display-name	37	SELECT Title, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10
+purging jemalloc arenas	0	0.007627010345458984	before-query-37
+prewarm	37	clickbench_rmt_s3.query37.prewarm0	0	0.04152512550354004
+purging jemalloc arenas	0	0.0035881996154785156	before-clickbench_rmt_s3.query37.run0
+purging jemalloc arenas	0	0.0037889480590820312	before-clickbench_rmt_s3.query37.run1
+purging jemalloc arenas	0	0.0033805370330810547	before-clickbench_rmt_s3.query37.run2
+purging jemalloc arenas	0	0.003634214401245117	before-clickbench_rmt_s3.query37.run3
+purging jemalloc arenas	0	0.0034859180450439453	before-clickbench_rmt_s3.query37.run4
+purging jemalloc arenas	0	0.004515171051025391	before-clickbench_rmt_s3.query37.run5
+purging jemalloc arenas	0	0.003479480743408203	before-clickbench_rmt_s3.query37.run6
+query	37	clickbench_rmt_s3.query37.run0	0	0.04036712646484375
+query	37	clickbench_rmt_s3.query37.run1	0	0.04043936729431152
+query	37	clickbench_rmt_s3.query37.run2	0	0.04074382781982422
+query	37	clickbench_rmt_s3.query37.run3	0	0.04028820991516113
+query	37	clickbench_rmt_s3.query37.run4	0	0.0402379035949707
+query	37	clickbench_rmt_s3.query37.run5	0	0.04052734375
+query	37	clickbench_rmt_s3.query37.run6	0	0.040086984634399414
+client-time	37	0.31006657099987933	0.28269076347351074
+median	37	0.04036712646484375
+display-name	38	SELECT URL, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.0033059120178222656	before-query-38
+prewarm	38	clickbench_rmt_s3.query38.prewarm0	0	0.045221805572509766
+purging jemalloc arenas	0	0.002658843994140625	before-clickbench_rmt_s3.query38.run0
+purging jemalloc arenas	0	0.0025589466094970703	before-clickbench_rmt_s3.query38.run1
+purging jemalloc arenas	0	0.0025696754455566406	before-clickbench_rmt_s3.query38.run2
+purging jemalloc arenas	0	0.0025963783264160156	before-clickbench_rmt_s3.query38.run3
+purging jemalloc arenas	0	0.0026307106018066406	before-clickbench_rmt_s3.query38.run4
+purging jemalloc arenas	0	0.0024597644805908203	before-clickbench_rmt_s3.query38.run5
+purging jemalloc arenas	0	0.0023221969604492188	before-clickbench_rmt_s3.query38.run6
+query	38	clickbench_rmt_s3.query38.run0	0	0.039398193359375
+query	38	clickbench_rmt_s3.query38.run1	0	0.039769887924194336
+query	38	clickbench_rmt_s3.query38.run2	0	0.03931570053100586
+query	38	clickbench_rmt_s3.query38.run3	0	0.039114952087402344
+query	38	clickbench_rmt_s3.query38.run4	0	0.039139509201049805
+query	38	clickbench_rmt_s3.query38.run5	0	0.03901338577270508
+query	38	clickbench_rmt_s3.query38.run6	0	0.03955578804016113
+client-time	38	0.29454767000015636	0.27530741691589355
+median	38	0.03931570053100586
+display-name	39	SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.0026607513427734375	before-query-39
+prewarm	39	clickbench_rmt_s3.query39.prewarm0	0	0.15984320640563965
+purging jemalloc arenas	0	0.011111259460449219	before-clickbench_rmt_s3.query39.run0
+purging jemalloc arenas	0	0.012438297271728516	before-clickbench_rmt_s3.query39.run1
+purging jemalloc arenas	0	0.014564752578735352	before-clickbench_rmt_s3.query39.run2
+purging jemalloc arenas	0	0.01718592643737793	before-clickbench_rmt_s3.query39.run3
+purging jemalloc arenas	0	0.016484975814819336	before-clickbench_rmt_s3.query39.run4
+purging jemalloc arenas	0	0.01566457748413086	before-clickbench_rmt_s3.query39.run5
+purging jemalloc arenas	0	0.016463279724121094	before-clickbench_rmt_s3.query39.run6
+query	39	clickbench_rmt_s3.query39.run0	0	0.1713731288909912
+query	39	clickbench_rmt_s3.query39.run1	0	0.159346342086792
+query	39	clickbench_rmt_s3.query39.run2	0	0.16351628303527832
+query	39	clickbench_rmt_s3.query39.run3	0	0.16393542289733887
+query	39	clickbench_rmt_s3.query39.run4	0	0.2330629825592041
+query	39	clickbench_rmt_s3.query39.run5	0	0.17000603675842285
+query	39	clickbench_rmt_s3.query39.run6	0	0.16707301139831543
+client-time	39	1.3340070449999075	1.2283132076263428
+median	39	0.16707301139831543
+display-name	40	SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100
+purging jemalloc arenas	0	0.016387224197387695	before-query-40
+prewarm	40	clickbench_rmt_s3.query40.prewarm0	0	0.036936044692993164
+purging jemalloc arenas	0	0.003938913345336914	before-clickbench_rmt_s3.query40.run0
+purging jemalloc arenas	0	0.002878427505493164	before-clickbench_rmt_s3.query40.run1
+purging jemalloc arenas	0	0.0023589134216308594	before-clickbench_rmt_s3.query40.run2
+purging jemalloc arenas	0	0.0023860931396484375	before-clickbench_rmt_s3.query40.run3
+purging jemalloc arenas	0	0.0029075145721435547	before-clickbench_rmt_s3.query40.run4
+purging jemalloc arenas	0	0.0028870105743408203	before-clickbench_rmt_s3.query40.run5
+purging jemalloc arenas	0	0.0025441646575927734	before-clickbench_rmt_s3.query40.run6
+query	40	clickbench_rmt_s3.query40.run0	0	0.023769617080688477
+query	40	clickbench_rmt_s3.query40.run1	0	0.02855706214904785
+query	40	clickbench_rmt_s3.query40.run2	0	0.02376723289489746
+query	40	clickbench_rmt_s3.query40.run3	0	0.025255441665649414
+query	40	clickbench_rmt_s3.query40.run4	0	0.02776503562927246
+query	40	clickbench_rmt_s3.query40.run5	0	0.027797937393188477
+query	40	clickbench_rmt_s3.query40.run6	0	0.023545026779174805
+client-time	40	0.20210553000015352	0.18045735359191895
+median	40	0.025255441665649414
+display-name	41	SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000
+purging jemalloc arenas	0	0.0025682449340820312	before-query-41
+prewarm	41	clickbench_rmt_s3.query41.prewarm0	0	0.024967670440673828
+purging jemalloc arenas	0	0.002379894256591797	before-clickbench_rmt_s3.query41.run0
+purging jemalloc arenas	0	0.002181529998779297	before-clickbench_rmt_s3.query41.run1
+purging jemalloc arenas	0	0.0020723342895507812	before-clickbench_rmt_s3.query41.run2
+purging jemalloc arenas	0	0.002076864242553711	before-clickbench_rmt_s3.query41.run3
+purging jemalloc arenas	0	0.002022266387939453	before-clickbench_rmt_s3.query41.run4
+purging jemalloc arenas	0	0.0020856857299804688	before-clickbench_rmt_s3.query41.run5
+purging jemalloc arenas	0	0.002107858657836914	before-clickbench_rmt_s3.query41.run6
+purging jemalloc arenas	0	0.0020914077758789062	before-clickbench_rmt_s3.query41.run7
+purging jemalloc arenas	0	0.0019788742065429688	before-clickbench_rmt_s3.query41.run8
+purging jemalloc arenas	0	0.0020122528076171875	before-clickbench_rmt_s3.query41.run9
+purging jemalloc arenas	0	0.0019681453704833984	before-clickbench_rmt_s3.query41.run10
+purging jemalloc arenas	0	0.002052783966064453	before-clickbench_rmt_s3.query41.run11
+purging jemalloc arenas	0	0.002061128616333008	before-clickbench_rmt_s3.query41.run12
+purging jemalloc arenas	0	0.0024526119232177734	before-clickbench_rmt_s3.query41.run13
+purging jemalloc arenas	0	0.002179384231567383	before-clickbench_rmt_s3.query41.run14
+purging jemalloc arenas	0	0.002293109893798828	before-clickbench_rmt_s3.query41.run15
+purging jemalloc arenas	0	0.0020706653594970703	before-clickbench_rmt_s3.query41.run16
+purging jemalloc arenas	0	0.002077341079711914	before-clickbench_rmt_s3.query41.run17
+purging jemalloc arenas	0	0.0020856857299804688	before-clickbench_rmt_s3.query41.run18
+purging jemalloc arenas	0	0.002452373504638672	before-clickbench_rmt_s3.query41.run19
+purging jemalloc arenas	0	0.0020570755004882812	before-clickbench_rmt_s3.query41.run20
+purging jemalloc arenas	0	0.002192974090576172	before-clickbench_rmt_s3.query41.run21
+purging jemalloc arenas	0	0.002039194107055664	before-clickbench_rmt_s3.query41.run22
+purging jemalloc arenas	0	0.002093076705932617	before-clickbench_rmt_s3.query41.run23
+purging jemalloc arenas	0	0.0020380020141601562	before-clickbench_rmt_s3.query41.run24
+purging jemalloc arenas	0	0.00232696533203125	before-clickbench_rmt_s3.query41.run25
+purging jemalloc arenas	0	0.0022089481353759766	before-clickbench_rmt_s3.query41.run26
+purging jemalloc arenas	0	0.0020933151245117188	before-clickbench_rmt_s3.query41.run27
+purging jemalloc arenas	0	0.0026862621307373047	before-clickbench_rmt_s3.query41.run28
+purging jemalloc arenas	0	0.0019268989562988281	before-clickbench_rmt_s3.query41.run29
+query	41	clickbench_rmt_s3.query41.run0	0	0.02022099494934082
+query	41	clickbench_rmt_s3.query41.run1	0	0.02226877212524414
+query	41	clickbench_rmt_s3.query41.run2	0	0.01915144920349121
+query	41	clickbench_rmt_s3.query41.run3	0	0.019205570220947266
+query	41	clickbench_rmt_s3.query41.run4	0	0.019167661666870117
+query	41	clickbench_rmt_s3.query41.run5	0	0.019011497497558594
+query	41	clickbench_rmt_s3.query41.run6	0	0.018772125244140625
+query	41	clickbench_rmt_s3.query41.run7	0	0.018876075744628906
+query	41	clickbench_rmt_s3.query41.run8	0	0.019115209579467773
+query	41	clickbench_rmt_s3.query41.run9	0	0.01869487762451172
+query	41	clickbench_rmt_s3.query41.run10	0	0.01905226707458496
+query	41	clickbench_rmt_s3.query41.run11	0	0.018717288970947266
+query	41	clickbench_rmt_s3.query41.run12	0	0.0195157527923584
+query	41	clickbench_rmt_s3.query41.run13	0	0.019244909286499023
+query	41	clickbench_rmt_s3.query41.run14	0	0.01946234703063965
+query	41	clickbench_rmt_s3.query41.run15	0	0.01932048797607422
+query	41	clickbench_rmt_s3.query41.run16	0	0.018444538116455078
+query	41	clickbench_rmt_s3.query41.run17	0	0.01900768280029297
+query	41	clickbench_rmt_s3.query41.run18	0	0.022427082061767578
+query	41	clickbench_rmt_s3.query41.run19	0	0.01928997039794922
+query	41	clickbench_rmt_s3.query41.run20	0	0.018919706344604492
+query	41	clickbench_rmt_s3.query41.run21	0	0.01932549476623535
+query	41	clickbench_rmt_s3.query41.run22	0	0.019250154495239258
+query	41	clickbench_rmt_s3.query41.run23	0	0.01902008056640625
+query	41	clickbench_rmt_s3.query41.run24	0	0.019803762435913086
+query	41	clickbench_rmt_s3.query41.run25	0	0.01928424835205078
+query	41	clickbench_rmt_s3.query41.run26	0	0.02133917808532715
+query	41	clickbench_rmt_s3.query41.run27	0	0.021035432815551758
+query	41	clickbench_rmt_s3.query41.run28	0	0.018742799758911133
+query	41	clickbench_rmt_s3.query41.run29	0	0.01868891716003418
+client-time	41	0.6553780179997375	0.584376335144043
+median	41	0.01918661594390869
+display-name	42	SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM rmt_s3.hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000
+purging jemalloc arenas	0	0.002168416976928711	before-query-42
+prewarm	42	clickbench_rmt_s3.query42.prewarm0	0	0.01717209815979004
+purging jemalloc arenas	0	0.002307415008544922	before-clickbench_rmt_s3.query42.run0
+purging jemalloc arenas	0	0.00191497802734375	before-clickbench_rmt_s3.query42.run1
+purging jemalloc arenas	0	0.0027778148651123047	before-clickbench_rmt_s3.query42.run2
+purging jemalloc arenas	0	0.0016512870788574219	before-clickbench_rmt_s3.query42.run3
+purging jemalloc arenas	0	0.0016906261444091797	before-clickbench_rmt_s3.query42.run4
+purging jemalloc arenas	0	0.0018193721771240234	before-clickbench_rmt_s3.query42.run5
+purging jemalloc arenas	0	0.0017001628875732422	before-clickbench_rmt_s3.query42.run6
+purging jemalloc arenas	0	0.0015976428985595703	before-clickbench_rmt_s3.query42.run7
+purging jemalloc arenas	0	0.0015516281127929688	before-clickbench_rmt_s3.query42.run8
+purging jemalloc arenas	0	0.0016980171203613281	before-clickbench_rmt_s3.query42.run9
+purging jemalloc arenas	0	0.0015380382537841797	before-clickbench_rmt_s3.query42.run10
+purging jemalloc arenas	0	0.0014166831970214844	before-clickbench_rmt_s3.query42.run11
+purging jemalloc arenas	0	0.0014548301696777344	before-clickbench_rmt_s3.query42.run12
+purging jemalloc arenas	0	0.0014362335205078125	before-clickbench_rmt_s3.query42.run13
+purging jemalloc arenas	0	0.0015785694122314453	before-clickbench_rmt_s3.query42.run14
+purging jemalloc arenas	0	0.0016655921936035156	before-clickbench_rmt_s3.query42.run15
+purging jemalloc arenas	0	0.001886606216430664	before-clickbench_rmt_s3.query42.run16
+purging jemalloc arenas	0	0.0017323493957519531	before-clickbench_rmt_s3.query42.run17
+purging jemalloc arenas	0	0.0016314983367919922	before-clickbench_rmt_s3.query42.run18
+purging jemalloc arenas	0	0.0015490055084228516	before-clickbench_rmt_s3.query42.run19
+purging jemalloc arenas	0	0.0017616748809814453	before-clickbench_rmt_s3.query42.run20
+purging jemalloc arenas	0	0.001657724380493164	before-clickbench_rmt_s3.query42.run21
+purging jemalloc arenas	0	0.0016148090362548828	before-clickbench_rmt_s3.query42.run22
+purging jemalloc arenas	0	0.0015022754669189453	before-clickbench_rmt_s3.query42.run23
+purging jemalloc arenas	0	0.0015330314636230469	before-clickbench_rmt_s3.query42.run24
+purging jemalloc arenas	0	0.0014696121215820312	before-clickbench_rmt_s3.query42.run25
+purging jemalloc arenas	0	0.0014712810516357422	before-clickbench_rmt_s3.query42.run26
+purging jemalloc arenas	0	0.0017547607421875	before-clickbench_rmt_s3.query42.run27
+purging jemalloc arenas	0	0.0029532909393310547	before-clickbench_rmt_s3.query42.run28
+purging jemalloc arenas	0	0.002988100051879883	before-clickbench_rmt_s3.query42.run29
+query	42	clickbench_rmt_s3.query42.run0	0	0.016565561294555664
+query	42	clickbench_rmt_s3.query42.run1	0	0.015229225158691406
+query	42	clickbench_rmt_s3.query42.run2	0	0.01478123664855957
+query	42	clickbench_rmt_s3.query42.run3	0	0.014899492263793945
+query	42	clickbench_rmt_s3.query42.run4	0	0.014663219451904297
+query	42	clickbench_rmt_s3.query42.run5	0	0.014888286590576172
+query	42	clickbench_rmt_s3.query42.run6	0	0.014700889587402344
+query	42	clickbench_rmt_s3.query42.run7	0	0.014463663101196289
+query	42	clickbench_rmt_s3.query42.run8	0	0.014912605285644531
+query	42	clickbench_rmt_s3.query42.run9	0	0.015059471130371094
+query	42	clickbench_rmt_s3.query42.run10	0	0.014853477478027344
+query	42	clickbench_rmt_s3.query42.run11	0	0.014947175979614258
+query	42	clickbench_rmt_s3.query42.run12	0	0.014802932739257812
+query	42	clickbench_rmt_s3.query42.run13	0	0.015159368515014648
+query	42	clickbench_rmt_s3.query42.run14	0	0.015480518341064453
+query	42	clickbench_rmt_s3.query42.run15	0	0.018174409866333008
+query	42	clickbench_rmt_s3.query42.run16	0	0.017668962478637695
+query	42	clickbench_rmt_s3.query42.run17	0	0.01535940170288086
+query	42	clickbench_rmt_s3.query42.run18	0	0.016759157180786133
+query	42	clickbench_rmt_s3.query42.run19	0	0.016646862030029297
+query	42	clickbench_rmt_s3.query42.run20	0	0.015227556228637695
+query	42	clickbench_rmt_s3.query42.run21	0	0.014932870864868164
+query	42	clickbench_rmt_s3.query42.run22	0	0.015001773834228516
+query	42	clickbench_rmt_s3.query42.run23	0	0.014783620834350586
+query	42	clickbench_rmt_s3.query42.run24	0	0.014718294143676758
+query	42	clickbench_rmt_s3.query42.run25	0	0.0163114070892334
+query	42	clickbench_rmt_s3.query42.run26	0	0.016301393508911133
+query	42	clickbench_rmt_s3.query42.run27	0	0.017131567001342773
+query	42	clickbench_rmt_s3.query42.run28	0	0.015183210372924805
+query	42	clickbench_rmt_s3.query42.run29	0	0.014734268188476562
+client-time	42	0.5232483569998294	0.4643418788909912
+median	42	0.015030622482299805
+profile-total	0
+stage	run	53.269	53.398
