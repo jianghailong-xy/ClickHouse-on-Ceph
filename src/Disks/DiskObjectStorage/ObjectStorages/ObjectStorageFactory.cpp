@@ -19,6 +19,8 @@
 
 #include <Disks/DiskObjectStorage/ObjectStorages/Web/WebObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAPI.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 #include <Disks/loadLocalDiskConfig.h>
 #include <IO/parseURI.h>
 
@@ -403,6 +405,26 @@ static void registerLocalObjectStorage(ObjectStorageFactory & factory)
     factory.registerObjectStorageType("local_plain_rewritable", creator);
 }
 
+/// Registered in every build, as design/clickhouse-on-ceph.md section 4.2 requires: builds without `USE_RADOS` refuse
+/// to create it with `SUPPORT_IS_DISABLED`. Only `rados`: there is no `rados_plain` / `rados_plain_rewritable`, because
+/// those metadata types rely on prefix listing (section 4.6).
+static void registerRadosObjectStorage(ObjectStorageFactory & factory)
+{
+    factory.registerObjectStorageType("rados", [](
+        const std::string & name,
+        const Poco::Util::AbstractConfiguration & config,
+        const std::string & config_prefix,
+        const ContextPtr & /* context */,
+        bool /* run_access_check */,
+        bool /* run_local_paths_check */,
+        RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
+    {
+        /// First, so that an unsupported build says so rather than complaining about the settings.
+        RadosAPI::instance();
+        return std::make_shared<RadosObjectStorage>(name, RadosSettings::fromConfig(config, config_prefix));
+    });
+}
+
 void registerObjectStorages();
 
 void registerObjectStorages()
@@ -423,6 +445,7 @@ void registerObjectStorages()
 
     registerWebObjectStorage(factory);
     registerLocalObjectStorage(factory);
+    registerRadosObjectStorage(factory);
 }
 
 void ObjectStorageFactory::clearRegistry()

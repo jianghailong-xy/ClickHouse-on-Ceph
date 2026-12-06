@@ -18,6 +18,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int NO_ELEMENTS_IN_CONFIG;
     extern const int UNKNOWN_ELEMENT_IN_CONFIG;
     extern const int INVALID_CONFIG_PARAMETER;
@@ -86,6 +87,7 @@ std::string MetadataStorageFactory::getCompatibilityMetadataTypeHint(
         case ObjectStorageType::HDFS:
         case ObjectStorageType::Local:
         case ObjectStorageType::Azure:
+        case ObjectStorageType::Rados:
             return "local";
         case ObjectStorageType::Web:
             return "web";
@@ -187,6 +189,17 @@ static void registerMetadataStorageFromKeeper(MetadataStorageFactory & factory)
 }
 #endif
 
+/// `plain` and `plain_rewritable` find the files of a directory by listing a key prefix, and RADOS has no ordered prefix
+/// listing (design/clickhouse-on-ceph.md section 4.6).
+static void checkPrefixListing(const ObjectStoragePtr & object_storage, const std::string & metadata_type)
+{
+    if (object_storage->getType() == ObjectStorageType::Rados)
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "The metadata type `{}` is not supported with the `rados` object storage, which has no prefix listing; use `local`",
+            metadata_type);
+}
+
 static void registerPlainMetadataStorage(MetadataStorageFactory & factory)
 {
     factory.registerMetadataStorageType("plain", [](
@@ -200,6 +213,7 @@ static void registerPlainMetadataStorage(MetadataStorageFactory & factory)
         checkSingleLocation(cluster);
 
         const auto local_object_storage = object_storages->takePointingTo(cluster->getLocalLocation());
+        checkPrefixListing(local_object_storage, "plain");
         std::string key_compatibility_prefix = getObjectKeyCompatiblePrefix(local_object_storage, config, config_prefix);
         size_t object_metadata_cache_size = config.getUInt64(config_prefix + ".object_metadata_cache_size", 0);
 
@@ -220,6 +234,7 @@ static void registerPlainRewritableMetadataStorage(MetadataStorageFactory & fact
         checkSingleLocation(cluster);
 
         const auto local_object_storage = object_storages->takePointingTo(cluster->getLocalLocation());
+        checkPrefixListing(local_object_storage, "plain_rewritable");
         std::string key_compatibility_prefix = getObjectKeyCompatiblePrefix(local_object_storage, config, config_prefix);
         /// Hard links make the metadata of a directory unreadable by servers older than 26.10, so they can be disabled.
         bool enable_hard_links = config.getBool(config_prefix + ".enable_hard_links", true);

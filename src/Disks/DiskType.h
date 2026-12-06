@@ -21,9 +21,11 @@ enum class ObjectStorageType : uint8_t
     HDFS = 3,
     Web = 4,
     Local = 5,
-    /// `Rados` (native Ceph through librados, `RadosAPI`) is added by `P1R.5`. It exists only in glibc builds with `USE_RADOS`.
+    /// Native Ceph through librados (`RadosObjectStorage`). The value exists in every build; a `rados` disk can be
+    /// created only in glibc builds with `USE_RADOS`, the others refuse it with `SUPPORT_IS_DISABLED`.
+    Rados = 6,
 
-    Max = 6,
+    Max = 7,
 };
 
 enum class MetadataStorageType : uint8_t

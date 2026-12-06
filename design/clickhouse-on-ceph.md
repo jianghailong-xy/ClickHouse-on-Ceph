@@ -168,7 +168,17 @@ Rules that follow from loading a foreign shared library into the process:
   after `dlopen`, and librados is never `dlclose`d (the cache does not support unloading). `libceph-common` loads
   plugins itself, so the cache is also refreshed after connecting.
 - **Symbol index.** `SymbolIndex` is built once. It must learn the libraries loaded later (a reload, or loading
-  librados before its first use), otherwise librados frames are not symbolized.
+  librados before its first use), otherwise librados frames are not symbolized. Implemented as
+  `SymbolIndex::reload`: a new index is built when the set of loaded objects changed and published atomically; the
+  previous one is leaked, because callers hold references to it (`P1R.5`). The index reads the dynamic symbols of a
+  library from its `DT_GNU_HASH`; before `P1R.5` it lost the last `symoffset` of them, `rados_read` among them.
+- **Filesystem isolation.** With `filesystem_isolation` (`best_effort` in the default configuration) the server
+  sees only the paths it needs once it has started, and the disks are created after that. For a `rados` disk of the
+  configuration the isolation therefore keeps the library directories the loader searches (`/lib`, `/lib64`,
+  `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/etc/ld.so.cache`; librados, its dependencies and the Ceph plugins
+  are there), the directory of `ceph_conf` and the one of the keyring visible, read-only. Loading librados before the
+  isolation was rejected: the isolation needs a single-threaded process, and the plugins and the configuration files
+  are read later anyway. A `rados` disk created by a query needs the paths in `filesystem_isolation_paths`; a clear exception for it is open in `P1R.12`. (`P1R.5`)
 - **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
   (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
   plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
@@ -226,7 +236,13 @@ The head is written last, after all other stripes completed, as one compound `ra
 - **Reads** take the logical size from the caller (the `StoredObject` size from the disk metadata, or the manifest),
   so mapping an offset range to stripes needs no xattr round trip. They issue parallel `rados_aio_read` calls.
 - **Removal** computes the stripe count from the logical size given by the caller, deletes stripes `1..N-1`, then the
-  head. It needs no probing, and works for objects whose head is missing.
+  head. It needs no probing, and works for objects whose head is missing. (A caller without the size, which the local
+  metadata never is, gets the count from `ch.count` of the head; without a head nothing is removed.)
+- **The stripe size of a namespace is fixed.** Reads and removals compute stripes from the configured `stripe_size`,
+  so a disk with another `stripe_size` would read wrong bytes and leak stripes. The first disk writes it to the object
+  `.ch.layout` of its namespace (exclusive create, xattr `ch.stripe`); a disk whose `stripe_size` differs from the
+  recorded one refuses to start. Keys of logical objects never start with a dot, so the object never collides with
+  them; listings of the namespace (`P1R.10`) skip it. (`P1R.5`)
 - **Stripes of failed writes.** With the shared catalog, every stripe key is journaled in its blobset, so stripes of
   failed writes are removed by garbage collection (section 5.6). With `metadata_type = local` (plain `MergeTree` /
   `ReplicatedMergeTree` on a `rados` disk) there is no journal: stripes of writes that failed before their metadata
@@ -309,6 +325,11 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
 </storage_configuration>
 ```
 
+Also `tenant` (default `default`): the objects of the disk are in the namespace `<namespace_prefix>/<tenant>`
+(section 4.10), or `<tenant>` without a prefix; `mon_host` instead of or after `ceph_conf`; `readonly`. Without
+`ceph_conf` and `mon_host`, `/etc/ceph/ceph.conf` is read. `client_name` is the full cephx name (`client.<id>`).
+`stripe_size` must be below `osd_max_write_size`.
+
 One `rados_t` cluster handle per disk (thread-safe, multiplexes connections); one `rados_ioctx_t` per
 (pool, namespace). One `rados` disk therefore spans both pools: its `IObjectStorage` reads and writes the data pool,
 and its meta store (section 5.15) uses the meta pool. `meta_pool` is optional for plain `MergeTree` /
@@ -316,7 +337,9 @@ and its meta store (section 5.15) uses the meta pool. `meta_pool` is optional fo
 
 ### 4.9 Other `IObjectStorage` details
 
-- `getType` → `Rados`; `isRemote` → `true`; `supportsCache` → `true`.
+- `getType` → `Rados`; `isRemote` → `true`; `supportsCache` keeps its default `false`: it tells that the object
+  storage *is* a filesystem cache (only `CachedObjectStorage` returns `true`), and a `cache` disk over a `rados` disk
+  works without it, as over `s3` (corrected in `P1R.5`).
 - `getObjectMetadata`: `ch.size` xattr; the etag is a random object ID `ch.id` written in the same compound
   operation as the head (section 4.4). Objects are immutable and never overwritten under the same key, so this
   identifies the generation without any RADOS version API (`rados_get_last_version` is per-`ioctx` state and would
@@ -1404,6 +1427,39 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.5` (`RadosObjectStorage` core, 2026-12-06)
+
+- Sections 4.1, 4.4 and 4.8 are implemented in `ObjectStorages/Rados/RadosObjectStorage.*`: `RadosCluster` (one
+  `rados_t` per disk, configured and connected in the constructor, one `rados_ioctx_t` per (pool, namespace) created on
+  first use), `RadosStripedObjects` (stripes `<key>.<n>`, the head written last as one compound operation with
+  `LIBRADOS_CREATE_EXCLUSIVE`, `write_full` and the four `ch.*` xattrs, the `-EEXIST` + `ch.id` rule on a retried head
+  write, removal of stripes `N-1..1` and then the head, with `N` from the caller's size), and the object storage type
+  `rados` of `ObjectStorageFactory`, registered in every build (`SUPPORT_IS_DISABLED` without `USE_RADOS`).
+  `ObjectStorageType::Rados` exists in every build; `plain` and `plain_rewritable` metadata are refused with it.
+- Additions to the design, recorded in sections 4.2, 4.4 and 4.8: the stripe size of a namespace is recorded in the
+  object `.ch.layout` and a disk with another one refuses to start (otherwise reads and size-based removals would use
+  the wrong stripes); the setting `tenant` (default `default`) completes the namespace `<namespace_prefix>/<tenant>`
+  of section 4.10; a timed out write (`-ETIMEDOUT` with `op_timeout_ms`) is retried up to 3 times, which is what makes
+  the `ch.id` rule necessary; writes and removals use `LIBRADOS_OPERATION_FULL_TRY` and `-ENOSPC` / `-EDQUOT` map to
+  `NOT_ENOUGH_SPACE`, `-ETIMEDOUT` to `SOCKET_TIMEOUT`, other errors to the new `RADOS_ERROR` (1501); `op_timeout_ms`
+  is applied before `rados_connect` (also as `client_mount_timeout`). `P1R.8` keeps its tests and the pool usage poller.
+- The read and write buffers of this item are synchronous, one stripe per request (`readBigAt` included);
+  `P1R.6` replaces them by the asynchronous `ReadBufferFromRados` and `WriteBufferFromRados`. `getObjectMetadata`
+  (`ch.size`, `ch.id` as the etag), `copyObject` (a streaming copy) and the key generator (`[a-z]{3}/[a-z]{29}`) are
+  minimal; listing, profile events and throttlers stay with `P1R.7`.
+- Section 4.9 is corrected: `supportsCache` stays `false`, because in `IObjectStorage` it means that the storage is a
+  filesystem cache itself; with `true`, `system.disks` and `system.remote_data_paths` failed with `NOT_IMPLEMENTED`.
+- Load-spike section 4, items 3 and 4: `SymbolIndex::reload` builds a new index when the number of loaded objects
+  changed and publishes it to later `instance` calls; the old index is leaked on purpose, because callers keep
+  references to it. `RadosAPI::refreshLoadedObjects` (`updatePHDRCache` and the reload) runs after the `dlopen` and
+  after every connect, when `libceph-common` loads its plugins. The count of dynamic symbols taken from
+  `DT_GNU_HASH` in `collectSymbolsFromProgramHeaders` was short by `symoffset`, which dropped 388 of the 894 defined
+  symbols of librados on Reef, `rados_read` among them; fixed.
+- Filesystem isolation (finding of `P1R.3`): the isolation keeps the library directories, the loader cache, and the
+  directories of `ceph_conf` and of the keyring visible for every `rados` disk of the configuration (section 4.2).
+- The stateless `rados` configuration (`tests/config/config.d/rados.xml`) has the disks `rados` and
+  `rados_small_stripes` (1000-byte stripes, its own tenant) and their storage policies.
 
 ### Changes in `P1R.4` (verification of open librados items, 2026-12-06)
 

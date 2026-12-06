@@ -47,6 +47,15 @@ public:
     /// and a thread that crashed there would leave the handler waiting on it forever.
     static const SymbolIndex * instanceIfInitialized();
 
+    /// Makes `instance` see the shared objects loaded after the index was built (`dlopen` of `librados` and the
+    /// plugins it loads itself, design/clickhouse-on-ceph.md section 4.2). If the index is built and the number of
+    /// loaded objects changed, builds a new index and publishes it to the following calls of `instance` and
+    /// `instanceIfInitialized`. The previous index is intentionally leaked: callers keep references to it for as long
+    /// as they like, and the fatal signal handler may be reading it. Does nothing if the index is not built yet,
+    /// because the first build sees every object loaded by then. Call it after `updatePHDRCache`, which the iteration
+    /// over the loaded objects goes through. Rare by design: a process loads a few libraries after the start.
+    static void reload();
+
     struct Symbol
     {
         /// Here addresses are relative to objects.
@@ -238,6 +247,8 @@ private:
 #if defined(__ELF__)
     size_t maximum_name_granule_size = 0;
 #endif
+    /// The number of objects `dl_iterate_phdr` reported when the index was built, for `reload`.
+    size_t loaded_object_count = 0;
 
     void load();
     const char * getSymbolNameImpl(const Symbol & symbol, size_t * name_size) const;
