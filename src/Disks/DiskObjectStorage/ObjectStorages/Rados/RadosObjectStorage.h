@@ -212,8 +212,6 @@ public:
 
     bool isRemote() const override { return true; }
 
-    bool supportsCache() const override { return true; }
-
     bool isReadOnly() const override { return settings.read_only; }
 
     const RadosSettings & getSettings() const { return settings; }
