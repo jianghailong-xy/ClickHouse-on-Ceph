@@ -394,9 +394,14 @@ phase_startup() {
     local db rep mode t0 t_ready t_loaded
     for db in "${CONFIGS[@]}"; do
         client -q "CREATE TABLE IF NOT EXISTS $db.startup_t (p UInt32, x UInt64) $(engine_for "$db") PARTITION BY p ORDER BY x $(join_settings "$(settings_for "$db")")"
-        if [ "$(client -q "SELECT count() FROM system.parts WHERE database = '$db' AND table = 'startup_t' AND active")" -lt "$STARTUP_PARTS" ]; then
-            client -q "INSERT INTO $db.startup_t SELECT number, number FROM numbers($STARTUP_PARTS) SETTINGS max_partitions_per_insert_block = 0, throw_on_max_partitions_per_insert_block = 0, max_insert_threads = 1"
-        fi
+        # One part per partition, so no merge changes the part count. Batches of 500 partitions keep each
+        # INSERT short on `ReplicatedMergeTree`; partitions already present are skipped.
+        local first
+        for ((first = 0; first < STARTUP_PARTS; first += 500)); do
+            client -q "INSERT INTO $db.startup_t SELECT number, number FROM numbers($first, least(500, $STARTUP_PARTS - $first))
+                       WHERE number NOT IN (SELECT p FROM $db.startup_t)
+                       SETTINGS max_partitions_per_insert_block = 0, throw_on_max_partitions_per_insert_block = 0, max_insert_threads = 1"
+        done
     done
     client -q "SELECT database, count() FROM system.parts WHERE table = 'startup_t' AND active GROUP BY database" >&2
     echo -e "mode\trep\tready_seconds\tstartup_tables_loaded_seconds\tconfig\tparts\ttable_load_seconds" > "$OUT/startup.tsv"
