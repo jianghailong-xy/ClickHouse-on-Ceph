@@ -237,6 +237,11 @@ RadosCluster::RadosCluster(const RadosSettings & settings)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot set the Ceph option {} to '{}': {}", option, value, errnoToString(-rc));
         };
 
+        /// Also before the file: reading it builds the cephx key registry, which otherwise searches the default
+        /// keyrings in /etc/ceph and complains on stderr when they are missing. Set again after the file, which wins.
+        if (!settings.keyring.empty())
+            set("keyring", settings.keyring);
+
         if (!settings.ceph_conf.empty())
         {
             if (int rc = rados.conf_read_file(cluster, settings.ceph_conf.c_str()); rc < 0)
