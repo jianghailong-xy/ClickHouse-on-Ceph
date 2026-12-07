@@ -50,3 +50,48 @@ def test_librados_in_instance(started_cluster):
         assert "SUPPORT_IS_DISABLED" in node.query_and_get_error("SELECT radosLibraryVersion()")
         pytest.skip("The server is built without the rados disk (USE_RADOS)")
     assert node.query("SELECT match(radosLibraryVersion(), '^[0-9]+\\\\.[0-9]+\\\\.[0-9]+$')") == "1\n"
+
+
+def test_cephx_tenant_roles(started_cluster):
+    pools = ("clickhouse-data", "clickhouse-meta")
+    tenant = "integration/alice"
+    other_tenant = "integration/bob"
+    reader = "client.p1r11-reader"
+    writer = "client.p1r11-writer"
+    gc = "client.clickhouse-gc"
+    obj = "p1r11-role-probe"
+
+    def provision(client, mode):
+        caps = ", ".join(f"allow {mode} pool={pool} namespace=\"{tenant}\"" for pool in pools)
+        started_cluster.exec_in_ceph(
+            [
+                "ceph", "auth", "get-or-create", client, "mon", "allow r",
+                "osd", caps, "-o", f"/etc/ceph/ceph.{client}.keyring",
+            ]
+        )
+
+    def rados(client, pool, namespace, *args):
+        return started_cluster.exec_in_ceph(
+            ["rados", "-n", client, "-p", pool, "-N", namespace, *args], timeout=30
+        )
+
+    denied = r"(?is)return non-zero code [0-9]+:.*(?:operation not permitted|permission denied)"
+    provision(reader, "r")
+    provision(writer, "rw")
+    for pool in pools:
+        # Same key in both namespaces. Read before testing denial so a broken keyring
+        # is not mistaken for an OSD rejecting a delete.
+        rados(writer, pool, tenant, "put", obj, "/etc/hostname")
+        rados(gc, pool, other_tenant, "put", obj, "/etc/hostname")
+        payload = rados(reader, pool, tenant, "get", obj, "-")
+        assert payload.strip()
+        with pytest.raises(Exception, match=denied):
+            rados(reader, pool, tenant, "rm", obj)
+        with pytest.raises(Exception, match=denied):
+            rados(writer, pool, other_tenant, "rm", obj)
+        assert rados(gc, pool, tenant, "get", obj, "-") == payload
+        assert rados(gc, pool, other_tenant, "get", obj, "-") == payload
+        rados(gc, pool, tenant, "rm", obj)
+        rados(gc, pool, other_tenant, "rm", obj)
+        assert obj not in rados(gc, pool, tenant, "ls").splitlines()
+        assert obj not in rados(gc, pool, other_tenant, "ls").splitlines()

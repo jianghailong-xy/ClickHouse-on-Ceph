@@ -386,15 +386,18 @@ cephx users per role, with capabilities restricted to the ClickHouse pools:
 
 | Role | data pool | meta pool | Notes |
 |------|-----------|-----------|-------|
-| query/insert node | read, write | read, write | writes new blobs, manifests, journals; never deletes |
-| merge node | read, write | read, write | same as query node |
-| GC leader (on merge nodes) | read, write, delete | read, write, delete | the only role that deletes |
+| read-only query node | read | read | cephx denies writes and deletes |
+| insert node | read, write | read, write | tenant-scoped; writes new blobs, manifests and journals |
+| merge node | read, write | read, write | tenant-scoped; same caps as the insert node |
+| GC leader (on merge nodes) | read, write, delete | read, write, delete | separate pool-scoped key for the orphan scanner |
 
-RADOS caps cannot separate "write" from "delete" for an object (`w` covers both), so the separation is
-enforced by using a distinct cephx user (and keyring) for the GC process, and by the code never deleting
-outside garbage collection. Any merge node can become GC leader, so the GC keyring is present on every merge node;
-the separation between merge work and deletion is therefore by code path only, not by credentials. Query nodes do
-not have the GC keyring. Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
+RADOS caps cannot separate writing from deleting an object (`w` covers both). A tenant writer key cannot
+delete in another tenant's namespace, but can delete in its own if used outside ClickHouse. In the catalog
+engine only GC performs physical deletion. Any merge node can become GC leader, so the GC keyring is present
+on eligible merge nodes but is used only by the GC path (`P3.2`). Query nodes do not have the GC keyring.
+See the [cephx deployment notes](clickhouse-on-ceph-cephx.md) for exact caps and disk settings.
+
+Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
 not per table, which allows per-tenant caps (`namespace=` in `osd` caps). Blobs shared between tables
 (`ATTACH PARTITION FROM`, `REPLACE PARTITION FROM`) stay in their tenant's namespace; sharing across tenants is not
 allowed and copies the data instead (section 5.6). Every blob reference in a manifest carries its namespace.
@@ -1454,6 +1457,15 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.11` (cephx roles and tenant namespaces, 2026-12-07)
+
+- Section 4.10 distinguishes the cephx-enforced read-only role from the write-capable tenant role. The latter
+  cannot delete across tenants, but within its namespace deletion is restricted by the catalog engine's GC
+  path, not by cephx. The separate pool-scoped GC identity supports the all-namespace scan of `P3.2`.
+- The deployment notes give the cap and keyring setup. The Ceph integration test checks both kinds of
+  delete denial and confirms that the GC identity can delete in both tenant namespaces.
+
 
 ### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
 
