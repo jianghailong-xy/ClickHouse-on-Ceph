@@ -39,7 +39,8 @@
 #   RUNS          warm runs per query [3]
 #   REPS          repetitions of load, insert, merge and removal [3]
 #   MERGE_PARTS   parts merged by the merge measurement [10]
-#   MAX_SERVER_MEMORY max_server_memory_usage in bytes [5000000000] (as P0.11)
+#   MAX_SERVER_MEMORY max_server_memory_usage in bytes [20000000000]; the 5 GB of P0.11 is too little for the
+#                 parallel Native load of 10 M rows next to background merges
 #   INSERT_DIVISOR divide the INSERT counts of the insert workloads (for dry runs) [1]
 #   CONFIGS       configurations to measure ["rados rgw_s3"]
 #   REMOVAL_CONFIGS configurations of the `removal` phase ["rados rgw_s3 rados_par"]; `rados_par` is the `rados` disk
@@ -60,7 +61,7 @@ HITS_PARTS="${HITS_PARTS:-10}"
 RUNS="${RUNS:-3}"
 REPS="${REPS:-3}"
 MERGE_PARTS="${MERGE_PARTS:-10}"
-MAX_SERVER_MEMORY="${MAX_SERVER_MEMORY:-5000000000}"
+MAX_SERVER_MEMORY="${MAX_SERVER_MEMORY:-20000000000}"
 INSERT_DIVISOR="${INSERT_DIVISOR:-1}"
 read -r -a CONFIGS <<< "${CONFIGS:-rados rgw_s3}"
 read -r -a REMOVAL_CONFIGS <<< "${REMOVAL_CONFIGS:-rados rgw_s3 rados_par}"
@@ -133,8 +134,8 @@ phase_env() {
         echo "commit: $(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo n/a)"
         echo "tree: $(git -C "$REPO" rev-parse 'HEAD^{tree}' 2>/dev/null || echo n/a)"
         echo "binary_sha256: $(sha256sum "$CH" | cut -d' ' -f1)"
-        echo "binary_version: $("$CH" local -q 'SELECT version()')"
-        echo "build_options:"; "$CH" local -q "SELECT name, value FROM system.build_options WHERE name IN ('BUILD_TYPE', 'CXX_COMPILER', 'GIT_HASH', 'SYSTEM', 'USE_RADOS')" | sed 's/^/  /'
+        echo "binary_version: $("$CH" local --tmp -q 'SELECT version()')"
+        echo "build_options:"; "$CH" local --tmp -q "SELECT name, value FROM system.build_options WHERE name IN ('BUILD_TYPE', 'CXX_COMPILER', 'GIT_HASH', 'SYSTEM', 'USE_RADOS')" | sed 's/^/  /'
         echo "ldd_libc: $(ldd "$CH" 2>&1 | grep -m1 libc.so || echo static)"
         echo "librados: $(ls -l /usr/lib/x86_64-linux-gnu/librados.so.2 2>&1)"
         echo "ceph: $(ceph --version)"
