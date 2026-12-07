@@ -1,0 +1,60 @@
+name: Ceph performance guard
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ceph-perf/**']
+
+permissions:
+  contents: read
+
+# Use one dedicated runner, with local NVMe and the P0.11 benchmark assets.
+concurrency:
+  group: ceph-performance-guard
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Compare against P0.11
+    # Do not execute code from external forks on the self-hosted runner.
+    if: github.repository == 'jianghailong-xy/ClickHouse-on-Ceph'
+    runs-on: [self-hosted, linux, x64, ceph-performance-nvme]
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Build candidate
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+        run: |
+          mkdir -p build
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DUSE_MUSL=ON -DENABLE_THINLTO=0 -DENABLE_RUST=OFF \
+            -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPARALLEL_COMPILE_JOBS=4 -DPARALLEL_LINK_JOBS=1 > build/ceph-guard-configure.log 2>&1
+          {
+            git rev-parse HEAD
+            ccache --zero-stats
+            ninja -C build clickhouse
+            ccache --show-stats
+          } > build/ceph-guard-build.log 2>&1
+      - name: Compare shared engine paths
+        run: |
+          bash ci/jobs/scripts/perf/ceph_guard.sh \
+            /work/perf/bin/clickhouse build/programs/clickhouse /work/perf/bin/minio \
+            "$(git rev-parse HEAD)" "build/ceph-guard-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            > build/ceph-guard-run.log 2>&1
+      - name: Upload raw samples and comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ceph-performance-guard
+          path: |
+            build/ceph-guard-*.log
+            build/ceph-guard-${{ github.run_id }}-${{ github.run_attempt }}/

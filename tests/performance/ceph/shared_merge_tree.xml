@@ -1,0 +1,25 @@
+<test>
+
+    <settings>
+        <max_threads>4</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_partitions_per_insert_block>256</max_partitions_per_insert_block>
+    </settings>
+
+    <create_query>CREATE TABLE ceph_guard_local (p UInt16, k UInt64, v UInt64) ENGINE = MergeTree PARTITION BY p ORDER BY k SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0</create_query>
+    <create_query>CREATE TABLE ceph_guard_s3 (p UInt16, k UInt64, v UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/perf/ceph_guard_s3', 'r1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0</create_query>
+
+    <fill_query>INSERT INTO ceph_guard_local SELECT number % 256, number, cityHash64(number) FROM numbers(1048576) SETTINGS max_block_size = 1048576</fill_query>
+    <fill_query>INSERT INTO ceph_guard_s3 SELECT number % 256, number, cityHash64(number) FROM numbers(1048576) SETTINGS max_block_size = 1048576</fill_query>
+    <fill_query>SELECT throwIf(count() != 256 OR sum(rows) != 1048576) FROM system.parts WHERE database = currentDatabase() AND table = 'ceph_guard_local' AND active</fill_query>
+    <fill_query>SELECT throwIf(count() != 256 OR sum(rows) != 1048576) FROM system.parts WHERE database = currentDatabase() AND table = 'ceph_guard_s3' AND active</fill_query>
+
+    <!-- Read a subset of parts to exercise partition pruning, then scan every part. -->
+    <query>SELECT sum(v) FROM ceph_guard_local WHERE p &lt; 64</query>
+    <query>SELECT sum(v) FROM ceph_guard_s3 WHERE p &lt; 64</query>
+    <query>SELECT sum(v) FROM ceph_guard_local</query>
+    <query>SELECT sum(v) FROM ceph_guard_s3</query>
+
+    <drop_query>DROP TABLE IF EXISTS ceph_guard_local SYNC</drop_query>
+    <drop_query>DROP TABLE IF EXISTS ceph_guard_s3 SYNC</drop_query>
+</test>
