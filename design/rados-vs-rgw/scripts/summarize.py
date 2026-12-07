@@ -39,6 +39,8 @@ def spread(values):
 def fmt(value):
     if isinstance(value, str):
         return value
+    if isinstance(value, int):
+        return f"{value:,}"
     if math.isnan(value):
         return "n/a"
     if abs(value) >= 100:
@@ -144,7 +146,7 @@ if cb:
     for config in CONFIGS:
         cold = [cb[(config, q)]["cold"] for q in queries if (config, q) in cb]
         warm = [median(cb[(config, q)]["warm"]) for q in queries if (config, q) in cb]
-        summary.append([f"`{config}`", len(cold), sum(cold) / 1000, geomean(cold), sum(warm) / 1000, geomean(warm)])
+        summary.append([f"`{config}`", str(len(cold)), sum(cold) / 1000, geomean(cold), sum(warm) / 1000, geomean(warm)])
     if len(summary) == 2:
         summary.append(["`rados` / `rgw_s3`", "", ratio(summary[0][2], summary[1][2]), ratio(summary[0][3], summary[1][3]),
                         ratio(summary[0][4], summary[1][4]), ratio(summary[0][5], summary[1][5])])
@@ -155,7 +157,7 @@ if cb:
         a, b = cb.get(("rados", q)), cb.get(("rgw_s3", q))
         if not a or not b:
             continue
-        rows.append([q, a["cold"], b["cold"], ratio(a["cold"], b["cold"]), median(a["warm"]), median(b["warm"]), ratio(median(a["warm"]), median(b["warm"]))])
+        rows.append([str(q), a["cold"], b["cold"], ratio(a["cold"], b["cold"]), median(a["warm"]), median(b["warm"]), ratio(median(a["warm"]), median(b["warm"]))])
     out.append(table(["query", "`rados` cold", "`rgw_s3` cold", "cold ratio", "`rados` warm", "`rgw_s3` warm", "warm ratio"], rows))
 
 insert = read_tsv("insert.tsv")
@@ -170,7 +172,7 @@ if insert:
                 continue
             rows.append([f"`{workload}`", f"`{config}`", spread([num(x["rows_per_second"]) for x in r]), spread([num(x["inserts_per_second"]) for x in r]),
                          median([num(x["p50_ms"]) for x in r]), median([num(x["p99_ms"]) for x in r]),
-                         median([requests(x, "write") / num(x["inserts"]) for x in r]), sum(num(x["failed"]) for x in r)])
+                         median([requests(x, "write") / num(x["inserts"]) for x in r]), int(sum(num(x["failed"]) for x in r))])
     out.append(table(["workload", "config", "rows/s", "INSERTs/s", "p50 ms", "p99 ms", "write requests per INSERT", "failed"], rows))
 
 merge = by_config(read_tsv("merge.tsv"))
@@ -197,9 +199,9 @@ if removal:
             r = [x for x in removal if x["kind"] == kind and x["config"] == config]
             if not r:
                 continue
-            rows.append([f"`{kind}`", f"`{config}`", median([num(x["parts"]) for x in r]), median([num(x["objects"]) for x in r]),
-                         median([num(x["rados_objects"]) for x in r]), spread([num(x["drop_seconds"]) for x in r]),
-                         spread([num(x["objects_per_second"]) for x in r]), median([requests(x, "remove") for x in r]),
+            rows.append([f"`{kind}`", f"`{config}`", int(median([num(x["parts"]) for x in r])), int(median([num(x["objects"]) for x in r])),
+                         int(median([num(x["rados_objects"]) for x in r])), spread([num(x["drop_seconds"]) for x in r]),
+                         spread([num(x["objects_per_second"]) for x in r]), int(median([requests(x, "remove") for x in r])),
                          median([num(x["rados_req_us"]) / max(num(x["rados_remove_req"]), 1) / 1000 for x in r]) if config.startswith("rados") else "n/a"])
     out.append(table(["table", "config", "parts", "objects", "RADOS objects", "DROP seconds", "objects/s", "remove requests",
                       "mean RADOS request ms"], rows))

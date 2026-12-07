@@ -328,7 +328,7 @@ INSERT_WORKLOADS=(
 )
 
 phase_insert() {
-    local db w name rows conc count extra rep prefix start end
+    local db w name rows conc count extra rep prefix start end before after
     mkdir -p "$WORK/insert"
     echo -e "config\tworkload\trep\tinserts\trows\tseconds\tinserts_per_second\trows_per_second\tp50_ms\tp95_ms\tp99_ms\tparts_after\tfailed\t$STORAGE_HEADER" > "$OUT/insert.tsv"
     for w in "${INSERT_WORKLOADS[@]}"; do
@@ -354,20 +354,24 @@ PY
             for ((rep = 1; rep <= REPS; rep++)); do
                 client -q "TRUNCATE TABLE $db.ins SYNC"
                 prefix="p1r15-insert-$db-$name-$rep-$(date +%s%N)-"
+                # `INSERT ... VALUES` does not attribute its storage requests to the query: take the server-wide
+                # counters around the workload (they include the background merges of `ins`).
+                before=$(events_snapshot)
                 start=$(now)
                 # shellcheck disable=SC2086
                 "$CH" benchmark --database "$db" -c "$conc" -i "$count" --delay 0 --query_id_prefix "$prefix" $extra \
                     < "$WORK/insert/$name.sql" > "$WORK/insert/$db-$name-$rep.out" 2>&1
                 end=$(now)
+                after=$(events_snapshot)
                 client -q "SYSTEM FLUSH LOGS"
                 client -q "SELECT '$db', '$name', $rep, countIf(type = 'QueryFinish'), sumIf(written_rows, type = 'QueryFinish'),
                                   $end - $start, countIf(type = 'QueryFinish') / ($end - $start), sumIf(written_rows, type = 'QueryFinish') / ($end - $start),
                                   quantileExactIf(0.5)(query_duration_ms, type = 'QueryFinish'), quantileExactIf(0.95)(query_duration_ms, type = 'QueryFinish'),
                                   quantileExactIf(0.99)(query_duration_ms, type = 'QueryFinish'),
                                   (SELECT count() FROM system.parts WHERE database = '$db' AND table = 'ins' AND active),
-                                  countIf(type != 'QueryFinish'),
-                                  $(echo "$STORAGE_EVENTS" | sed -E "s/(ProfileEvents\['[A-Za-z0-9]+'\])/sumIf(\1, type = 'QueryFinish')/g")
-                           FROM system.query_log WHERE query_id LIKE '$prefix%' AND type != 'QueryStart'" >> "$OUT/insert.tsv"
+                                  countIf(type != 'QueryFinish')
+                           FROM system.query_log WHERE query_id LIKE '$prefix%' AND type != 'QueryStart'" | tr -d '\n' >> "$OUT/insert.tsv"
+                echo -e "\t$(events_delta "$before" "$after")" >> "$OUT/insert.tsv"
                 tail -1 "$OUT/insert.tsv" >&2
             done
         done
@@ -408,6 +412,11 @@ events_snapshot() {
     client -q "SELECT $(echo "$STORAGE_EVENTS" | sed -E "s/ProfileEvents\['([A-Za-z0-9]+)'\]/sumIf(value, event = '\1')/g") FROM system.events"
 }
 
+# Differences of two events_snapshot results, tab-separated.
+events_delta() {
+    paste <(echo "$1" | tr '\t' '\n') <(echo "$2" | tr '\t' '\n') | awk '{ printf "%s%d", (NR > 1 ? "\t" : ""), $2 - $1 }'
+}
+
 # Measures DROP TABLE ... SYNC of $db.$table: objects of the table on its disk (and RADOS objects: one per 4 MiB
 # stripe, which is also how RGW stores them) counted before, wall time of the DROP, and the storage requests as the
 # difference of the server-wide counters: the blob killer removes the blobs on its own threads, outside the query.
@@ -424,7 +433,7 @@ measure_drop() {
     end=$(now)
     after=$(events_snapshot)
     client -q "SYSTEM FLUSH LOGS"
-    echo -e "$db\t$kind\t$rep\t$parts\t$objects\t$bytes\t$stripes\t$(awk -v a="$end" -v b="$start" 'BEGIN { printf "%.3f", a - b }')\t$(client -q "SELECT query_duration_ms FROM system.query_log WHERE query_id = '$qid' AND type = 'QueryFinish'")\t$(awk -v o="$objects" -v s="$stripes" -v a="$end" -v b="$start" 'BEGIN { printf "%.1f\t%.1f", o / (a - b), s / (a - b) }')\t$(paste <(echo "$before" | tr '\t' '\n') <(echo "$after" | tr '\t' '\n') | awk '{ printf "%s%d", (NR > 1 ? "\t" : ""), $2 - $1 }')" >> "$OUT/removal.tsv"
+    echo -e "$db\t$kind\t$rep\t$parts\t$objects\t$bytes\t$stripes\t$(awk -v a="$end" -v b="$start" 'BEGIN { printf "%.3f", a - b }')\t$(client -q "SELECT query_duration_ms FROM system.query_log WHERE query_id = '$qid' AND type = 'QueryFinish'")\t$(awk -v o="$objects" -v s="$stripes" -v a="$end" -v b="$start" 'BEGIN { printf "%.1f\t%.1f", o / (a - b), s / (a - b) }')\t$(events_delta "$before" "$after")" >> "$OUT/removal.tsv"
     tail -1 "$OUT/removal.tsv" >&2
 }
 
@@ -435,15 +444,13 @@ phase_removal() {
         src_table=$db.hits
         [ "$(client -q "EXISTS TABLE $db.hits")" = 1 ] || src_table=rados.hits
         for ((rep = 1; rep <= REPS; rep++)); do
-            # A copy of hits in one wide part: about 110 large objects, most of them several stripes.
+            # A quarter of hits (2.5 M rows) written as one wide part (several hundred objects, the large ones in several stripes). Written
+            # directly as one part, not merged into one: the blob killer would still be removing the merged-away
+            # parts while the DROP is measured.
             client -q "DROP TABLE IF EXISTS $db.rm_hits SYNC"
             create_table "$db" rm_hits
-            client -q "INSERT INTO $db.rm_hits SELECT * FROM $src_table"
-            wait_no_merges
-            client --receive_timeout 3600 -q "OPTIMIZE TABLE $db.rm_hits FINAL"
-            # The parts the merge replaced are removed in the background (`old_parts_lifetime` 30 s); wait for that.
-            until [ "$(client -q "SELECT count() FROM system.parts WHERE database = '$db' AND table = 'rm_hits' AND NOT active")" = 0 ]; do sleep 1; done
-            measure_drop "$db" rm_hits one_part_hits "$rep"
+            client --receive_timeout 3600 -q "INSERT INTO $db.rm_hits SELECT * FROM $src_table WHERE WatchID % 4 = 0 SETTINGS max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 0, max_threads = 1, max_insert_threads = 1"
+            measure_drop "$db" rm_hits one_part_2_5m_rows "$rep"
 
             # 1000 small compact parts: per-part and per-object overheads.
             client -q "DROP TABLE IF EXISTS $db.rm_small SYNC"
