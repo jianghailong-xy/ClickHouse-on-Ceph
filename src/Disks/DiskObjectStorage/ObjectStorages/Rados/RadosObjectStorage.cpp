@@ -642,29 +642,28 @@ bool RadosStripedObjects::remove(const String & key, std::optional<UInt64> size)
 void RadosStripedObjects::checkLayout(bool read_only) const
 {
     const String stripe_value = std::to_string(stripe_size);
-    int rc = -EEXIST;
-    if (!read_only)
+    int error = 0;
+    auto recorded = tryGetXattr(rados, ioctx, layout_key, xattr_stripe, error);
+    if (!recorded && error == -ENOENT)
     {
+        if (read_only)
+            return;
+
         WriteOperation op(rados);
         rados.write_op_create(op.get(), LIBRADOS_CREATE_EXCLUSIVE, nullptr);
         rados.write_op_setxattr(op.get(), xattr_stripe, stripe_value.data(), stripe_value.size());
-        rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
+        const int rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
             { return rados.write_op_operate(op.get(), ioctx, layout_key, nullptr, LIBRADOS_OPERATION_FULL_TRY); });
-    }
-    if (rc == 0)
-        return;
-    if (rc != -EEXIST)
-        throwError(rc, "creation", layout_key);
-
-    int error = 0;
-    auto recorded = tryGetXattr(rados, ioctx, layout_key, xattr_stripe, error);
-    if (!recorded)
-    {
-        /// A read-only disk on a namespace that nothing has written to yet.
-        if (read_only && error == -ENOENT)
+        if (rc == 0)
             return;
-        throwError(error, "read of the xattr ch.stripe", layout_key);
+        if (rc != -EEXIST)
+            throwError(rc, "creation", layout_key);
+
+        /// Another disk initialized the namespace. Check its layout before using it.
+        recorded = tryGetXattr(rados, ioctx, layout_key, xattr_stripe, error);
     }
+    if (!recorded)
+        throwError(error, "read of the xattr ch.stripe", layout_key);
     if (*recorded != stripe_value)
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,

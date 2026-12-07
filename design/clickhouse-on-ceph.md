@@ -255,8 +255,8 @@ The head is written last, after all other stripes completed, as one compound `ra
 - **The stripe size of a namespace is fixed.** Reads and removals compute stripes from the configured `stripe_size`,
   so a disk with another `stripe_size` would read wrong bytes and leak stripes. The first disk writes it to the object
   `.ch.layout` of its namespace (exclusive create, xattr `ch.stripe`); a disk whose `stripe_size` differs from the
-  recorded one refuses to start. Keys of logical objects never start with a dot, so the object never collides with
-  them; listings of the namespace (`P1R.10`) skip it. (`P1R.5`)
+  recorded one refuses to start. An existing layout is read, not rewritten. Keys of logical objects never start
+  with a dot, so the object never collides with them. Listings of the namespace (`P1R.10`) skip it. (`P1R.5`)
 - **Stripes of failed writes.** With the shared catalog, every stripe key is journaled in its blobset, so stripes of
   failed writes are removed by garbage collection (section 5.6). With `metadata_type = local` (plain `MergeTree` /
   `ReplicatedMergeTree` on a `rados` disk) there is no journal: stripes of writes that failed before their metadata
@@ -1468,6 +1468,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   path, not by cephx. The separate pool-scoped GC identity supports the all-namespace scan of `P3.2`.
 - The deployment notes give the cap and keyring setup. The Ceph integration test checks both kinds of
   delete denial and confirms that the GC identity can delete in both tenant namespaces.
+- Section 4.4: disk startup reads an existing `.ch.layout` before attempting exclusive creation. The
+  ClickHouse integration test disables the startup access probe only on its deliberately misconfigured
+  disk so it can verify the OSD permission exception from physical part removal. With local metadata,
+  the blob remover reports that exception after the SQL command commits the local metadata change.
 
 
 ### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
