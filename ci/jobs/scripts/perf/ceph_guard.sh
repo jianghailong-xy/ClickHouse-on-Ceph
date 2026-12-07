@@ -78,7 +78,10 @@ measure()
 {
     local label=$1 binary=$2 expected_sha=$3 work="$scratch/$1" actual_sha test
     mkdir -p "$work/ch/etc/config.d" "$work/ch/log" "$work/minio/perf-baseline"
-    cp programs/server/{config.xml,users.xml} "$work/ch/etc/"
+    # The stock config has absolute paths beyond the main data directory, including access control.
+    # Keep them inside the fresh benchmark directory so the runner can operate without root.
+    sed "s|/var/lib/clickhouse/|$work/ch/data/|g" programs/server/config.xml > "$work/ch/etc/config.xml"
+    cp programs/server/users.xml "$work/ch/etc/"
     sed -e "s|\${WORK}|$work|g" -e 's|${S3_CACHE_SIZE}|2Gi|g' -e 's|${MAX_SERVER_MEMORY}|5000000000|g' \
         design/perf-baseline/scripts/server/config.d/perf_baseline.xml > "$work/ch/etc/config.d/perf_baseline.xml"
     sed -i "s|$work/ch/log/clickhouse-server|$out/$label.clickhouse-server|g" "$work/ch/etc/config.d/perf_baseline.xml"
