@@ -1,0 +1,13 @@
+no paths
+isolated: 1
+INVALID_CONFIG_PARAMETER: 1
+CANNOT_DLOPEN: 0
+names filesystem_isolation_paths: 1
+names the library: 1
+names ceph_conf: 1
+names the keyring: 1
+with the paths
+isolated: 1
+INVALID_CONFIG_PARAMETER: 1
+only ceph_conf: 1
+1000	499500

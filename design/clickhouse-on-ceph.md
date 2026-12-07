@@ -1475,8 +1475,11 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 - `tests/integration/test_rados_disk` has the smoke tests of sections 4.3 and 4.5: `MergeTree` with full (wide,
   multi-stripe) and packed parts, `ReplicatedMergeTree` with two replicas on two `rados` disks (full copies in two
   namespaces, fetches, a replicated merge and mutation), both part storage types on an erasure-coded data pool
-  (k = 2, m = 1, without `allow_ec_overwrites`, on two OSDs added by the test under a CRUSH root of their own), and
-  the exception above together with the working configuration it asks for.
+  (k = 2, m = 1, without `allow_ec_overwrites`, on two OSDs added by the test under a CRUSH root of their own). The
+  replicas use ZooKeeper, so the glibc `rados` builds need not include Keeper. The exception above, and the working
+  configuration it asks for, are tested by the stateless `05975_rados_query_disk_filesystem_isolation.sh` (it starts
+  its own isolated servers, as `05971` does): integration-test containers run under the AppArmor profile of Docker,
+  which refuses the mounts of the isolation.
 
 ### Changes in `P1R.11` (cephx roles and tenant namespaces, 2026-12-07)
 
