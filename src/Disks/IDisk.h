@@ -568,6 +568,8 @@ public:
     /// Return current disk revision.
     virtual UInt64 getRevision() const { return 0; }
 
+    virtual void checkInsertSpace() {}
+
     virtual ObjectStoragePtr getObjectStorage()
     {
         throw Exception(

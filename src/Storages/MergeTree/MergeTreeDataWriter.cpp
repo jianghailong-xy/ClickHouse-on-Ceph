@@ -1073,6 +1073,8 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         reservation = data.reserveSpacePreferringTTLRules(metadata_snapshot, expected_size, move_ttl_infos, time(nullptr), 0, true);
     }
 
+    reservation->getDisk()->checkInsertSpace();
+
     /// The `SingleDiskVolume` is stored on the part and lives for its whole lifetime, so build it in
     /// the dedicated arena (`build()` below self-scopes; the tail metadata is re-homed further down).
     VolumePtr data_part_volume;

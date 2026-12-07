@@ -50,6 +50,10 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.conf_read_file, "rados_conf_read_file");
     bind(api.conf_set, "rados_conf_set");
     bind(api.conf_get, "rados_conf_get");
+    bind(api.ioctx_pool_stat, "rados_ioctx_pool_stat");
+    bind(api.cluster_stat, "rados_cluster_stat");
+    bind(api.mon_command, "rados_mon_command");
+    bind(api.buffer_free, "rados_buffer_free");
     bind(api.connect, "rados_connect");
     bind(api.shutdown, "rados_shutdown");
     bind(api.cluster_fsid, "rados_cluster_fsid");

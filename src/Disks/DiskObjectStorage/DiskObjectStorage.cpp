@@ -563,6 +563,12 @@ void DiskObjectStorage::startupImpl()
     LOG_INFO(log, "Disk {} started up", name);
 }
 
+void DiskObjectStorage::checkInsertSpace()
+{
+    for (auto storage = getObjectStorage(); storage; storage = storage->getUnderlying())
+        storage->checkInsertSpace();
+}
+
 ReservationPtr DiskObjectStorage::reserve(UInt64 bytes)
 {
     if (!tryReserve(bytes, std::nullopt))

@@ -17,6 +17,7 @@
 #include <Disks/IDisk.h>
 
 #include <Common/ElapsedTimeProfileEventIncrement.h>
+#include <Common/CurrentThread.h>
 #include <Common/Logger.h>
 #include <Common/checkStackSize.h>
 #include <Common/logger_useful.h>
@@ -744,6 +745,7 @@ TransactionCommitOutcomeVariant DiskObjectStorageTransaction::tryCommit(const Tr
 void DiskObjectStorageTransaction::undo() noexcept
 {
     /// Keep the retries of this cleanup when the query or merge is cancelled: nothing removes orphaned blobs later.
+    const bool query_cancelled = CurrentThread::isInitialized() && CurrentThread::get().isQueryCanceled();
     ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
     for (const auto & [location, blobs] : written_blobs)
@@ -765,7 +767,7 @@ void DiskObjectStorageTransaction::undo() noexcept
         {
             try
             {
-                object_storage->removeObjectsIfExist(blobs);
+                object_storage->removeRolledBackObjects(blobs, query_cancelled);
             }
             catch (...)
             {
