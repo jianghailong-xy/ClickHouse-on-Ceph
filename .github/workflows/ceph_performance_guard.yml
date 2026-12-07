@@ -1,10 +1,9 @@
 name: Ceph performance guard
 
 on:
-  pull_request:
-    branches: [master, project/clickhouse-on-ceph-rados-storage-elastic-356olBaD]
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+  push:
+    branches: ['ceph-perf/**']
 
 permissions:
   contents: read
@@ -18,10 +17,7 @@ jobs:
   compare:
     name: Compare against P0.11
     # Do not execute code from external forks on the self-hosted runner.
-    if: >-
-      github.repository == 'jianghailong-xy/ClickHouse-on-Ceph' &&
-      (github.event_name == 'workflow_dispatch' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.repository == 'jianghailong-xy/ClickHouse-on-Ceph'
     runs-on: [self-hosted, linux, x64, ceph-performance-nvme]
     timeout-minutes: 360
     defaults:

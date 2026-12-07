@@ -1,9 +1,9 @@
 # Shared-engine CI guard (`P1.26`) {#ceph-performance-guard}
 
-The **Ceph performance guard** checks same-repository PRs targeting `master` or the Ceph project branch. It
-builds the PR merge revision in Release mode and compares it with the exact [`P0.11` binary](README.md#pinned-commit).
-Unlike the upstream rolling-reference job, this reference never advances with the base branch. External-fork
-code does not run on the dedicated runner.
+The **Ceph performance guard** builds a selected revision in Release mode and compares it with the exact
+[`P0.11` binary](README.md#pinned-commit). Dispatch it manually for a reviewed branch in the repository, or
+push the reviewed revision to a dedicated `ceph-perf/**` branch in that repository. Neither pull request event
+triggers the guard. The reference never advances with the base branch.
 
 ## Runner {#runner}
 
@@ -14,6 +14,12 @@ Run one job at a time, and do not run other services or benchmarks alongside it.
 published `P0.11` binary at `/work/perf/bin/clickhouse` and the pinned MinIO binary at `/work/perf/bin/minio`.
 The script verifies the baseline SHA-256 and the MinIO release before starting a server. No remote datasets
 or storage credentials are needed. Keep ports 9000, 8123, 9181, 9234, 11111 and 11112 free.
+
+Run the runner service under an unprivileged account. Keep `ch-ceph-bench` stopped between runs. Start it with
+`gcloud compute instances start ch-ceph-bench --project=celtic-list-479906-a4 --zone=us-central1-a` and confirm
+that the NVMe is mounted at `/work` before enabling work on the runner. After collecting the result, stop it
+with `gcloud compute instances stop ch-ceph-bench --project=celtic-list-479906-a4 --zone=us-central1-a --discard-local-ssd=false`.
+GitHub requires the workflow on the default branch before it can be manually dispatched.
 
 ## Coverage and verdict {#coverage-and-verdict}
 
