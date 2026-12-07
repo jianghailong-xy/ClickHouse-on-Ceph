@@ -112,7 +112,8 @@ Exit:
       packed parts, two replicas on two disks, a k = 2, m = 1 pool; release glibc build, 2026-12-07).
 - [x] Full-pool test returns `NOT_ENOUGH_SPACE`; OSD-timeout test returns a retryable exception; neither hangs (
       `P1R.8`: Ceph pool-quota and stopped-OSD integration tests).
-- [ ] Throughput benchmark against RGW S3 published.
+- [x] Throughput benchmark against RGW S3 published (`P1R.15`: [`rados-vs-rgw/README.md`](rados-vs-rgw/README.md),
+      fixed benchmark machine, 2026-12-07; reads and merges faster on `rados`, bulk load and removal findings recorded).
 - [ ] ASan run of the RADOS tests is clean.
 
 ### P2 — Merge service, mutations, `ALTER`, lightweight updates (27 ew)
@@ -264,7 +265,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P1R.12 | Smoke tests: `MergeTree` and `ReplicatedMergeTree` on `rados`, erasure-coded data pool, packed parts; a `rados` disk created by a query (`disk(...)`) under the default `filesystem_isolation`, which gets no automatic isolation paths (`P1R.5`): a clear exception naming `filesystem_isolation_paths` instead of `CANNOT_DLOPEN` or an unreadable `ceph_conf`, and a test | `tests/integration/test_rados_disk/` | P1R.6, P1R.7, P1R.8 | M, 2 | `integration` |
 | P1R.13 | Omap manifest layout: `f/`, `p/`, `s/`, `h` keys, payload for large small-files, paginated reads, read by keys | new `SharedCatalog/PartManifestStoreRados.*` | P1.5, P1R.5 | M, 2.5 | manifest conformance suite |
 | P1R.14 | Meta pool primitives on RADOS: omap journals, `gc_state` with `rados_write_op_omap_cmp`, `orphans/<scan_id>`, omap snapshot partition objects | `SharedCatalog/`, `ObjectStorages/Rados/` | P1.7, P1.16, P1.17, P1R.5 | M, 2.5 | `sh` / `integration` |
-| P1R.15 | Throughput benchmark against RGW S3 (insert, cold select, merge) | report | P1R.12 | M, 1.5 | bench |
+| P1R.15 | Throughput benchmark against RGW S3 (insert, cold select, merge) | report: [`rados-vs-rgw/README.md`](rados-vs-rgw/README.md) | P1R.12 | M, 1.5 | bench |
 
 ### P2
 
