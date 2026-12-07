@@ -183,7 +183,7 @@ def iter_display_name_matches(
         yield query_index, baseline_index, contender_index
 
 
-def compare(args: argparse.Namespace) -> None:
+def compare(args: argparse.Namespace) -> int:
     baseline = parse_perf_tsv(args.baseline, args.baseline_conn)
     contender = parse_perf_tsv(args.contender, args.contender_conn)
 
@@ -199,7 +199,7 @@ def compare(args: argparse.Namespace) -> None:
                 "relative_change",
                 "p_value",
                 "status",
-            ]
+            ] + (["baseline_min", "baseline_max", "contender_min", "contender_max"] if args.guard else [])
         )
     )
 
@@ -208,7 +208,10 @@ def compare(args: argparse.Namespace) -> None:
     else:
         matches = iter_index_matches(baseline, contender)
 
+    failed = False
+    query_count = 0
     for query_index, baseline_index, contender_index in matches:
+        query_count += 1
         baseline_samples = (
             baseline.samples_by_query.get(baseline_index, []) if baseline_index is not None else []
         )
@@ -218,7 +221,13 @@ def compare(args: argparse.Namespace) -> None:
         baseline_median = median(baseline_samples)
         contender_median = median(contender_samples)
 
-        if baseline_median is None or contender_median is None or baseline_median == 0:
+        incomplete = args.guard and (
+            min(len(baseline_samples), len(contender_samples)) < args.min_samples_for_ttest
+            or any(not math.isfinite(value) or value <= 0 for value in baseline_samples + contender_samples)
+            or baseline.display_names.get(baseline_index) != contender.display_names.get(contender_index)
+            or not baseline.display_names.get(baseline_index)
+        )
+        if incomplete or baseline_median is None or contender_median is None or baseline_median == 0:
             relative_change = None
             p_value = None
         else:
@@ -227,7 +236,8 @@ def compare(args: argparse.Namespace) -> None:
                 baseline_samples, contender_samples, args.min_samples_for_ttest
             )
 
-        status = status_for(relative_change, p_value, args.min_relative_change, args.alpha)
+        status = "incomplete" if incomplete else status_for(relative_change, p_value, args.min_relative_change, args.alpha)
+        failed |= args.guard and status in ("incomplete", "missing", "slower")
         display_name = ""
         if baseline_index is not None:
             display_name = baseline.display_names.get(baseline_index, "")
@@ -246,9 +256,19 @@ def compare(args: argparse.Namespace) -> None:
                     fmt_float(relative_change),
                     fmt_float(p_value),
                     status,
-                ]
+                ] + ([
+                    fmt_float(min(baseline_samples, default=None)),
+                    fmt_float(max(baseline_samples, default=None)),
+                    fmt_float(min(contender_samples, default=None)),
+                    fmt_float(max(contender_samples, default=None)),
+                ] if args.guard else [])
             )
         )
+
+    if args.guard and query_count == 0:
+        print("No comparable queries", file=sys.stderr)
+        failed = True
+    return int(failed)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -257,6 +277,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--baseline", required=True, help="Baseline perf.py raw TSV file.")
     parser.add_argument("--contender", required=True, help="Contender perf.py raw TSV file.")
+    parser.add_argument(
+        "--guard",
+        action="store_true",
+        help="Include sample ranges and exit nonzero for a regression, missing or invalid samples, "
+        "or an empty comparison. Requires SciPy.",
+    )
     parser.add_argument(
         "--baseline-conn",
         type=int,
@@ -297,7 +323,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    compare(build_parser().parse_args())
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.guard and stats is None:
+        parser.error("--guard requires SciPy")
+    raise SystemExit(compare(args))
 
 
 if __name__ == "__main__":
