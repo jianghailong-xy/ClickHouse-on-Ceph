@@ -36,6 +36,11 @@ target_include_directories(_silk_util SYSTEM
     PUBLIC "${SILK_SOURCE_DIR}/include"
     PRIVATE "${SILK_SOURCE_DIR}/src"
 )
+if (USE_MUSL)
+    # The transitive wrapper can follow musl's own headers in the search path.
+    # Put it first so librseq's check for `__GNUC_PREREQ` sees the compatibility definition.
+    target_include_directories(_silk_util SYSTEM BEFORE PRIVATE "${ClickHouse_SOURCE_DIR}/contrib/librseq-cmake/musl")
+endif ()
 target_link_libraries(_silk_util
     PUBLIC boost::headers_only
     PRIVATE ch_contrib::librseq
