@@ -15,6 +15,7 @@
 #   data      download the hits partitions and convert them to one Native file with $CH_PARQUET (the glibc build
 #             of this benchmark has no Parquet)
 #   start     start clickhouse-server; stop: stop it
+#   smoke     write, read and drop a small table on every disk (checks the setup before a long run)
 #   load      bulk load of hits (10 M rows) into both configurations, $REPS times; the last copy stays as `hits`
 #             and is merged into one part, so that both configurations query the same part layout
 #   queries   ClickBench (43 queries) and two full scans: per query one cold run (ClickHouse caches, the OS page
@@ -108,6 +109,8 @@ phase_ceph() {
         rm -rf /var/lib/ceph/mon /var/lib/ceph/mgr /var/lib/ceph/osd /var/lib/ceph/radosgw
     fi
     rm -f /etc/ceph/ceph.conf /etc/ceph/ceph.client.*.keyring /etc/ceph/rgw.env /etc/ceph/ready
+    # start_ceph.sh expects a fresh container: outside one, its bootstrap files of an earlier start are still there.
+    rm -f /tmp/monmap /tmp/ceph.mon.keyring
     # The test cluster of P1R.2 with the machine's memory: no small-cache settings, a large OSD file on the NVMe.
     CEPH_MEMORY_LIMITED=0 CEPH_OSD_SIZE="$CEPH_OSD_SIZE" "$SETUP_CEPH" "$OUT/ceph.log"
     # Same placement group count for the pool of the `rados` disk and the pool where RGW keeps object data, created
@@ -156,7 +159,7 @@ phase_data() {
     done
     if [ ! -s "$WORK/data/hits.native" ]; then
         # Converted to the column types of the table, so that the measured INSERT does no Parquet decoding.
-        (cd "$WORK/data" && "$CH_PARQUET" local \
+        (cd "$WORK/data" && "$CH_PARQUET" local --tmp \
             -q "CREATE TABLE h $(hits_schema | grep -v 'PRIMARY KEY' | sed -z 's/,\s*)\s*$/\n)/') ENGINE = File(Native, 'hits.native.tmp')" \
             -q "INSERT INTO h SELECT * FROM file('hits/hits_{0..$((HITS_PARTS - 1))}.parquet', Parquet)")
         mv "$WORK/data/hits.native.tmp" "$WORK/data/hits.native"
@@ -208,6 +211,19 @@ phase_stop() {
         while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
         rm -f "$WORK/ch/server.pid"
     fi
+}
+
+phase_smoke() {
+    local db
+    for db in "${CONFIGS[@]}" "${REMOVAL_CONFIGS[@]}"; do
+        client -q "DROP TABLE IF EXISTS $db.smoke SYNC"
+        client -q "CREATE TABLE $db.smoke (x UInt64, s String) ENGINE = MergeTree ORDER BY x SETTINGS storage_policy = '$db'"
+        client -q "INSERT INTO $db.smoke SELECT number, toString(number) FROM numbers(1000000)"
+        client -q "SELECT '$db', count(), sum(x), (SELECT count() FROM system.remote_data_paths WHERE disk_name = '$db') FROM $db.smoke"
+        client -q "DROP TABLE $db.smoke SYNC"
+    done
+    client -q "SELECT name, value FROM system.build_options WHERE name IN ('GIT_HASH', 'BUILD_TYPE')"
+    client -q "SELECT event, value FROM system.events WHERE event LIKE 'Rados%Requests' OR event IN ('S3PutObject', 'S3DeleteObjects', 'S3GetObject')"
 }
 
 wait_no_merges() {
