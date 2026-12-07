@@ -13,9 +13,12 @@
 #include <Common/logger_useful.h>
 #include <Common/noexcept_scope.h>
 #include <Common/thread_local_rng.h>
+#include <Formats/FormatSettings.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <IO/copyData.h>
 
@@ -34,7 +37,6 @@
 #include <charconv>
 #include <cstring>
 #include <random>
-#include <sstream>
 
 namespace CurrentMetrics
 {
@@ -328,14 +330,11 @@ rados_ioctx_t RadosCluster::getIoCtx(const String & pool, const String & nspace)
 
 double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) const
 {
-    Poco::JSON::Object request;
-    request.set("prefix", "osd pool get-quota");
-    request.set("pool", pool);
-    request.set("format", "json");
-    std::ostringstream json;
-    request.stringify(json);
-    const String command = json.str();
-    const char * command_ptr = command.c_str();
+    WriteBufferFromOwnString command;
+    writeString(R"({"prefix":"osd pool get-quota","pool":)", command);
+    writeJSONString(pool, command, {});
+    writeString(R"(,"format":"json"})", command);
+    const char * command_ptr = command.str().c_str();
     char * reply = nullptr;
     size_t reply_size = 0;
     SCOPE_EXIT(if (reply) rados.buffer_free(reply));
