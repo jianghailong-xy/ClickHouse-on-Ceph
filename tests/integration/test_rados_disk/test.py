@@ -9,6 +9,8 @@ import pytest
 from helpers.cluster import ClickHouseCluster
 from helpers.test_tools import assert_eq_with_retry, wait_condition
 
+SYNC_INSERT = {"async_insert": 0}
+
 cluster = ClickHouseCluster(__file__)
 node = cluster.add_instance("node", with_ceph=True)
 
@@ -105,11 +107,21 @@ def assert_request_failure_events(query_id, timed_out):
 def test_pool_quota_and_insert_headroom(native_rados):
     create_fault_test_table("rados_quota")
     create_fault_test_table("rados_headroom", ratio=0.5)
-    node.query("INSERT INTO rados_quota SELECT number, toString(cityHash64(number)) FROM numbers(10000)")
+    node.query(
+        "INSERT INTO rados_quota SELECT number, toString(cityHash64(number)) FROM numbers(10000)",
+        settings=SYNC_INSERT,
+    )
     pool = "clickhouse-data"
 
     def quota():
         return ceph_json(native_rados, "osd", "pool", "get-quota", pool)
+
+    def pool_is_full():
+        pools = ceph_json(native_rados, "osd", "pool", "ls", "detail")
+        return any(
+            p["pool_name"] == pool and "full" in p["flags_names"].split(",")
+            for p in pools
+        )
 
     try:
         # Wait for the monitor to see the seeded part. Set a quota above actual usage but
@@ -119,7 +131,9 @@ def test_pool_quota_and_insert_headroom(native_rados):
         set_quota(native_rados, "max_bytes", used + used // 2)
         def probe_headroom():
             _, error = node.query_and_get_answer_with_error(
-                "INSERT INTO rados_headroom VALUES (1, 'headroom')", timeout=8
+                "INSERT INTO rados_headroom VALUES (1, 'headroom')",
+                settings=SYNC_INSERT,
+                timeout=8,
             )
             if not error:
                 node.query("TRUNCATE TABLE rados_headroom SYNC")
@@ -130,33 +144,29 @@ def test_pool_quota_and_insert_headroom(native_rados):
         )
         assert "NOT_ENOUGH_SPACE" in error
 
-        # Hit the actual byte quota, exactly. This is not above the other disk's
-        # threshold of 1, so a librados failure (and its profile event) must reach SQL.
-        set_quota(native_rados, "max_bytes", quota()["current_num_bytes"])
-
-        def pool_is_full():
-            pools = ceph_json(native_rados, "osd", "pool", "ls", "detail")
-            return any(
-                p["pool_name"] == pool and "full" in p["flags_names"].split(",")
-                for p in pools
-            )
-
+        # The other disk leaves admission to Ceph, so the hard-quota failure and
+        # its librados profile event must reach SQL.
+        set_quota(native_rados, "max_bytes", 1)
         wait_condition(pool_is_full, bool, max_attempts=60, delay=0.5)
         query_id = "rados-quota-rejected"
         error = node.query_and_get_error(
             "INSERT INTO rados_quota VALUES (10001, 'quota')",
             query_id=query_id,
+            settings=SYNC_INSERT,
             timeout=8,
         )
         assert "NOT_ENOUGH_SPACE" in error
         assert_request_failure_events(query_id, timed_out=False)
     finally:
         set_quota(native_rados, "max_bytes", 0)
+        wait_condition(pool_is_full, lambda full: not full, max_attempts=60, delay=0.5)
 
     # A later sample must clear the admission gate.
     def insert_after_reset():
         _, error = node.query_and_get_answer_with_error(
-            "INSERT INTO rados_headroom VALUES (2, 'recovered')", timeout=8
+            "INSERT INTO rados_headroom VALUES (2, 'recovered')",
+            settings=SYNC_INSERT,
+            timeout=8,
         )
         return not error
 
@@ -166,7 +176,10 @@ def test_pool_quota_and_insert_headroom(native_rados):
 
 def test_stopped_osd_timeout_and_cancel(native_rados):
     create_fault_test_table("rados_unavailable", timeout_ms=15000)
-    node.query("INSERT INTO rados_unavailable SELECT number, toString(cityHash64(number)) FROM numbers(10000)")
+    node.query(
+        "INSERT INTO rados_unavailable SELECT number, toString(cityHash64(number)) FROM numbers(10000)",
+        settings=SYNC_INSERT,
+    )
     cache_settings = {
         "use_uncompressed_cache": 0,
         "use_columns_cache": 0,
@@ -189,6 +202,7 @@ def test_stopped_osd_timeout_and_cancel(native_rados):
         request = node.get_query_request(
             "INSERT INTO rados_unavailable SELECT number + 10000, toString(cityHash64(number)) FROM numbers(10000)",
             query_id=insert_id,
+            settings=SYNC_INSERT,
             timeout=10,
         )
         assert_eq_with_retry(

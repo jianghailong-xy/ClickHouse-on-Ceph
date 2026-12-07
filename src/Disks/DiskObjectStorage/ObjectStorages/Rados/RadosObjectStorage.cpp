@@ -854,7 +854,7 @@ RadosObjectStorage::RadosObjectStorage(String disk_name_, RadosSettings settings
         1, 1, 64)
 {
     objects.checkLayout(settings.read_only);
-    if (!settings.read_only)
+    if (!settings.read_only && settings.max_pool_used_ratio < 1.0)
         poller = ThreadFromGlobalPool([this] { pollPoolUsage(); });
 }
 

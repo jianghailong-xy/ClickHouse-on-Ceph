@@ -318,7 +318,8 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
   quota it estimates the byte ratio from `rados_ioctx_pool_stat` and `rados_cluster_stat` (pool allocation
   divided by raw cluster capacity). The maximum applicable ratio is used. Failed polls retain the last
   successful sample. Before the first successful poll, the early check does not reject inserts and the OSDs
-  still enforce the hard quota.
+  still enforce the hard quota. Set `max_pool_used_ratio` to 1 to leave admission entirely to Ceph
+  and disable polling.
 
 ### 4.8 Configuration
 
