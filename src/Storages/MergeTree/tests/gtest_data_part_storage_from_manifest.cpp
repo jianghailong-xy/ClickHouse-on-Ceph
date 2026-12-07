@@ -7,6 +7,13 @@
 #include <gtest/gtest.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <base/scope_guard.h>
+#include <Common/ZooKeeper/ZooKeeperArgs.h>
+#include <Core/UUID.h>
+#include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteHelpers.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadHelpers.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
@@ -298,3 +305,125 @@ TEST_F(DataPartStorageFromManifestTest, ReadOnlyMethods)
     EXPECT_EQ(s->getRelativePath(), "data/db/table/all_1_2_5");
     EXPECT_EQ(readToString(s->readFile("x.bin", ReadSettings{}, std::nullopt)), blobs["b1/rand0"]);
 }
+
+namespace
+{
+class ManifestWriterTest : public DataPartStorageFromManifestTest
+{
+protected:
+    zkutil::ZooKeeper::Ptr keeper;
+    NodeRegistry registry{"/scmt", "writer", "process", "host", "insert"};
+    std::shared_ptr<ICatalogMetaStore> meta;
+    UUID table = UUIDHelpers::generateV4();
+    UUID part = UUIDHelpers::generateV4();
+
+    void SetUp() override
+    {
+        DataPartStorageFromManifestTest::SetUp();
+        zkutil::ZooKeeperArgs args;
+        args.implementation = "testkeeper";
+        keeper = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+        keeper->createAncestors("/scmt/nodes/writer");
+        keeper->createAncestors("/scmt/blobsets/placeholder");
+        registry.start(*keeper);
+        meta = createPlainCatalogMetaStore(object_storage, "catalog");
+        manifest_store = std::make_shared<PartManifestStorePlain>(meta);
+    }
+
+    Blobset intent()
+    {
+        return Blobset::create(*keeper, "/scmt", registry, table, "insert", "local", "");
+    }
+
+    DataPartStorageFromManifest writer(const Blobset & attempt)
+    {
+        return DataPartStorageFromManifest("table", "tmp", manifest_store, BlobsetJournal(attempt, meta), part, object_storage);
+    }
+
+    static void write(IDataPartStorage & storage, const String & name, const String & bytes)
+    {
+        auto out = storage.writeFile(name, 32, WriteMode::Rewrite, {});
+        out->write(bytes.data(), bytes.size());
+        out->finalize();
+    }
+};
+}
+
+TEST_F(ManifestWriterTest, IntentRollback)
+{
+    registry.remove(*keeper);
+    EXPECT_THROW(intent(), Coordination::Exception);
+    EXPECT_TRUE(keeper->getChildren("/scmt/blobsets").empty());
+}
+
+TEST_F(ManifestWriterTest, RoundTrip)
+{
+    auto attempt = intent();
+    auto blobset_path = CatalogPaths::blobsetPath("/scmt", attempt.id());
+    EXPECT_TRUE(keeper->getChildren(blobset_path + "/refs").empty());
+    EXPECT_TRUE(keeper->exists(CatalogPaths::nodeAttemptPath("/scmt", registry.nodeId(), attempt.id())));
+
+    auto output = writer(attempt);
+    output.createDirectories();
+    write(output, "x.bin", "column");
+    write(output, "count.txt", "1");
+    auto projection_output = output.getProjectionNoInitialize("p.proj");
+    ASSERT_FALSE(projection_output->exists());
+    projection_output->createDirectories();
+    write(*projection_output, "x.bin", "projection");
+    output.precommitTransaction();
+    output.commitTransaction();
+    output.rename("table", "all_1_1_0", {}, false, false);
+    const auto key = attempt.manifestKey(part);
+    auto saved = manifest_store->read(key);
+    ASSERT_EQ(saved.small_files.at("count.txt"), "1");
+    auto col = saved.files.at("x.bin");
+    auto proj = saved.projection_files.at("p").at("x.bin");
+    EXPECT_NE(col.blob_key, proj.blob_key);
+    EXPECT_TRUE(col.blob_key.starts_with(toString(attempt.id()) + "/"));
+    EXPECT_EQ(col.size, 6);
+    EXPECT_EQ(proj.size, 10);
+    CatalogMap expected{{col.blob_key, ""}, {proj.blob_key, ""}, {key, ""}};
+    EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), expected);
+    DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, key, object_storage);
+    EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
+    EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
+}
+
+#if USE_LIBFIU
+TEST_F(ManifestWriterTest, LostIntent)
+{
+    FailPointInjection::enableFailPoint("scmt_m_intent_after");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("scmt_m_intent_after"); });
+    EXPECT_THROW(intent(), Coordination::Exception);
+    auto attempts = keeper->getChildren("/scmt/nodes/writer/attempts");
+    ASSERT_EQ(attempts.size(), 1);
+    EXPECT_TRUE(keeper->exists("/scmt/blobsets/" + attempts.front() + "/refs"));
+    EXPECT_NE(toString(intent().id()), attempts.front());
+}
+
+TEST_F(ManifestWriterTest, FaultBoundaries)
+{
+    for (auto point : {"scmt_insert_before_blob_write", "scmt_insert_after_blob_write",
+                       "scmt_insert_between_blobs_and_manifest", "scmt_insert_after_manifest_write"})
+    {
+        SCOPED_TRACE(point);
+        auto attempt = intent();
+        auto output = writer(attempt);
+        FailPointInjection::enableFailPoint(point);
+        SCOPE_EXIT({ FailPointInjection::disableFailPoint(point); });
+        EXPECT_THROW(
+            {
+                write(output, "x.bin", "payload");
+                output.commitTransaction();
+            }, DB::Exception);
+        auto entries = meta->mapRead(attempt.journalKey(), {});
+        auto key = attempt.manifestKey(part);
+        auto manifest_written = std::string_view(point) == "scmt_insert_after_manifest_write";
+        EXPECT_EQ(entries.erase(key), manifest_written ? 1 : 0);
+        EXPECT_EQ(manifest_store->exists(key), manifest_written);
+        ASSERT_EQ(entries.size(), 1);
+        EXPECT_EQ(object_storage->exists(StoredObject(entries.begin()->first)), std::string_view(point) != "scmt_insert_before_blob_write");
+    }
+}
+#endif

@@ -313,10 +313,13 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
   pool. (Verified in `P1R.4`: writes with the flag fail fast with `-EDQUOT`, removals with it succeed on a full
   pool, and both block without it.) A pool quota is the way to cap a cluster's usage.
 - Inserts are rejected early when the pool's used ratio exceeds a disk setting `max_pool_used_ratio`, so that
-  merges, which need temporary headroom, can still finish. `rados_ioctx_pool_stat` returns usage but not capacity
-  or quota; the ratio is computed from usage and the pool quota (mon command `osd pool get-quota`) or, without a
-  quota, from `rados_cluster_stat` (raw capacity, an approximation for replicated and EC pools). Polled in the
-  background.
+  merges, which need temporary headroom, can still finish. A background poll uses the monitor command
+  `osd pool get-quota` for logical bytes and object counts against their configured quotas. Without a byte
+  quota it estimates the byte ratio from `rados_ioctx_pool_stat` and `rados_cluster_stat` (pool allocation
+  divided by raw cluster capacity). The maximum applicable ratio is used. Failed polls retain the last
+  successful sample. Before the first successful poll, the early check does not reject inserts and the OSDs
+  still enforce the hard quota. Set `max_pool_used_ratio` to 1 to leave admission entirely to Ceph
+  and disable polling.
 
 ### 4.8 Configuration
 
@@ -1889,3 +1892,13 @@ Gaps found while writing the project plan:
   security, quotas, backup, system tables, verification sections.
 - Phase plan: protocol P0 first; catalog on S3/MinIO with RADOS as a parallel track; merge nodes as a server role;
   mutation and `ALTER` fences in the merge-service phase; logical-range baseline before physical buckets.
+
+
+### Changes in `P1R.8` (pool headroom and cancelled rollback, 2026-12-07)
+
+- The writable disk samples pool usage every five seconds. The MergeTree insert path checks the selected
+  disk before creating its part, without making a synchronous monitor call or limiting merges and removals.
+  A positive `op_timeout_ms` is required so that an unreachable cluster cannot indefinitely block requests.
+- Only rollback of unpublished keys from a cancelled query is deferred. The RADOS disk's bounded cleanup
+  queue does not block the cancelling thread on Ceph. Ordinary removals remain synchronous. Queue saturation
+  and cleanup failures are logged, and any remaining orphans are subject to the existing orphan policy.

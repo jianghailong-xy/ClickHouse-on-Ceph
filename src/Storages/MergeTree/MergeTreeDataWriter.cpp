@@ -8,6 +8,9 @@
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <Disks/createVolume.h>
+#if USE_RADOS
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
+#endif
 #include <IO/HashingWriteBuffer.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/AggregationCommon.h>
@@ -1072,6 +1075,21 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         /// No free space check needed, use default reservation
         reservation = data.reserveSpacePreferringTTLRules(metadata_snapshot, expected_size, move_ttl_infos, time(nullptr), 0, true);
     }
+
+#if USE_RADOS
+    const auto insert_disk = reservation->getDisk();
+    if (insert_disk->getDataSourceDescription().object_storage_type == ObjectStorageType::Rados)
+    {
+        for (auto storage = insert_disk->getObjectStorage(); storage; storage = storage->getUnderlying())
+        {
+            if (const auto * rados = dynamic_cast<const RadosObjectStorage *>(storage.get()))
+            {
+                rados->checkInsertSpace();
+                break;
+            }
+        }
+    }
+#endif
 
     /// The `SingleDiskVolume` is stored on the part and lives for its whole lifetime, so build it in
     /// the dedicated arena (`build()` below self-scopes; the tail metadata is re-homed further down).

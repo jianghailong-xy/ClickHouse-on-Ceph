@@ -24,6 +24,10 @@ struct RadosAPI
     rados_conf_get_fn conf_get = nullptr;
     rados_connect_fn connect = nullptr;
     rados_shutdown_fn shutdown = nullptr;
+    rados_ioctx_pool_stat_fn ioctx_pool_stat = nullptr;
+    rados_cluster_stat_fn cluster_stat = nullptr;
+    rados_mon_command_fn mon_command = nullptr;
+    rados_buffer_free_fn buffer_free = nullptr;
     rados_cluster_fsid_fn cluster_fsid = nullptr;
     rados_ioctx_create_fn ioctx_create = nullptr;
     rados_ioctx_destroy_fn ioctx_destroy = nullptr;

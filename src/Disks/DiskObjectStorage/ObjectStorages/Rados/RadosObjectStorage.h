@@ -6,6 +6,10 @@
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
+#include <Common/ThreadPool.h>
+
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 namespace Poco::Util
@@ -40,7 +44,7 @@ struct RadosSettings
     /// it fills.
     UInt64 max_inflight_ops = 64;
     /// Applied before `rados_connect` as `rados_osd_op_timeout`, `rados_mon_op_timeout` and `client_mount_timeout`
-    /// (section 4.7); 0 waits forever.
+    /// (section 4.7); rounded up to seconds.
     UInt64 op_timeout_ms = 30000;
     /// Inserts are rejected above this used ratio of the data pool (`P1R.8`).
     double max_pool_used_ratio = 0.85;
@@ -69,6 +73,8 @@ public:
     rados_ioctx_t getIoCtx(const String & pool, const String & nspace);
 
     String getFSID() const;
+
+    double getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) const;
 
     /// The value of a configuration option of the handle, as librados reports it.
     String getConfigValue(const String & option) const;
@@ -294,7 +300,14 @@ public:
     /// scan of section 5.6 and the leaked stripes of section 4.4).
     std::unique_ptr<RadosObjectLister> createLister(size_t slice_index, size_t slice_count, bool all_namespaces) const;
 
-    void shutdown() override {}
+    ~RadosObjectStorage() override;
+
+    void shutdown() override;
+
+    /// The MergeTree insert path calls this before creating the part. Merges do not use the guard.
+    void checkInsertSpace() const;
+    /// Only for unpublished keys from a cancelled query. Never blocks on Ceph.
+    void scheduleRollbackCleanup(const StoredObjects & blobs);
 
     void startup() override {}
 
@@ -319,6 +332,15 @@ private:
     const String disk_name;
     const RadosSettings settings;
     const RadosStripedObjects objects;
+
+    void pollPoolUsage();
+    /// No observation before the first poll. A failed poll does not overwrite the last valid sample.
+    std::atomic<double> pool_used_ratio{-1.0};
+    std::mutex poll_mutex;
+    std::condition_variable poll_wakeup;
+    bool stop_polling = false;
+    ThreadFromGlobalPool poller;
+    ThreadPool rollback_pool;
 };
 
 }

@@ -2,6 +2,10 @@
 
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
+#include <IO/WriteBufferFromFileDecorator.h>
+#include <IO/WriteBufferFromString.h>
+#include <Common/FailPoint.h>
+#include <Common/SetWithMemoryTracking.h>
 
 #include <base/EnumReflection.h>
 
@@ -14,13 +18,62 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int FILE_DOESNT_EXIST;
     extern const int NOT_IMPLEMENTED;
     extern const int LOGICAL_ERROR;
 }
 
+namespace FailPoints
+{
+    extern const char scmt_insert_before_blob_write[];
+    extern const char scmt_insert_after_blob_write[];
+    extern const char scmt_insert_between_blobs_and_manifest[];
+    extern const char scmt_insert_after_manifest_write[];
+}
+
+struct DataPartStorageFromManifest::State
+{
+    SharedCatalog::PartManifest manifest;
+    SharedCatalog::PartManifestStorePtr store;
+    std::optional<SharedCatalog::BlobsetJournal> journal;
+    UUID part_uuid{};
+    std::mutex mutex;
+    SetWithMemoryTracking<std::pair<String, String>> pending;
+    bool sealed = false;
+    bool aborted = false;
+};
+
 namespace
 {
+
+const SharedCatalog::PartManifest empty_projection_metadata;
+
+class ManifestFileWriter final : public WriteBufferFromFileDecorator
+{
+public:
+    using OnFinish = std::function<void(WriteBuffer &, size_t)>;
+    ManifestFileWriter(std::unique_ptr<WriteBuffer> out, OnFinish finish_)
+        : WriteBufferFromFileDecorator(std::move(out)), finish(std::move(finish_))
+    {
+    }
+
+private:
+    void finalizeImpl() override
+    {
+        WriteBufferFromFileDecorator::finalizeImpl();
+        finish(*impl, count());
+    }
+
+    OnFinish finish;
+};
+
+bool isInlinePartFile(const String & name)
+{
+    return name == "columns.txt" || name == "checksums.txt" || name == "count.txt" || name == "partition.dat"
+        || name == "ttl.txt" || name == "serialization.json" || name == "metadata_version.txt"
+        || name == "default_compression_codec.txt" || name == "uuid.txt" || (name.starts_with("minmax_") && name.ends_with(".idx"));
+}
 
 /// Iterates the entries of a manifest: the blob files and the small files as files, and each
 /// projection as a directory named `<projection>.proj`, in sorted order.
@@ -63,24 +116,43 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
     , part_dir(std::move(part_dir_))
     , object_storage(std::move(object_storage_))
     , manifest_key(std::move(manifest_key_))
+    , state(std::make_shared<State>())
+    , files(state->manifest.files)
+    , small_files(state->manifest.small_files)
+    , projection_files(state->manifest.projection_files)
 {
-    auto manifest = manifest_store_->read(manifest_key);
-    files = std::move(manifest.files);
-    small_files = std::move(manifest.small_files);
-    projection_files = std::move(manifest.projection_files);
+    state->manifest = manifest_store_->read(manifest_key);
+    state->sealed = true;
 }
 
 DataPartStorageFromManifest::DataPartStorageFromManifest(
-    std::string root_path_,
-    std::string part_dir_,
-    MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef> files_,
-    std::string manifest_key_,
-    ObjectStoragePtr object_storage_)
+    String root_path_, String part_dir_, SharedCatalog::PartManifestStorePtr manifest_store_,
+    SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_)
     : root_path(std::move(root_path_))
     , part_dir(std::move(part_dir_))
     , object_storage(std::move(object_storage_))
-    , manifest_key(std::move(manifest_key_))
-    , files(std::move(files_))
+    , manifest_key(journal_.manifestKey(part_uuid_))
+    , state(std::make_shared<State>())
+    , files(state->manifest.files)
+    , small_files(state->manifest.small_files)
+    , projection_files(state->manifest.projection_files)
+{
+    directory_created = false;
+    state->store = std::move(manifest_store_);
+    state->journal = std::move(journal_);
+    state->part_uuid = part_uuid_;
+}
+
+DataPartStorageFromManifest::DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_)
+    : root_path(parent.fullPath())
+    , part_dir(projection_ + String(PROJECTION_SUFFIX))
+    , object_storage(parent.object_storage)
+    , manifest_key(parent.manifest_key)
+    , state(parent.state)
+    , projection(std::move(projection_))
+    , files(state->manifest.projection_files.at(projection))
+    , small_files(empty_projection_metadata.small_files)
+    , projection_files(empty_projection_metadata.projection_files)
 {
 }
 
@@ -116,6 +188,7 @@ std::string DataPartStorageFromManifest::getParentDirectory() const
 
 MutableDataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::string & name, bool /*use_parent_transaction*/) // NOLINT
 {
+    std::lock_guard lock(state->mutex);
     if (!name.ends_with(PROJECTION_SUFFIX))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Not a projection directory: {} in part {}", name, fullPath());
 
@@ -124,7 +197,27 @@ MutableDataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::
     if (it == projection_files.end())
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "No projection {} in manifest of part {}", projection_name, fullPath());
 
-    return std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(fullPath(), name, it->second, manifest_key, object_storage));
+    return std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(*this, std::move(projection_name)));
+}
+
+MutableDataPartStoragePtr DataPartStorageFromManifest::getProjectionNoInitialize(const std::string & name, bool) // NOLINT
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (!projection.empty() || !name.ends_with(PROJECTION_SUFFIX) || name.size() == PROJECTION_SUFFIX.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid projection {}", name);
+    auto dir = name.substr(0, name.size() - PROJECTION_SUFFIX.size());
+    if (!state->manifest.projection_files.try_emplace(dir).second)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Projection {} already exists in writing manifest {}", name, manifest_key);
+    auto result = std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(*this, std::move(dir)));
+    result->directory_created = false;
+    return result;
+}
+
+bool DataPartStorageFromManifest::exists() const
+{
+    std::lock_guard lock(state->mutex);
+    return directory_created;
 }
 
 DataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::string & name) const
@@ -134,11 +227,13 @@ DataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::string 
 
 bool DataPartStorageFromManifest::existsFile(const std::string & name) const
 {
+    std::lock_guard lock(state->mutex);
     return files.contains(name) || small_files.contains(name);
 }
 
 bool DataPartStorageFromManifest::existsDirectory(const std::string & name) const
 {
+    std::lock_guard lock(state->mutex);
     if (!name.ends_with(PROJECTION_SUFFIX))
         return false;
     return projection_files.contains(name.substr(0, name.size() - PROJECTION_SUFFIX.size()));
@@ -146,6 +241,7 @@ bool DataPartStorageFromManifest::existsDirectory(const std::string & name) cons
 
 DataPartStorageIteratorPtr DataPartStorageFromManifest::iterate() const
 {
+    std::lock_guard lock(state->mutex);
     VectorWithMemoryTracking<DataPartStorageFromManifestIterator::Entry> entries;
     entries.reserve(files.size() + small_files.size() + projection_files.size());
     for (const auto & [name, _] : files)
@@ -168,6 +264,7 @@ const SharedCatalog::ManifestBlobRef & DataPartStorageFromManifest::blobRef(cons
 
 size_t DataPartStorageFromManifest::getFileSize(const std::string & file_name) const
 {
+    std::lock_guard lock(state->mutex);
     if (auto it = files.find(file_name); it != files.end())
         return it->second.size;
     if (auto it = small_files.find(file_name); it != small_files.end())
@@ -177,6 +274,7 @@ size_t DataPartStorageFromManifest::getFileSize(const std::string & file_name) c
 
 std::vector<std::string> DataPartStorageFromManifest::getRemotePaths(const std::string & file_name) const
 {
+    std::lock_guard lock(state->mutex);
     if (auto it = files.find(file_name); it != files.end())
         return {it->second.blob_key};
     return {};
@@ -184,6 +282,7 @@ std::vector<std::string> DataPartStorageFromManifest::getRemotePaths(const std::
 
 UInt64 DataPartStorageFromManifest::calculateTotalSizeOnDisk() const
 {
+    std::lock_guard lock(state->mutex);
     UInt64 total = 0;
     for (const auto & [name, ref] : files)
         total += ref.size;
@@ -198,6 +297,7 @@ void DataPartStorageFromManifest::prepareRead(
     std::optional<size_t> read_hint,
     ReadPipeline & pipeline) const
 {
+    std::lock_guard lock(state->mutex);
     /// Small files (`columns.txt`, `checksums.txt`, `count.txt`, ...) are served from the manifest itself.
     if (auto it = small_files.find(name); it != small_files.end())
     {
@@ -331,20 +431,90 @@ void DataPartStorageFromManifest::rename(
     part_dir = std::move(new_part_dir);
 }
 
-void DataPartStorageFromManifest::createDirectories()
+void DataPartStorageFromManifest::requireWritable() const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    if (!state->journal || state->sealed || state->aborted)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} is not writable", manifest_key);
 }
 
-void DataPartStorageFromManifest::createProjection(const std::string &)
+bool DataPartStorageFromManifest::isReadonly() const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    return !hasActiveTransaction();
+}
+
+bool DataPartStorageFromManifest::hasActiveTransaction() const
+{
+    std::lock_guard lock(state->mutex);
+    return state->journal && !state->sealed && !state->aborted;
+}
+
+bool DataPartStorageFromManifest::hasSharedTransaction() const
+{
+    return !projection.empty() && hasActiveTransaction();
+}
+
+void DataPartStorageFromManifest::createDirectories()
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    directory_created = true;
+}
+
+void DataPartStorageFromManifest::createProjection(const std::string & name)
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (!projection.empty() || !name.ends_with(PROJECTION_SUFFIX) || name.size() == PROJECTION_SUFFIX.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid projection {}", name);
+    state->manifest.projection_files.try_emplace(name.substr(0, name.size() - PROJECTION_SUFFIX.size()));
 }
 
 std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
-    const String &, size_t, WriteMode, const WriteSettings &)
+    const String & name, size_t buf_size, WriteMode mode, const WriteSettings & settings)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    auto slot = std::make_pair(projection, name);
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->journal)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Cannot write to a loaded manifest part");
+        requireWritable();
+        if (mode != WriteMode::Rewrite || !state->pending.emplace(slot).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Concurrent write or append to manifest file {}", name);
+    }
+
+    /// A failed or cancelled write leaves the slot pending: an incomplete manifest cannot be sealed.
+    String key;
+    std::unique_ptr<WriteBuffer> out;
+    if (projection.empty() && isInlinePartFile(name))
+        out = std::make_unique<WriteBufferFromOwnString>();
+    else
+    {
+        key = state->journal->allocateBlob();
+        fiu_do_on(FailPoints::scmt_insert_before_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure before blob write"); });
+        out = object_storage->writeObject(StoredObject(key), mode, {}, buf_size, settings);
+    }
+
+    auto finish = [shared = state, file_slot = std::move(slot), blob_key = std::move(key), ns = object_storage->getObjectsNamespace()]
+        (WriteBuffer & buffer, size_t bytes)
+    {
+        std::lock_guard lock(shared->mutex);
+        const auto & [dir, file] = file_slot;
+        if (blob_key.empty())
+        {
+            shared->manifest.small_files[file] = std::move(static_cast<WriteBufferFromOwnString &>(buffer).str());
+            shared->manifest.files.erase(file);
+        }
+        else
+        {
+            fiu_do_on(FailPoints::scmt_insert_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write"); });
+            auto & entries = dir.empty() ? shared->manifest.files : shared->manifest.projection_files.at(dir);
+            entries[file] = {blob_key, ns, bytes};
+            if (dir.empty())
+                shared->manifest.small_files.erase(file);
+        }
+        shared->pending.erase(file_slot);
+    };
+    return std::make_unique<ManifestFileWriter>(std::move(out), std::move(finish));
 }
 
 std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeTransactionFile(const String &, WriteMode) const
@@ -352,29 +522,68 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeTrans
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Transactions are not supported in the shared catalog");
 }
 
-void DataPartStorageFromManifest::createFile(const String &)
+void DataPartStorageFromManifest::createFile(const String & name)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    auto buffer = writeFile(name, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, {});
+    buffer->finalize();
 }
 
-void DataPartStorageFromManifest::moveFile(const String &, const String &)
+void DataPartStorageFromManifest::renameFile(const String & from, const String & to, bool replace)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (from == to)
+        return;
+    auto & small = state->manifest.small_files;
+    if ((!replace && (files.contains(to) || small_files.contains(to)))
+        || state->pending.contains({projection, from}) || state->pending.contains({projection, to}))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot move manifest file {} to {}", from, to);
+    if (auto it = files.find(from); it != files.end())
+    {
+        files.insert_or_assign(to, it->second);
+        files.erase(it);
+        if (projection.empty())
+            small.erase(to);
+    }
+    else if (auto src = small.find(from); projection.empty() && src != small.end())
+    {
+        small.insert_or_assign(to, src->second);
+        small.erase(src);
+        files.erase(to);
+    }
+    else
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Missing manifest file {}", from);
 }
 
-void DataPartStorageFromManifest::replaceFile(const String &, const String &)
+void DataPartStorageFromManifest::moveFile(const String & from, const String & to)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    renameFile(from, to, false);
 }
 
-void DataPartStorageFromManifest::removeFile(const String &)
+void DataPartStorageFromManifest::replaceFile(const String & from, const String & to)
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "The manifest of a committed part is immutable; files are removed only with the blobset by garbage collection");
+    renameFile(from, to, true);
 }
 
-void DataPartStorageFromManifest::removeFileIfExists(const String &)
+void DataPartStorageFromManifest::removeFile(const String & name)
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "The manifest of a committed part is immutable; files are removed only with the blobset by garbage collection");
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (state->pending.contains({projection, name}))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest file {} is open", name);
+    if (!files.erase(name) && (!projection.empty() || !state->manifest.small_files.erase(name)))
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Missing manifest file {}", name);
+}
+
+void DataPartStorageFromManifest::removeFileIfExists(const String & name)
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (state->pending.contains({projection, name}))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest file {} is open", name);
+    files.erase(name);
+    if (projection.empty())
+        state->manifest.small_files.erase(name);
 }
 
 void DataPartStorageFromManifest::removeRecursive()
@@ -399,17 +608,40 @@ void DataPartStorageFromManifest::copyFileFrom(const IDataPartStorage &, const s
 
 void DataPartStorageFromManifest::beginTransaction()
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Transactions do not exist on the read side of the manifest part storage");
-}
-
-void DataPartStorageFromManifest::commitTransaction()
-{
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Transactions do not exist on the read side of the manifest part storage");
+    std::lock_guard lock(state->mutex);
+    requireWritable();
 }
 
 void DataPartStorageFromManifest::precommitTransaction()
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Transactions do not exist on the read side of the manifest part storage");
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (!state->pending.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} has unfinished writes", manifest_key);
+}
+
+void DataPartStorageFromManifest::commitTransaction()
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    if (!state->pending.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} has unfinished writes", manifest_key);
+    if (!projection.empty())
+        return;
+
+    fiu_do_on(FailPoints::scmt_insert_between_blobs_and_manifest, { throw Exception(ErrorCodes::ABORTED, "Injected failure before manifest write"); });
+    const auto key = state->journal->recordManifest(state->part_uuid);
+    if (!state->store->create(key, state->manifest))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} already exists", key);
+    state->sealed = true;
+    fiu_do_on(FailPoints::scmt_insert_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write"); });
+}
+
+void DataPartStorageFromManifest::undoTransaction()
+{
+    std::lock_guard lock(state->mutex);
+    if (state->journal)
+        state->aborted = true;
 }
 
 }

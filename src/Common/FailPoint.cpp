@@ -33,6 +33,11 @@ static struct InitFiu
 
 #define APPLY_FOR_FAILPOINTS(ONCE, REGULAR, PAUSEABLE_ONCE, PAUSEABLE) \
     ONCE(replicated_merge_tree_commit_zk_fail_after_op) \
+    ONCE(scmt_m_intent_after) \
+    ONCE(scmt_insert_before_blob_write) \
+    ONCE(scmt_insert_after_blob_write) \
+    ONCE(scmt_insert_between_blobs_and_manifest) \
+    ONCE(scmt_insert_after_manifest_write) \
     ONCE(replicated_queue_fail_next_entry) \
     ONCE(rados_head_write_lost_reply) \
     ONCE(rados_head_write_retry_with_other_id) \

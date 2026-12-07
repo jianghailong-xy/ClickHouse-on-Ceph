@@ -476,6 +476,9 @@
     M(SharedPartColumnSubstreamsEntriesCacheSize, "Number of distinct per-column substream entries shared across data parts (sum over per-table caches)") \
     M(S3Requests, "S3 requests count") \
     M(RadosAioOperations, "Number of asynchronous RADOS operations of `rados` disks that were started and whose buffers are not released yet, including those held by the reaper") \
+    M(RadosRollbackThreads, "Number of threads in the RADOS transaction rollback pools") \
+    M(RadosRollbackThreadsActive, "Number of RADOS transaction rollback threads executing a task") \
+    M(RadosRollbackThreadsScheduled, "Number of queued or active RADOS transaction rollback tasks") \
     M(RadosAbandonedAioOperations, "Number of asynchronous RADOS operations of `rados` disks given up by their read or write buffer (a cancelled query, an error, a cancelled write) that are still in flight: the reaper holds their buffers until librados completes them") \
     M(KeeperAliveConnections, "Number of alive connections") \
     M(KeeperRaftThreadsWaitingForLogsPreprocessing, "Number of Raft event loop threads waiting for the local log entries to be preprocessed after startup. The Raft event loop also runs the listener, the election and heartbeat timers and every RPC completion, so this should stay at zero or one.") \

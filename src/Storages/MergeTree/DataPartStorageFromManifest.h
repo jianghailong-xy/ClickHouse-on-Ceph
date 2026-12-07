@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/IDataPartStorage.h>
 #include <Storages/MergeTree/SharedCatalog/IPartManifestStore.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 
 namespace DB
 {
@@ -14,7 +15,7 @@ namespace DB
 /// and nothing in storage depends on the part name, so "renaming" a temporary part to its final name is
 /// a no-op.
 ///
-/// The write side is work item `P1.7`; every method that would change the part throws.
+/// A writer accumulates one manifest shared with its projections and publishes it before catalog commit.
 class DataPartStorageFromManifest final : public IDataPartStorage
 {
 public:
@@ -28,6 +29,10 @@ public:
         std::string manifest_key_,
         ObjectStoragePtr object_storage_);
 
+    DataPartStorageFromManifest(
+        String root_path_, String part_dir_, SharedCatalog::PartManifestStorePtr manifest_store_,
+        SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_);
+
     MergeTreeDataPartStorageType getType() const override { return MergeTreeDataPartStorageType::FromManifest; }
 
     /// The paths are synthetic (there is no local disk); they exist for logging and diagnostics.
@@ -39,10 +44,10 @@ public:
 
     /// `name` is the projection directory name, `<projection>.proj`.
     MutableDataPartStoragePtr getProjection(const std::string & name, bool use_parent_transaction = true) override; // NOLINT
+    MutableDataPartStoragePtr getProjectionNoInitialize(const std::string & name, bool use_parent_transaction = true) override; // NOLINT
     DataPartStoragePtr getProjection(const std::string & name) const override;
 
-    /// The manifest exists by construction.
-    bool exists() const override { return true; }
+    bool exists() const override;
 
     bool existsFile(const std::string & name) const override;
     bool existsDirectory(const std::string & name) const override;
@@ -85,8 +90,7 @@ public:
     bool isStoredOnRemoteDisk() const override { return object_storage->isRemote(); }
     bool supportParallelWrite() const override { return false; }
     bool isBroken() const override { return false; }
-    /// The read side never rewrites part metadata (checksums.txt, columns.txt), the write side is `P1.7`.
-    bool isReadonly() const override { return true; }
+    bool isReadonly() const override;
     /// There is no local disk.
     std::string getDiskPath() const override { return {}; }
 
@@ -144,7 +148,6 @@ public:
         bool remove_new_dir_if_exists,
         bool fsync_part_dir) override;
 
-    /// Write side (`P1.7`) — everything below throws.
     void createDirectories() override;
     void createProjection(const std::string & name) override;
 
@@ -173,20 +176,17 @@ public:
     void beginTransaction() override;
     void commitTransaction() override;
     void precommitTransaction() override;
-    void undoTransaction() override {}
-    bool hasActiveTransaction() const override { return false; }
-    bool hasSharedTransaction() const override { return false; }
+    void undoTransaction() override;
+    bool hasActiveTransaction() const override;
+    bool hasSharedTransaction() const override;
 
     bool isCaseInsensitive() const override { return false; }
 
 private:
-    /// The view of a projection: its files are the projection file list of the parent's manifest.
-    DataPartStorageFromManifest(
-        std::string root_path_,
-        std::string part_dir_,
-        MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef> files_,
-        std::string manifest_key_,
-        ObjectStoragePtr object_storage_);
+    struct State;
+    DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_);
+    void requireWritable() const;
+    void renameFile(const String & from, const String & to, bool replace);
 
     static constexpr std::string_view PROJECTION_SUFFIX = ".proj";
 
@@ -199,10 +199,13 @@ private:
     ObjectStoragePtr object_storage;
     std::string manifest_key;
 
-    MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef> files;
-    MapWithMemoryTracking<String, String> small_files;
-    /// Projection directory name (without `.proj`) to its file list; empty for a projection view.
-    MapWithMemoryTracking<String, MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef>> projection_files;
+    std::shared_ptr<State> state;
+    String projection;
+    bool directory_created = true;
+    using FileMap = MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef>;
+    FileMap & files;
+    const MapWithMemoryTracking<String, String> & small_files;
+    const MapWithMemoryTracking<String, FileMap> & projection_files;
 };
 
 }

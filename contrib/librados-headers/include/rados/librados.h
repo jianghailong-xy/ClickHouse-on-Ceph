@@ -44,6 +44,41 @@ typedef struct
 #define LIBRADOS_CREATE_EXCLUSIVE 1
 #define LIBRADOS_CREATE_IDEMPOTENT 0
 
+struct rados_pool_stat_t
+{
+    uint64_t num_bytes;
+    uint64_t num_kb;
+    uint64_t num_objects;
+    uint64_t num_object_clones;
+    uint64_t num_object_copies;
+    uint64_t num_objects_missing_on_primary;
+    uint64_t num_objects_unfound;
+    uint64_t num_objects_degraded;
+    uint64_t num_rd;
+    uint64_t num_rd_kb;
+    uint64_t num_wr;
+    uint64_t num_wr_kb;
+    uint64_t num_user_bytes;
+    uint64_t compressed_bytes_orig;
+    uint64_t compressed_bytes;
+    uint64_t compressed_bytes_alloc;
+};
+
+struct rados_cluster_stat_t
+{
+    uint64_t kb;
+    uint64_t kb_used;
+    uint64_t kb_avail;
+    uint64_t num_objects;
+};
+
+typedef int (*rados_ioctx_pool_stat_fn)(rados_ioctx_t io, struct rados_pool_stat_t * stats);
+typedef int (*rados_cluster_stat_fn)(rados_t cluster, struct rados_cluster_stat_t * stats);
+typedef int (*rados_mon_command_fn)(
+    rados_t cluster, const char ** cmd, size_t cmdlen, const char * inbuf, size_t inbuflen,
+    char ** outbuf, size_t * outbuflen, char ** outs, size_t * outslen);
+typedef void (*rados_buffer_free_fn)(char * buf);
+
 /// Function types of the calls ClickHouse makes. `RadosAPI` resolves each by name with `dlsym`.
 typedef void (*rados_version_fn)(int * major, int * minor, int * extra);
 typedef int (*rados_create_fn)(rados_t * cluster, const char * id);

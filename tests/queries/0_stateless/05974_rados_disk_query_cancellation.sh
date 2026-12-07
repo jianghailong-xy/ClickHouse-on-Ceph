@@ -173,12 +173,10 @@ echo "an INSERT killed while its stripe writes wait in librados, without rados_a
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT rados_aio_skip_cancel"
 insert_id="${CLICKHOUSE_DATABASE}_insert_$RANDOM"
 start_while_paused "$insert_id" "INSERT INTO t SELECT number + $ROWS, toString(number) FROM numbers($ROWS)"
-# Not SYNC: after its buffers gave up, the cleanup of the cancelled insert removes the objects it wrote, and removals
-# are synchronous requests, which wait for the cluster (at most `op_timeout_ms` each).
 $CLICKHOUSE_CLIENT -q "KILL QUERY WHERE query_id = '$insert_id' ASYNC FORMAT Null"
 wait_metric RadosAbandonedAioOperations "> 0" && echo "the reaper holds them while paused: 1"
-resume_cluster_and_wait
 wait_cancelled "$insert_id"
+resume_cluster_and_wait
 wait_metric RadosAbandonedAioOperations "= 0" && wait_metric RadosAioOperations "= 0" && echo "released when they completed: 1"
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel"
 query_log "$insert_id"
