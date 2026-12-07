@@ -19,7 +19,8 @@ Run the runner service under an unprivileged account. Keep `ch-ceph-bench` stopp
 `gcloud compute instances start ch-ceph-bench --project=celtic-list-479906-a4 --zone=us-central1-a` and confirm
 that the NVMe is mounted at `/work` before enabling work on the runner. After collecting the result, stop it
 with `gcloud compute instances stop ch-ceph-bench --project=celtic-list-479906-a4 --zone=us-central1-a --discard-local-ssd=false`.
-GitHub requires the workflow on the default branch before it can be manually dispatched.
+Manual dispatch becomes available after the workflow lands on `master`, the default branch. Until then,
+start a hosted verification run by pushing the reviewed revision to a `ceph-perf/**` branch in the fork.
 
 ## Coverage and verdict {#coverage-and-verdict}
 
