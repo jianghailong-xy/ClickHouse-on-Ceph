@@ -31,13 +31,17 @@ start a hosted verification run by pushing the reviewed revision to a `ceph-perf
 
 The same XML and server settings are used for both revisions. ClickHouse (with embedded Keeper) and MinIO run
 on loopback. The baseline goes first, the candidate second, each with a fresh data directory. After the harness
-warms each query, it takes ten timed samples per query and revision. The job fails on a slower median by at least
-10% with Welch's t-test at `p ≤ 0.01`. Noisy results that do not meet the significance cutoff are reported as
-`unstable`, not as confirmed regressions. Failed queries, invalid or missing samples, and empty comparisons
-also fail the job.
+warms each query, it takes ten timed samples per query and revision. A median slowdown of at least 10% with
+Welch's t-test at `p ≤ 0.01` triggers a confirmation run of that workload with fresh data in candidate-first order.
+The guard fails only if the same query crosses both cutoffs again. The separate reports preserve an initial
+flag even when it is not confirmed. This controls for the run-to-run spread seen in the short S3 full scan
+without loosening the threshold. Failed queries, invalid or missing samples, and empty comparisons fail
+immediately in either order.
 
 The workflow uploads both sets of raw `perf.py` TSVs, the comparison with medians and min–max ranges,
-the server settings, build and harness logs, binary hashes, and a description of the machine. The gate covers
+the server settings, build and harness logs, binary hashes, and a description of the machine. The runner
+builds the checked-out commit with `ninja` and uses its persistent `ccache` entries across jobs. The build log
+records the checkout SHA and cache statistics, and the harness verifies the running binary's Git hash. The gate covers
 only the named workloads. It does not substitute for the new-engine targets of `P0.12` or the full benchmark of
 `P6.6`.
 

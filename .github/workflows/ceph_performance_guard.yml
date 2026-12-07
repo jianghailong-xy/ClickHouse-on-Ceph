@@ -38,7 +38,12 @@ jobs:
             -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DPARALLEL_COMPILE_JOBS=4 -DPARALLEL_LINK_JOBS=1 > build/ceph-guard-configure.log 2>&1
-          ninja -C build clickhouse > build/ceph-guard-build.log 2>&1
+          {
+            git rev-parse HEAD
+            ccache --zero-stats
+            ninja -C build clickhouse
+            ccache --show-stats
+          } > build/ceph-guard-build.log 2>&1
       - name: Compare shared engine paths
         run: |
           bash ci/jobs/scripts/perf/ceph_guard.sh \
