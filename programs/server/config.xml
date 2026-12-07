@@ -1014,9 +1014,8 @@
          plugins with dlopen after the isolation: the library directories (/lib, /lib64, /usr/lib, /usr/lib64,
          /usr/local/lib), the directory of its ceph_conf and the one of its keyring stay visible, read-only. A "rados"
          disk created by a query (disk(...) in the settings of a table) is not known when the isolation is set up and
-         gets none of these paths: list them in "filesystem_isolation_paths", or the disk fails with CANNOT_DLOPEN
-         (unless a "rados" disk of the configuration has loaded librados) or cannot read its ceph_conf and keyring.
-         A clear error for this case is open (plan item P1R.12).
+         gets none of these paths: list them in "filesystem_isolation_paths", or the disk fails with
+         INVALID_CONFIG_PARAMETER, naming those it cannot see.
          Writable paths are not executable. Drivers of executable user defined functions need
          "dynamic_user_defined_executable_functions_path" declared as "read_write_executable", which lets the server
          run the programs it writes there.

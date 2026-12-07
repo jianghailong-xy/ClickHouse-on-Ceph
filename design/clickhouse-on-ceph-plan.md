@@ -107,8 +107,9 @@ Exit:
       `design/clickhouse-on-ceph-load-spike.md`, 113 checks passed on Reef 18.2.8).
 - [ ] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados`.
 - [ ] Manifest conformance suite passes on the omap layout.
-- [ ] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
-      erasure-coded data pool without `allow_ec_overwrites`.
+- [x] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
+      erasure-coded data pool without `allow_ec_overwrites` (`P1R.12`: `tests/integration/test_rados_disk`, full and
+      packed parts, two replicas on two disks, a k = 2, m = 1 pool; release glibc build, 2026-12-07).
 - [x] Full-pool test returns `NOT_ENOUGH_SPACE`; OSD-timeout test returns a retryable exception; neither hangs (
       `P1R.8`: Ceph pool-quota and stopped-OSD integration tests).
 - [ ] Throughput benchmark against RGW S3 published.

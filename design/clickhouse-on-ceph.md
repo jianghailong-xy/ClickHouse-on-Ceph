@@ -191,7 +191,11 @@ Rules that follow from loading a foreign shared library into the process:
   `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/etc/ld.so.cache`; librados, its dependencies and the Ceph plugins
   are there), the directory of `ceph_conf` and the one of the keyring visible, read-only. Loading librados before the
   isolation was rejected: the isolation needs a single-threaded process, and the plugins and the configuration files
-  are read later anyway. A `rados` disk created by a query needs the paths in `filesystem_isolation_paths`; a clear exception for it is open in `P1R.12`. (`P1R.5`)
+  are read later anyway. A `rados` disk created by a query needs the paths in `filesystem_isolation_paths`. When the
+  filesystem is isolated, such a disk checks before it connects that the library loads and that `ceph_conf` and the
+  keyring (or `/etc/ceph` without one) are visible, and otherwise throws `INVALID_CONFIG_PARAMETER` naming everything
+  not visible and `filesystem_isolation_paths`, rather than `CANNOT_DLOPEN` or a failed read of `ceph_conf`.
+  (`P1R.5`, `P1R.12`)
 - **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
   (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
   plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
@@ -1460,6 +1464,22 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1R.12` (smoke tests, 2026-12-07)
+
+- Section 4.2: a `rados` disk defined in a query (or loaded from the metadata of such a table) in an isolated
+  filesystem reports the paths it cannot see - the library, `ceph_conf`, the keyring - in one
+  `INVALID_CONFIG_PARAMETER` exception naming `filesystem_isolation_paths`. A disk of the configuration gets its
+  paths from the isolation itself and is not checked. `RadosAPI::tryInstance` returns the `dlopen` failure instead of
+  throwing it, so that the factory can explain it.
+- `tests/integration/test_rados_disk` has the smoke tests of sections 4.3 and 4.5: `MergeTree` with full (wide,
+  multi-stripe) and packed parts, `ReplicatedMergeTree` with two replicas on two `rados` disks (full copies in two
+  namespaces, fetches, a replicated merge and mutation), both part storage types on an erasure-coded data pool
+  (k = 2, m = 1, without `allow_ec_overwrites`, on two OSDs added by the test under a CRUSH root of their own). The
+  replicas use ZooKeeper, so the glibc `rados` builds need not include Keeper. The exception above, and the working
+  configuration it asks for, are tested by the stateless `05975_rados_query_disk_filesystem_isolation.sh` (it starts
+  its own isolated servers, as `05971` does): integration-test containers run under the AppArmor profile of Docker,
+  which refuses the mounts of the isolation.
 
 ### Changes in `P1R.11` (cephx roles and tenant namespaces, 2026-12-07)
 

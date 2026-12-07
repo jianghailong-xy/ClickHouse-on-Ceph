@@ -12,7 +12,10 @@ from helpers.test_tools import assert_eq_with_retry, wait_condition
 SYNC_INSERT = {"async_insert": 0}
 
 cluster = ClickHouseCluster(__file__)
-node = cluster.add_instance("node", with_ceph=True)
+# ZooKeeper rather than ClickHouse Keeper: the glibc builds with the `rados` disk need not include Keeper (NuRaft).
+node = cluster.add_instance(
+    "node", with_ceph=True, with_zookeeper=True, use_keeper=False, main_configs=["configs/rados_disks.xml"]
+)
 
 
 @pytest.fixture(scope="module")
@@ -102,10 +105,14 @@ def test_cephx_tenant_roles(started_cluster):
         assert obj not in rados(gc, pool, other_tenant, "ls").splitlines()
 
 
-@pytest.fixture
-def native_rados(started_cluster):
+def skip_without_rados():
     if node.query("SELECT value FROM system.build_options WHERE name = 'USE_RADOS'").strip() != "1":
         pytest.skip("The server is built without the rados disk (USE_RADOS)")
+
+
+@pytest.fixture
+def native_rados(started_cluster):
+    skip_without_rados()
     return started_cluster
 
 
@@ -242,6 +249,273 @@ def test_clickhouse_cephx_tenant_roles(native_rados):
         ["rados", "-n", "client.clickhouse-gc", "-p", pool, "-N", namespace, "ls"]
     ).splitlines()
     assert set(keys) <= set(existing)
+
+
+# Smoke tests of plan item P1R.12: `MergeTree` and `ReplicatedMergeTree` (full copies) on `rados` disks, packed parts,
+# and an erasure-coded data pool without `allow_ec_overwrites` (design sections 4.3 and 4.5).
+
+DATA_POOL = "clickhouse-data"
+EC_POOL = "clickhouse-data-ec"
+
+
+def rados_ls(cluster, pool, namespace):
+    return set(cluster.exec_in_ceph(["rados", "-p", pool, "-N", namespace, "ls"], timeout=60).splitlines())
+
+
+def table_objects(table, disk):
+    """The heads of the objects of the active and outdated parts of `table` on `disk`."""
+    uuid = node.query(f"SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '{table}'").strip()
+    return set(
+        node.query(
+            f"SELECT DISTINCT remote_path FROM system.remote_data_paths "
+            f"WHERE disk_name = '{disk}' AND local_path LIKE '%/{uuid}/%'"
+        ).split()
+    )
+
+
+def fingerprint(table):
+    return node.query(f"SELECT count(), sum(k), groupBitXor(cityHash64(k, s)) FROM {table}")
+
+
+def insert_batches(table, batches, rows):
+    for batch in range(batches):
+        node.query(
+            f"INSERT INTO {table} SELECT number + {batch * rows} AS k, repeat(toString(cityHash64(k)), 8) "
+            f"FROM numbers({rows})",
+            settings=SYNC_INSERT,
+        )
+
+
+def check_table_lifecycle(table, disk, pool, namespace, storage_type, part_count, expected_rows):
+    """Merges, a mutation, `ALTER`, `DETACH` and `ATTACH`, and removal of the objects with the table."""
+    assert node.query(
+        f"SELECT DISTINCT disk_name, part_storage_type FROM system.parts "
+        f"WHERE database = currentDatabase() AND table = '{table}' AND active"
+    ) == f"{disk}\t{storage_type}\n"
+    assert node.query(
+        f"SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = '{table}' AND active"
+    ) == f"{part_count}\n"
+    objects = table_objects(table, disk)
+    assert objects and objects <= rados_ls(cluster, pool, namespace)
+
+    before = fingerprint(table)
+    assert before.split("\t")[0] == str(expected_rows)
+    node.query(f"SYSTEM START MERGES {table}")
+    node.query(f"OPTIMIZE TABLE {table} FINAL")
+    assert node.query(
+        f"SELECT count(), min(part_storage_type) = max(part_storage_type), any(part_storage_type) FROM system.parts "
+        f"WHERE database = currentDatabase() AND table = '{table}' AND active"
+    ) == f"1\t1\t{storage_type}\n"
+    assert fingerprint(table) == before
+
+    node.query(f"ALTER TABLE {table} DELETE WHERE k % 10 = 0", settings={"mutations_sync": 2})
+    node.query(f"ALTER TABLE {table} ADD COLUMN m UInt64 DEFAULT k * 2", settings={"alter_sync": 2})
+    node.query(f"ALTER TABLE {table} MATERIALIZE COLUMN m", settings={"mutations_sync": 2})
+    after = node.query(f"SELECT count(), sum(k), sum(m) = 2 * sum(k), countIf(k % 10 = 0) FROM {table}")
+    remaining = expected_rows - expected_rows // 10
+    assert after.split("\t")[0] == str(remaining) and after.endswith("\t1\t0\n")
+
+    node.query(f"DETACH TABLE {table}")
+    node.query(f"ATTACH TABLE {table}")
+    assert node.query(f"SELECT count(), sum(k), sum(m) = 2 * sum(k), countIf(k % 10 = 0) FROM {table}") == after
+    assert node.query(f"CHECK TABLE {table} SETTINGS check_query_single_value_result = 1") == "1\n"
+
+    objects |= table_objects(table, disk)
+    node.query(f"DROP TABLE {table} SYNC")
+    wait_condition(
+        lambda: objects & rados_ls(cluster, pool, namespace), lambda left: not left, max_attempts=240, delay=0.5
+    )
+
+
+def test_merge_tree_full_parts(native_rados):
+    table = "smoke_full_parts"
+    node.query(
+        f"""
+        CREATE TABLE {table} (k UInt64, s String) ENGINE = MergeTree ORDER BY k
+        SETTINGS storage_policy = 'rados_replica1', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0
+        """
+    )
+    node.query(f"SYSTEM STOP MERGES {table}")
+    # 200 thousand rows of about 130 bytes per batch: column files larger than the 64 KiB stripes.
+    insert_batches(table, 3, 200000)
+    assert node.query(
+        f"SELECT DISTINCT part_type FROM system.parts WHERE database = currentDatabase() AND table = '{table}'"
+    ) == "Wide\n"
+    assert any(key.endswith(".1") for key in rados_ls(native_rados, DATA_POOL, "p1r12/replica1"))
+    check_table_lifecycle(table, "rados_replica1", DATA_POOL, "p1r12/replica1", "Full", 3, 600000)
+
+
+def test_merge_tree_packed_parts(native_rados):
+    table = "smoke_packed_parts"
+    node.query(
+        f"""
+        CREATE TABLE {table} (k UInt64, s String) ENGINE = MergeTree ORDER BY k
+        SETTINGS storage_policy = 'rados_replica1', min_bytes_for_wide_part = 0,
+            min_bytes_for_full_part_storage = '1G'
+        """
+    )
+    node.query(f"SYSTEM STOP MERGES {table}")
+    insert_batches(table, 3, 50000)
+    # Most files of a packed part are in one archive, one object of several stripes.
+    uuid = node.query(f"SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '{table}'").strip()
+    files = node.query(
+        f"SELECT DISTINCT splitByChar('/', local_path)[-1] FROM system.remote_data_paths "
+        f"WHERE disk_name = 'rados_replica1' AND local_path LIKE '%/{uuid}/all_1_1_0/%' ORDER BY 1"
+    ).split()
+    assert "data.packed" in files and "k.bin" not in files and "s.bin" not in files, files
+    check_table_lifecycle(table, "rados_replica1", DATA_POOL, "p1r12/replica1", "Packed", 3, 150000)
+
+
+@pytest.mark.parametrize("storage_type", ["Full", "Packed"])
+def test_replicated_merge_tree_full_copies(native_rados, storage_type):
+    full_part_bytes = 0 if storage_type == "Full" else "'1G'"
+    tables = [f"smoke_replicated_{storage_type.lower()}_{replica}" for replica in (1, 2)]
+    for replica, table in enumerate(tables, start=1):
+        node.query(
+            f"""
+            CREATE TABLE {table} (k UInt64, s String)
+            ENGINE = ReplicatedMergeTree('/clickhouse/tables/{{database}}/smoke_replicated_{storage_type}', 'r{replica}')
+            ORDER BY k
+            SETTINGS storage_policy = 'rados_replica{replica}', min_bytes_for_wide_part = 0,
+                min_bytes_for_full_part_storage = {full_part_bytes}
+            """
+        )
+        node.query(f"SYSTEM STOP MERGES {table}")
+
+    # Each replica inserts; the other fetches the part and writes its own copy.
+    insert_batches(tables[0], 2, 50000)
+    node.query(
+        f"INSERT INTO {tables[1]} SELECT number + 100000 AS k, repeat(toString(cityHash64(k)), 8) FROM numbers(50000)",
+        settings=SYNC_INSERT,
+    )
+    for table in tables:
+        node.query(f"SYSTEM SYNC REPLICA {table}", timeout=120)
+    expected = fingerprint(tables[0])
+    assert expected.split("\t")[0] == "150000"
+    for table, replica in zip(tables, (1, 2)):
+        assert fingerprint(table) == expected
+        assert node.query(
+            f"SELECT count(), any(part_storage_type), any(disk_name) FROM system.parts "
+            f"WHERE database = currentDatabase() AND table = '{table}' AND active"
+        ) == f"3\t{storage_type}\trados_replica{replica}\n"
+
+    # Full copies: no zero-copy replication, each replica's objects are in its own namespace.
+    objects = [table_objects(table, f"rados_replica{replica}") for table, replica in zip(tables, (1, 2))]
+    assert objects[0] and objects[1] and not objects[0] & objects[1]
+    assert objects[0] <= rados_ls(native_rados, DATA_POOL, "p1r12/replica1")
+    assert objects[1] <= rados_ls(native_rados, DATA_POOL, "p1r12/replica2")
+    node.query("SYSTEM FLUSH LOGS part_log")
+    assert node.query(
+        f"SELECT table, count() FROM system.part_log WHERE database = currentDatabase() "
+        f"AND table IN ('{tables[0]}', '{tables[1]}') AND event_type = 'DownloadPart' GROUP BY table ORDER BY table"
+    ) == f"{tables[0]}\t1\n{tables[1]}\t2\n"
+
+    # A merge on one replica, which the other merges itself or fetches, and a replicated mutation.
+    for table in tables:
+        node.query(f"SYSTEM START MERGES {table}")
+    node.query(f"OPTIMIZE TABLE {tables[0]} FINAL", settings={"alter_sync": 2})
+    node.query(f"ALTER TABLE {tables[1]} DELETE WHERE k % 10 = 0", settings={"mutations_sync": 2})
+    for table in tables:
+        node.query(f"SYSTEM SYNC REPLICA {table}", timeout=120)
+    expected = fingerprint(tables[0])
+    assert expected.split("\t")[0] == "135000"
+    for table in tables:
+        assert fingerprint(table) == expected
+        assert node.query(
+            f"SELECT count(), any(part_storage_type) FROM system.parts "
+            f"WHERE database = currentDatabase() AND table = '{table}' AND active"
+        ) == f"1\t{storage_type}\n"
+        assert node.query(f"CHECK TABLE {table} SETTINGS check_query_single_value_result = 1") == "1\n"
+
+    for table, replica in zip(tables, (1, 2)):
+        removed = table_objects(table, f"rados_replica{replica}") | objects[replica - 1]
+        node.query(f"DROP TABLE {table} SYNC")
+        namespace = f"p1r12/replica{replica}"
+        wait_condition(
+            lambda: removed & rados_ls(native_rados, DATA_POOL, namespace),
+            lambda left: not left, max_attempts=240, delay=0.5,
+        )
+
+
+# Two OSDs more under a CRUSH root of their own, with the host of the first one linked into it: the erasure-coded pool
+# (k = 2, m = 1) needs three OSDs, and the replicated pools keep their placement on the first OSD.
+ADD_EC_OSDS = r"""
+set -euo pipefail
+ceph osd crush add-bucket p1r12-ec root
+ceph osd crush add-bucket p1r12-ec-host host
+ceph osd crush move p1r12-ec-host root=p1r12-ec
+ceph osd crush link "$(hostname)" root=p1r12-ec
+for i in 1 2; do
+    uuid=$(uuidgen)
+    secret=$(ceph-authtool --gen-print-key)
+    id=$(echo "{\"cephx_secret\": \"$secret\"}" | ceph osd new "$uuid" -i -)
+    dir="/var/lib/ceph/osd/ceph-$id"
+    mkdir -p "$dir"
+    ceph-authtool --create-keyring "$dir/keyring" --name "osd.$id" --add-key "$secret" > /dev/null
+    until ceph -n "osd.$id" -k "$dir/keyring" --connect-timeout 10 mon stat > /dev/null 2>&1; do sleep 1; done
+    ceph-osd -i "$id" --mkfs --osd-uuid "$uuid" > /dev/null 2>&1
+    ceph osd crush add "osd.$id" 0.01 root=p1r12-ec host=p1r12-ec-host
+    ceph-osd -i "$id" --osd-crush-update-on-start=false < /dev/null > /dev/null 2>&1
+done
+ceph osd erasure-code-profile set p1r12-ec k=2 m=1 crush-root=p1r12-ec crush-failure-domain=osd
+ceph osd pool create clickhouse-data-ec 8 8 erasure p1r12-ec
+ceph osd pool application enable clickhouse-data-ec rados
+ceph auth get-or-create client.p1r12-ec mon 'allow r' osd 'allow rw pool=clickhouse-data-ec' \
+    -o /export/ceph.client.p1r12-ec.keyring
+chmod 644 /export/ceph.client.p1r12-ec.keyring
+"""
+
+
+@pytest.fixture(scope="module")
+def ec_pool(started_cluster):
+    skip_without_rados()
+    native_rados = started_cluster
+    native_rados.exec_in_ceph(["bash", "-c", ADD_EC_OSDS], timeout=300)
+    wait_condition(
+        lambda: ceph_json(native_rados, "osd", "stat")["num_up_osds"], lambda up: up == 3, max_attempts=120, delay=1
+    )
+
+    def probe():
+        return native_rados.exec_in_ceph(
+            ["bash", "-c", f"echo probe | timeout 20 rados -p {EC_POOL} put p1r12-probe - && echo ok || true"],
+            timeout=30,
+        ).strip()
+
+    wait_condition(probe, lambda result: result == "ok", max_attempts=60, delay=1)
+    return native_rados
+
+
+def test_erasure_coded_data_pool(ec_pool):
+    # The pool really is erasure-coded and does not allow overwrites: a partial write of an existing object fails.
+    pool = next(p for p in ceph_json(ec_pool, "osd", "pool", "ls", "detail") if p["pool_name"] == EC_POOL)
+    assert pool["erasure_code_profile"] == "p1r12-ec"
+    assert "ec_overwrites" not in pool["flags_names"].split(",")
+    with pytest.raises(Exception, match="(?i)not supported"):
+        ec_pool.exec_in_ceph(
+            ["bash", "-c", f"echo overwrite | rados -p {EC_POOL} put p1r12-probe - --offset 1"], timeout=30
+        )
+    ec_pool.exec_in_ceph(["rados", "-p", EC_POOL, "rm", "p1r12-probe"], timeout=30)
+
+    namespace = "p1r12/erasure_coded"
+    disk = f"""disk(
+        name = 'p1r12_erasure_coded', type = 'object_storage', object_storage_type = 'rados',
+        metadata_type = 'local', ceph_conf = '/etc/ceph/ceph.conf', client_name = 'client.p1r12-ec',
+        keyring = '/etc/ceph/ceph.client.p1r12-ec.keyring', data_pool = '{EC_POOL}',
+        namespace_prefix = 'p1r12', tenant = 'erasure_coded', stripe_size = 65536
+    )"""
+    for table, storage_type, full_part_bytes in (
+        ("smoke_ec_full", "Full", "0"),
+        ("smoke_ec_packed", "Packed", "'1G'"),
+    ):
+        node.query(
+            f"""
+            CREATE TABLE {table} (k UInt64, s String) ENGINE = MergeTree ORDER BY k
+            SETTINGS disk = {disk}, min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = {full_part_bytes}
+            """
+        )
+        node.query(f"SYSTEM STOP MERGES {table}")
+        insert_batches(table, 3, 100000)
+        check_table_lifecycle(table, "p1r12_erasure_coded", EC_POOL, namespace, storage_type, 3, 300000)
 
 
 def create_fault_test_table(table, ratio=1, timeout_ms=3000):

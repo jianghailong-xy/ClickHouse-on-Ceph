@@ -99,7 +99,7 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     return api;
 }
 
-const RadosAPI & RadosAPI::instance(const String & library)
+const RadosAPI * RadosAPI::tryInstance(String & dlopen_error, const String & library)
 {
     static RadosAPI api;
 
@@ -107,7 +107,7 @@ const RadosAPI & RadosAPI::instance(const String & library)
     static std::mutex mutex;
     std::lock_guard lock(mutex);
     if (api.version)
-        return api;
+        return &api;
 
     const String name = library.empty() ? "librados.so.2" : library;
     /// `RTLD_LOCAL`, never `RTLD_DEEPBIND`; never `dlclose`.
@@ -115,7 +115,8 @@ const RadosAPI & RadosAPI::instance(const String & library)
     if (!handle)
     {
         const char * reason = dlerror();
-        throw Exception(ErrorCodes::CANNOT_DLOPEN, "Cannot load {}: {}", name, reason ? reason : "unknown error");
+        dlopen_error = fmt::format("Cannot load {}: {}", name, reason ? reason : "unknown error");
+        return nullptr;
     }
 
     /// Make the new objects visible to the lock-free `dl_iterate_phdr` that C++ exception unwinding uses, and to
@@ -123,7 +124,16 @@ const RadosAPI & RadosAPI::instance(const String & library)
     refreshLoadedObjects();
 
     api = fromResolver([](void * h, const char * symbol) { return dlsym(h, symbol); }, handle);
-    return api;
+    return &api;
+}
+
+const RadosAPI & RadosAPI::instance(const String & library)
+{
+    String dlopen_error;
+    const RadosAPI * api = tryInstance(dlopen_error, library);
+    if (!api)
+        throw Exception(ErrorCodes::CANNOT_DLOPEN, "{}", dlopen_error);
+    return *api;
 }
 
 void RadosAPI::refreshLoadedObjects()
@@ -163,6 +173,11 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver, void *)
 }
 
 const RadosAPI & RadosAPI::instance(const String &)
+{
+    throwDisabled();
+}
+
+const RadosAPI * RadosAPI::tryInstance(String &, const String &)
 {
     throwDisabled();
 }

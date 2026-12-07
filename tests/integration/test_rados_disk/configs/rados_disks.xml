@@ -1,0 +1,50 @@
+<clickhouse>
+    <!-- Two `rados` disks of the configuration for the smoke tests of plan item P1R.12, one per replica: each has its
+         own tenant, so its own namespace, and the two replicas of a `ReplicatedMergeTree` table keep full copies. -->
+    <storage_configuration>
+        <disks>
+            <rados_replica1>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p1r12</namespace_prefix>
+                <tenant>replica1</tenant>
+                <stripe_size>65536</stripe_size>
+            </rados_replica1>
+            <rados_replica2>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p1r12</namespace_prefix>
+                <tenant>replica2</tenant>
+                <stripe_size>65536</stripe_size>
+            </rados_replica2>
+        </disks>
+        <policies>
+            <rados_replica1>
+                <volumes>
+                    <main>
+                        <disk>rados_replica1</disk>
+                    </main>
+                </volumes>
+            </rados_replica1>
+            <rados_replica2>
+                <volumes>
+                    <main>
+                        <disk>rados_replica2</disk>
+                    </main>
+                </volumes>
+            </rados_replica2>
+        </policies>
+    </storage_configuration>
+</clickhouse>
