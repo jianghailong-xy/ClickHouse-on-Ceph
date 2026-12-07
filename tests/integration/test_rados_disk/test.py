@@ -109,6 +109,141 @@ def native_rados(started_cluster):
     return started_cluster
 
 
+def test_clickhouse_cephx_tenant_roles(native_rados):
+    pool = "clickhouse-data"
+    namespace = "integration/alice"
+    reader = "client.p1r11-disk-reader"
+    writer = "client.p1r11-disk-writer"
+    other_writer = "client.p1r11-disk-bob"
+
+    def provision(client, mode, tenant_namespace):
+        keyring = f"/export/ceph.{client}.keyring"
+        native_rados.exec_in_ceph(
+            [
+                "ceph", "auth", "get-or-create", client, "mon", "allow r",
+                "osd", f'allow {mode} pool={pool} namespace="{tenant_namespace}"',
+                "-o", keyring,
+            ]
+        )
+        native_rados.exec_in_ceph(["chmod", "644", keyring])
+
+    provision(reader, "r", namespace)
+    provision(writer, "rw", namespace)
+    provision(other_writer, "rw", "integration/bob")
+
+    table = "cephx_roles"
+    writer_disk = "cephx_writer"
+
+    def disk(name, client, readonly=False, skip_access_check=False):
+        return f"""disk(
+            name = '{name}', type = 'object_storage', object_storage_type = 'rados',
+            metadata_type = 'local', ceph_conf = '/etc/ceph/ceph.conf',
+            client_name = '{client}', keyring = '/etc/ceph/ceph.{client}.keyring',
+            data_pool = '{pool}', namespace_prefix = 'integration', tenant = 'alice',
+            readonly = {int(readonly)}, max_pool_used_ratio = 0.85, wait_for_blob_removal = 0,
+            skip_access_check = {int(skip_access_check)}
+        )"""
+
+    def merge_tree(disk_expression):
+        return f"(n UInt64) ENGINE = MergeTree ORDER BY n SETTINGS disk = {disk_expression}"
+
+    writer_engine = merge_tree(disk(writer_disk, writer))
+    node.query(f"CREATE TABLE {table} {writer_engine}")
+    node.query(f"SYSTEM STOP MERGES {table}")
+    node.query(f"INSERT INTO {table} VALUES (1), (2)", settings=SYNC_INSERT)
+    node.query(f"INSERT INTO {table} VALUES (3), (4)", settings=SYNC_INSERT)
+    node.query(f"SYSTEM START MERGES {table}")
+    node.query(f"OPTIMIZE TABLE {table} FINAL")
+    expected = "4\t10\n"
+    assert node.query(f"SELECT count(), sum(n) FROM {table}") == expected
+    part = node.query(f"SELECT name FROM system.parts WHERE table = '{table}' AND active").strip()
+    assert part.endswith("_1")
+
+    # Exercise the writer's quota poller as well as its OSD caps. Require the
+    # disk's admission error, not the separate OSD quota error.
+    def pool_is_full():
+        pools = ceph_json(native_rados, "osd", "pool", "ls", "detail")
+        return any(p["pool_name"] == pool and "full" in p["flags_names"].split(",") for p in pools)
+
+    set_quota(native_rados, "max_objects", 1)
+    try:
+        wait_condition(pool_is_full, bool, max_attempts=60, delay=0.5)
+
+        def insert_error():
+            _, error = node.query_and_get_answer_with_error(
+                f"INSERT INTO {table} VALUES (5)", settings=SYNC_INSERT
+            )
+            return error
+
+        error = wait_condition(
+            insert_error, lambda e: "exceeds max_pool_used_ratio" in e,
+            max_attempts=60, delay=0.5,
+        )
+        assert "NOT_ENOUGH_SPACE" in error
+    finally:
+        set_quota(native_rados, "max_objects", 0)
+
+    error = node.query_and_get_error(
+        f"CREATE TABLE forbidden_cephx {merge_tree(disk('cephx_wrong_tenant', other_writer))}"
+    )
+    assert "ACCESS_DENIED" in error and "RADOS" in error
+
+    table_uuid = node.query(f"SELECT uuid FROM system.tables WHERE name = '{table}'").strip()
+    metadata = node.query(f"SELECT path FROM system.disks WHERE name = '{writer_disk}'").strip().rstrip("/")
+    keys = node.query(
+        f"SELECT DISTINCT remote_path FROM system.remote_data_paths WHERE disk_name = '{writer_disk}' "
+        f"AND local_path LIKE '%/{part}/%' ORDER BY remote_path"
+    ).splitlines()
+    assert keys
+
+    def attach_with_copy(name, expression, detached=False):
+        # Local metadata contains the object pointers. Attach a copy under a new
+        # UUID, since the writer table still owns its original UUID.
+        new_uuid = node.query("SELECT generateUUIDv4()").strip()
+        destination = metadata.rsplit("/", 1)[0] + f"/{name}/store/{new_uuid[:3]}"
+        node.exec_in_container(["mkdir", "-p", destination])
+        node.exec_in_container(
+            ["cp", "-a", f"{metadata}/store/{table_uuid[:3]}/{table_uuid}", f"{destination}/{new_uuid}"]
+        )
+        if detached:
+            copied_table = f"{destination}/{new_uuid}"
+            node.exec_in_container(["mv", f"{copied_table}/{part}", f"{copied_table}/detached/{part}"])
+        node.query(f"ATTACH TABLE {name} UUID '{new_uuid}' {merge_tree(expression)}")
+
+    attach_with_copy("cephx_reader", disk("cephx_reader", reader, readonly=True))
+    assert node.query("SELECT count(), sum(n) FROM cephx_reader") == expected
+
+    # The ordinary startup write probe would reject these credentials before
+    # reaching removal. Skip that probe for this deliberately misconfigured disk.
+    attach_with_copy(
+        "cephx_reader_writable",
+        disk("cephx_reader_writable", reader, skip_access_check=True),
+        detached=True,
+    )
+    node.query(
+        f"ALTER TABLE cephx_reader_writable DROP DETACHED PART '{part}' SETTINGS allow_drop_detached = 1"
+    )
+
+    # DROP DETACHED commits the local metadata deletion and queues physical
+    # removal. The storage exception is reported by the blob remover, not by
+    # the SQL client. Require a permission exception for this part's objects.
+    def removal_errors():
+        return node.query(
+            "SELECT last_error_message FROM system.errors "
+            "WHERE name = 'ACCESS_DENIED' AND last_error_message LIKE 'RADOS removal of %'"
+        )
+
+    error = wait_condition(
+        removal_errors, lambda e: any(f"removal of {key} " in e for key in keys),
+        max_attempts=20, delay=0.2,
+    )
+    assert "Operation not permitted" in error or "Permission denied" in error, error
+    existing = native_rados.exec_in_ceph(
+        ["rados", "-n", "client.clickhouse-gc", "-p", pool, "-N", namespace, "ls"]
+    ).splitlines()
+    assert set(keys) <= set(existing)
+
+
 def create_fault_test_table(table, ratio=1, timeout_ms=3000):
     node.query(
         f"""
