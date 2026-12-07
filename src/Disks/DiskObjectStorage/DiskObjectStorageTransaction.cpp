@@ -6,6 +6,7 @@
 #if USE_RADOS
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 #include <Common/CurrentThread.h>
+#include <Interpreters/Context.h>
 #endif
 #include <IO/ForkWriteBuffer.h>
 #include <IO/ReadSettings.h>
@@ -749,7 +750,10 @@ void DiskObjectStorageTransaction::undo() noexcept
 {
     /// Keep the retries of this cleanup when the query or merge is cancelled: nothing removes orphaned blobs later.
 #if USE_RADOS
-    const bool query_cancelled = CurrentThread::isInitialized() && CurrentThread::get().isQueryCanceled();
+    /// A part destructor can already be blocking cancellation exceptions. The query's kill state
+    /// is still visible and lets RADOS defer the cleanup without changing the blocker.
+    const auto query_context = CurrentThread::tryGetQueryContext();
+    const bool query_cancelled = query_context && query_context->isCurrentQueryKilled();
 #endif
     ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
