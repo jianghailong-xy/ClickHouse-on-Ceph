@@ -3,6 +3,11 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorageTransaction.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
+#if USE_RADOS
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
+#include <Common/CurrentThread.h>
+#include <Interpreters/Context.h>
+#endif
 #include <IO/ForkWriteBuffer.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBuffer.h>
@@ -744,6 +749,12 @@ TransactionCommitOutcomeVariant DiskObjectStorageTransaction::tryCommit(const Tr
 void DiskObjectStorageTransaction::undo() noexcept
 {
     /// Keep the retries of this cleanup when the query or merge is cancelled: nothing removes orphaned blobs later.
+#if USE_RADOS
+    /// A part destructor can already be blocking cancellation exceptions. The query's kill state
+    /// is still visible and lets RADOS defer the cleanup without changing the blocker.
+    const auto query_context = CurrentThread::tryGetQueryContext();
+    const bool query_cancelled = query_context && query_context->isCurrentQueryKilled();
+#endif
     ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
     for (const auto & [location, blobs] : written_blobs)
@@ -765,6 +776,16 @@ void DiskObjectStorageTransaction::undo() noexcept
         {
             try
             {
+#if USE_RADOS
+                if (query_cancelled)
+                {
+                    if (auto * rados = dynamic_cast<RadosObjectStorage *>(object_storage.get()))
+                    {
+                        rados->scheduleRollbackCleanup(blobs);
+                        continue;
+                    }
+                }
+#endif
                 object_storage->removeObjectsIfExist(blobs);
             }
             catch (...)

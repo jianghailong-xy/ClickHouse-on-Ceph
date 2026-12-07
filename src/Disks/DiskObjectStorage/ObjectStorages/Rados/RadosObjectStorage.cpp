@@ -4,19 +4,26 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/WriteBufferFromRados.h>
 
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/logger_useful.h>
+#include <Common/noexcept_scope.h>
 #include <Common/thread_local_rng.h>
+#include <Formats/FormatSettings.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <IO/copyData.h>
 
+#include <Poco/JSON/Object.h>
+#include <Poco/JSON/Parser.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
 #include <base/errnoToString.h>
@@ -30,6 +37,13 @@
 #include <charconv>
 #include <cstring>
 #include <random>
+
+namespace CurrentMetrics
+{
+    extern const Metric RadosRollbackThreads;
+    extern const Metric RadosRollbackThreadsActive;
+    extern const Metric RadosRollbackThreadsScheduled;
+}
 
 namespace ProfileEvents
 {
@@ -202,6 +216,8 @@ RadosSettings RadosSettings::fromConfig(const Poco::Util::AbstractConfiguration 
     if (settings.max_inflight_ops == 0)
         throw Exception(ErrorCodes::ARGUMENT_OUT_OF_BOUND, "The setting `max_inflight_ops` of a rados disk must be positive");
     settings.op_timeout_ms = config.getUInt64(config_prefix + ".op_timeout_ms", settings.op_timeout_ms);
+    if (!settings.op_timeout_ms)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The setting `op_timeout_ms` of a rados disk must be positive");
     settings.max_pool_used_ratio = config.getDouble(config_prefix + ".max_pool_used_ratio", settings.max_pool_used_ratio);
     if (!(settings.max_pool_used_ratio > 0 && settings.max_pool_used_ratio <= 1))
         throw Exception(
@@ -249,13 +265,10 @@ RadosCluster::RadosCluster(const RadosSettings & settings)
             set("keyring", settings.keyring);
 
         /// Before `rados_connect`: they apply to the whole handle (section 4.7). Ceph takes whole seconds.
-        if (settings.op_timeout_ms)
-        {
-            const String seconds = std::to_string((settings.op_timeout_ms + 999) / 1000);
-            set("rados_osd_op_timeout", seconds);
-            set("rados_mon_op_timeout", seconds);
-            set("client_mount_timeout", seconds);
-        }
+        const String seconds = std::to_string(settings.op_timeout_ms / 1000 + (settings.op_timeout_ms % 1000 != 0));
+        set("rados_osd_op_timeout", seconds);
+        set("rados_mon_op_timeout", seconds);
+        set("client_mount_timeout", seconds);
 
         if (int rc = rados.connect(cluster); rc < 0)
             throw Exception(
@@ -313,6 +326,54 @@ rados_ioctx_t RadosCluster::getIoCtx(const String & pool, const String & nspace)
     rados.ioctx_set_namespace(ioctx, nspace.c_str());
     it->second = ioctx;
     return ioctx;
+}
+
+double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) const
+{
+    WriteBufferFromOwnString command;
+    writeString(R"({"prefix":"osd pool get-quota","pool":)", command);
+    writeJSONString(pool, command, {});
+    writeString(R"(,"format":"json"})", command);
+    const char * command_ptr = command.str().c_str();
+    char * reply = nullptr;
+    size_t reply_size = 0;
+    SCOPE_EXIT(if (reply) rados.buffer_free(reply));
+    int rc = rados.mon_command(cluster, &command_ptr, 1, nullptr, 0, &reply, &reply_size, nullptr, nullptr);
+    if (rc < 0)
+        throw Exception(errorCodeFor(rc), "Cannot get the quota of RADOS pool '{}': {}", pool, errnoToString(-rc));
+    if (!reply || !reply_size)
+        throw Exception(ErrorCodes::RADOS_ERROR, "Ceph returned an empty quota for RADOS pool '{}'", pool);
+
+    Poco::JSON::Parser parser;
+    const auto quota = parser.parse(String(reply, reply_size)).extract<Poco::JSON::Object::Ptr>();
+    if (!quota)
+        throw Exception(ErrorCodes::RADOS_ERROR, "Ceph returned an invalid quota for RADOS pool '{}'", pool);
+    const auto byte_limit = quota->getValue<UInt64>("quota_max_bytes");
+    const auto object_limit = quota->getValue<UInt64>("quota_max_objects");
+    double byte_ratio = 0;
+    if (byte_limit)
+    {
+        /// Ceph enforces byte quotas on logical bytes, not the raw allocation reported by the pool stats.
+        byte_ratio = static_cast<double>(quota->getValue<UInt64>("current_num_bytes")) / static_cast<double>(byte_limit);
+    }
+    else
+    {
+        rados_pool_stat_t usage{};
+        rc = rados.ioctx_pool_stat(ioctx, &usage);
+        if (rc < 0)
+            throw Exception(errorCodeFor(rc), "Cannot get RADOS pool '{}' usage: {}", pool, errnoToString(-rc));
+        rados_cluster_stat_t capacity{};
+        rc = rados.cluster_stat(cluster, &capacity);
+        if (rc < 0)
+            throw Exception(errorCodeFor(rc), "Cannot get RADOS cluster capacity: {}", errnoToString(-rc));
+        if (!capacity.kb)
+            throw Exception(ErrorCodes::RADOS_ERROR, "Ceph reports zero cluster capacity");
+        byte_ratio = static_cast<double>(usage.num_bytes) / (1024.0 * static_cast<double>(capacity.kb));
+    }
+    const double object_ratio = object_limit
+        ? static_cast<double>(quota->getValue<UInt64>("current_num_objects")) / static_cast<double>(object_limit)
+        : 0.0;
+    return std::max(byte_ratio, object_ratio);
 }
 
 String RadosCluster::getFSID() const
@@ -785,8 +846,82 @@ RadosObjectStorage::RadosObjectStorage(String disk_name_, RadosSettings settings
     : disk_name(std::move(disk_name_))
     , settings(std::move(settings_))
     , objects(connect(disk_name, settings))
+    , rollback_pool(
+        CurrentMetrics::RadosRollbackThreads,
+        CurrentMetrics::RadosRollbackThreadsActive,
+        CurrentMetrics::RadosRollbackThreadsScheduled,
+        1, 1, 64)
 {
     objects.checkLayout(settings.read_only);
+    if (!settings.read_only && settings.max_pool_used_ratio < 1.0)
+        poller = ThreadFromGlobalPool([this] { pollPoolUsage(); });
+}
+
+RadosObjectStorage::~RadosObjectStorage()
+{
+    shutdown();
+    NOEXCEPT_SCOPE({ rollback_pool.wait(); });
+}
+
+void RadosObjectStorage::shutdown()
+{
+    {
+        std::lock_guard lock(poll_mutex);
+        stop_polling = true;
+    }
+    poll_wakeup.notify_one();
+    if (poller.joinable())
+        poller.join();
+}
+
+void RadosObjectStorage::pollPoolUsage()
+{
+    std::unique_lock lock(poll_mutex);
+    while (!stop_polling)
+    {
+        lock.unlock();
+        try
+        {
+            pool_used_ratio.store(objects.getCluster()->getPoolUsedRatio(settings.data_pool, objects.getIoCtx()), std::memory_order_relaxed);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLogger("RadosObjectStorage"), "Cannot refresh RADOS pool usage for disk " + disk_name);
+        }
+        lock.lock();
+        poll_wakeup.wait_for(lock, std::chrono::seconds(5), [this] { return stop_polling; });
+    }
+}
+
+void RadosObjectStorage::checkInsertSpace() const
+{
+    const double ratio = pool_used_ratio.load(std::memory_order_relaxed);
+    if (ratio > settings.max_pool_used_ratio)
+        throw Exception(
+            ErrorCodes::NOT_ENOUGH_SPACE,
+            "RADOS disk '{}' pool '{}' used ratio {} exceeds max_pool_used_ratio {}",
+            disk_name, settings.data_pool, ratio, settings.max_pool_used_ratio);
+}
+
+void RadosObjectStorage::scheduleRollbackCleanup(const StoredObjects & blobs)
+{
+    if (blobs.empty())
+        return;
+
+    /// Rollback owns these unpublished keys. Do not let an unavailable OSD hold a cancelled query
+    /// for a timeout on every removal. The pool is joined before the striped object store is destroyed.
+    if (!rollback_pool.trySchedule([this, blobs]
+    {
+        try
+        {
+            removeObjectsIfExist(blobs);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLogger("RadosObjectStorage"), "Asynchronous rollback failed for disk " + disk_name);
+        }
+    }))
+        throw Exception(ErrorCodes::RADOS_ERROR, "RADOS disk '{}' could not enqueue rollback cleanup", disk_name);
 }
 
 RadosStripedObjects RadosObjectStorage::connect(const String & disk_name, const RadosSettings & settings)

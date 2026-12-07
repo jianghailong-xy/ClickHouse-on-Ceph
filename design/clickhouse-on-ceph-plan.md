@@ -109,7 +109,8 @@ Exit:
 - [ ] Manifest conformance suite passes on the omap layout.
 - [ ] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
       erasure-coded data pool without `allow_ec_overwrites`.
-- [ ] Full-pool test returns `NOT_ENOUGH_SPACE`; OSD-timeout test returns a retryable exception; neither hangs.
+- [x] Full-pool test returns `NOT_ENOUGH_SPACE`; OSD-timeout test returns a retryable exception; neither hangs (
+      `P1R.8`: Ceph pool-quota and stopped-OSD integration tests).
 - [ ] Throughput benchmark against RGW S3 published.
 - [ ] ASan run of the RADOS tests is clean.
 
