@@ -3,6 +3,10 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorageTransaction.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
+#if USE_RADOS
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
+#include <Common/CurrentThread.h>
+#endif
 #include <IO/ForkWriteBuffer.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBuffer.h>
@@ -17,7 +21,6 @@
 #include <Disks/IDisk.h>
 
 #include <Common/ElapsedTimeProfileEventIncrement.h>
-#include <Common/CurrentThread.h>
 #include <Common/Logger.h>
 #include <Common/checkStackSize.h>
 #include <Common/logger_useful.h>
@@ -745,7 +748,9 @@ TransactionCommitOutcomeVariant DiskObjectStorageTransaction::tryCommit(const Tr
 void DiskObjectStorageTransaction::undo() noexcept
 {
     /// Keep the retries of this cleanup when the query or merge is cancelled: nothing removes orphaned blobs later.
+#if USE_RADOS
     const bool query_cancelled = CurrentThread::isInitialized() && CurrentThread::get().isQueryCanceled();
+#endif
     ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
     for (const auto & [location, blobs] : written_blobs)
@@ -767,7 +772,17 @@ void DiskObjectStorageTransaction::undo() noexcept
         {
             try
             {
-                object_storage->removeRolledBackObjects(blobs, query_cancelled);
+#if USE_RADOS
+                if (query_cancelled)
+                {
+                    if (auto * rados = dynamic_cast<RadosObjectStorage *>(object_storage.get()))
+                    {
+                        rados->scheduleRollbackCleanup(blobs);
+                        continue;
+                    }
+                }
+#endif
+                object_storage->removeObjectsIfExist(blobs);
             }
             catch (...)
             {

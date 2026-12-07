@@ -904,13 +904,10 @@ void RadosObjectStorage::checkInsertSpace() const
             disk_name, settings.data_pool, ratio, settings.max_pool_used_ratio);
 }
 
-void RadosObjectStorage::removeRolledBackObjects(const StoredObjects & blobs, bool query_cancelled)
+void RadosObjectStorage::scheduleRollbackCleanup(const StoredObjects & blobs)
 {
-    if (!query_cancelled || blobs.empty())
-    {
-        removeObjectsIfExist(blobs);
+    if (blobs.empty())
         return;
-    }
 
     /// Rollback owns these unpublished keys. Do not let an unavailable OSD hold a cancelled query
     /// for a timeout on every removal. The pool is joined before the striped object store is destroyed.

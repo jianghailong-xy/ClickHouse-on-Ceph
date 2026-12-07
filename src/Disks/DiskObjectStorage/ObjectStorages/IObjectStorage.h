@@ -600,15 +600,6 @@ public:
     }
 #endif
 
-    /// Optional admission limit for inserts. Does not limit merges or other maintenance.
-    virtual void checkInsertSpace() const {}
-
-    /// Only for rollback of unpublished objects. Ordinary removals retain their synchronous semantics.
-    virtual void removeRolledBackObjects(const StoredObjects & objects, bool /* query_cancelled */)
-    {
-        removeObjectsIfExist(objects);
-    }
-
     /// Returns the inner (unwrapped) object storage for decorator types such as `CachedObjectStorage`.
     /// Returns nullptr for non-decorator types, meaning this storage is already the base.
     virtual ObjectStoragePtr getUnderlying() { return nullptr; }

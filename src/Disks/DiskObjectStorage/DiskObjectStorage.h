@@ -203,7 +203,6 @@ public:
     void applyNewSettings(const Poco::Util::AbstractConfiguration & config, ContextPtr context, const String & config_prefix, const DisksMap & map) override;
 
     ObjectStoragePtr getObjectStorage() override;
-    void checkInsertSpace() override;
 
     std::unordered_map<Location, ObjectStoragePtr> getObjectStorages() const { return object_storages->getRegistry(); }
 

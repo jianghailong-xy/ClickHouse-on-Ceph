@@ -304,8 +304,10 @@ public:
 
     void shutdown() override;
 
-    void checkInsertSpace() const override;
-    void removeRolledBackObjects(const StoredObjects & blobs, bool query_cancelled) override;
+    /// The MergeTree insert path calls this before creating the part. Merges do not use the guard.
+    void checkInsertSpace() const;
+    /// Only for unpublished keys from a cancelled query. Never blocks on Ceph.
+    void scheduleRollbackCleanup(const StoredObjects & blobs);
 
     void startup() override {}
 
