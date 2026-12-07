@@ -3,10 +3,17 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+
+namespace DB::FailPoints
+{
+    extern const char scmt_m_intent_after[];
+}
 
 namespace DB::ErrorCodes
 {
@@ -62,6 +69,7 @@ Blobset Blobset::create(
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefsPath(root, id), "", zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
     keeper.multi(ops);
+    fiu_do_on(FailPoints::scmt_m_intent_after, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
     return Blobset(id);
 }
 

@@ -198,7 +198,7 @@ private:
 
 std::shared_ptr<ICatalogMetaStore> createPlainCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root)
 {
-    auto prefix = catalog_root;
+    String prefix = (std::filesystem::path(storage->getCommonKeyPrefix()) / catalog_root).lexically_normal();
     if (!prefix.empty() && !prefix.ends_with('/'))
         prefix += '/';
     return std::make_shared<CatalogMetaStorePlain>(std::move(storage), prefix + "meta/");

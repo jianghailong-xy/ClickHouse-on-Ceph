@@ -13,6 +13,7 @@ public:
     BlobsetJournal(Blobset blobset_, std::shared_ptr<ICatalogMetaStore> store_)
         : blobset(blobset_), store(std::move(store_)) {}
 
+    String manifestKey(const UUID & part) const { return blobset.manifestKey(part); }
     String allocateBlob() const;
     String recordManifest(const UUID & part) const;
 
