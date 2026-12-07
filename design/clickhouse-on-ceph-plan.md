@@ -141,7 +141,8 @@ Exit:
 
 - [ ] P1 exit criteria hold on `rados` (stateless suite, 3-node test, GC tests).
 - [ ] P2 exit criteria hold on `rados`.
-- [ ] GC runs with its own cephx user; query nodes cannot delete with their keyring configuration (§4.10).
+- [ ] GC runs with its own cephx user. Read-only query credentials cannot delete; tenant writer credentials
+      cannot delete across tenant namespaces. The catalog engine routes physical deletion only through GC (§4.10).
 - [ ] Pool-wide orphan scan with PG slices completes on a pool with at least 10 million objects within a recorded
       time.
 - [ ] Meta pool omap usage per part measured.
