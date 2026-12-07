@@ -1,0 +1,54 @@
+# Shared-engine CI guard (`P1.26`) {#ceph-performance-guard}
+
+The **Ceph performance guard** checks same-repository PRs targeting `master` or the Ceph project branch. It
+builds the PR merge revision in Release mode and compares it with the exact [`P0.11` binary](README.md#pinned-commit).
+Unlike the upstream rolling-reference job, this reference never advances with the base branch. External-fork
+code does not run on the dedicated runner.
+
+## Runner {#runner}
+
+Use a dedicated, repository-scoped Linux x86-64 runner labeled `ceph-performance-nvme` on the
+[`P0.11` hardware](README.md#hardware), with its workspace and results directory on the local NVMe.
+Run one job at a time, and do not run other services or benchmarks alongside it. Install Git, CMake, Ninja,
+`ccache`, Clang 23 and its LLVM tools, `curl`, and Python 3 with `clickhouse-driver` and SciPy. Place the
+published `P0.11` binary at `/work/perf/bin/clickhouse` and the pinned MinIO binary at `/work/perf/bin/minio`.
+The script verifies the baseline SHA-256 and the MinIO release before starting a server. No remote datasets
+or storage credentials are needed. Keep ports 9000, 8123, 9181, 9234, 11111 and 11112 free.
+
+## Coverage and verdict {#coverage-and-verdict}
+
+| Workload | What it exercises |
+|---|---|
+| `ceph/shared_merge_tree.xml` | Partition pruning and full reads over 256 wide parts containing 1,048,576 deterministic rows per engine. Tests the shared `MergeTreeData` and part metadata/storage paths on local `MergeTree` and on `ReplicatedMergeTree` using MinIO with a 2 GiB filesystem cache. |
+| `system_clusters_replicated_databases.xml` | Keeper-backed `DatabaseReplicated` cluster-state lookup across 100 databases, with and without a cluster filter. |
+
+The same XML and server settings are used for both revisions. ClickHouse (with embedded Keeper) and MinIO run
+on loopback. The baseline goes first, the candidate second, each with a fresh data directory. After the harness
+warms each query, it takes ten timed samples per query and revision. The job fails on a slower median by at least
+10% with Welch's t-test at `p ≤ 0.01`. Noisy results that do not meet the significance cutoff are reported as
+`unstable`, not as confirmed regressions. Failed queries, invalid or missing samples, and empty comparisons
+also fail the job.
+
+The workflow uploads both sets of raw `perf.py` TSVs, the comparison with medians and min–max ranges,
+the server settings, build and harness logs, binary hashes, and a description of the machine. The gate covers
+only the named workloads. It does not substitute for the new-engine targets of `P0.12` or the full benchmark of
+`P6.6`.
+
+## Reproduce {#reproduce}
+
+After building the candidate in-tree with the options in the workflow, run on the dedicated machine:
+
+```sh
+bash ci/jobs/scripts/perf/ceph_guard.sh \
+  /work/perf/bin/clickhouse build/programs/clickhouse /work/perf/bin/minio \
+  "$(git rev-parse HEAD)" build/ceph-guard-repro > build/ceph-guard-repro.log 2>&1
+```
+
+Choose a new results directory each time. To replay the verdict for the shared `MergeTree` workload:
+
+```sh
+python3 tests/performance/scripts/compare_perf_tsv.py \
+  --guard --min-relative-change 0.10 --alpha 0.01 --min-samples-for-ttest 10 \
+  --baseline build/ceph-guard-repro/baseline.shared_merge_tree.tsv \
+  --contender build/ceph-guard-repro/candidate.shared_merge_tree.tsv
+```
