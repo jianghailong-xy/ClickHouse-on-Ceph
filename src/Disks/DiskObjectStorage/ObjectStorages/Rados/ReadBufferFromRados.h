@@ -35,6 +35,10 @@ public:
 
     off_t getPosition() override { return static_cast<off_t>(offset - available()); }
 
+    /// The filesystem cache (`CachedOnDiskReadBufferFromFile`) compares it with its offsets to reuse a reader, and
+    /// `ReadBufferFromRemoteFSGather` checks it (a `chassert`, so only in debug and sanitizer builds).
+    size_t getFileOffsetOfBufferEnd() const override { return offset; }
+
     off_t seek(off_t off, int whence) override;
 
     void setReadUntilPosition(size_t position) override;
