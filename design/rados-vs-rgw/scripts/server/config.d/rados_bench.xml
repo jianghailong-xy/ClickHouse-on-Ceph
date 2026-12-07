@@ -1,0 +1,108 @@
+<!-- P1R.15 throughput benchmark: one server, no Keeper, two object storage disks on the same single-host Ceph
+     cluster: `rados` (librados, design section 4) and `rgw_s3` (an `s3` disk on the RADOS Gateway). Neither has a
+     filesystem cache, so every read of part data goes to Ceph. `${...}` placeholders are substituted by
+     run_rados_bench.sh. -->
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>${WORK}/ch/log/clickhouse-server.log</log>
+        <errorlog>${WORK}/ch/log/clickhouse-server.err.log</errorlog>
+        <console>0</console>
+    </logger>
+
+    <path>${WORK}/ch/data/</path>
+    <tmp_path>${WORK}/ch/tmp/</tmp_path>
+    <user_files_path>${WORK}/data/</user_files_path>
+    <format_schema_path>${WORK}/ch/format_schemas/</format_schema_path>
+
+    <max_server_memory_usage>${MAX_SERVER_MEMORY}</max_server_memory_usage>
+    <mark_cache_size>1073741824</mark_cache_size>
+
+    <merge_tree>
+        <old_parts_lifetime>30</old_parts_lifetime>
+    </merge_tree>
+
+    <query_log replace="1">
+        <database>system</database>
+        <table>query_log</table>
+        <flush_interval_milliseconds>1000</flush_interval_milliseconds>
+    </query_log>
+    <part_log replace="1">
+        <database>system</database>
+        <table>part_log</table>
+        <flush_interval_milliseconds>1000</flush_interval_milliseconds>
+    </part_log>
+
+    <storage_configuration>
+        <disks>
+            <rados>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <metadata_path>${WORK}/ch/disks/rados/</metadata_path>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p1r15</namespace_prefix>
+                <tenant>${RUN_ID}</tenant>
+                <!-- Defaults spelled out: 4 MiB stripes (the RGW stripe size as well), 64 operations in flight. -->
+                <stripe_size>4194304</stripe_size>
+                <max_inflight_ops>64</max_inflight_ops>
+            </rados>
+            <!-- The `rados` disk with one blob per removal task of the blob killer (instead of 100), so that the
+                 removals of one DROP run on many threads: only the `removal` phase uses it, to test whether serial
+                 removal is what makes `rados` slower to remove than `rgw_s3` (one `DeleteObjects` per 100 blobs). -->
+            <rados_par>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <metadata_path>${WORK}/ch/disks/rados_par/</metadata_path>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p1r15</namespace_prefix>
+                <tenant>${RUN_ID}-par</tenant>
+                <stripe_size>4194304</stripe_size>
+                <max_inflight_ops>64</max_inflight_ops>
+                <data_background_cleanup>
+                    <blobs_in_task>1</blobs_in_task>
+                    <max_blobs_in_task>1</max_blobs_in_task>
+                </data_background_cleanup>
+            </rados_par>
+            <rgw_s3>
+                <type>s3</type>
+                <endpoint>${RGW_URL}/${RGW_BUCKET}/p1r15/${RUN_ID}/</endpoint>
+                <access_key_id>${RGW_ACCESS_KEY}</access_key_id>
+                <secret_access_key>${RGW_SECRET_KEY}</secret_access_key>
+                <metadata_path>${WORK}/ch/disks/rgw_s3/</metadata_path>
+            </rgw_s3>
+        </disks>
+        <policies>
+            <rados>
+                <volumes>
+                    <main>
+                        <disk>rados</disk>
+                    </main>
+                </volumes>
+            </rados>
+            <rados_par>
+                <volumes>
+                    <main>
+                        <disk>rados_par</disk>
+                    </main>
+                </volumes>
+            </rados_par>
+            <rgw_s3>
+                <volumes>
+                    <main>
+                        <disk>rgw_s3</disk>
+                    </main>
+                </volumes>
+            </rgw_s3>
+        </policies>
+    </storage_configuration>
+</clickhouse>
