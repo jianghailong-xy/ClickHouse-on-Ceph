@@ -27,7 +27,9 @@
 #include <Interpreters/Context.h>
 #include <Common/LoggingFormatStringHelpers.h>
 #include <Common/RemoteHostFilter.h>
+#include <Common/FilesystemIsolation.h>
 #include <Common/StringUtils.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/logger_useful.h>
 
 #include <Common/Macros.h>
@@ -63,6 +65,8 @@ namespace ErrorCodes
     extern const int UNKNOWN_ELEMENT_IN_CONFIG;
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
+    extern const int INVALID_CONFIG_PARAMETER;
+    extern const int CANNOT_DLOPEN;
 }
 
 #if USE_AWS_S3
@@ -417,11 +421,44 @@ static void registerRadosObjectStorage(ObjectStorageFactory & factory)
         const ContextPtr & /* context */,
         bool /* run_access_check */,
         bool /* run_local_paths_check */,
-        RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
+        RemoteHostFilterCheck remote_host_filter_check) -> ObjectStoragePtr
     {
         /// First, so that an unsupported build says so rather than complaining about the settings.
-        RadosAPI::instance();
-        return std::make_shared<RadosObjectStorage>(name, RadosSettings::fromConfig(config, config_prefix));
+        String dlopen_error;
+        const RadosAPI * api = RadosAPI::tryInstance(dlopen_error);
+        RadosSettings settings = RadosSettings::fromConfig(config, config_prefix);
+
+        /// A disk of the configuration gets its paths when the server isolates its filesystem
+        /// (`FilesystemIsolationPaths.cpp`); a disk created by a query (or loaded from the metadata of such a table)
+        /// is not known then and sees only what `filesystem_isolation_paths` lists (design section 4.2). Say so
+        /// rather than fail on whichever of the library, `ceph_conf` and the keyring is used first.
+        const bool custom_disk = remote_host_filter_check != RemoteHostFilterCheck::None;
+        const auto isolation = getFilesystemIsolationStatus();
+        if (custom_disk && isolation && isolation->isolated)
+        {
+            VectorWithMemoryTracking<String> missing;
+            if (!api)
+                missing.push_back(fmt::format("the library ({})", dlopen_error));
+            if (!settings.ceph_conf.empty() && !fs::exists(settings.ceph_conf))
+                missing.push_back(fmt::format("`ceph_conf` {}", settings.ceph_conf));
+            if (!settings.keyring.empty() && !fs::exists(settings.keyring))
+                missing.push_back(fmt::format("the keyring {}", settings.keyring));
+            else if (settings.keyring.empty() && !fs::is_directory("/etc/ceph"))
+                missing.push_back("/etc/ceph, where Ceph looks for the keyring");
+            if (!missing.empty())
+                throw Exception(
+                    ErrorCodes::INVALID_CONFIG_PARAMETER,
+                    "The rados disk `{}` is defined in a query, and the server isolates its filesystem (server setting "
+                    "`filesystem_isolation`), which keeps visible only the paths of the disks of its configuration and "
+                    "the ones listed in `filesystem_isolation_paths`. Not visible: {}. List the directories of the "
+                    "shared libraries (/lib, /lib64, /usr/lib, /usr/lib64, /usr/local/lib, and /etc/ld.so.cache), the "
+                    "directory of `ceph_conf` and the one of the keyring in `filesystem_isolation_paths` as "
+                    "`<read_only>` and restart the server, or define the disk in the configuration",
+                    name, fmt::join(missing, "; "));
+        }
+        if (!api)
+            throw Exception(ErrorCodes::CANNOT_DLOPEN, "{}", dlopen_error);
+        return std::make_shared<RadosObjectStorage>(name, std::move(settings));
     });
 }
 

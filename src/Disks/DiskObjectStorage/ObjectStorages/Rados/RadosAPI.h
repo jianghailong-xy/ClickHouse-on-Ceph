@@ -69,6 +69,11 @@ struct RadosAPI
     /// The library name of the first call wins: later calls with another name are ignored.
     static const RadosAPI & instance(const String & library = {});
 
+    /// The same as `instance`, except that a library that does not load returns null and sets `dlopen_error` to the
+    /// reason, so that the caller can say why it may be missing (a `rados` disk created by a query in an isolated
+    /// filesystem, design section 4.2). The other exceptions are thrown as by `instance`.
+    static const RadosAPI * tryInstance(String & dlopen_error, const String & library = {});
+
     /// `major.minor.extra` of the loaded library.
     String versionString() const;
 
