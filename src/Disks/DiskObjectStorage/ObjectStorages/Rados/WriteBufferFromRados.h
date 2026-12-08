@@ -6,6 +6,9 @@
 #include <Common/IThrottler.h>
 #include <Common/PODArray.h>
 #include <Common/Scheduler/ResourceLink.h>
+#include <Common/threadPoolCallbackRunner.h>
+
+#include <future>
 
 namespace DB
 {
@@ -22,6 +25,11 @@ namespace DB
 /// removes them, with `metadata_type = local` they leak (section 4.4).
 ///
 /// Memory: the head, the stripe being filled, and up to `max_inflight_ops` stripes in flight.
+///
+/// The end of the write (the wait for the last stripes, then the head) runs on a thread of the scheduler when the
+/// buffer is pre-finalized, so that the thread producing the data does not wait for Ceph: a part writer pre-finalizes
+/// all its files and then finalizes them, and the heads of the files are written concurrently, as the `s3` disk hands
+/// its uploads to the `VFSWrite` pool. Without `preFinalize`, or without a scheduler, `finalize` does it in place.
 class WriteBufferFromRados final : public WriteBufferFromFileBase
 {
 public:
@@ -30,7 +38,8 @@ public:
         String key_,
         size_t buf_size,
         const WriteSettings & write_settings,
-        size_t max_inflight_ops_);
+        size_t max_inflight_ops_,
+        ThreadPoolCallbackRunnerUnsafe<void> schedule_ = {});
 
     ~WriteBufferFromRados() override;
 
@@ -38,12 +47,24 @@ public:
 
     void sync() override { next(); }
 
+    /// Hands the last stripe over and starts the end of the write on the scheduler, without waiting for it.
+    void preFinalize() override;
+
 private:
     void nextImpl() override;
 
     void finalizeImpl() override;
 
     void cancelImpl() noexcept override;
+
+    /// Hands the last data over: the last stripe, or the head of an object of one stripe.
+    void emitLast();
+
+    /// Waits for every stripe, then writes the head and waits for it (section 4.4).
+    void completeWrite();
+
+    /// Waits for the end of the write started by `preFinalize`, if any, without throwing: before the window is given up.
+    void waitForCompletionJob() noexcept;
 
     /// Hands `current` over: it becomes the head (stripe 0), or a stripe write is started from it.
     void emitCurrent();
@@ -64,6 +85,13 @@ private:
     PODArray<char> current;
     UInt64 stripes_emitted = 0;
     UInt64 total_size = 0;
+
+    const ThreadPoolCallbackRunnerUnsafe<void> schedule;
+    /// Set by `preFinalize`: no more data, the last stripe was handed over.
+    bool last_emitted = false;
+    /// The end of the write running on the scheduler. While it is valid and not ready, the job uses the window, the
+    /// head and the members above, and nothing else here touches them.
+    std::future<void> completion_job;
 };
 
 }

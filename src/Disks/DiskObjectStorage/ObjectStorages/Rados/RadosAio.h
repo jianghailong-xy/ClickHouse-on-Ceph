@@ -48,6 +48,8 @@ public:
     /// Where in the logical object the operation reads or writes, for the owner.
     UInt64 stripe_index = 0;
     UInt64 offset_in_stripe = 0;
+    /// Which item of a batch the operation belongs to, for the owner (the logical object of a batch removal).
+    size_t batch_index = 0;
     /// How many times an operation was started with this record (the retries of a timed out write).
     size_t attempts = 0;
 

@@ -8,12 +8,18 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int LOGICAL_ERROR;
+}
+
 WriteBufferFromRados::WriteBufferFromRados(
     RadosStripedObjects objects_,
     String key_,
     size_t buf_size,
     const WriteSettings & write_settings,
-    size_t max_inflight_ops_)
+    size_t max_inflight_ops_,
+    ThreadPoolCallbackRunnerUnsafe<void> schedule_)
     : WriteBufferFromFileBase(std::min<size_t>(buf_size, objects_.getStripeSize()), nullptr, 0)
     , objects(std::move(objects_))
     , key(std::move(key_))
@@ -21,17 +27,23 @@ WriteBufferFromRados::WriteBufferFromRados(
     , io_scheduling(write_settings.io_scheduling)
     , throttler(write_settings.remote_throttler)
     , window(objects.getCluster()->getReaper(), max_inflight_ops_)
+    , schedule(std::move(schedule_))
 {
 }
 
 WriteBufferFromRados::~WriteBufferFromRados()
 {
-    /// An unfinalized, uncancelled buffer (an exception elsewhere): the stripes in flight go to the reaper.
+    /// An unfinalized, uncancelled buffer (an exception elsewhere): the job of `preFinalize` uses the window, so it ends
+    /// first; then the stripes in flight go to the reaper.
+    waitForCompletionJob();
     window.abandon();
 }
 
 void WriteBufferFromRados::nextImpl()
 {
+    if (last_emitted)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot write to the RADOS object {} after its last stripe was handed over", key);
+
     const char * data = working_buffer.begin();
     size_t remaining = offset();
     while (remaining > 0)
@@ -51,12 +63,51 @@ void WriteBufferFromRados::nextImpl()
     }
 }
 
-void WriteBufferFromRados::finalizeImpl()
+void WriteBufferFromRados::emitLast()
 {
     next();
     if (!current.empty() || stripes_emitted == 0)
         emitCurrent();
+    last_emitted = true;
+}
 
+void WriteBufferFromRados::preFinalize()
+{
+    if (isCanceled() || isFinalized() || last_emitted)
+        return;
+
+    try
+    {
+        emitLast();
+        if (schedule)
+        {
+            /// The job uses only members of this buffer, which waits for the job before it is cancelled or destroyed.
+            completion_job = schedule([this] { completeWrite(); }, Priority{});
+        }
+    }
+    catch (...)
+    {
+        /// As `finalize` does on an error: the stripes in flight go to the reaper.
+        cancel();
+        throw;
+    }
+}
+
+void WriteBufferFromRados::finalizeImpl()
+{
+    if (completion_job.valid())
+    {
+        /// Rethrows the error of the job.
+        completion_job.get();
+        return;
+    }
+    if (!last_emitted)
+        emitLast();
+    completeWrite();
+}
+
+void WriteBufferFromRados::completeWrite()
+{
     /// The head last, after every other stripe completed (section 4.4).
     while (!window.empty())
         completeOldest();
@@ -78,7 +129,16 @@ void WriteBufferFromRados::finalizeImpl()
 
 void WriteBufferFromRados::cancelImpl() noexcept
 {
+    waitForCompletionJob();
     window.abandon();
+}
+
+void WriteBufferFromRados::waitForCompletionJob() noexcept
+{
+    /// The job ends at the latest after `op_timeout_ms` per request, earlier when the query is cancelled, because it
+    /// waits for its operations on behalf of the query. Its error, if any, is dropped: the write is given up.
+    if (completion_job.valid())
+        completion_job.wait();
 }
 
 void WriteBufferFromRados::emitCurrent()
