@@ -1495,12 +1495,57 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   urgent `M-READER-UPDATE`. `listReaderBucketMapEpochs` / `minReaderBucketMapEpoch` read it back for the shard-removal
   wait of `P4.6`. `acquireColocated` gives the tables of one map a single lease.
 - `system.bucket_map`: one row per bucket of every `SharedCatalog*MergeTree` table, with `map_path`, `shared_map`,
-  `epoch`, `oldest_epoch_in_use`, `shard` and `shard_replicas`. Until the storage reads the catalog (`P1.8`, `P1.19`),
-  it shows the in-memory initial map; the storage does not yet register readers, so `readers/*` is written only by the
-  gtest.
-- Verification: `tests/queries/0_stateless/05982_scmt_bucket_map.sql` (SQL side) and
+  `epoch`, `oldest_epoch_in_use`, `shard` and `shard_replicas`. The storage writes step 7 in its `M-TABLE-CREATE`
+  (`P1.9`), runs `M-BUCKET-MAP-SHARED-CREATE` first for a shared map, and loads the map from the catalog at `CREATE`
+  and `ATTACH`; a map that does not match the table's `bucket_count` and `shared_bucket_map` fails closed. The storage
+  does not register readers yet (`P1.13`), so the published epoch reaches `readers/*` only in the gtest.
+- Verification: `tests/queries/0_stateless/05984_scmt_bucket_map.sql` (SQL side) and
   `src/Storages/MergeTree/tests/gtest_bucket_map.cpp` against `TestKeeper` (Keeper writes, unknown outcomes, the epoch
   published through `ReaderRegistry`).
+
+### Changes in `P1.9` (insert commit, 2026-12-10)
+
+- New `SharedCatalogMergeTreeSink.{h,cpp}` and `SharedCatalog/InsertCommit.{h,cpp}`. Writes, by the identifiers of the
+  protocol specification: `M-INSERT` (7.1) is `InsertCommit::run`, its operations in the order of 7.1 (`COMMIT-BLOBSET`,
+  the `T/dedup/<q>` container and hash nodes, `LAYOUT-CHECK`, `ADD-PART`, `GROUP(ADD_PARTS)`); `M-ABANDON-OWN` (8.3) is
+  `InsertCommit::abandonOwn`; `M-INTENT` (8.2) is `P1.7`'s `Blobset::create`. No commit check, fence, rule R1 or horizon
+  rule changed.
+- The reactions to failures follow 7.1. Operation 1 `ZBADVERSION` reads the guard. A `ZNODEEXISTS` on a dedup node
+  drops the parts whose hashes all exist and retries with the same blobset; if nothing remains, the blobset is
+  abandoned and the block is reported as deduplicated. `LAYOUT-CHECK` `ZBADVERSION` and a purged table are definitive
+  (the blobset is abandoned, retryable `ABORTED`). A `ZNODEEXISTS` on a part record or a `ZNONODE` on a reference is a
+  `LOGICAL_ERROR` exception (a violation).
+- An unknown outcome is resolved as in 3.6: `sync`, then read the blobset. Version 0 sends the identical `multi` again;
+  `committed` or `deleting` means applied, and the block numbers come from the log applier through the registered
+  `commit_id` (`P1.4`); `abandoned` means not applied. When `insert_keeper_max_retries` runs out, `M-ABANDON-OWN`
+  makes the outcome definitive (8.3): the insert was not applied (`ABORTED`), or its blobset is `committed` and the
+  applier resolves it. If even the abandonment cannot complete, the result is `UNKNOWN_STATUS_OF_INSERT`. The block number of
+  a part is `2 · seq` of its part node, taken from `path_created`, or from the applied group after an unknown outcome.
+- Before it acknowledges, the sink waits until the tailer has applied the insert's position, then adds the parts
+  locally under their catalog names. An insert block is split into commits of at most `max_parts_per_commit` parts
+  (new engine setting, default 1000), each with its own blobset (I-BS1). The split follows the order of the partitions.
+- Catalog runtime, the minimum the commit needs. `SharedCatalog/CatalogNode.{h,cpp}` is one per process: `M-BOOTSTRAP`
+  (11.3), `M-NODE-START` and `M-NODE-HEARTBEAT` (11.1); a lost registration fails new inserts closed with `ABORTED`.
+  The configuration keys are `shared_catalog.root` (default `/clickhouse/scmt`) and `shared_catalog.node_id`.
+  `StorageSharedCatalogMergeTree` writes `M-TABLE-CREATE` (11.4) without `T/bucket_map` (`P4.3`), runs the log tailer,
+  and reads the local working set. Parts of other nodes and loading at startup are `P1.8` and `P1.13`.
+- The engine requires a single object storage disk (`s3` or `local_blob_storage`, not encrypted). Other disks are
+  rejected with `SUPPORT_IS_DISABLED`. A part with several deduplication hashes (the sub-inserts of an asynchronous
+  insert, also an `INSERT SELECT` under `async_insert = 1` whose blocks were squashed) is rejected with
+  `NOT_IMPLEMENTED` until `P1.10`; a part with one hash commits as a synchronous insert.
+- Defect found and fixed: a `SharedCatalogMergeTree` table had an empty data path (`P1.1`), so its parts were at
+  `<part name>`, and the parts of two tables with the same name shared entries of the mark, uncompressed and primary
+  key caches (a `LOGICAL_ERROR` exception or wrong results on read). The table now keeps the data path its
+  database gives (`store/<prefix>/<uuid>/`); no directory is created there, the path only names the parts.
+- `MergeTreeDataWriter::writeTempPartToStorage` writes a temporary part into storage made by a factory, here
+  `DataPartStorageFromManifest` (`P1.7`), with no reservation and no volume.
+- Byte encodings of the blobset record states, `attempts/<b>`, `T/dedup/<q>/<h>`, `cluster_id`, `gc_generation`, `T`
+  and `T/metadata` added to protocol Appendix A. The `T/metadata` text is provisional until `P2.7`.
+- Failpoints added: `scmt_insert_commit_before_multi` (a connection loss before the `multi` is sent) and
+  `scmt_insert_commit_lose_response` (the `multi` applies and its response is lost).
+- Verification: stateless tests `05982_scmt_insert_commit` (SQL, failpoints, the layout check through
+  `system.zookeeper`) and `05983_scmt_insert_commit_keeper_faults` (`insert_keeper_fault_injection_probability`,
+  exactly-once per deduplication token).
 
 ### Changes in the `P1R.9` follow-up (`clickhouse disks --query` exit code, 2026-12-10)
 

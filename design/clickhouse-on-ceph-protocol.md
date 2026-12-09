@@ -2050,6 +2050,18 @@ Keeper memory per part low (design section 6).
   (1 to 128 of `[A-Za-z0-9_-]`); a node that is a replica of two shards; a shard index out of range; a count larger
   than the remaining bytes (before it allocates). Sizes (`system.scmt_catalog_format_check`): the initial map of 16
   buckets is 42 bytes, 4 shards of 2 replicas over 16 buckets 85 bytes, a reference 20 bytes.
+- **`R/blobsets/<b>`** (`P1.7`, `P1.9`): format version, one state byte (`'W'` writing, `'C'` committed, `'A'`
+  abandoned, `'D'` deleting; redundant with the Keeper data version, as for part records), the owner's node ID as a
+  string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the
+  storage (disk name) and the blob namespace as strings. A state change rewrites only the state byte; `abandoned`
+  appends the reason as a string. **`R/nodes/<n>/attempts/<b>`**: format version, then the table UUID.
+- **`T/dedup/<q>/<h>`** (`P1.9`): format version, the blobset UUID, then the part UUID. `<h>` is the block ID of
+  `ReplicatedMergeTree` (`<partition>_<hash>`); the container `T/dedup/<q>` has no data.
+- **`R/cluster_id`** (`P1.9`): format version, then a random UUID. **`R/gc_generation`**: format version, then the
+  generation as a varint; `M-BOOTSTRAP` writes 0. The other nodes of `M-BOOTSTRAP` have no data.
+- **`T`** (`P1.9`): format version, then the catalog format of the table as a varint. **`T/metadata`**: format
+  version, then the table metadata as a string; the text is the one of `ReplicatedMergeTreeTableMetadata` followed by
+  the columns, provisional until `P2.7`.
 - **Sequential node names** (`entry-<seq>`, `assignment-<seq>`, `candidate-<seq>`) are padded to 10 digits by
   ClickHouse Keeper; beyond 10^10 the name is longer and the lexicographic order of names stops matching the
   numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).

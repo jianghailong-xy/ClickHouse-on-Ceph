@@ -3110,6 +3110,11 @@ Only for the `SharedCatalogMergeTree` family. After the Keeper session is lost, 
 grace period expires, while new queries are refused immediately.
 )", 0, \
         {"26.12", 30, 30, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, max_parts_per_commit, 1000, R"(
+Only for the `SharedCatalogMergeTree` family. The maximum number of parts in one catalog commit, one Keeper `multi`. An insert block with more parts
+(one per partition) is committed in several commits, each with its own blobset, so it is atomic only up to this number of parts.
+)", 0, \
+        {"26.12", 1000, 1000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
 
 #define MAKE_OBSOLETE_MERGE_TREE_SETTING(M, TYPE, NAME, DEFAULT, ...) \
     M(TYPE, NAME, DEFAULT, "Obsolete setting, does nothing.", SettingsTierType::OBSOLETE __VA_OPT__(,) __VA_ARGS__)

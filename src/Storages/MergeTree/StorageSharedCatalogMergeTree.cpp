@@ -1,11 +1,31 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <Common/Exception.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <Core/Settings.h>
+#include <Core/UUID.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IStoragePolicy.h>
+#include <Disks/IVolume.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Processors/QueryPlan/QueryPlan.h>
 #include <QueryPipeline/Pipe.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
+#include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
+#include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
 #include <Storages/PartitionCommands.h>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 
@@ -21,13 +41,43 @@ namespace MergeTreeSetting
 
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
+}
+
+namespace Setting
+{
+    extern const SettingsUInt64 max_partitions_per_insert_block;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+}
+
+namespace
+{
+
+/// The parts are not read by the catalog's mutations yet: there are none before `P2.6`, and no patch parts before
+/// `P2.8`.
+struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
+{
+    SharedCatalogMutationsSnapshot() = default;
+    explicit SharedCatalogMutationsSnapshot(Params params_) : MutationsSnapshotBase(std::move(params_), {}, {}) {}
+
+    MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr &) const override { return {}; }
+    std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override { return std::make_shared<SharedCatalogMutationsSnapshot>(); }
+    NameSet getColumnsChangedOnFly() const override { return {}; }
+};
+
 }
 
 StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     const StorageID & table_id_,
-    const String & /*relative_data_path_*/,
+    const String & relative_data_path_,
     const StorageInMemoryMetadata & metadata_,
     LoadingStrictnessLevel mode,
     ContextMutablePtr context_,
@@ -44,6 +94,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           false, /// require_part_metadata
           mode)
 {
+    /// No directory is created there: parts are manifests in the object storage. The path only names the parts, and
+    /// it must be unique per table, because the mark, uncompressed and primary key caches key their entries by the
+    /// path of a part; with an empty path every table would have a part `all_4_4_0` at the same path.
+    relative_data_path = relative_data_path_;
+    if (relative_data_path.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} needs a data path for table {}, its database gives none", getName(), table_id_.getNameForLogs());
+
     /// The data is in object storage, and the catalog says which blobs belong to which part, so there is nothing
     /// to place on several volumes, to move between them, or to load from a local directory.
     const auto volumes_count = getStoragePolicy()->getVolumes().size();
@@ -55,18 +112,225 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     if (metadata_.hasUniqueKey())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support `UNIQUE KEY`", getName());
 
-    const auto settings = getSettings();
-    const UInt64 bucket_count = (*settings)[MergeTreeSetting::bucket_count];
-    const String shared_name = (*settings)[MergeTreeSetting::shared_bucket_map];
-    if (shared_name.empty())
-        bucket_map = std::make_shared<SharedCatalog::BucketMapHolder>(
-            SharedCatalog::tableBucketMapRelativePath(table_id_.uuid), "", SharedCatalog::makeInitialBucketMap(bucket_count));
-    else
-        bucket_map = SharedCatalog::SharedBucketMapRegistry::instance().getOrCreate(
-            shared_name, bucket_count, [bucket_count] { return SharedCatalog::makeInitialBucketMap(bucket_count); });
+    if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
+
+    /// The catalog is keyed by the table UUID (design section 5.2), which databases with `Ordinary` engine do not have.
+    if (table_id_.uuid == UUIDHelpers::Nil)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} needs a table UUID: create it in a database with the `Atomic` or `Replicated` engine", getName());
+
+    /// Parts are written as blobs and manifests of blobsets directly into the object storage (design section 5.3).
+    const auto disk = getStoragePolicy()->getVolume(0)->getDisk();
+    const auto description = disk->getDataSourceDescription();
+    if (description.type != DataSourceType::ObjectStorage
+        || (description.object_storage_type != ObjectStorageType::S3 && description.object_storage_type != ObjectStorageType::Local)
+        || description.is_encrypted)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
+            getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
+    disk_name = disk->getName();
+    object_storage = disk->getObjectStorage();
+    meta_store = SharedCatalog::createPlainCatalogMetaStore(object_storage, "scmt/");
+    manifest_store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta_store);
+
+    catalog_node = SharedCatalog::CatalogNode::get(getContext());
+    catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_id_.uuid));
+
+    const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+    if (!shared_bucket_map.empty() && !SharedCatalog::isValidBucketMapName(shared_bucket_map))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Invalid `shared_bucket_map` '{}': 1 to 128 letters, digits, `_` or `-`", shared_bucket_map);
+
+    if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
+        createCatalogIfNotExists(metadata_);
+    loadBucketMap();
 }
 
-StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree() = default;
+StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
+{
+    if (tailer)
+        tailer->stop();
+}
+
+void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemoryMetadata & metadata)
+{
+    using namespace SharedCatalog;
+    const auto & paths = *catalog_paths;
+    auto zookeeper = catalog_node->getZooKeeper();
+
+    const String table_metadata = ReplicatedMergeTreeTableMetadata(*this, std::make_shared<StorageInMemoryMetadata>(metadata)).toString()
+        + "columns:\n" + metadata.getColumns().toString(true);
+
+    WriteBufferFromOwnString table_record;
+    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), table_record);
+    writeVarUInt(CATALOG_FORMAT_VERSION, table_record);
+    WriteBufferFromOwnString metadata_record;
+    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), metadata_record);
+    writeStringBinary(table_metadata, metadata_record);
+
+    CatalogLogHeader create_header;
+    create_header.type = CatalogLogGroupType::CreateTable;
+    create_header.part_count = 0;
+    create_header.commit_id = UUIDHelpers::generateV4();
+    create_header.issuer_node = catalog_node->registry().nodeId();
+    create_header.issuer_incarnation = catalog_node->registry().incarnation();
+    create_header.wall_time_sec = static_cast<UInt64>(::time(nullptr));
+    create_header.metadata = table_metadata;
+    create_header.catalog_format = CATALOG_FORMAT_VERSION;
+
+    /// The order of the protocol: the table node first, so that `ZNODEEXISTS` on it means the catalog exists.
+    Coordination::Requests ops;
+    const auto create = [&](const String & path, const String & data, int mode = zkutil::CreateMode::Persistent)
+    {
+        ops.emplace_back(zkutil::makeCreateRequest(path, data, mode));
+    };
+    create(paths.root, table_record.str());
+    create(paths.metadata(), metadata_record.str());
+    create(paths.layoutVersion(), "");
+    create(paths.mutationFence(), "");
+    create(paths.tableFence(), "");
+    create(paths.log(), "");
+    create(paths.logEntryPrefix(), create_header.serialize(), zkutil::CreateMode::PersistentSequential);
+    create(paths.snapshot(), CatalogSnapshotPointer{}.serialize());
+    create(paths.gcHorizon(), CatalogGcHorizonRecord{}.serialize());
+    create(paths.parts(), "");
+    create(paths.fences(), "");
+    create(paths.patchFences(), "");
+    create(paths.dedup(), "");
+    create(paths.readers(), "");
+    create(paths.ops(), "");
+    create(paths.root + "/merges", "");
+    create(paths.mergeQueue(), "");
+    create(paths.root + "/leaders", "");
+    create(paths.root + "/leaders/scheduler", "");
+    /// Step 7 (`P4.3`): the table's own initial map, or the reference to a shared map, which
+    /// `M-BUCKET-MAP-SHARED-CREATE` creates first (protocol sections 11.4, 11.8).
+    const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
+    const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+    if (!shared_bucket_map.empty())
+    {
+        auto fault_injecting = std::make_shared<ZooKeeperWithFaultInjection>(zookeeper);
+        ensureSharedBucketMap(*fault_injecting, catalog_node->root(), shared_bucket_map, bucket_count);
+    }
+    for (auto & request : bucketMapCreateRequests(catalog_node->root(), paths, bucket_count, shared_bucket_map))
+        ops.emplace_back(std::move(request));
+
+    Coordination::Responses responses;
+    Coordination::Error code = Coordination::Error::ZOK;
+    try
+    {
+        code = zookeeper->tryMulti(ops, responses);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (!Coordination::isHardwareError(e.code))
+            throw;
+        /// The guard of `M-TABLE-CREATE` is the creation of `T` (protocol section 3.7): read it with a new session.
+        zookeeper = catalog_node->getZooKeeper();
+        zookeeper->sync(paths.root);
+        if (zookeeper->exists(paths.root))
+            return;
+        throw;
+    }
+
+    if (code == Coordination::Error::ZOK)
+    {
+        LOG_INFO(log, "Created the catalog of the table under {}", paths.root);
+        return;
+    }
+    if (code == Coordination::Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == 0)
+    {
+        /// Another node, or an earlier attempt, initialized the catalog: attach to it, never initialize it again.
+        LOG_INFO(log, "Attaching to the existing catalog of the table under {}", paths.root);
+        return;
+    }
+    throw zkutil::KeeperException::fromPath(code, ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
+}
+
+void StorageSharedCatalogMergeTree::loadBucketMap()
+{
+    using namespace SharedCatalog;
+    const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
+    const String shared_name = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+
+    auto zookeeper = std::make_shared<ZooKeeperWithFaultInjection>(catalog_node->getZooKeeper());
+    LoadedBucketMap loaded = SharedCatalog::loadBucketMap(*zookeeper, catalog_node->root(), *catalog_paths);
+    /// The catalog and the table's settings come from the same `CREATE`; a difference is corruption (fail closed).
+    if (loaded.shared_name != shared_name || loaded.map->bucketCount() != bucket_count)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The bucket map of table {} in the catalog ({}, bucket_count {}) does not match its settings "
+            "(shared_bucket_map '{}', bucket_count {})",
+            getStorageID().getNameForLogs(), loaded.path, loaded.map->bucketCount(), shared_name, bucket_count);
+
+    if (shared_name.empty())
+    {
+        bucket_map = std::make_shared<BucketMapHolder>(tableBucketMapRelativePath(getStorageID().uuid), "", *loaded.map);
+        return;
+    }
+    bucket_map = SharedBucketMapRegistry::instance().getOrCreate(shared_name, bucket_count, [&] { return *loaded.map; });
+    /// Another table on the node may hold the map at an older epoch.
+    if (loaded.map->epoch > bucket_map->currentEpoch())
+        bucket_map->update(*loaded.map);
+}
+
+void StorageSharedCatalogMergeTree::startup()
+{
+    using namespace SharedCatalog;
+    tailer = std::make_unique<CatalogLogTailer>(
+        *catalog_paths,
+        CatalogLogTailer::RawZooKeeperGetter([node = catalog_node] { return node->getZooKeeper(); }));
+    tailer->start();
+}
+
+void StorageSharedCatalogMergeTree::shutdown(bool)
+{
+    if (tailer)
+        tailer->stop();
+}
+
+SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
+{
+    if (!tailer)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started: its catalog log applier is not running", getStorageID().getNameForLogs());
+    return *tailer;
+}
+
+void StorageSharedCatalogMergeTree::read(
+    QueryPlan & query_plan,
+    const Names & column_names,
+    const StorageSnapshotPtr & storage_snapshot,
+    SelectQueryInfo & query_info,
+    ContextPtr local_context,
+    QueryProcessingStage::Enum /*processed_stage*/,
+    size_t max_block_size,
+    size_t num_streams)
+{
+    /// The parts of the working set. The per-query pin of the catalog position, `scmt_min_catalog_version`, and the
+    /// parts committed by other nodes are the read path of `P1.13`, on top of the catalog loading of `P1.8`.
+    QueryPlanPtr plan = MergeTreeDataSelectExecutor(*this).read(
+        column_names,
+        storage_snapshot,
+        query_info,
+        local_context,
+        max_block_size,
+        num_streams,
+        /*max_block_numbers_to_read=*/ nullptr,
+        /*enable_parallel_reading=*/ false);
+
+    if (plan)
+        query_plan = std::move(*plan);
+}
+
+SinkToStoragePtr StorageSharedCatalogMergeTree::write(
+    const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
+{
+    /// `async_insert` follows the setting, also for an `INSERT SELECT`. The sink refuses the chunks that come from the
+    /// asynchronous insert queue (work item `P1.10`).
+    catalog_node->checkNotZombie();
+    getTailer();
+    return std::make_shared<SharedCatalogMergeTreeSink>(
+        *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
+}
 
 void StorageSharedCatalogMergeTree::throwNotImplemented(const char * operation) const
 {
@@ -115,9 +379,9 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
     return {};
 }
 
-MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params &) const
+MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
-    throwNotImplemented("Reading");
+    return std::make_shared<SharedCatalogMutationsSnapshot>(params);
 }
 
 CursorPromotersMap StorageSharedCatalogMergeTree::buildPromoters()

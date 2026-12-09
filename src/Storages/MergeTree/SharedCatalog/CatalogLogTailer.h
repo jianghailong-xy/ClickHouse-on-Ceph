@@ -123,6 +123,9 @@ public:
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
 
     CatalogState stateSnapshot() const;
+    /// The versions and fences at the applied position (protocol section 3.2), without copying the parts. Empty
+    /// before the `CREATE_TABLE` group is applied.
+    std::optional<CatalogCommitBasis> commitBasis() const;
     std::optional<UInt64> appliedPosition() const;
     UInt64 nextExpectedSequence() const;
     CatalogTailerStatus status() const;

@@ -563,6 +563,14 @@ std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & comm
     return it->second;
 }
 
+std::optional<CatalogCommitBasis> CatalogLogTailer::commitBasis() const
+{
+    std::lock_guard lock(state_mutex);
+    if (!state.hasPosition())
+        return std::nullopt;
+    return state.commitBasis();
+}
+
 CatalogState CatalogLogTailer::stateSnapshot() const
 {
     std::lock_guard lock(state_mutex);

@@ -827,6 +827,18 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPart(
     return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), /*patch_part_index=*/ {}, std::move(context), data.insert_increment.get(), may_have_leftover, defer_fsync, txn);
 }
 
+MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartToStorage(
+    BlockWithPartition & block,
+    StorageMetadataPtr metadata_snapshot,
+    ContextPtr context,
+    const PartStorageFactory & make_part_storage)
+{
+    auto partition_id = block.partition.getID(metadata_snapshot->getPartitionKey().sample_block);
+    return writeTempPartImpl(
+        block, std::move(metadata_snapshot), std::move(partition_id), /*patch_part_index=*/ {}, std::move(context), /*block_number=*/ 0,
+        /*may_have_leftover=*/ false, /*defer_fsync=*/ false, /*txn=*/ nullptr, &make_part_storage);
+}
+
 MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPart(
     BlockWithPartition & block,
     StorageMetadataPtr metadata_snapshot,
@@ -847,7 +859,8 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
     UInt64 block_number,
     bool may_have_leftover,
     bool defer_fsync,
-    const MergeTreeTransactionPtr & txn)
+    const MergeTreeTransactionPtr & txn,
+    const PartStorageFactory * make_part_storage)
 {
     auto temp_part = std::make_unique<MergeTreeTemporaryPart>();
     Block & block = *block_with_partition.block;
@@ -1033,80 +1046,95 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
     for (const auto & ttl_entry : move_ttl_entries)
         updateTTL(context, ttl_entry, move_ttl_infos, move_ttl_infos.moves_ttl[ttl_entry.result_column], block, false);
 
-    const UInt64 & min_bytes_to_perform_insert =
-            (*data_settings)[MergeTreeSetting::min_free_disk_bytes_to_perform_insert].changed
-            ? (*data_settings)[MergeTreeSetting::min_free_disk_bytes_to_perform_insert]
-            : global_settings[Setting::min_free_disk_bytes_to_perform_insert];
-
-    const Float32 & min_ratio_to_perform_insert =
-        (*data_settings)[MergeTreeSetting::min_free_disk_ratio_to_perform_insert].changed
-        ? (*data_settings)[MergeTreeSetting::min_free_disk_ratio_to_perform_insert]
-        : global_settings[Setting::min_free_disk_ratio_to_perform_insert];
-
-    const bool is_system_database = (data.getStorageID().getDatabaseName() == DatabaseCatalog::SYSTEM_DATABASE);
-
-    VolumePtr volume = data.getStoragePolicy()->getVolume(0);
-    ReservationPtr reservation;
-
-    if (!is_system_database && (min_bytes_to_perform_insert > 0 || min_ratio_to_perform_insert > 0.0f))
+    auto part_format = data.choosePartFormat(expected_size, block.rows(), new_part_level, /*projection =*/nullptr);
+    MergeTreeData::MutableDataPartPtr new_data_part;
+    VolumePtr data_part_volume;
+    if (make_part_storage)
     {
-        ReservationConstraints constraints(min_bytes_to_perform_insert, min_ratio_to_perform_insert);
-
-        /// Try to reserve space on volume with constraints
-        reservation = volume->reserve(expected_size, constraints);
-
-        if (!reservation)
-        {
-            throw Exception(
-                ErrorCodes::NOT_ENOUGH_SPACE,
-                "Could not perform insert. "
-                "None of the disks in volume '{}' have enough free space to meet the configured threshold. "
-                "The threshold can be configured either in MergeTree settings or User settings, "
-                "using the following settings: "
-                "(1) `min_free_disk_bytes_to_perform_insert` = {} "
-                "(2) `min_free_disk_ratio_to_perform_insert` = {}",
-                volume->getName(),
-                min_bytes_to_perform_insert,
-                min_ratio_to_perform_insert);
-        }
+        /// `SharedCatalogMergeTree` (design section 5.3): the part is written into the manifest storage of the attempt's
+        /// blobset, whose objects have keys of their own; there is no directory on a disk of the policy to reserve
+        /// space on or to reclaim leftovers from. The directory name is still claimed, as for every temporary part.
+        temp_part->temporary_directory_lock = data.claimTemporaryPartDirectory(DiskPtr{}, part_dir, /*may_have_leftover=*/ false);
+        new_data_part = MergeTreeDataPartBuilder(data, part_name, (*make_part_storage)(part_dir), getReadSettings(), PartDirIntent::CreateFresh)
+            .withPartFormat(part_format)
+            .withPartInfo(new_part_info)
+            .build();
     }
     else
     {
-        /// No free space check needed, use default reservation
-        reservation = data.reserveSpacePreferringTTLRules(metadata_snapshot, expected_size, move_ttl_infos, time(nullptr), 0, true);
-    }
+        const UInt64 & min_bytes_to_perform_insert =
+                (*data_settings)[MergeTreeSetting::min_free_disk_bytes_to_perform_insert].changed
+                ? (*data_settings)[MergeTreeSetting::min_free_disk_bytes_to_perform_insert]
+                : global_settings[Setting::min_free_disk_bytes_to_perform_insert];
 
-#if USE_RADOS
-    const auto insert_disk = reservation->getDisk();
-    if (insert_disk->getDataSourceDescription().object_storage_type == ObjectStorageType::Rados)
-    {
-        for (auto storage = insert_disk->getObjectStorage(); storage; storage = storage->getUnderlying())
+        const Float32 & min_ratio_to_perform_insert =
+            (*data_settings)[MergeTreeSetting::min_free_disk_ratio_to_perform_insert].changed
+            ? (*data_settings)[MergeTreeSetting::min_free_disk_ratio_to_perform_insert]
+            : global_settings[Setting::min_free_disk_ratio_to_perform_insert];
+
+        const bool is_system_database = (data.getStorageID().getDatabaseName() == DatabaseCatalog::SYSTEM_DATABASE);
+
+        VolumePtr volume = data.getStoragePolicy()->getVolume(0);
+        ReservationPtr reservation;
+
+        if (!is_system_database && (min_bytes_to_perform_insert > 0 || min_ratio_to_perform_insert > 0.0f))
         {
-            if (const auto * rados = dynamic_cast<const RadosObjectStorage *>(storage.get()))
+            ReservationConstraints constraints(min_bytes_to_perform_insert, min_ratio_to_perform_insert);
+
+            /// Try to reserve space on volume with constraints
+            reservation = volume->reserve(expected_size, constraints);
+
+            if (!reservation)
             {
-                rados->checkInsertSpace();
-                break;
+                throw Exception(
+                    ErrorCodes::NOT_ENOUGH_SPACE,
+                    "Could not perform insert. "
+                    "None of the disks in volume '{}' have enough free space to meet the configured threshold. "
+                    "The threshold can be configured either in MergeTree settings or User settings, "
+                    "using the following settings: "
+                    "(1) `min_free_disk_bytes_to_perform_insert` = {} "
+                    "(2) `min_free_disk_ratio_to_perform_insert` = {}",
+                    volume->getName(),
+                    min_bytes_to_perform_insert,
+                    min_ratio_to_perform_insert);
             }
         }
-    }
+        else
+        {
+            /// No free space check needed, use default reservation
+            reservation = data.reserveSpacePreferringTTLRules(metadata_snapshot, expected_size, move_ttl_infos, time(nullptr), 0, true);
+        }
+
+#if USE_RADOS
+        const auto insert_disk = reservation->getDisk();
+        if (insert_disk->getDataSourceDescription().object_storage_type == ObjectStorageType::Rados)
+        {
+            for (auto storage = insert_disk->getObjectStorage(); storage; storage = storage->getUnderlying())
+            {
+                if (const auto * rados = dynamic_cast<const RadosObjectStorage *>(storage.get()))
+                {
+                    rados->checkInsertSpace();
+                    break;
+                }
+            }
+        }
 #endif
 
-    /// The `SingleDiskVolume` is stored on the part and lives for its whole lifetime, so build it in
-    /// the dedicated arena (`build()` below self-scopes; the tail metadata is re-homed further down).
-    VolumePtr data_part_volume;
-    {
-        ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
-        data_part_volume = createVolumeFromReservation(reservation, volume);
+        /// The `SingleDiskVolume` is stored on the part and lives for its whole lifetime, so build it in
+        /// the dedicated arena (`build()` below self-scopes; the tail metadata is re-homed further down).
+        {
+            ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
+            data_part_volume = createVolumeFromReservation(reservation, volume);
+        }
+
+        /// The part directory name can be non-unique because of leftovers of previous runs.
+        temp_part->temporary_directory_lock = data.claimTemporaryPartDirectory(data_part_volume->getDisk(), part_dir, may_have_leftover);
+
+        new_data_part = data.getDataPartBuilder(part_name, data_part_volume, part_dir, getReadSettings(), PartDirIntent::CreateFresh)
+            .withPartFormat(part_format)
+            .withPartInfo(new_part_info)
+            .build();
     }
-
-    /// The part directory name can be non-unique because of leftovers of previous runs.
-    temp_part->temporary_directory_lock = data.claimTemporaryPartDirectory(data_part_volume->getDisk(), part_dir, may_have_leftover);
-
-    auto part_format = data.choosePartFormat(expected_size, block.rows(), new_part_level, /*projection =*/nullptr);
-    auto new_data_part = data.getDataPartBuilder(part_name, data_part_volume, part_dir, getReadSettings(), PartDirIntent::CreateFresh)
-        .withPartFormat(part_format)
-        .withPartInfo(new_part_info)
-        .build();
     new_data_part->object_shared_data_serialization_version
         = data.chooseObjectSharedDataSerializationVersion(expected_size, /*is_insert =*/true, /*projection =*/nullptr);
 
@@ -1161,7 +1189,7 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
 
     data_part_storage->createDirectories();
 
-    if ((*data_settings)[MergeTreeSetting::fsync_part_directory])
+    if ((*data_settings)[MergeTreeSetting::fsync_part_directory] && data_part_volume)
     {
         const auto disk = data_part_volume->getDisk();
         sync_guard = disk->getDirectorySyncGuard(data_part_storage->getFullPath());

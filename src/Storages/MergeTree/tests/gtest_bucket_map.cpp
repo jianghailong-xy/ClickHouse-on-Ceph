@@ -12,7 +12,7 @@
 /// Tests of work item `P4.3`: the bucket map (design sections 7.3–7.5; protocol specification sections 4.1, 11.4,
 /// 11.7, 11.8 and Appendix A) against `Coordination::TestKeeper`. The engine does not read the map from Keeper before
 /// the catalog is wired into the storage (`P1.8`, `P1.19`); the SQL side (`system.bucket_map`, shared maps, the
-/// `shared_bucket_map` setting) is the stateless test `05982_scmt_bucket_map`.
+/// `shared_bucket_map` setting) is the stateless test `05984_scmt_bucket_map`.
 
 namespace DB::ErrorCodes
 {
