@@ -47,8 +47,8 @@ listing after recursive removal: 1, objects 7
 objects that are gone
 listing after removal of the objects of the second name: 1, objects 6
 read fails: 1
-errors of its removal: 0
-read of a missing file: FILE_DOESNT_EXIST
+exit code of its removal: 0
+exit code of a read of a missing file: 107
 removal of everything
 empty storage: 0
 objects of the storage left: 0

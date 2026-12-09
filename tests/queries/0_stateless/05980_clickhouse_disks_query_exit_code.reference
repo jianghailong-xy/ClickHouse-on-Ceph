@@ -1,0 +1,26 @@
+-- success
+write: 0
+abc
+read: 0
+d
+f
+two commands: 0
+-- failure
+FILE_DOESNT_EXIST
+read of a missing file: 107
+Is a directory
+remove of a directory: 36
+unknown option: 36
+unknown command: 36
+-- a failed command among others
+abc
+failure, then success: 107
+abc
+success, then failure: 36
+two failures, the code of the last: 107
+d
+f
+nothing changed: 0
+-- interactive mode
+1
+errors only: 0

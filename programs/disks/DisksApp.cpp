@@ -216,6 +216,7 @@ bool DisksApp::processQueryText(const String & text)
     for (const auto & subquery : subqueries)
     {
         std::optional<String> error_string;
+        int error_code = 0;
         // std::cerr << "SUBQUERY: " << subquery << "\n";
         try
         {
@@ -229,6 +230,7 @@ bool DisksApp::processQueryText(const String & text)
         catch (DB::Exception & err)
         {
             int code = err.code();
+            error_code = code;
             error_string = getExceptionMessageForLogging(err, true, false);
             if (code == ErrorCodes::BAD_ARGUMENTS)
             {
@@ -255,6 +257,8 @@ bool DisksApp::processQueryText(const String & text)
         {
             std::cerr << "Error: " << error_string.value() << "\n";
             LOG_ERROR(&Poco::Logger::root(), "{}", error_string.value());
+            /// As `clickhouse-client` does: the error code, unless it is a multiple of 256, which would read as success.
+            last_error_exit_code = static_cast<UInt8>(error_code) ? static_cast<UInt8>(error_code) : 1;
         }
         command = nullptr;
     }
@@ -583,6 +587,8 @@ int DisksApp::main(const std::vector<String> & /*args*/)
     if (log_file)
         log_file->close();
 
+    if (query.has_value())
+        return last_error_exit_code;
     return Application::EXIT_OK;
 }
 

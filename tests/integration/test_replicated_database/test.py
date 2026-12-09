@@ -1411,6 +1411,11 @@ def test_replicated_table_structure_alter(started_cluster):
     )
 
     competing_node.query("CREATE TABLE table_structure.mem (n int) ENGINE=Memory")
+    # Read before the database is detached: `system.tables` has no row for a table of a detached database.
+    metadata_path = competing_node.query(
+        "SELECT metadata_path FROM system.tables WHERE database='table_structure' AND name='mem'"
+    ).strip()
+    assert metadata_path
     dummy_node.query("DETACH DATABASE table_structure SYNC")
 
     settings = {"distributed_ddl_task_timeout": 0}
@@ -1430,9 +1435,6 @@ def test_replicated_table_structure_alter(started_cluster):
     )
     main_node.query("INSERT INTO table_structure.rmt VALUES (1, 2, 3)")
 
-    metadata_path = competing_node.query(
-        "SELECT metadata_path FROM system.tables WHERE database='table_structure' AND name='mem'"
-    ).strip()
     db_disk_name = get_database_disk_name(competing_node)
     competing_node.exec_in_container(
         [

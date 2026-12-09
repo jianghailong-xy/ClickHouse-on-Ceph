@@ -697,7 +697,13 @@ void DiskObjectStorage::removeSharedRecursiveWithLimit(
         if (!local_paths.empty())
             transaction->removeSharedFiles(local_paths, keep_all_batch_data, file_names_remove_metadata_only);
         for (auto & directory : directories)
+        {
+            /// On `plain_rewritable`, a virtual directory disappears with its last subdirectory. If an earlier batch
+            /// removed that one, the directory is gone already. (In the same batch the transaction itself handles it.)
+            if (!metadata_storage->existsDirectory(directory))
+                continue;
             transaction->removeDirectory(directory);
+        }
         transaction->commit();
         local_paths.clear();
         directories.clear();

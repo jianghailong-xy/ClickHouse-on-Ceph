@@ -1465,6 +1465,20 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in the `P1R.9` follow-up (`clickhouse disks --query` exit code, 2026-12-10)
+
+- `clickhouse disks --query` exits with the error code of the last failed command (`1` if the code is a multiple of
+  256), and with 0 if every command succeeded; the interactive mode only reports errors. The conformance suite of
+  `P1R.9` recognises failures by the exit code instead of its `Error:` line (`05980` tests the exit codes).
+- Defect found and fixed: on `plain_rewritable`, `DiskObjectStorage::removeSharedRecursiveWithLimit` (`remove -r` of
+  `clickhouse disks`, and the cleanup of `KeeperContext` at startup) failed with `DIRECTORY_DOESNT_EXIST` and removed
+  nothing when a directory had virtual ancestors (as after `mkdir --parents`), because a virtual directory disappears
+  with its last subdirectory. The removal of such a directory is now a no-op in the same transaction and in a later
+  batch (`05981`).
+- Tests that ran failing commands without noticing are fixed: `04812`, `test_disks_app_func` (a write to a missing
+  directory and the removal of the root of the disk), `test_replicated_table_structure_alter` (it removed nothing,
+  as it read `metadata_path` after detaching the database).
+
 ### Changes in `P1.12` (reader registration and GC horizon protocol, 2026-12-10)
 
 - New `src/Storages/MergeTree/SharedCatalog/ReaderRegistration.{h,cpp}`. Writes, by the identifiers of the protocol

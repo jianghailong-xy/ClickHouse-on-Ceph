@@ -40,6 +40,7 @@
 #include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 #include <Common/threadPoolCallbackRunner.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 #if USE_AZURE_BLOB_STORAGE
 #    include <azure/storage/common/storage_exception.hpp>
@@ -1737,11 +1738,42 @@ void MetadataStorageFromPlainRewritableObjectStorageTransaction::unlinkFile(cons
         removed_objects));
 }
 
+void MetadataStorageFromPlainRewritableObjectStorageTransaction::removeFromUncommittedState(const std::string & path)
+{
+    const auto normalized_path = normalizePath(path);
+    if (normalized_path.empty())
+        return;
+
+    /// The virtual ancestors that the removal may take with it: the nearest real ancestor stops the trimming.
+    const auto & snapshot = uncommitted_state.getSnapshot();
+    VectorWithMemoryTracking<std::string> virtual_ancestors;
+    for (auto ancestor = normalized_path.parent_path(); !ancestor.empty(); ancestor = ancestor.parent_path())
+    {
+        if (!snapshot.existsDirectory(ancestor.string()) || snapshot.getDirectoryRemoteInfo(ancestor.string()).has_value())
+            break;
+        virtual_ancestors.push_back(ancestor.string());
+    }
+
+    uncommitted_state.removeDirectory(path);
+
+    for (const auto & ancestor : virtual_ancestors)
+        if (!snapshot.existsDirectory(ancestor))
+            removed_virtual_directories.insert(ancestor);
+}
+
 void MetadataStorageFromPlainRewritableObjectStorageTransaction::removeDirectory(const std::string & path)
 {
     addAffectedPath(path);
-    if (!normalizePath(path).empty())
-        uncommitted_state.removeDirectory(path);
+
+    const auto normalized_path = normalizePath(path);
+    if (!normalized_path.empty() && !uncommitted_state.getSnapshot().existsDirectory(normalized_path.string())
+        && removed_virtual_directories.contains(normalized_path.string()))
+    {
+        /// Already removed by this transaction, together with its last subdirectory.
+        return;
+    }
+
+    removeFromUncommittedState(path);
 
     operations.addOperation(std::make_unique<MetadataStorageFromPlainObjectStorageRemoveDirectoryOperation>(
         normalizeDirectoryPath(path),
@@ -1754,8 +1786,7 @@ void MetadataStorageFromPlainRewritableObjectStorageTransaction::removeDirectory
 void MetadataStorageFromPlainRewritableObjectStorageTransaction::removeRecursive(const std::string & path, const ShouldRemoveObjectsPredicate & /*should_remove_objects*/)
 {
     addAffectedPath(path);
-    if (!normalizePath(path).empty())
-        uncommitted_state.removeDirectory(path);
+    removeFromUncommittedState(path);
 
     operations.addOperation(std::make_unique<MetadataStorageFromPlainObjectStorageRemoveRecursiveOperation>(
         path,

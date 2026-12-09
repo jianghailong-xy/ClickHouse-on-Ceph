@@ -91,6 +91,10 @@ private:
 
     std::optional<String> query;
 
+    /// The exit code of the last command that failed, 0 if none did. With `--query`, `main` returns it, so that a
+    /// script can tell that a command failed; the interactive mode only reports errors.
+    int last_error_exit_code = 0;
+
     const std::unordered_map<String, String> aliases = {
         {"cp", "copy"},
         {"mv", "move"},

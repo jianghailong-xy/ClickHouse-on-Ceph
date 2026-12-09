@@ -1,0 +1,36 @@
+# default_limit
+remove -r of virtual ancestors: 0
+m:
+x
+
+m/x:
+y
+
+m/x/y:
+z
+
+m/x/y/z:
+f
+
+remove -r after a move to a missing parent: 0
+remove -r of a mixed tree: 0
+left: 0
+doesn't exist
+# limit_1
+remove -r of virtual ancestors: 0
+m:
+x
+
+m/x:
+y
+
+m/x/y:
+z
+
+m/x/y/z:
+f
+
+remove -r after a move to a missing parent: 0
+remove -r of a mixed tree: 0
+left: 0
+doesn't exist
