@@ -1,0 +1,10 @@
+1. single-stripe blobs (< 100) fill the max_inflight_ops = 4 window concurrently
+1	1
+in-flight removals while paused: 4
+completed cleanly: 1
+2. multi-stripe blobs (< 100) issue all non-head stripes concurrently and hold heads until stripes finish
+fewer than 100 blobs: 1, multi-stripe blobs: 2, fits in window: 1
+1
+heads held back while stripes in flight: 1
+all stripes and heads removed: 1
+remaining RADOS objects of t_multi: 0
