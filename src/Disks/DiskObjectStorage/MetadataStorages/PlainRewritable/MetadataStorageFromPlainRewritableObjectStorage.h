@@ -13,6 +13,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <atomic>
 #include <memory>
@@ -306,6 +307,15 @@ protected:
     std::vector<std::string> affected_paths;
 
     void addAffectedPath(const std::string & path);
+
+    /// A virtual directory (one without a `prefix.path` of its own, an ancestor of a real one) exists only while it has
+    /// subdirectories, so the removal of the last of them removes it too. A recursive removal that walks the tree
+    /// (`DiskObjectStorage::removeSharedRecursiveWithLimit`) removes the children of a directory first and the directory
+    /// after them, in the same transaction: the normalized paths of the virtual directories that the removals of this
+    /// transaction have removed this way, so that their own removal is a no-op instead of `DIRECTORY_DOESNT_EXIST`.
+    UnorderedSetWithMemoryTracking<std::string> removed_virtual_directories;
+    void removeFromUncommittedState(const std::string & path);
+
     /// The same for a file, and also for its directory if the operation may rewrite the `prefix.path` of the directory.
     void addAffectedFilePath(const std::string & path);
 

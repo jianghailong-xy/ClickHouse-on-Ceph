@@ -457,8 +457,8 @@ def test_packed_io_rejects_output_inside_input(started_cluster):
     part_path = get_relative_part_path("t_packed_selfrec", "all_1_1_0")
     nested_output = os.path.join(part_path, "self_output")
 
-    # `clickhouse disks` catches query errors and still exits 0, so assert on the printed error message
-    # (captured via 2>&1) rather than on a non-zero exit code / a raised exception.
+    # `clickhouse disks --query` exits with a non-zero code when a command fails; `nothrow=True` returns its output
+    # (captured via 2>&1), so that the test can assert on the error message.
     output = node.exec_in_container(
         [
             "bash",

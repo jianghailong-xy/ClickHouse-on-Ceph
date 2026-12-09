@@ -14,7 +14,7 @@ A utility providing filesystem-like operations for ClickHouse disks. It can work
 * `--save-logs` -- Log progress of invoked commands to `/var/log/clickhouse-server/clickhouse-disks.log`.
 * `--log-level` -- What [type](/reference/settings/server-settings/settings/other#logger) of events to log, defaults to `none`.
 * `--disk` -- what disk to use for `mkdir, move, read, write, remove` commands. Defaults to `default`.
-* `--query, -q` -- single query that can be executed without launching interactive mode
+* `--query, -q` -- single query that can be executed without launching interactive mode. It can hold several commands separated by `;`. If a command fails, its error is printed to stderr, the remaining commands still run, and the program exits with the error code of the last failed command (`1` if that code is a multiple of 256); otherwise it exits with `0`. The interactive mode only prints errors
 * `--help, -h` -- print all the options and commands with description
 
 ## Lazy initialization {#lazy-initialization}
