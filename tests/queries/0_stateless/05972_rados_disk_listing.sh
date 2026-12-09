@@ -128,9 +128,17 @@ $CLICKHOUSE_CLIENT --query_id "$select_id" -q "
     SELECT count(), sum(cityHash64(s)) != 0 FROM t
     SETTINGS max_remote_read_network_bandwidth = 1000000000, max_threads = 1, use_uncompressed_cache = 0, use_columns_cache = 0,
         use_page_cache_for_disks_without_file_cache = 0, use_page_cache_for_object_storage = 0"
-removes_before=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 'RadosRemoveRequests'")
+removes_before=$($CLICKHOUSE_CLIENT -q "SELECT sum(value) FROM system.events WHERE event = 'RadosRemoveRequests'")
 $CLICKHOUSE_CLIENT -q "DROP TABLE t SYNC"
 $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS query_log"
+# With `disk_transaction_wait_for_blob_removal` off (tests/config), the drop returns before the blobs are removed: wait
+# until the server has sent its removal requests, at most 60 seconds.
+removes_after=$removes_before
+for _ in {1..600}; do
+    removes_after=$($CLICKHOUSE_CLIENT -q "SELECT sum(value) FROM system.events WHERE event = 'RadosRemoveRequests'")
+    [ "$removes_after" -gt "$removes_before" ] && break
+    sleep 0.1
+done
 
 echo "insert"
 $CLICKHOUSE_CLIENT -q "
@@ -152,7 +160,7 @@ echo "removal requests of the server, metadata requests of a disk"
 # nothing has written to yet its disks create the layout object instead (a write), as on a fresh cluster in CI.
 $CLICKHOUSE_CLIENT -q "
     SELECT
-        (SELECT value FROM system.events WHERE event = 'RadosRemoveRequests') > $removes_before,
+        $removes_after > $removes_before,
         $($CLICKHOUSE_LOCAL --config-file "$config" -q "
             SELECT count() FROM system.disks WHERE name = 'rados_listing' FORMAT Null;
             SELECT value > 0 FROM system.events WHERE event = 'RadosMetadataRequests'" 2>&1 | grep -v '^Logging ')"
