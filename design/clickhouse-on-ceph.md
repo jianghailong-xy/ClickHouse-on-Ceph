@@ -1484,6 +1484,9 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   cancels the blob of an empty file, which its metadata does not record, so every empty file leaked an object. A
   cancelled write now removes its file, as a remote object storage creates nothing for an upload that is not completed.
   `s3` and `rados` passed the suite unchanged.
+- `05972_rados_disk_listing` waits for the server's asynchronous blob removal (`disk_transaction_wait_for_blob_removal`
+  is off in `tests/config`), which it read too early. `clickhouse disks --query` exiting with 0 after a failed command
+  is a separate follow-up task.
 
 ### Changes in `P1R.12` (smoke tests, 2026-12-07)
 
