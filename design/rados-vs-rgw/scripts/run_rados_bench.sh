@@ -23,7 +23,7 @@
 #   insert    small INSERTs with clickhouse-benchmark (as P0.11): sync 1000 rows, sync 10 rows, async 10 rows
 #   merge     OPTIMIZE FINAL of $MERGE_PARTS parts (5 M hits rows), caches dropped before, $REPS times
 #   removal   DROP TABLE ... SYNC of a one-part copy of hits, of a table with 1000 small parts and of a one-part
-#             table of 40 hits columns (fewer than 100 objects), $REPS times; objects and RADOS objects (stripes)
+#             table of 30 hits columns (87 objects, fewer than 100), $REPS times; objects and RADOS objects (stripes)
 #             counted before the drop
 #   slow_osd  delay every packet to an OSD by $OSD_DELAY_MS on the loopback (a slow pool); fast_osd removes it
 #
@@ -468,15 +468,15 @@ phase_removal() {
                        SETTINGS max_partitions_per_insert_block = 0, throw_on_max_partitions_per_insert_block = 0, max_insert_threads = 1"
             measure_drop "$db" rm_small 1000_small_parts "$rep"
 
-            # One wide part of 40 columns: fewer than 100 objects, so one blob-killer task of `rados` removes them all
-            # (the 87-object table of P1R.12).
+            # One wide part of 30 columns (87 objects, fewer than 100, so one blob-killer task of `rados` removes them
+            # all, matching the 87-object table of P1R.12).
             client -q "DROP TABLE IF EXISTS $db.rm_narrow SYNC"
             client --receive_timeout 3600 -q "CREATE TABLE $db.rm_narrow ENGINE = MergeTree ORDER BY tuple()
                 SETTINGS storage_policy = '$db', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0
-                AS SELECT $(client -q "SELECT arrayStringConcat(groupArray(name), ', ') FROM (SELECT name FROM system.columns WHERE database = '$(echo "$src_table" | cut -d. -f1)' AND table = 'hits' ORDER BY position LIMIT 40)")
+                AS SELECT $(client -q "SELECT arrayStringConcat(groupArray(name), ', ') FROM (SELECT name FROM system.columns WHERE database = '$(echo "$src_table" | cut -d. -f1)' AND table = 'hits' ORDER BY position LIMIT 30)")
                 FROM $src_table WHERE WatchID % 16 = 0
                 SETTINGS max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 0, max_threads = 1, max_insert_threads = 1"
-            measure_drop "$db" rm_narrow one_part_40_columns "$rep"
+            measure_drop "$db" rm_narrow one_part_30_columns "$rep"
         done
     done
 }
