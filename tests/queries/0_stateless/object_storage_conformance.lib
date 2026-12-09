@@ -224,10 +224,11 @@ XML
     conformance_disks "remove f_65536"
     conformance_forget f_65536
     conformance_check_listing "removal of the objects of the second name"
-    # `clickhouse disks --query` exits with 0 after a failed command, which prints a line `Error: ...`.
-    echo "read fails: $(conformance_disks "read ghost" 2>&1 > /dev/null | grep -c '^Error: ')"
-    echo "errors of its removal: $(conformance_disks "remove ghost" 2>&1 | grep -c '^Error: ')"
-    echo "read of a missing file: $(conformance_disks "read nothing" 2>&1 > /dev/null | grep -o 'FILE_DOESNT_EXIST' | head -n 1)"
+    # `clickhouse disks --query` exits with the error code of a failed command. The error of a read of the objects that
+    # are gone depends on the storage; a missing file is found in the local metadata (FILE_DOESNT_EXIST, 107).
+    echo "read fails: $(conformance_disks "read ghost" > /dev/null 2>&1 && echo 0 || echo 1)"
+    echo "exit code of its removal: $(conformance_disks "remove ghost" 2>&1; echo $?)"
+    echo "exit code of a read of a missing file: $(conformance_disks "read nothing" > /dev/null 2>&1; echo $?)"
 
     echo "removal of everything"
     for f in "${CONFORMANCE_FILES[@]}"; do
