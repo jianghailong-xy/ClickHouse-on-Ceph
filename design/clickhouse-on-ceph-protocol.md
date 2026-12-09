@@ -2008,6 +2008,10 @@ Keeper memory per part low (design section 6).
 - **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
   version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
   `set` writes the full record, so a reader must not depend on the version alone.
+- **`T/gc_horizon`** (`P1.12`): format version, then the position `H` as a varint. `M-TABLE-CREATE` writes position 0.
+- **`T/readers/<r>`** (`P1.12`): format version, the node ID as a string, then the incarnation, `pinned`, `applied` and
+  `bucket_map_epoch` as varints (section 4.2). `<r>` is the node ID, `-`, and 16 hexadecimal digits of a random
+  64-bit number (section 10.3).
 - **Sequential node names** (`entry-<seq>`, `assignment-<seq>`, `candidate-<seq>`) are padded to 10 digits by
   ClickHouse Keeper; beyond 10^10 the name is longer and the lexicographic order of names stops matching the
   numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).

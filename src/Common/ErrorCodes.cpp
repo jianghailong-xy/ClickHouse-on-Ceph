@@ -727,6 +727,7 @@
     M(1029, ICEBERG_COMMIT_STATE_UNKNOWN) \
     /* The ClickHouse on Ceph fork (design/clickhouse-on-ceph.md): a range far from the upstream codes. */ \
     M(1501, RADOS_ERROR) \
+    M(1512, SCMT_TABLE_NOT_SERVED) \
     /* Error codes do not have to be contiguous, they only have to be unique - this is checked by a `static_assert` below. */
 
 #ifdef APPLY_FOR_EXTERNAL_ERROR_CODES
