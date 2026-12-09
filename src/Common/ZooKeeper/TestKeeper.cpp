@@ -159,8 +159,16 @@ struct TestKeeperCreateRequest final : CreateRequest, TestKeeperRequest
         TestKeeper::Watches & list_watches,
         TestKeeper::ListWithDataWatches & list_with_data_watches) const override
     {
-        processWatchesImpl(getPath(), node_watches, list_watches, list_with_data_watches, CREATED);
+        processWatchesImpl(
+            created_path.empty() ? getPath() : created_path,
+            node_watches,
+            list_watches,
+            list_with_data_watches,
+            CREATED,
+            is_ephemeral);
     }
+
+    mutable String created_path;
 };
 
 struct TestKeeperRemoveRequest final : RemoveRequest, TestKeeperRequest
@@ -434,6 +442,7 @@ std::pair<ResponsePtr, Undo> TestKeeperCreateRequest::process(TestKeeper::Contai
             /// Increment sequential number even if node is not sequential
             ++it->second.seq_num;
 
+            created_path = path_created;
             response.path_created = path_created;
             container.emplace(path_created, std::move(created_node));
 
