@@ -69,7 +69,7 @@ struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSna
 
 StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     const StorageID & table_id_,
-    const String & /*relative_data_path_*/,
+    const String & relative_data_path_,
     const StorageInMemoryMetadata & metadata_,
     LoadingStrictnessLevel mode,
     ContextMutablePtr context_,
@@ -86,6 +86,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           false, /// require_part_metadata
           mode)
 {
+    /// No directory is created there: parts are manifests in the object storage. The path only names the parts, and
+    /// it must be unique per table, because the mark, uncompressed and primary key caches key their entries by the
+    /// path of a part; with an empty path every table would have a part `all_4_4_0` at the same path.
+    relative_data_path = relative_data_path_;
+    if (relative_data_path.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} needs a data path for table {}, its database gives none", getName(), table_id_.getNameForLogs());
+
     /// The data is in object storage, and the catalog says which blobs belong to which part, so there is nothing
     /// to place on several volumes, to move between them, or to load from a local directory.
     const auto volumes_count = getStoragePolicy()->getVolumes().size();
@@ -265,10 +272,10 @@ void StorageSharedCatalogMergeTree::read(
 }
 
 SinkToStoragePtr StorageSharedCatalogMergeTree::write(
-    const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool async_insert)
+    const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
 {
-    if (async_insert)
-        throwNotImplemented("Asynchronous `INSERT` (work item P1.10)");
+    /// `async_insert` follows the setting, also for an `INSERT SELECT`. The sink refuses the chunks that come from the
+    /// asynchronous insert queue (work item `P1.10`).
     catalog_node->checkNotZombie();
     getTailer();
     return std::make_shared<SharedCatalogMergeTreeSink>(

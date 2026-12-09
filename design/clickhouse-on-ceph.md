@@ -1492,7 +1492,13 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   `StorageSharedCatalogMergeTree` writes `M-TABLE-CREATE` (11.4) without `T/bucket_map` (`P4.3`), runs the log tailer,
   and reads the local working set. Parts of other nodes and loading at startup are `P1.8` and `P1.13`.
 - The engine requires a single object storage disk (`s3` or `local_blob_storage`, not encrypted). Other disks are
-  rejected with `SUPPORT_IS_DISABLED`. Asynchronous inserts are rejected with `NOT_IMPLEMENTED` until `P1.10`.
+  rejected with `SUPPORT_IS_DISABLED`. A part with several deduplication hashes (the sub-inserts of an asynchronous
+  insert, also an `INSERT SELECT` under `async_insert = 1` whose blocks were squashed) is rejected with
+  `NOT_IMPLEMENTED` until `P1.10`; a part with one hash commits as a synchronous insert.
+- Defect found and fixed: a `SharedCatalogMergeTree` table had an empty data path (`P1.1`), so its parts were at
+  `<part name>`, and the parts of two tables with the same name shared entries of the mark, uncompressed and primary
+  key caches (a `LOGICAL_ERROR` exception or wrong results on read). The table now keeps the data path its
+  database gives (`store/<prefix>/<uuid>/`); no directory is created there, the path only names the parts.
 - `MergeTreeDataWriter::writeTempPartToStorage` writes a temporary part into storage made by a factory, here
   `DataPartStorageFromManifest` (`P1.7`), with no reservation and no volume.
 - Byte encodings of the blobset record states, `attempts/<b>`, `T/dedup/<q>/<h>`, `cluster_id`, `gc_generation`, `T`

@@ -40,7 +40,6 @@ namespace MergeTreeSetting
 
 namespace ErrorCodes
 {
-    extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
@@ -89,8 +88,6 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
     auto block = getHeader().cloneWithColumns(chunk.getColumns());
     auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
-    if (deduplication_info->isAsyncInsert())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Asynchronous inserts into {} are work item P1.10", storage.getName());
 
     /// Every user partition is one part while there is one bucket (`P4.2` adds the bucket to the partition).
     IColumn::Selector partition_selector;
@@ -216,8 +213,14 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
                 for (const auto & block_id : getDeduplicationBlockIds(current.deduplication_info->getDeduplicationHashes(current.block.partition_id, deduplicate)))
                     entry.commit_part.dedup_hashes.push_back(block_id);
+                /// Several hashes per part are the sub-inserts of an asynchronous insert (a flush of the queue, or an
+                /// `INSERT SELECT` under `async_insert = 1` whose blocks were squashed): their filtering and rewrite into
+                /// the same blobset is work item `P1.10` (protocol section 7.1, operation 2).
                 if (entry.commit_part.dedup_hashes.size() > 1)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "A synchronous insert has {} deduplication hashes for one part", entry.commit_part.dedup_hashes.size());
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                        "A part with {} deduplication hashes (sub-inserts of an asynchronous insert) is not implemented yet for {} "
+                        "(work item P1.10); insert with `async_insert = 0`",
+                        entry.commit_part.dedup_hashes.size(), storage.getName());
 
                 entry.temp_part = std::move(temp_part);
                 written.push_back(std::move(entry));
