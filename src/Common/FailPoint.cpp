@@ -38,6 +38,9 @@ static struct InitFiu
     ONCE(scmt_insert_after_blob_write) \
     ONCE(scmt_insert_between_blobs_and_manifest) \
     ONCE(scmt_insert_after_manifest_write) \
+    REGULAR(scmt_catalog_tailer_drop_watch) \
+    ONCE(scmt_catalog_tailer_expire_mid_group) \
+    ONCE(scmt_catalog_tailer_fail_mid_group) \
     ONCE(replicated_queue_fail_next_entry) \
     ONCE(rados_head_write_lost_reply) \
     ONCE(rados_head_write_retry_with_other_id) \
