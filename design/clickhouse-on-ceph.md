@@ -1465,6 +1465,29 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1R.9` (object storage conformance suite, 2026-12-10)
+
+- Section 10: the object storage conformance suite is `tests/queries/0_stateless/object_storage_conformance.lib`, run by
+  `05977_object_storage_conformance_s3` (MinIO), `05978_object_storage_conformance_local_blob_storage` and
+  `05979_object_storage_conformance_rados` with one and the same reference. Through `clickhouse disks` on a disk with
+  `local` metadata it checks round trips around stripe and part boundaries, the objects of every file against their
+  metadata (`getObjectMetadata` sizes) and against the listing of the storage after every step (no missing and no
+  leaked object), ranged reads by seek and by `readBigAt`, append, overwrite, copies inside the disk and across disks,
+  move, hard links, concurrent writers, recursive removal, and the read and removal of a file whose objects are gone;
+  at the end, every object of the storage below the logical ones is gone too (on `rados` the raw listing, so a
+  leaked stripe is found).
+- `clickhouse disks`: `read --offset/--length/--read-at`; `list-objects --file` (the objects that the metadata of a file
+  references); a `list-objects` prefix is now relative to the common key prefix of the storage, so that it lists only
+  the objects of the disk on `s3` and `local_blob_storage` too (nothing changes on `rados`). A failed command of
+  `--query` still exits with 0 (existing tests rely on it), so the suite recognises a failure by its `Error:` line.
+- Defect found and fixed: on `local_blob_storage`, a cancelled object write left its file behind. `DiskObjectStorage`
+  cancels the blob of an empty file, which its metadata does not record, so every empty file leaked an object. A
+  cancelled write now removes its file, as a remote object storage creates nothing for an upload that is not completed.
+  `s3` and `rados` passed the suite unchanged.
+- `05972_rados_disk_listing` waits for the server's asynchronous blob removal (`disk_transaction_wait_for_blob_removal`
+  is off in `tests/config`), which it read too early. `clickhouse disks --query` exiting with 0 after a failed command
+  is a separate follow-up task.
+
 ### Changes in `P1R.12` (smoke tests, 2026-12-07)
 
 - Section 4.2: a `rados` disk defined in a query (or loaded from the metadata of such a table) in an isolated
