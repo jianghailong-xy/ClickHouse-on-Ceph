@@ -1,0 +1,68 @@
+== rados: duration 12978 ms, RADOS request time 212515268 us, S3 write time 0 us, thread real time 340640432 us
+-- samples by thread name
+VFSWrite	21242
+QueryPipelineEx	8886
+TCPHandler	1298
+QueryCompPipeEx	1297
+QueryPushPipeEx	1291
+ThreadPool	20
+-- top innermost ClickHouse/librados frames (real-time samples)
+21080	DB::RadosAioOperation::wait()
+3277	DB::Runtime::V1::ExecutionThreadContext::wait(std::__1::atomic<bool>&)
+2588	epoll_wait
+1294	DB::CompletedPipelineExecutor::execute()
+1258	ZSTD_compressBlock_doubleFast
+1044	DB::PushingAsyncSource::setData(DB::Chunk)
+748	__llvm_libc::memcpy_ge64_avx512(__llvm_libc::cpp::byte*, __llvm_libc::cpp::byte const*, unsigned long)
+226	COW<DB::IColumn>::immutable_ptr<DB::IColumn> DB::ColumnString::indexImpl<unsigned long>(DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul> const&, unsigned long) const
+208	ZSTD_encodeSequences
+205	void DB::deserializeBinaryImpl<64ul>(DB::PODArray<char8_t, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::ReadBuffer&
+204	void DB::deserializeBinaryImpl<16ul>(DB::PODArray<char8_t, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::ReadBuffer&
+159	DB::PushingAsyncPipelineExecutor::finish()
+124	DB::ColumnString::insertRangeFrom(DB::IColumn const&, unsigned long, unsigned long)
+107	DB::RadosStripedObjects::writeHead(DB::RadosAioOperation&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, unsigned long, unsigned long, std::__1::basi
+80	CityHash_v1_0_2::CityHash128WithSeed(char const*, unsigned long, CityHash_v1_0_2::uint128)
+80	CityHash_v1_0_2::CityHash64(char const*, unsigned long)
+79	DB::PushingAsyncSource::generate()
+76	DB::ReadBufferFromFileDescriptor::readImpl(char*, unsigned long, unsigned long, unsigned long) const
+73	DB::AggregateFunctionUniqCombined<std::__1::basic_string_view<char, std::__1::char_traits<char>>, DB::ColumnString, (char8_t)12, unsigned long>::addBatchImpl(unsigned long, unsigned long, char*, DB
+69	DB::AggregateFunctionUniqCombined<short, DB::ColumnVector<short>, (char8_t)12, unsigned long>::addBatchImpl(unsigned long, unsigned long, char*, DB::IColumn const**, char8_t const*, char8_t const*)
+64	DB::ColumnVector<short>::permute(DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul> const&, unsigned long) const
+56	DB::CombinedCardinalityEstimator<unsigned long, HashSetTable<unsigned long, HashTableCell<unsigned long, TrivialHash, HashTableNoState>, TrivialHash, DB::UniqCombinedHashTableGrower, Allocator<true
+48	DB::IColumnHelper<DB::ColumnString, DB::IColumn>::getNumberOfDefaultRows() const
+46	HIST_count_parallel_wksp
+41	ZSTD_buildSequencesStatistics
+== rgw_s3: duration 14275 ms, RADOS request time 0 us, S3 write time 623992345 us, thread real time 765267126 us
+-- samples by thread name
+VFSWrite	62471
+QueryPipelineEx	9792
+TCPHandler	1427
+QueryCompPipeEx	1426
+QueryPushPipeEx	1421
+ThreadPool	24
+-- top innermost ClickHouse/librados frames (real-time samples)
+61016	Poco::Net::SocketImpl::pollImpl(Poco::Timespan&, int)
+3612	DB::Runtime::V1::ExecutionThreadContext::wait(std::__1::atomic<bool>&)
+2847	epoll_wait
+1425	DB::CompletedPipelineExecutor::execute()
+1333	ZSTD_compressBlock_doubleFast
+1121	DB::PushingAsyncSource::setData(DB::Chunk)
+817	__llvm_libc::memcpy_ge64_avx512(__llvm_libc::cpp::byte*, __llvm_libc::cpp::byte const*, unsigned long)
+470	sha256_block_data_order_avx2
+269	COW<DB::IColumn>::immutable_ptr<DB::IColumn> DB::ColumnString::indexImpl<unsigned long>(DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul> const&, unsigned long) const
+232	void DB::deserializeBinaryImpl<64ul>(DB::PODArray<char8_t, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::ReadBuffer&
+227	void DB::deserializeBinaryImpl<16ul>(DB::PODArray<char8_t, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::PODArray<unsigned long, 4096ul, Allocator<false, false>, 63ul, 64ul>&, DB::ReadBuffer&
+222	ZSTD_encodeSequences
+207	DB::PushingAsyncPipelineExecutor::finish()
+195	ossl_md5_block_asm_data_order
+108	DB::AggregateFunctionUniqCombined<std::__1::basic_string_view<char, std::__1::char_traits<char>>, DB::ColumnString, (char8_t)12, unsigned long>::addBatchImpl(unsigned long, unsigned long, char*, D
+108	DB::ColumnString::insertRangeFrom(DB::IColumn const&, unsigned long, unsigned long)
+100	pthread_mutex_lock
+92	Poco::Net::SocketImpl::sendBytes(void const*, int, int)
+90	CityHash_v1_0_2::CityHash64(char const*, unsigned long)
+83	DB::ReadBufferFromFileDescriptor::readImpl(char*, unsigned long, unsigned long, unsigned long) const
+81	DB::PushingAsyncSource::generate()
+76	CityHash_v1_0_2::CityHash128WithSeed(char const*, unsigned long, CityHash_v1_0_2::uint128)
+73	DB::AggregateFunctionUniqCombined<short, DB::ColumnVector<short>, (char8_t)12, unsigned long>::addBatchImpl(unsigned long, unsigned long, char*, DB::IColumn const**, char8_t const*, char8_t const*)
+73	std::__1::__assoc_sub_state::copy()
+72	DB::CombinedCardinalityEstimator<unsigned long, HashSetTable<unsigned long, HashTableCell<unsigned long, TrivialHash, HashTableNoState>, TrivialHash, DB::UniqCombinedHashTableGrower, Allocator<true

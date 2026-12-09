@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 namespace Poco::Util
@@ -164,10 +165,21 @@ public:
 
     bool exists(const String & key) const;
 
-    /// Removes the stripes N-1..1 and then the head, where N is computed from `size`, the logical size known to the
-    /// caller; works without a head. A missing stripe is not an error. With an unknown size, it is read from the head;
-    /// without a head it removes nothing. Returns whether the head existed.
-    bool remove(const String & key, std::optional<UInt64> size) const;
+    /// A logical object to remove: its key, and its logical size if the caller knows it.
+    struct Removal
+    {
+        String key;
+        std::optional<UInt64> size;
+    };
+
+    /// Removes logical objects with asynchronous operations, at most `max_in_flight` of them in flight at once: the
+    /// stripes N-1..1 of all objects concurrently, and the head of an object once every one of its stripes completed,
+    /// so that an interrupted removal can be repeated with the size from the head (section 4.4). N is computed from the
+    /// size; with an unknown size it is read from the head (one synchronous request), and an object without a head is
+    /// left as it is. A missing stripe or head is not an error. Calls `on_removed(i)`, on the calling thread, once the
+    /// head of `removals[i]` is removed or missing. Throws on the first error: the removals in flight then go to the
+    /// reaper, and the objects not reported to `on_removed` can be removed again.
+    void remove(const VectorWithMemoryTracking<Removal> & removals, size_t max_in_flight, const std::function<void(size_t)> & on_removed) const;
 
     /// Records `stripe_size` in the namespace (the object `.ch.layout`) or checks that the recorded one is the same.
     void checkLayout(bool read_only) const;
@@ -180,6 +192,9 @@ public:
 
 private:
     [[noreturn]] void throwError(int code, const String & operation, const String & key) const;
+
+    /// Starts removing stripe `index` of `key` (the head for 0), with `LIBRADOS_OPERATION_FULL_TRY`.
+    void startRemove(RadosAioOperation & operation, const String & key, UInt64 index) const;
 
     RadosClusterPtr cluster;
     const RadosAPI & rados;

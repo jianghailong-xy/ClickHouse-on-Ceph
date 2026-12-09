@@ -22,8 +22,10 @@
 #             cache and the BlueStore cache of the OSD dropped) and $RUNS warm runs
 #   insert    small INSERTs with clickhouse-benchmark (as P0.11): sync 1000 rows, sync 10 rows, async 10 rows
 #   merge     OPTIMIZE FINAL of $MERGE_PARTS parts (5 M hits rows), caches dropped before, $REPS times
-#   removal   DROP TABLE ... SYNC of a one-part copy of hits and of a table with 1000 small parts, $REPS times;
-#             objects and RADOS objects (stripes) counted before the drop
+#   removal   DROP TABLE ... SYNC of a one-part copy of hits, of a table with 1000 small parts and of a one-part
+#             table of 30 hits columns (87 objects, fewer than 100), $REPS times; objects and RADOS objects (stripes)
+#             counted before the drop
+#   slow_osd  delay every packet to an OSD by $OSD_DELAY_MS on the loopback (a slow pool); fast_osd removes it
 #
 # Environment (defaults in brackets):
 #   CH            clickhouse binary under test [$WORK/bin/clickhouse]
@@ -41,6 +43,9 @@
 #   MERGE_PARTS   parts merged by the merge measurement [10]
 #   MAX_SERVER_MEMORY max_server_memory_usage in bytes [20000000000]; the 5 GB of P0.11 is too little for the
 #                 parallel Native load of 10 M rows next to background merges
+#   OSD_DELAY_MS  delay of slow_osd in milliseconds [50]
+#   DROP_OSD_DELAY_MS if set, the `removal` phase applies slow_osd with this delay around each measured DROP only, so
+#                 that the tables are written at full speed and only their removal sees a slow pool []
 #   INSERT_DIVISOR divide the INSERT counts of the insert workloads (for dry runs) [1]
 #   CONFIGS       configurations to measure ["rados rgw_s3"]
 #   REMOVAL_CONFIGS configurations of the `removal` phase ["rados rgw_s3 rados_par"]; `rados_par` is the `rados` disk
@@ -63,6 +68,8 @@ REPS="${REPS:-3}"
 MERGE_PARTS="${MERGE_PARTS:-10}"
 MAX_SERVER_MEMORY="${MAX_SERVER_MEMORY:-20000000000}"
 INSERT_DIVISOR="${INSERT_DIVISOR:-1}"
+OSD_DELAY_MS="${OSD_DELAY_MS:-50}"
+DROP_OSD_DELAY_MS="${DROP_OSD_DELAY_MS:-}"
 read -r -a CONFIGS <<< "${CONFIGS:-rados rgw_s3}"
 read -r -a REMOVAL_CONFIGS <<< "${REMOVAL_CONFIGS:-rados rgw_s3 rados_par}"
 HITS_COLUMNS="$REPO/design/perf-baseline/scripts/sql/hits_columns.sql"
@@ -427,11 +434,13 @@ measure_drop() {
     read -r objects bytes stripes < <(client -q "SELECT count(), sum(size), sum(greatest(1, intDiv(size + 4194303, 4194304)))
         FROM system.remote_data_paths WHERE disk_name = '$db' AND local_path LIKE '%$uuid%'" | tr '\t' ' ')
     qid="p1r15-drop-$db-$kind-$rep-$(date +%s%N)"
+    [ -n "$DROP_OSD_DELAY_MS" ] && OSD_DELAY_MS=$DROP_OSD_DELAY_MS phase_slow_osd
     before=$(events_snapshot)
     start=$(now)
     client --query_id "$qid" -q "DROP TABLE $db.$table SYNC"
     end=$(now)
     after=$(events_snapshot)
+    [ -n "$DROP_OSD_DELAY_MS" ] && phase_fast_osd
     client -q "SYSTEM FLUSH LOGS"
     echo -e "$db\t$kind\t$rep\t$parts\t$objects\t$bytes\t$stripes\t$(awk -v a="$end" -v b="$start" 'BEGIN { printf "%.3f", a - b }')\t$(client -q "SELECT query_duration_ms FROM system.query_log WHERE query_id = '$qid' AND type = 'QueryFinish'")\t$(awk -v o="$objects" -v s="$stripes" -v a="$end" -v b="$start" 'BEGIN { printf "%.1f\t%.1f", o / (a - b), s / (a - b) }')\t$(events_delta "$before" "$after")" >> "$OUT/removal.tsv"
     tail -1 "$OUT/removal.tsv" >&2
@@ -458,9 +467,47 @@ phase_removal() {
             client -q "INSERT INTO $db.rm_small SELECT number % 1000, number FROM numbers(100000)
                        SETTINGS max_partitions_per_insert_block = 0, throw_on_max_partitions_per_insert_block = 0, max_insert_threads = 1"
             measure_drop "$db" rm_small 1000_small_parts "$rep"
+
+            # One wide part of 30 columns (87 objects, fewer than 100, so one blob-killer task of `rados` removes them
+            # all, matching the 87-object table of P1R.12).
+            client -q "DROP TABLE IF EXISTS $db.rm_narrow SYNC"
+            client --receive_timeout 3600 -q "CREATE TABLE $db.rm_narrow ENGINE = MergeTree ORDER BY tuple()
+                SETTINGS storage_policy = '$db', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0
+                AS SELECT $(client -q "SELECT arrayStringConcat(groupArray(name), ', ') FROM (SELECT name FROM system.columns WHERE database = '$(echo "$src_table" | cut -d. -f1)' AND table = 'hits' ORDER BY position LIMIT 30)")
+                FROM $src_table WHERE WatchID % 16 = 0
+                SETTINGS max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 0, max_threads = 1, max_insert_threads = 1"
+            measure_drop "$db" rm_narrow one_part_30_columns "$rep"
         done
     done
 }
+
+# The OSD ports of the cluster, from `ceph osd dump`.
+osd_ports() {
+    ceph osd dump -f json | python3 -c '
+import json, re, sys
+ports = set()
+for osd in json.load(sys.stdin)["osds"]:
+    for kind in ("public_addrs", "cluster_addrs"):
+        for a in osd.get(kind, {}).get("addrvec", []):
+            ports.add(int(a["addr"].rsplit(":", 1)[1]))
+print(" ".join(map(str, sorted(ports))))'
+}
+
+# A slow pool: every packet to an OSD port on the loopback is delayed by $OSD_DELAY_MS (netem), so that each RADOS
+# request (of `rados` and of the gateway alike) takes at least that much longer, as on the erasure-coded pool of
+# P1R.12. The monitor and the ClickHouse client are not delayed. fast_osd removes the delay.
+phase_slow_osd() {
+    local port
+    phase_fast_osd
+    tc qdisc add dev lo root handle 1: prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1
+    tc qdisc add dev lo parent 1:4 handle 40: netem delay "${OSD_DELAY_MS}ms" limit 100000
+    for port in $(osd_ports); do
+        tc filter add dev lo parent 1:0 protocol ip prio 1 u32 match ip dport "$port" 0xffff flowid 1:4
+    done
+    log "OSD ports $(osd_ports) delayed by ${OSD_DELAY_MS} ms"
+}
+
+phase_fast_osd() { tc qdisc del dev lo root 2>/dev/null || true; }
 
 [ $# -gt 0 ] || { sed -n '2,40p' "$0"; exit 1; }
 for phase in "$@"; do

@@ -189,6 +189,8 @@ def test_clickhouse_cephx_tenant_roles(native_rados):
         assert "NOT_ENOUGH_SPACE" in error
     finally:
         set_quota(native_rados, "max_objects", 0)
+        wait_condition(pool_is_full, lambda full: not full, max_attempts=60, delay=0.5)
+        wait_shared_disks_accept_inserts()
 
     error = node.query_and_get_error(
         f"CREATE TABLE forbidden_cephx {merge_tree(disk('cephx_wrong_tenant', other_writer))}"
@@ -249,6 +251,8 @@ def test_clickhouse_cephx_tenant_roles(native_rados):
         ["rados", "-n", "client.clickhouse-gc", "-p", pool, "-N", namespace, "ls"]
     ).splitlines()
     assert set(keys) <= set(existing)
+    node.query("DETACH TABLE cephx_reader_writable; DETACH TABLE cephx_reader")
+    node.query(f"DROP TABLE {table} SYNC")
 
 
 # Smoke tests of plan item P1R.12: `MergeTree` and `ReplicatedMergeTree` (full copies) on `rados` disks, packed parts,
@@ -547,6 +551,27 @@ def set_quota(cluster, key, value):
     )
 
 
+def wait_shared_disks_accept_inserts():
+    """Waits until the configured disks on `clickhouse-data` refresh their 5 s pool-usage sample after a quota reset."""
+    for policy in ("rados_replica1", "rados_replica2"):
+        node.query("DROP TABLE IF EXISTS quota_reset_probe SYNC")
+        node.query(
+            f"CREATE TABLE quota_reset_probe (n UInt64) ENGINE = MergeTree ORDER BY n "
+            f"SETTINGS storage_policy = '{policy}'"
+        )
+        try:
+            wait_condition(
+                lambda: node.query_and_get_answer_with_error(
+                    "INSERT INTO quota_reset_probe VALUES (1)", settings=SYNC_INSERT, timeout=8
+                )[1],
+                lambda err: not err,
+                max_attempts=30,
+                delay=0.5,
+            )
+        finally:
+            node.query("DROP TABLE IF EXISTS quota_reset_probe SYNC")
+
+
 def assert_request_failure_events(query_id, timed_out):
     node.query("SYSTEM FLUSH LOGS query_log")
     assert node.query(
@@ -559,12 +584,6 @@ def assert_request_failure_events(query_id, timed_out):
 
 
 def test_pool_quota_and_insert_headroom(native_rados):
-    create_fault_test_table("rados_quota")
-    create_fault_test_table("rados_headroom", ratio=0.5)
-    node.query(
-        "INSERT INTO rados_quota SELECT number, toString(cityHash64(number)) FROM numbers(10000)",
-        settings=SYNC_INSERT,
-    )
     pool = "clickhouse-data"
 
     def quota():
@@ -577,10 +596,23 @@ def test_pool_quota_and_insert_headroom(native_rados):
             for p in pools
         )
 
+    baseline_bytes = quota()["current_num_bytes"]
+    create_fault_test_table("rados_quota")
+    create_fault_test_table("rados_headroom", ratio=0.5)
+    node.query(
+        "INSERT INTO rados_quota SELECT number, toString(cityHash64(number)) FROM numbers(10000)",
+        settings=SYNC_INSERT,
+    )
+    seeded_bytes = int(
+        node.query("SELECT sum(size) FROM system.remote_data_paths WHERE disk_name = 'rados_quota_disk'").strip()
+    )
+
     try:
-        # Wait for the monitor to see the seeded part. Set a quota above actual usage but
-        # below the disk's headroom threshold. The OSD would still accept writes.
-        wait_condition(quota, lambda sample: sample["current_num_bytes"] > 0, max_attempts=60, delay=0.5)
+        # Wait for the monitor to see the seeded part (beyond any bytes left by earlier tests).
+        # Set a quota above actual usage but below the disk's headroom threshold. The OSD would still accept writes.
+        wait_condition(
+            quota, lambda sample: sample["current_num_bytes"] >= baseline_bytes + seeded_bytes, max_attempts=60, delay=0.5
+        )
         used = quota()["current_num_bytes"]
         set_quota(native_rados, "max_bytes", used + used // 2)
         def probe_headroom():
@@ -614,6 +646,7 @@ def test_pool_quota_and_insert_headroom(native_rados):
     finally:
         set_quota(native_rados, "max_bytes", 0)
         wait_condition(pool_is_full, lambda full: not full, max_attempts=60, delay=0.5)
+        wait_shared_disks_accept_inserts()
 
     # A later sample must clear the admission gate.
     def insert_after_reset():

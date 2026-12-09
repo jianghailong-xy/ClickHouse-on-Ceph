@@ -6,6 +6,9 @@ Throughput of the `rados` disk (librados in process, design section 4) against a
 
 - Result set: [`results/2026-12-07-gcp-n2-standard-16-nvme/`](results/2026-12-07-gcp-n2-standard-16-nvme/), summary
   tables in [`summary.md`](results/2026-12-07-gcp-n2-standard-16-nvme/summary.md), every raw TSV next to it.
+- Follow-up result set (`2026-12-09`, asynchronous batch removal and off-pipeline write completion):
+  [`results/2026-12-09-gcp-n2-standard-16-nvme-followup/`](results/2026-12-09-gcp-n2-standard-16-nvme-followup/)
+  (`before/`, `after/`, and `before-slow/`, `after-slow/` with a 50 ms OSD delay).
 - Harness: [`scripts/run_rados_bench.sh`](scripts/run_rados_bench.sh) (Ceph, server and measurement phases),
   [`scripts/server/config.d/rados_bench.xml`](scripts/server/config.d/rados_bench.xml) (the disks),
   [`scripts/summarize.py`](scripts/summarize.py) (tables), [`scripts/profile_load.sh`](scripts/profile_load.sh)
@@ -39,10 +42,16 @@ Reading the numbers:
 - **Small inserts** are 5% slower on `rados` (p50 190 ms against 180 ms; p99 equal). Both are dominated by the part
   commit of ClickHouse itself (the local-disk `MergeTree` of `P0.11` has p50 170 ms on the same machine type); the
   storage requests per `INSERT` are the same (about 3.4 synchronous, 0.9 asynchronous).
-- **Bulk load** is 24% slower on `rados`: see [Bulk load](#bulk-load-finding). A known cause, not a hardware limit.
-- **Removal** is not slower on `rados` on this cluster: 1.1-1.8 ms per RADOS request, 4,817 objects/s for small
-  parts against 3,010 through RGW. The slow removal seen in `P1R.12` comes from serial removal inside a blob-killer
-  task and shows when a request takes long: see [Removal](#removal-finding).
+- **Bulk load** was 24% slower on `rados` in the `2026-12-07` run (`665,560` against `873,622` rows/s): see
+  [Bulk load](#bulk-load-finding). After moving write completion (`WriteBufferFromRados::preFinalize`) onto `VFSWrite`,
+  `rados` loads **990,166 rows/s** against **870,130 rows/s** on `rgw_s3` (`rados` / `rgw_s3` = **1.14**).
+- **Removal** was already fast on the local NVMe OSD (1.1-1.8 ms per RADOS request, 4,817 objects/s for small parts
+  against 3,010 through RGW), while the slow removal seen in `P1R.12` came from serial removal inside a blob-killer
+  task and showed when a request took long: see [Removal](#removal-finding). After switching
+  `RadosObjectStorage::removeObjectsIfExist` and `RadosStripedObjects::remove` to asynchronous batch removal through the
+  `max_inflight_ops` window, `rados` removes `one_part_2_5m_rows` in **0.09 s** (faster than `rados_par` at **0.13 s**
+  and `rgw_s3` at **0.22 s**), `1000_small_parts` in **0.82 s** (`15,791` objects/s), and on a 50 ms-delayed OSD pool
+  drops an 83-object (`< 100` blobs) table in **0.28 s** against **4.88 s** before (**17.4×** faster).
 
 ## Setup {#setup}
 
@@ -90,9 +99,27 @@ The bulk load writes the same bytes with the same number of storage requests (9,
   of those pool threads waiting on sockets, outside the pipeline).
 
 The difference is where the write completes, not how fast Ceph takes it. Finishing the head write (and the
-completion of the last stripes) off the pipeline thread, as the S3 path does, should close the gap. This is a
-follow-up for the `rados` write path, not a change of design: the head is still written after every stripe completed
-(section 4.4).
+completion of the last stripes) off the pipeline thread, as the S3 path does, closes the gap without changing the
+object layout: the head is still written after every stripe completed (section 4.4).
+
+### Follow-up: off-pipeline write completion (`2026-12-09`) {#bulk-load-follow-up}
+
+`WriteBufferFromRados::preFinalize` now hands the last stripe over and schedules the wait for the stripes in flight and
+the compound head write on `IObjectStorage::getThreadPoolWriter` (`VFSWrite`), while `finalizeImpl` awaits that job.
+Re-running the `load` phase on `ch-ceph-bench` before (`bf9709e2…`) and after (`5d43fdb9…`,
+[`results/2026-12-09-gcp-n2-standard-16-nvme-followup/`](results/2026-12-09-gcp-n2-standard-16-nvme-followup/)):
+
+| Run | `rados` rows/s (min-max) | `rados` MiB/s; s | `rgw_s3` rows/s (min-max) | `rgw_s3` MiB/s; s | `rados` / `rgw_s3` (rows/s) |
+|---|---|---|---|---|---|
+| `2026-12-07` initial | 665,560 | 59.8; 15.0 | 873,622 | 78.6; 11.4 | 0.76 |
+| `2026-12-09` before | 609,112 (605,572-616,619) | 54.6; 16.4 | 730,292 (725,199-863,782) | 65.7; 13.7 | 0.83 |
+| `2026-12-09` after | **990,166** (980,328-996,620) | **89.0; 10.1** | 870,130 (864,361-870,897) | 78.2; 11.5 | **1.14** |
+
+Write request counts are unchanged (`9,254` on `rados`, `9,176` on `rgw_s3`). In the profiler run after the change
+([`after/profile_load.txt`](results/2026-12-09-gcp-n2-standard-16-nvme-followup/after/profile_load.txt)), `VFSWrite`
+accounts for `21,242` real-time samples (waiting in `RadosAioOperation::wait` and `RadosStripedObjects::writeHead`
+outside the pipeline, against `62,471` socket-wait samples on `VFSWrite` for `rgw_s3`), while `QueryPipelineEx` drops
+from `13,663` samples before to `8,886` (`12.98 s` profiled load on `rados` against `14.28 s` on `rgw_s3`).
 
 ## Removal {#removal-finding}
 
@@ -125,8 +152,52 @@ The cause of the `P1R.12` numbers is in the removal path, and it shows when one 
 
 Fix (follow-up for the `rados` disk): remove the blobs of a task with asynchronous operations through the existing
 in-flight window (`max_inflight_ops`): all stripes of a blob in parallel, then its head once they completed, keeping the
-head-last order that makes an interrupted removal repeatable. Until then, `data_background_cleanup.blobs_in_task` of a
-`rados` disk can be lowered; that only parallelizes across blobs, not across the stripes of one blob.
+head-last order that makes an interrupted removal repeatable.
+
+### Follow-up: asynchronous batch removal (`2026-12-09`) {#removal-follow-up}
+
+`RadosObjectStorage::removeObjectsIfExist` and `RadosStripedObjects::remove` now share one `RadosAioWindow` of
+`max_inflight_ops` (default `64`) across the whole removal batch: all non-head stripes `N-1..1` of the blobs in the
+batch are started concurrently with `LIBRADOS_OPERATION_FULL_TRY`, and each blob's head (stripe `0`) is started once
+every stripe of that blob has completed (`05976_rados_disk_async_removal.sh`).
+
+The `removal` phase was re-run before and after on `ch-ceph-bench`, adding `one_part_30_columns` (one wide part of 30
+`hits` columns: `83` objects, `93` RADOS objects — fewer than `blobs_in_task = 100`, so a single `BlobKillerThread`
+task removes the whole table), both at native NVMe speed and with `DROP_OSD_DELAY_MS=50` (`tc netem` 50 ms delay on OSD
+ports over loopback during each measured `DROP`, ~52 ms per RADOS request, reproducing a high-latency pool; raw TSVs in
+[`results/2026-12-09-gcp-n2-standard-16-nvme-followup/`](results/2026-12-09-gcp-n2-standard-16-nvme-followup/)):
+
+#### Native NVMe pool (no added delay) {#removal-follow-up-native}
+
+| Table | Config | Objects | RADOS objects | Before `DROP` s (objects/s) | After `DROP` s (objects/s) | Speedup |
+|---|---|---|---|---|---|---|
+| `one_part_2_5m_rows` | `rados` | 344 | 396 | 0.25 (1,396) | **0.09 (3,662)** | **2.8×** |
+| `one_part_2_5m_rows` | `rgw_s3` | 344 | 396 | 0.23 (1,526) | 0.22 (1,561) | 1.0× |
+| `one_part_2_5m_rows` | `rados_par` | 344 | 396 | 0.13 (2,741) | 0.13 (2,616) | 1.0× |
+| `1000_small_parts` | `rados` | 13,001 | 13,001 | 2.79 (4,669) | **0.82 (15,791)** | **3.4×** |
+| `1000_small_parts` | `rgw_s3` | 13,001 | 13,001 | 5.42 (2,398) | 5.64 (2,304) | 1.0× |
+| `1000_small_parts` | `rados_par` | 13,001 | 13,001 | 1.79 (7,255) | 1.81 (7,177) | 1.0× |
+| `one_part_30_columns` (`< 100` blobs) | `rados` | 83 | 93 | 0.14 (583) | **0.07 (1,105)** | **2.0×** |
+| `one_part_30_columns` (`< 100` blobs) | `rgw_s3` | 83 | 93 | 0.12 (722) | 0.11 (754) | 1.1× |
+| `one_part_30_columns` (`< 100` blobs) | `rados_par` | 83 | 93 | 0.08 (1,067) | 0.08 (1,032) | 1.0× |
+
+#### Slowed pool (`DROP_OSD_DELAY_MS=50`, ~52 ms per RADOS request) {#removal-follow-up-slow}
+
+| Table | Config | Objects | RADOS objects | Before `DROP` s (objects/s) | After `DROP` s (objects/s) | Speedup |
+|---|---|---|---|---|---|---|
+| `one_part_2_5m_rows` | `rados` | 344 | 396 | 7.37 (46.7) | **0.34 (1,001)** | **21.7×** |
+| `one_part_2_5m_rows` | `rgw_s3` | 344 | 396 | 1.41 (243) | 1.36 (252) | 1.0× |
+| `one_part_2_5m_rows` | `rados_par` | 344 | 396 | 1.62 (213) | 1.33 (259) | 1.2× |
+| `1000_small_parts` | `rados` | 13,001 | 13,001 | 47.0 (277) | **2.47 (5,262)** | **19.0×** |
+| `1000_small_parts` | `rgw_s3` | 13,001 | 13,001 | 11.3 (1,148) | 11.0 (1,180) | 1.0× |
+| `1000_small_parts` | `rados_par` | 13,001 | 13,001 | 42.5 (306) | 42.5 (306) | 1.0× |
+| `one_part_30_columns` (`< 100` blobs) | `rados` | 83 | 93 | 4.88 (17.0) | **0.28 (299)** | **17.4×** |
+| `one_part_30_columns` (`< 100` blobs) | `rgw_s3` | 83 | 93 | 1.16 (71.9) | 1.15 (72.2) | 1.0× |
+| `one_part_30_columns` (`< 100` blobs) | `rados_par` | 83 | 93 | 0.48 (172) | 0.43 (193) | 1.1× |
+
+With default settings (`blobs_in_task = 100`, `max_inflight_ops = 64`), `rados` is now faster than both `rados_par`
+(`blobs_in_task = 1`, capped by the 16-thread `BlobKillerThread` pool) and `rgw_s3` (`DeleteObjects` through RGW) across
+all three tables on both the native NVMe pool and the 50 ms-delayed pool.
 
 ## Build note: jemalloc {#jemalloc}
 
@@ -142,8 +213,8 @@ Benchmarks and CI build types of `rados` (`P3.3`) should add `-DENABLE_JEMALLOC=
 
 - One OSD on one NVMe, replicated size 1, loopback: the comparison is of the access paths on equal hardware, not of a
   production cluster. Erasure-coded pools, several OSDs and a network between client and OSDs (where `rados` saves a
-  hop that RGW adds) are not measured; the removal finding above explains the `P1R.12` erasure-coded observation from
-  the code and the `rados_par` measurement rather than from a slow-pool measurement.
+  hop that RGW adds) are not measured directly here, though the `2026-12-09` follow-up measures removal under a 50 ms
+  per-request OSD delay (`DROP_OSD_DELAY_MS=50`) to reproduce high-latency pool behavior.
 - Ceph Squid 19.2.3 from the Ubuntu archive, not the minimum Reef 18.2 of the plan.
 - Both disks use `metadata_type = local`; the shared catalog (`P3.1`) is not involved. `P0.11` measured
   `ReplicatedMergeTree` on MinIO with a filesystem cache; those numbers are a different configuration and not compared

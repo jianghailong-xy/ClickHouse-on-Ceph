@@ -12,6 +12,8 @@
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/logger_useful.h>
 #include <Common/noexcept_scope.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <Common/thread_local_rng.h>
 #include <Formats/FormatSettings.h>
 #include <IO/ReadBufferFromFileBase.h>
@@ -601,42 +603,95 @@ bool RadosStripedObjects::exists(const String & key) const
     return true;
 }
 
-bool RadosStripedObjects::remove(const String & key, std::optional<UInt64> size) const
+void RadosStripedObjects::startRemove(RadosAioOperation & operation, const String & key, UInt64 index) const
 {
-    UInt64 stripe_count = 0;
-    if (size)
+    operation.object_key = getStripeKey(key, index);
+    operation.stripe_index = index;
+    operation.offset_in_stripe = 0;
+    rados_write_op_t write_op = operation.newWriteOperation();
+    rados.write_op_remove(write_op);
+    /// Without the flag a removal blocks on a full pool, and nothing could free it (`P1R.4`).
+    operation.start(ProfileEvents::RadosRemoveRequests, [&](rados_completion_t completion)
     {
-        stripe_count = getStripeCount(*size);
-    }
-    else
+        return rados.aio_write_op_operate(write_op, ioctx, completion, operation.object_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY);
+    });
+}
+
+void RadosStripedObjects::remove(
+    const VectorWithMemoryTracking<Removal> & removals, size_t max_in_flight, const std::function<void(size_t)> & on_removed) const
+{
+    /// The stripes of each object whose removal has not completed yet: its head is removed once this drops to 0.
+    VectorWithMemoryTracking<UInt64> stripes_left(removals.size());
+    /// Declared after everything the operations in it use; destroying it hands the removals in flight to the reaper.
+    RadosAioWindow window(cluster->getReaper(), max_in_flight);
+
+    auto start = [&](size_t batch_index, UInt64 index)
     {
-        int error = 0;
-        auto count_value = tryGetXattr(rados, ioctx, key, xattr_count, error);
-        if (!count_value)
+        RadosAioOperation & operation = window.add(rados, ioctx);
+        operation.batch_index = batch_index;
+        startRemove(operation, removals[batch_index].key, index);
+    };
+
+    /// Waits for the oldest removal. When it was the last stripe of its object, the head of the object is removed next,
+    /// with the same record, in the place it frees.
+    auto complete_oldest = [&]
+    {
+        const int rc = window.front().wait();
+        RadosAioOperationPtr operation = window.popFront();
+        if (rc < 0 && rc != -ENOENT)
+            throwError(rc, "removal", operation->object_key);
+        const size_t batch_index = operation->batch_index;
+        if (operation->stripe_index == 0)
         {
-            if (error == -ENOENT)
-                return false;
-            throwError(error, "read of the xattr ch.count", key);
+            on_removed(batch_index);
+            return;
         }
-        stripe_count = parseXattrNumber(*count_value, xattr_count, key);
+        if (--stripes_left[batch_index] == 0)
+            startRemove(window.add(std::move(operation)), removals[batch_index].key, 0);
+    };
+
+    for (size_t i = 0; i < removals.size(); ++i)
+    {
+        const auto & [key, size] = removals[i];
+        UInt64 stripe_count = 0;
+        if (size)
+        {
+            stripe_count = getStripeCount(*size);
+        }
+        else
+        {
+            int error = 0;
+            auto count_value = tryGetXattr(rados, ioctx, key, xattr_count, error);
+            if (!count_value)
+            {
+                if (error != -ENOENT)
+                    throwError(error, "read of the xattr ch.count", key);
+                /// Without a head the stripes are unknown; such an object has nothing more to remove.
+                on_removed(i);
+                continue;
+            }
+            /// At least the head, even if the head is damaged.
+            stripe_count = std::max<UInt64>(parseXattrNumber(*count_value, xattr_count, key), 1);
+        }
+
+        stripes_left[i] = stripe_count - 1;
+        /// The stripes from the last one down, then (`complete_oldest`) the head after all of them.
+        for (UInt64 index = stripe_count - 1; index > 0; --index)
+        {
+            while (window.full())
+                complete_oldest();
+            start(i, index);
+        }
+        if (stripe_count <= 1)
+        {
+            while (window.full())
+                complete_oldest();
+            start(i, 0);
+        }
     }
 
-    bool head_existed = false;
-    /// The head last, so that an interrupted removal can be repeated with the size from the head.
-    for (UInt64 index = stripe_count; index-- > 0;)
-    {
-        const String stripe_key = getStripeKey(key, index);
-        WriteOperation op(rados);
-        rados.write_op_remove(op.get());
-        /// Without the flag a removal blocks on a full pool, and nothing could free it (`P1R.4`).
-        int rc = radosRequest(ProfileEvents::RadosRemoveRequests, [&]
-            { return rados.write_op_operate(op.get(), ioctx, stripe_key.c_str(), nullptr, LIBRADOS_OPERATION_FULL_TRY); });
-        if (rc < 0 && rc != -ENOENT)
-            throwError(rc, "removal", stripe_key);
-        if (index == 0)
-            head_existed = rc == 0;
-    }
-    return head_existed;
+    while (!window.empty())
+        complete_oldest();
 }
 
 void RadosStripedObjects::checkLayout(bool read_only) const
@@ -993,28 +1048,40 @@ std::unique_ptr<WriteBufferFromFileBase> RadosObjectStorage::writeObject( /// NO
             "The key '{}' cannot be the key of an object of the rados disk {}: keys must not be empty, start with a dot, or "
             "end with a dot and a number, as the keys of stripes do",
             object.remote_path, disk_name);
+    /// The end of each write (the last stripes, then the head) runs on the writer pool once the file is pre-finalized,
+    /// as the uploads of the `s3` disk do, instead of on the thread that produces the data.
     return std::make_unique<WriteBufferFromRados>(
-        objects, object.remote_path, buf_size, patchSettings(write_settings), settings.max_inflight_ops);
+        objects, object.remote_path, buf_size, patchSettings(write_settings), settings.max_inflight_ops,
+        threadPoolCallbackRunnerUnsafe<void>(getThreadPoolWriter(), ThreadName::REMOTE_FS_WRITE_THREAD_POOL));
 }
 
 void RadosObjectStorage::removeObjectIfExists(const StoredObject & object)
 {
-    if (settings.read_only)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The rados disk {} is read-only", disk_name);
-    std::optional<UInt64> size;
-    if (object.bytes_size != StoredObject::UnknownSize)
-        size = object.bytes_size;
-    objects.remove(object.remote_path, size);
+    removeObjectsIfExist({object});
 }
 
 void RadosObjectStorage::removeObjectsIfExist(const StoredObjects & objects_to_remove, StoredObjects * successful_objects)
 {
+    if (settings.read_only)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The rados disk {} is read-only", disk_name);
+
+    VectorWithMemoryTracking<RadosStripedObjects::Removal> removals;
+    removals.reserve(objects_to_remove.size());
     for (const auto & object : objects_to_remove)
     {
-        removeObjectIfExists(object);
-        if (successful_objects)
-            successful_objects->push_back(object);
+        std::optional<UInt64> size;
+        if (object.bytes_size != StoredObject::UnknownSize)
+            size = object.bytes_size;
+        removals.push_back({object.remote_path, size});
     }
+
+    /// One window for the whole batch (a blob-killer task of `blobs_in_task` blobs): the RADOS removals of all its
+    /// objects run concurrently, where `s3` sends one `DeleteObjects` request.
+    objects.remove(removals, settings.max_inflight_ops, [&](size_t i)
+    {
+        if (successful_objects)
+            successful_objects->push_back(objects_to_remove[i]);
+    });
 }
 
 std::optional<ObjectMetadata> RadosObjectStorage::tryGetObjectMetadata(const std::string & path, bool /* with_tags */) const
