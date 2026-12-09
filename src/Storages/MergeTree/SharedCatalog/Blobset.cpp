@@ -18,6 +18,8 @@ namespace DB::FailPoints
 namespace DB::ErrorCodes
 {
     extern const int LOGICAL_ERROR;
+    extern const int CORRUPTED_DATA;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace DB::SharedCatalog
@@ -70,7 +72,7 @@ Blobset Blobset::create(
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
     keeper.multi(ops);
     fiu_do_on(FailPoints::scmt_m_intent_after, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
-    return Blobset(id);
+    return Blobset(id, record.str());
 }
 
 String Blobset::newBlobKey() const
@@ -86,6 +88,38 @@ String Blobset::manifestKey(const UUID & part) const
 String Blobset::journalKey() const
 {
     return "journals/" + toString(blobset_id);
+}
+
+String Blobset::recordWithState(BlobsetState state, const String & reason) const
+{
+    chassert(record.size() > 2);
+    String result = record;
+    result[1] = static_cast<char>(state);
+    if (state == BlobsetState::Abandoned)
+    {
+        WriteBufferFromString out(result, AppendModeTag{});
+        writeStringBinary(reason, out);
+        out.finalize();
+    }
+    return result;
+}
+
+BlobsetState Blobset::parseState(std::string_view data)
+{
+    if (data.size() < 2)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Blobset record of {} bytes is too short", data.size());
+    if (static_cast<UInt8>(data[0]) != CATALOG_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unsupported format version {} of a blobset record", static_cast<UInt32>(static_cast<UInt8>(data[0])));
+    switch (data[1])
+    {
+        case static_cast<char>(BlobsetState::Writing):
+        case static_cast<char>(BlobsetState::Committed):
+        case static_cast<char>(BlobsetState::Abandoned):
+        case static_cast<char>(BlobsetState::Deleting):
+            return static_cast<BlobsetState>(data[1]);
+        default:
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown blobset state `{}`", data[1]);
+    }
 }
 
 }

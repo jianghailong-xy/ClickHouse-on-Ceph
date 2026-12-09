@@ -38,6 +38,8 @@ static struct InitFiu
     ONCE(scmt_insert_after_blob_write) \
     ONCE(scmt_insert_between_blobs_and_manifest) \
     ONCE(scmt_insert_after_manifest_write) \
+    ONCE(scmt_insert_commit_before_multi) \
+    ONCE(scmt_insert_commit_lose_response) \
     REGULAR(scmt_catalog_tailer_drop_watch) \
     ONCE(scmt_catalog_tailer_expire_mid_group) \
     ONCE(scmt_catalog_tailer_fail_mid_group) \

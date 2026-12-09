@@ -42,6 +42,7 @@ struct DataPartStorageFromManifest::State
     SetWithMemoryTracking<std::pair<String, String>> pending;
     bool sealed = false;
     bool aborted = false;
+    UInt64 manifest_checksum = 0;
 };
 
 namespace
@@ -633,8 +634,17 @@ void DataPartStorageFromManifest::commitTransaction()
     const auto key = state->journal->recordManifest(state->part_uuid);
     if (!state->store->create(key, state->manifest))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} already exists", key);
+    state->manifest_checksum = SharedCatalog::PartManifestFormat::checksum(SharedCatalog::PartManifestFormat::serialize(state->manifest));
     state->sealed = true;
     fiu_do_on(FailPoints::scmt_insert_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write"); });
+}
+
+UInt64 DataPartStorageFromManifest::getManifestChecksum() const
+{
+    std::lock_guard lock(state->mutex);
+    if (!state->sealed)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} is not sealed", manifest_key);
+    return state->manifest_checksum;
 }
 
 void DataPartStorageFromManifest::undoTransaction()
