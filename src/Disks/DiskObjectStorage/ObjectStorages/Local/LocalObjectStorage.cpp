@@ -330,6 +330,20 @@ public:
     std::string getFileName() const override { return file_path; }
 
 private:
+    /// A cancelled write leaves no object, as on a remote object storage, where an upload that is not completed
+    /// creates nothing. The file exists from the moment the buffer was created, so without this it stays behind
+    /// unreferenced: `DiskObjectStorage` cancels the blob of an empty file that its metadata does not record, and a
+    /// write that fails midway is cancelled too. Found by the object storage conformance suite (plan item `P1R.9`).
+    void cancelImpl() noexcept override
+    {
+        WriteBufferFromFileDecorator::cancelImpl();
+
+        std::error_code ec;
+        fs::remove(file_path, ec);
+        if (ec)
+            LOG_WARNING(getLogger("LocalObjectStorage"), "Cannot remove the file {} of a cancelled write: {}", file_path, ec.message());
+    }
+
     void finalizeImpl() override
     {
         WriteBufferFromFileDecorator::finalizeImpl();
