@@ -1221,6 +1221,14 @@ Physical buckets are kept only if they win on the target workloads. The catalog 
 `epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas in a shard serve the same
 buckets. Every node knows the whole map.
 
+A table with the setting `shared_bucket_map = '<name>'` uses `R/bucket_maps/<name>`; its `T/bucket_map` only names it.
+All tables of one shared map have the same `bucket_count`, and one `M-BUCKET-MAP` changes the map of all of them, so a
+join of such tables reads both sides from one map snapshot and each bucket of both sides goes to the same shard. The
+map `M-TABLE-CREATE` writes has epoch 1 and a single shard `all` without a replica list, served by every query node;
+the first rebalance names the shards. On a node, the tables of one map share one in-memory copy; a query takes a lease
+on the current snapshot, and the node publishes in `readers/*` the oldest epoch still leased (section 5.9). Formats and
+writes are in the protocol specification (sections 11.4, 11.7, 11.8 and Appendix A).
+
 ### 7.4 Distributed queries
 
 The initiator reads the map at `epoch`, sends to each shard the explicit list of buckets to read and its catalog
@@ -1464,6 +1472,35 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P4.3` (bucket map, 2026-12-10)
+
+- New `src/Storages/MergeTree/SharedCatalog/BucketMap.{h,cpp}`. Writes, by the identifiers of the protocol
+  specification: step 7 of `M-TABLE-CREATE` (11.4) is `bucketMapCreateRequests`; `M-BUCKET-MAP` (11.7) is
+  `commitBucketMap`; the new `M-BUCKET-MAP-SHARED-CREATE` (11.8) is `ensureSharedBucketMap`. No commit check, fence,
+  rule R1 or horizon rule changed.
+- Shared maps defined (section 7.3, protocol 4.1 rule 6): `R/bucket_maps/<name>` holds the map, `T/bucket_map` a
+  reference with the table's `bucket_count`, which a reader checks against the map (fail closed). Shared maps are never
+  removed, so a reference never dangles. New table setting `shared_bucket_map`; `CREATE` refuses another
+  `bucket_count` for an existing shared map.
+- Byte encodings of the map and the reference added to protocol Appendix A. The map carries a random `change_id` per
+  `M-BUCKET-MAP`, so an unknown outcome is decided by the map it writes (protocol 3.7), as the model's `Decide` for
+  `rebalance` already does (`utils/scmt-model/SCMT.tla`, `InvBucketMap`); no model change. A write proven not applied is
+  reported as `NotApplied` and never re-issued.
+- The initial map has the single shard `all` with no replica list; a shard is a name and the node IDs of its replicas,
+  and a node is a replica of at most one shard.
+- `BucketMapHolder` is a node's copy of one map, shared by the node's tables that use it (`SharedBucketMapRegistry`
+  for shared maps). `oldestEpochInUse` (the minimum epoch of live query leases, or the current epoch) is the
+  `BucketMapEpochGetter` of `ReaderRegistration` (`P1.12`), so it reaches `readers/*`; an epoch listener triggers the
+  urgent `M-READER-UPDATE`. `listReaderBucketMapEpochs` / `minReaderBucketMapEpoch` read it back for the shard-removal
+  wait of `P4.6`. `acquireColocated` gives the tables of one map a single lease.
+- `system.bucket_map`: one row per bucket of every `SharedCatalog*MergeTree` table, with `map_path`, `shared_map`,
+  `epoch`, `oldest_epoch_in_use`, `shard` and `shard_replicas`. Until the storage reads the catalog (`P1.8`, `P1.19`),
+  it shows the in-memory initial map; the storage does not yet register readers, so `readers/*` is written only by the
+  gtest.
+- Verification: `tests/queries/0_stateless/05982_scmt_bucket_map.sql` (SQL side) and
+  `src/Storages/MergeTree/tests/gtest_bucket_map.cpp` against `TestKeeper` (Keeper writes, unknown outcomes, the epoch
+  published through `ReaderRegistry`).
 
 ### Changes in the `P1R.9` follow-up (`clickhouse disks --query` exit code, 2026-12-10)
 

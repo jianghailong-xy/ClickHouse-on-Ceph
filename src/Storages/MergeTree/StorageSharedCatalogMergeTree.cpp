@@ -7,10 +7,17 @@
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 
 
 namespace DB
 {
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 bucket_count;
+    extern const MergeTreeSettingsString shared_bucket_map;
+}
 
 namespace ErrorCodes
 {
@@ -47,6 +54,16 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
     if (metadata_.hasUniqueKey())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support `UNIQUE KEY`", getName());
+
+    const auto settings = getSettings();
+    const UInt64 bucket_count = (*settings)[MergeTreeSetting::bucket_count];
+    const String shared_name = (*settings)[MergeTreeSetting::shared_bucket_map];
+    if (shared_name.empty())
+        bucket_map = std::make_shared<SharedCatalog::BucketMapHolder>(
+            SharedCatalog::tableBucketMapRelativePath(table_id_.uuid), "", SharedCatalog::makeInitialBucketMap(bucket_count));
+    else
+        bucket_map = SharedCatalog::SharedBucketMapRegistry::instance().getOrCreate(
+            shared_name, bucket_count, [bucket_count] { return SharedCatalog::makeInitialBucketMap(bucket_count); });
 }
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree() = default;

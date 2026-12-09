@@ -6,6 +6,11 @@
 namespace DB
 {
 
+namespace SharedCatalog
+{
+class BucketMapHolder;
+}
+
 /** The `SharedCatalogMergeTree` family of table engines (design/clickhouse-on-ceph.md, section 5.1).
   *
   * The set of parts of the table is kept in a shared catalog, and the data in object storage, exactly once.
@@ -57,7 +62,14 @@ public:
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// The node's copy of the table's bucket map (design section 7.3): the table's own, or the holder shared by every
+    /// table on the node that uses the same `shared_bucket_map`. Until the storage is wired to the catalog (`P1.8`,
+    /// `P1.19`) it holds the initial map that `M-TABLE-CREATE` writes (epoch 1, one shard `all`).
+    const std::shared_ptr<SharedCatalog::BucketMapHolder> & getBucketMap() const { return bucket_map; }
+
 private:
+    std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
+
     void dropPartNoWaitNoThrow(const String & part_name) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;

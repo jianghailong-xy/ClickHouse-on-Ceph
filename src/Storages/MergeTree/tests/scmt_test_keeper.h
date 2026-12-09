@@ -4,6 +4,7 @@
 /// sessions over one `Coordination::TestKeeper`, each of which can be expired, faulted or stripped of its watches on
 /// its own, and a table subtree initialized as `M-TABLE-CREATE` does (protocol section 11.4).
 
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
@@ -57,6 +58,10 @@ struct SpySessionControl
     /// applied with its response lost together with the session. The test removes the session's ephemeral nodes.
     bool expire_after_next_multi = false;
     String fail_on_path_substring;
+    /// The next `set` fails with `ZCONNECTIONLOSS` without being applied (`P4.3`).
+    bool fail_next_set = false;
+    /// The next `set` is applied, and the caller gets `ZCONNECTIONLOSS`: a response lost in a live session (`P4.3`).
+    bool lose_next_set_response = false;
     VectorWithMemoryTracking<String> exists_watched_paths;
     VectorWithMemoryTracking<String> get_watched_paths;
     VectorWithMemoryTracking<String> list_paths;
@@ -282,6 +287,31 @@ public:
             callback(resp);
             return;
         }
+        bool fail = false;
+        bool lose = false;
+        {
+            std::lock_guard lock(control->mutex);
+            std::swap(fail, control->fail_next_set);
+            std::swap(lose, control->lose_next_set_response);
+        }
+        if (fail)
+        {
+            Coordination::SetResponse resp;
+            resp.error = Coordination::Error::ZCONNECTIONLOSS;
+            callback(resp);
+            return;
+        }
+        if (lose)
+        {
+            backend->set(path, data, version, [callback](const Coordination::SetResponse & applied)
+            {
+                Coordination::SetResponse resp = applied;
+                if (applied.error == Coordination::Error::ZOK)
+                    resp.error = Coordination::Error::ZCONNECTIONLOSS;
+                callback(resp);
+            });
+            return;
+        }
         backend->set(path, data, version, std::move(callback));
     }
 
@@ -412,7 +442,12 @@ struct SharedKeeperHarness
     }
 
     /// Initializes the table subtree as `M-TABLE-CREATE` does (protocol section 11.4), with `CREATE_TABLE` at `entry-0000000000`.
-    void bootstrapTable(const String & metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k") const
+    /// Step 7 (`P4.3`): the table's own initial map, or a reference to `R/bucket_maps/<shared_bucket_map>`, which
+    /// `ensureSharedBucketMap` must have created first.
+    void bootstrapTable(
+        const String & metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k",
+        UInt64 bucket_count = 16,
+        const String & shared_bucket_map = "") const
     {
         writer_zk->createAncestors(table_paths.root);
 
@@ -445,6 +480,8 @@ struct SharedKeeperHarness
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.dedup(), "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.readers(), "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.ops(), "", zkutil::CreateMode::Persistent));
+        for (auto & request : bucketMapCreateRequests(catalog_root, table_paths, bucket_count, shared_bucket_map))
+            ops.emplace_back(std::move(request));
         writer_zk->multi(ops);
     }
 
