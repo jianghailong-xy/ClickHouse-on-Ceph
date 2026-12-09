@@ -1465,6 +1465,44 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.9` (insert commit, 2026-12-10)
+
+- New `SharedCatalogMergeTreeSink.{h,cpp}` and `SharedCatalog/InsertCommit.{h,cpp}`. Writes, by the identifiers of the
+  protocol specification: `M-INSERT` (7.1) is `InsertCommit::run`, its operations in the order of 7.1 (`COMMIT-BLOBSET`,
+  the `T/dedup/<q>` container and hash nodes, `LAYOUT-CHECK`, `ADD-PART`, `GROUP(ADD_PARTS)`); `M-ABANDON-OWN` (8.3) is
+  `InsertCommit::abandonOwn`; `M-INTENT` (8.2) is `P1.7`'s `Blobset::create`. No commit check, fence, rule R1 or horizon
+  rule changed.
+- The reactions to failures follow 7.1. Operation 1 `ZBADVERSION` reads the guard. A `ZNODEEXISTS` on a dedup node
+  drops the parts whose hashes all exist and retries with the same blobset; if nothing remains, the blobset is
+  abandoned and the block is reported as deduplicated. `LAYOUT-CHECK` `ZBADVERSION` and a purged table are definitive
+  (the blobset is abandoned, retryable `ABORTED`). A `ZNODEEXISTS` on a part record or a `ZNONODE` on a reference is a
+  `LOGICAL_ERROR` exception (a violation).
+- An unknown outcome is resolved as in 3.6: `sync`, then read the blobset. Version 0 sends the identical `multi` again;
+  `committed` or `deleting` means applied, and the block numbers come from the log applier through the registered
+  `commit_id` (`P1.4`); `abandoned` means not applied. When `insert_keeper_max_retries` runs out, `M-ABANDON-OWN`
+  makes the outcome definitive (8.3): the insert was not applied (`ABORTED`), or its blobset is `committed` and the
+  applier resolves it. If even the abandonment cannot complete, the result is `UNKNOWN_STATUS_OF_INSERT`. The block number of
+  a part is `2 · seq` of its part node, taken from `path_created`, or from the applied group after an unknown outcome.
+- Before it acknowledges, the sink waits until the tailer has applied the insert's position, then adds the parts
+  locally under their catalog names. An insert block is split into commits of at most `max_parts_per_commit` parts
+  (new engine setting, default 1000), each with its own blobset (I-BS1). The split follows the order of the partitions.
+- Catalog runtime, the minimum the commit needs. `SharedCatalog/CatalogNode.{h,cpp}` is one per process: `M-BOOTSTRAP`
+  (11.3), `M-NODE-START` and `M-NODE-HEARTBEAT` (11.1); a lost registration fails new inserts closed with `ABORTED`.
+  The configuration keys are `shared_catalog.root` (default `/clickhouse/scmt`) and `shared_catalog.node_id`.
+  `StorageSharedCatalogMergeTree` writes `M-TABLE-CREATE` (11.4) without `T/bucket_map` (`P4.3`), runs the log tailer,
+  and reads the local working set. Parts of other nodes and loading at startup are `P1.8` and `P1.13`.
+- The engine requires a single object storage disk (`s3` or `local_blob_storage`, not encrypted). Other disks are
+  rejected with `SUPPORT_IS_DISABLED`. Asynchronous inserts are rejected with `NOT_IMPLEMENTED` until `P1.10`.
+- `MergeTreeDataWriter::writeTempPartToStorage` writes a temporary part into storage made by a factory, here
+  `DataPartStorageFromManifest` (`P1.7`), with no reservation and no volume.
+- Byte encodings of the blobset record states, `attempts/<b>`, `T/dedup/<q>/<h>`, `cluster_id`, `gc_generation`, `T`
+  and `T/metadata` added to protocol Appendix A. The `T/metadata` text is provisional until `P2.7`.
+- Failpoints added: `scmt_insert_commit_before_multi` (a connection loss before the `multi` is sent) and
+  `scmt_insert_commit_lose_response` (the `multi` applies and its response is lost).
+- Verification: stateless tests `05980_scmt_insert_commit` (SQL, failpoints, the layout check through
+  `system.zookeeper`) and `05981_scmt_insert_commit_keeper_faults` (`insert_keeper_fault_injection_probability`,
+  exactly-once per deduplication token).
+
 ### Changes in `P1.12` (reader registration and GC horizon protocol, 2026-12-10)
 
 - New `src/Storages/MergeTree/SharedCatalog/ReaderRegistration.{h,cpp}`. Writes, by the identifiers of the protocol
