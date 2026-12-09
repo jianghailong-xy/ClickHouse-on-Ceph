@@ -41,6 +41,12 @@ static struct InitFiu
     REGULAR(scmt_catalog_tailer_drop_watch) \
     ONCE(scmt_catalog_tailer_expire_mid_group) \
     ONCE(scmt_catalog_tailer_fail_mid_group) \
+    ONCE(scmt_m_reader_register_before) \
+    ONCE(scmt_m_reader_register_after) \
+    ONCE(scmt_m_reader_update_after) \
+    ONCE(scmt_reader_node_vanished) \
+    ONCE(scmt_gc_before_horizon_advance) \
+    ONCE(scmt_m_horizon_advance_after) \
     ONCE(replicated_queue_fail_next_entry) \
     ONCE(rados_head_write_lost_reply) \
     ONCE(rados_head_write_retry_with_other_id) \
@@ -596,6 +602,8 @@ static struct InitFiu
     PAUSEABLE_ONCE(patch_parts_lock_pause_before_cas) \
     PAUSEABLE_ONCE(intersect_or_except_transform_pause) \
     PAUSEABLE_ONCE(intersect_or_except_transform_counts_pause) \
+    PAUSEABLE_ONCE(scmt_node_start_before_snapshot_read) \
+    PAUSEABLE_ONCE(scmt_gc_after_listing_readers) \
     REGULAR(host_resolvers_pool_drop_cache_during_resolve) \
     REGULAR(aggregate_function_state_transfer_throw) \
     REGULAR(aggregate_function_state_transfer_throw_after_child) \

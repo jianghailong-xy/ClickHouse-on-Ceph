@@ -1465,6 +1465,43 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.12` (reader registration and GC horizon protocol, 2026-12-10)
+
+- New `src/Storages/MergeTree/SharedCatalog/ReaderRegistration.{h,cpp}`. Writes, by the identifiers of the protocol
+  specification: `M-READER-REGISTER` (10.3) is `ReaderRegistration::tryRegisterOnce`; `M-READER-UPDATE` (10.4, 10.4.1)
+  is `ReaderRegistry::flush` and `ReaderRegistry::flushUrgent`; `M-READER-UNREGISTER` is `ReaderRegistration::unregister`;
+  `M-HORIZON-ADVANCE` (10.5) is `advanceGcHorizon`. No commit check, fence, rule R1 or horizon rule changed.
+- Byte encodings of `T/gc_horizon` and `T/readers/<reader_id>` added to protocol Appendix A. `M-TABLE-CREATE` writes the
+  encoded `{position: 0}` to `gc_horizon`.
+- Per table and node, `ReaderRegistration` registers with `P = max(A, H)` and the versioned same-value `set`s of
+  `gc_horizon` and `snapshot`; `A` is the tailer's applied position (`P1.4`) when `A + 1 >= truncated_below`, otherwise
+  the snapshot that a `SnapshotLoader` callback loads (`P1.17` supplies it). The serving gate is checked at query
+  admission (`acquireQueryPin`) and by `waitUntilServing`. A query pin is taken under the same mutex that computes the
+  published `pinned`, which is what rule 3 of 10.4.1 needs. Unknown outcomes follow 10.3: in a live session,
+  `sync` and read, then adopt the node or retry with the same reader ID (a late `ZNODEEXISTS` is adopted); in a lost
+  session, use a new ID. Retries use jittered exponential backoff.
+- Session loss is detected from the expired registered session, from a new session handed out by the node, from the
+  reader node's `exists` watch (vanished node), from `ZNONODE` on an update, and from the tailer's `Truncated` status.
+  On loss, new queries get the retryable `SCMT_TABLE_NOT_SERVED` (new error code 1512); pins of the lost registration
+  are cancelled after `session_loss_query_grace`; the node registers again at once with a new ID; and the old pins never
+  hold back the new registration's `pinned`. After a truncation, a reader node that still exists is removed before the
+  new registration. `Purging` and `FailedClosed` stop the table and cancel its pins at once.
+- Per node, `ReaderRegistry` is the single flusher thread of the `P0.7` decision: one `multi` per tick, chunks of at most
+  100 `set`s, only changed tables, ticks jittered by ±20%, an urgent single `set`, and values that never decrease (a
+  decrease is a `LOGICAL_ERROR` exception and nothing is written). The same thread runs registration upkeep. The
+  interval (`reader_position_update_interval`, default 30 s) is a constructor setting; its server setting comes with the
+  wiring into the storage (`P1.8`, `P1.13`).
+- `advanceGcHorizon` is the reusable `M-HORIZON-ADVANCE` primitive. `P1.15` adds the leader loop and passes its
+  `GC-FENCE`. Pins of `ops/*` come through a parser callback (record format of `P1.20`). If operations exist and no
+  parser is given, GC does not advance (fail closed). An unknown outcome is resolved by a re-read in a live session; in a
+  lost one it is reported as unknown, and GC does not collect.
+- Failpoints added (`P0.8` section 3.5): `scmt_m_reader_register_before`, `scmt_m_reader_register_after`,
+  `scmt_m_reader_update_after`, `scmt_reader_node_vanished`, `scmt_node_start_before_snapshot_read` (pauseable),
+  `scmt_gc_after_listing_readers` (pauseable), `scmt_gc_before_horizon_advance`, `scmt_m_horizon_advance_after`.
+- Verification: `src/Storages/MergeTree/tests/gtest_reader_registration.cpp` runs against `TestKeeper`, with sessions
+  expired independently, failpoints and `ZooKeeperWithFaultInjection`. The `sh` coverage of the plan row moves to `P1.13`,
+  the first item that reaches registration from SQL; the multi-node part is `P1.24`.
+
 ### Changes in `P1R.9` (object storage conformance suite, 2026-12-10)
 
 - Section 10: the object storage conformance suite is `tests/queries/0_stateless/object_storage_conformance.lib`, run by
