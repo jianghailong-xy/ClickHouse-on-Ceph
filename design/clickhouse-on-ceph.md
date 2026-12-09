@@ -1505,8 +1505,8 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   and `T/metadata` added to protocol Appendix A. The `T/metadata` text is provisional until `P2.7`.
 - Failpoints added: `scmt_insert_commit_before_multi` (a connection loss before the `multi` is sent) and
   `scmt_insert_commit_lose_response` (the `multi` applies and its response is lost).
-- Verification: stateless tests `05980_scmt_insert_commit` (SQL, failpoints, the layout check through
-  `system.zookeeper`) and `05981_scmt_insert_commit_keeper_faults` (`insert_keeper_fault_injection_probability`,
+- Verification: stateless tests `05982_scmt_insert_commit` (SQL, failpoints, the layout check through
+  `system.zookeeper`) and `05983_scmt_insert_commit_keeper_faults` (`insert_keeper_fault_injection_probability`,
   exactly-once per deduplication token).
 
 ### Changes in the `P1R.9` follow-up (`clickhouse disks --query` exit code, 2026-12-10)
