@@ -1,0 +1,313 @@
+#include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
+
+#include <Core/Settings.h>
+#include <Core/UUID.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/InsertDeduplication.h>
+#include <Storages/MergeTree/DataPartStorageFromManifest.h>
+#include <Storages/MergeTree/InsertBlockInfo.h>
+#include <Storages/MergeTree/MergeTreeDataWriter.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Common/Exception.h>
+#include <Common/VectorWithMemoryTracking.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
+#include <Common/typeid_cast.h>
+
+#include <ctime>
+
+namespace DB
+{
+
+namespace Setting
+{
+    extern const SettingsFloat insert_keeper_fault_injection_probability;
+    extern const SettingsUInt64 insert_keeper_fault_injection_seed;
+    extern const SettingsUInt64 insert_keeper_max_retries;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+}
+
+namespace ErrorCodes
+{
+    extern const int NOT_IMPLEMENTED;
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace
+{
+
+/// How long an insert waits for this node to apply its own commit before it reports an unknown status.
+constexpr UInt64 APPLY_OWN_COMMIT_TIMEOUT_MS = 300'000;
+
+struct PendingPart
+{
+    BlockWithPartition block;
+    DeduplicationInfo::Ptr deduplication_info;
+};
+
+struct WrittenPart
+{
+    MergeTreeTemporaryPartPtr temp_part;
+    SharedCatalog::InsertCommitPart commit_part;
+};
+
+}
+
+SharedCatalogMergeTreeSink::SharedCatalogMergeTreeSink(
+    StorageSharedCatalogMergeTree & storage_,
+    StorageMetadataPtr metadata_snapshot_,
+    size_t max_parts_per_block_,
+    ContextPtr context_)
+    : SinkToStorage(std::make_shared<const Block>(metadata_snapshot_->getSampleBlock()))
+    , storage(storage_)
+    , metadata_snapshot(std::move(metadata_snapshot_))
+    , max_parts_per_block(max_parts_per_block_)
+    , context(std::move(context_))
+    , storage_snapshot(storage.getStorageSnapshotWithoutData(metadata_snapshot, context))
+    , log(getLogger(storage.getLogName() + " (SharedCatalogMergeTreeSink)"))
+{
+}
+
+SharedCatalogMergeTreeSink::~SharedCatalogMergeTreeSink() = default;
+
+void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
+{
+    using namespace SharedCatalog;
+
+    auto block = getHeader().cloneWithColumns(chunk.getColumns());
+    auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
+
+    /// Every user partition is one part while there is one bucket (`P4.2` adds the bucket to the partition).
+    IColumn::Selector partition_selector;
+    auto part_blocks = MergeTreeDataWriter::splitBlockIntoParts(std::move(block), max_parts_per_block, metadata_snapshot, context, &partition_selector);
+
+    /// Deduplication is on for every insert, as in `ReplicatedMergeTree`; `insert_deduplicate = 0` disables the info.
+    const bool deduplicate = true;
+    if (!deduplication_info->isDisabled())
+        deduplication_info->prewarmDataHashes();
+
+    VectorWithMemoryTracking<PendingPart> pending;
+    pending.reserve(part_blocks.size());
+    for (size_t part_index = 0; part_index < part_blocks.size(); ++part_index)
+    {
+        auto & current_block = part_blocks[part_index];
+        auto current_deduplication_info = deduplication_info->filterToPartition(partition_selector, part_index, deduplicate);
+        auto result = current_deduplication_info->deduplicateSelf(deduplicate, current_block.partition_id, context);
+        if (result.removed_rows > 0)
+        {
+            current_block.block = std::move(result.filtered_block);
+            current_deduplication_info = std::move(result.deduplication_info);
+        }
+        pending.push_back({std::move(current_block), std::move(current_deduplication_info)});
+    }
+
+    /// The parts of the block are committed atomically up to `max_parts_per_commit` parts (design section 5.5). With
+    /// one bucket every part is a user partition, so the split is always between user partitions.
+    const size_t max_parts_per_commit = (*storage.getSettings())[MergeTreeSetting::max_parts_per_commit];
+    for (size_t begin = 0; begin < pending.size(); begin += max_parts_per_commit)
+    {
+        const size_t end = std::min(pending.size(), begin + max_parts_per_commit);
+
+        auto & tailer = storage.getTailer();
+        const auto & node = *storage.catalog_node;
+        node.checkNotZombie();
+
+        /// The basis: the applied state when the parts of this commit start to be written (protocol section 7.1).
+        auto basis = tailer.commitBasis();
+        if (!basis)
+        {
+            tailer.syncAndApplyToTip();
+            basis = tailer.commitBasis();
+        }
+        if (!basis || tailer.status() != CatalogTailerStatus::Running)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot insert",
+                storage.getStorageID().getNameForLogs(), static_cast<int>(tailer.status()));
+
+        /// `M-INTENT`. An unknown outcome is not retried with the same UUID (protocol section 3.7): the exception
+        /// propagates, and the self-cleanup of the process abandons a lost intent that applies later.
+        const auto blobset = Blobset::create(
+            *node.getZooKeeper(), node.root(), node.registry(), storage.getStorageID().uuid, "insert", storage.disk_name,
+            storage.object_storage->getObjectsNamespace());
+        const BlobsetJournal journal(blobset, storage.meta_store);
+
+        const auto & settings = context->getSettingsRef();
+        auto faulty_zookeeper = ZooKeeperWithFaultInjection::createInstance(
+            static_cast<double>(settings[Setting::insert_keeper_fault_injection_probability]),
+            settings[Setting::insert_keeper_fault_injection_seed],
+            node.getZooKeeper(),
+            "SharedCatalogMergeTreeSink",
+            log);
+        InsertCommit::ZooKeeperGetter get_zookeeper = [faulty_zookeeper, catalog_node = storage.catalog_node]
+        {
+            /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
+            if (faulty_zookeeper->expired())
+                faulty_zookeeper->setKeeper(catalog_node->getZooKeeper());
+            return faulty_zookeeper;
+        };
+        const size_t max_retries = settings[Setting::insert_keeper_max_retries];
+
+        VectorWithMemoryTracking<WrittenPart> written;
+        bool committed = false;
+        try
+        {
+            MergeTreeDataWriter writer(storage);
+            for (size_t i = begin; i < end; ++i)
+            {
+                auto & current = pending[i];
+                const UUID part_uuid = UUIDHelpers::generateV4();
+                auto temp_part = writer.writeTempPartToStorage(
+                    current.block, metadata_snapshot, context,
+                    [&](const String & part_dir) -> MutableDataPartStoragePtr
+                    {
+                        return std::make_shared<DataPartStorageFromManifest>(
+                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage);
+                    });
+                /// An insert-time merge can leave nothing to write.
+                if (!temp_part->part)
+                    continue;
+
+                auto & part = temp_part->part;
+                /// GC removes the objects of the attempt (design section 5.6), never the part itself.
+                part->is_temp = false;
+                part->uuid = part_uuid;
+                temp_part->finalize();
+                /// Seals the manifest: it is complete before the commit can reference it (design section 5.3).
+                part->getDataPartStorage().commitTransaction();
+
+                WrittenPart entry;
+                auto & record = entry.commit_part.record;
+                record.part_uuid = part_uuid;
+                record.partition_id = part->info.getPartitionId();
+                record.bucket = 0;
+                record.kind = CatalogPartKind::Regular;
+                record.has_explicit_range = false;
+                record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
+                record.layout_version = basis->layout_version;
+                record.rows = part->rows_count;
+                record.bytes = part->getBytesOnDisk();
+                if (part->ttl_infos.table_ttl.min)
+                {
+                    record.has_ttl = true;
+                    record.ttl_min_sec = static_cast<UInt32>(part->ttl_infos.table_ttl.min);
+                    record.ttl_max_sec = static_cast<UInt32>(part->ttl_infos.table_ttl.max);
+                }
+                for (const auto & [projection_name, _] : part->getProjectionParts())
+                    record.projections.push_back(projection_name);
+                record.storage_type = CatalogPartStorageType::PlainObject;
+                record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
+                record.manifest_blobset = blobset.id();
+                record.manifest_checksum = typeid_cast<const DataPartStorageFromManifest &>(part->getDataPartStorage()).getManifestChecksum();
+                record.blobsets.push_back(blobset.id());
+
+                for (const auto & block_id : getDeduplicationBlockIds(current.deduplication_info->getDeduplicationHashes(current.block.partition_id, deduplicate)))
+                    entry.commit_part.dedup_hashes.push_back(block_id);
+                /// Several hashes per part are the sub-inserts of an asynchronous insert (a flush of the queue, or an
+                /// `INSERT SELECT` under `async_insert = 1` whose blocks were squashed): their filtering and rewrite into
+                /// the same blobset is work item `P1.10` (protocol section 7.1, operation 2).
+                if (entry.commit_part.dedup_hashes.size() > 1)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                        "A part with {} deduplication hashes (sub-inserts of an asynchronous insert) is not implemented yet for {} "
+                        "(work item P1.10); insert with `async_insert = 0`",
+                        entry.commit_part.dedup_hashes.size(), storage.getName());
+
+                entry.temp_part = std::move(temp_part);
+                written.push_back(std::move(entry));
+            }
+
+            if (written.empty())
+            {
+                InsertCommit::abandonOwn(get_zookeeper, node.root(), blobset, "nothing to commit", max_retries, log);
+                continue;
+            }
+
+            InsertCommitRequest request{
+                .root = node.root(),
+                .paths = *storage.catalog_paths,
+                .blobset = blobset,
+                .owner_node = node.registry().nodeId(),
+                .owner_incarnation = node.registry().incarnation(),
+                .basis_position = basis->position,
+                .layout_version = basis->layout_version,
+                .commit_id = UUIDHelpers::generateV4(),
+                .parts = {},
+            };
+            request.parts.reserve(written.size());
+            for (const auto & entry : written)
+                request.parts.push_back(entry.commit_part);
+
+            InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
+            const auto result = commit.run();
+            committed = true;
+
+            if (!result.position)
+            {
+                LOG_INFO(log, "Every part of blobset {} is a duplicate, the block is deduplicated", blobset.id());
+                continue;
+            }
+
+            /// Acknowledge only after this node applied its own group (design section 5.10, protocol section 3.6).
+            const auto wait = tailer.waitForPosition(*result.position, APPLY_OWN_COMMIT_TIMEOUT_MS);
+            if (wait != CatalogWaitResult::Reached)
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+                    "The insert was committed to the catalog at position {}, but this node did not apply it (wait result {})",
+                    *result.position, static_cast<int>(wait));
+
+            for (size_t i = 0; i < written.size(); ++i)
+            {
+                auto & part = written[i].temp_part->part;
+                const auto & outcome = result.parts[i];
+                if (outcome.outcome != InsertCommitPartOutcome::Committed)
+                {
+                    LOG_INFO(log, "Part {} in partition {} is a duplicate", part->uuid, part->info.getPartitionId());
+                    continue;
+                }
+
+                /// The block range is `[2 · seq, 2 · seq]` of the part node, the level of an inserted part is 0
+                /// (protocol section 3.1).
+                part->info.min_block = static_cast<Int64>(outcome.block_number);
+                part->info.max_block = static_cast<Int64>(outcome.block_number);
+                part->info.level = 0;
+                part->setName(part->getNewName(part->info));
+
+                MergeTreeData::Transaction transaction(storage, nullptr);
+                auto lock = storage.lockParts();
+                storage.renameTempPartAndAdd(part, transaction, lock, /*rename_in_transaction=*/ false, /*check_table_size_limits=*/ false);
+                transaction.commit(lock);
+                LOG_DEBUG(log, "Committed part {} ({}) of blobset {} at position {}", part->name, part->uuid, blobset.id(), *result.position);
+            }
+        }
+        catch (...)
+        {
+            if (!committed)
+            {
+                /// The owner ends every attempt it starts (protocol section 3.5). If the commit ran, it abandoned the
+                /// blobset already on a definitive failure, and this is a no-op; after an unresolved unknown outcome it
+                /// makes the outcome definitive (protocol section 8.3).
+                try
+                {
+                    if (!InsertCommit::abandonOwn(get_zookeeper, node.root(), blobset, getCurrentExceptionMessage(false), max_retries, log))
+                        LOG_WARNING(log, "Blobset {} is committed although the insert failed: a lost copy of the commit applied", blobset.id());
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(log, fmt::format("Cannot abandon blobset {}", blobset.id()));
+                }
+            }
+            throw;
+        }
+    }
+}
+
+}

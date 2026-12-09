@@ -1,0 +1,468 @@
+#include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
+#include <Core/UUID.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
+
+#include <ctime>
+
+namespace DB::FailPoints
+{
+    extern const char scmt_insert_commit_before_multi[];
+    extern const char scmt_insert_commit_lose_response[];
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace DB::SharedCatalog
+{
+
+namespace
+{
+
+String serializeDedupNode(const UUID & blobset, const UUID & part)
+{
+    WriteBufferFromOwnString out;
+    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
+    writeBinaryLittleEndian(UUIDHelpers::getHighBytes(blobset), out);
+    writeBinaryLittleEndian(UUIDHelpers::getLowBytes(blobset), out);
+    writeBinaryLittleEndian(UUIDHelpers::getHighBytes(part), out);
+    writeBinaryLittleEndian(UUIDHelpers::getLowBytes(part), out);
+    return out.str();
+}
+
+UInt64 sequenceOfCreated(const CatalogTablePaths & paths, const Coordination::Response & response)
+{
+    const auto & created = dynamic_cast<const Coordination::CreateResponse &>(response).path_created;
+    const String prefix = paths.log() + "/";
+    if (!created.starts_with(prefix))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Keeper created the log entry {} outside of {}", created, paths.log());
+    return CatalogPaths::parseLogEntrySequence(std::string_view(created).substr(prefix.size()));
+}
+
+}
+
+InsertCommit::InsertCommit(InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_)
+    : request(std::move(request_))
+    , get_zookeeper(std::move(get_zookeeper_))
+    , tailer(tailer_)
+    , max_retries(max_retries_)
+    , log(getLogger("SharedCatalogInsertCommit"))
+{
+    for (const auto & part : request.parts)
+        if (part.record.has_explicit_range)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part of an insert gets its block number from its part node, not an explicit range");
+    remaining.reserve(request.parts.size());
+    for (size_t i = 0; i < request.parts.size(); ++i)
+        remaining.push_back(i);
+    deduplicated.assign(request.parts.size(), false);
+}
+
+InsertCommit::~InsertCommit() = default;
+
+void InsertCommit::buildOps()
+{
+    ops.clear();
+    op_kinds.clear();
+    const auto & blobset = request.blobset;
+    const auto add = [&](Coordination::RequestPtr op, OpKind kind, size_t part = 0)
+    {
+        ops.emplace_back(std::move(op));
+        op_kinds.push_back({kind, part});
+    };
+
+    /// 1. `COMMIT-BLOBSET(b)`, the one-shot guard (protocol sections 3.4, 3.6).
+    add(zkutil::makeSetRequest(CatalogPaths::blobsetPath(request.root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0), OpKind::CommitBlobset);
+    add(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(request.root, request.owner_node, blobset.id()), -1), OpKind::RemoveAttempt);
+
+    /// 2. Deduplication: the partition's node if absent, then one node per hash.
+    SetWithMemoryTracking<String> dedup_partitions;
+    for (size_t index : remaining)
+    {
+        const auto & part = request.parts[index];
+        if (part.dedup_hashes.empty())
+            continue;
+        if (dedup_partitions.insert(part.record.partition_id).second)
+            add(zkutil::makeCreateRequest(request.paths.dedupPartition(part.record.partition_id), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true),
+                OpKind::DedupPartition, index);
+        for (const auto & hash : part.dedup_hashes)
+            add(zkutil::makeCreateRequest(request.paths.dedupEntry(part.record.partition_id, hash), serializeDedupNode(blobset.id(), part.record.part_uuid), zkutil::CreateMode::Persistent),
+                OpKind::DedupHash, index);
+    }
+
+    /// 3. `LAYOUT-CHECK`.
+    add(zkutil::makeCheckRequest(request.paths.layoutVersion(), static_cast<int32_t>(request.layout_version)), OpKind::LayoutCheck);
+
+    /// 4. `ADD-PART(u, {b})` for every part.
+    CatalogPartStateRecord state_record;
+    state_record.blobsets.push_back(blobset.id());
+    const String state_data = state_record.serialize();
+    for (size_t index : remaining)
+    {
+        const auto & uuid = request.parts[index].record.part_uuid;
+        add(zkutil::makeCreateRequest(request.paths.part(uuid), state_data, zkutil::CreateMode::Persistent), OpKind::PartRecord, index);
+        add(zkutil::makeCreateRequest(CatalogPaths::blobsetRefPath(request.root, blobset.id(), toString(uuid)), "", zkutil::CreateMode::Persistent),
+            OpKind::PartReference, index);
+    }
+
+    /// 5. `GROUP(ADD_PARTS {blobset: b}; u_1, ..., u_k)`: nothing else of the `multi` creates anything under `T/log`.
+    CatalogLogHeader header;
+    header.type = CatalogLogGroupType::AddParts;
+    header.part_count = remaining.size();
+    header.commit_id = request.commit_id;
+    header.issuer_node = request.owner_node;
+    header.issuer_incarnation = request.owner_incarnation;
+    header.basis = request.basis_position;
+    header.wall_time_sec = static_cast<UInt64>(::time(nullptr));
+    header.committing_blobset = blobset.id();
+    add(zkutil::makeCreateRequest(request.paths.logEntryPrefix(), header.serialize(), zkutil::CreateMode::PersistentSequential), OpKind::LogHeader);
+    for (size_t index : remaining)
+        add(zkutil::makeCreateRequest(request.paths.logEntryPrefix(), request.parts[index].record.serialize(), zkutil::CreateMode::PersistentSequential),
+            OpKind::LogPartNode, index);
+}
+
+InsertCommitResult InsertCommit::resultFromResponses(const Coordination::Responses & responses) const
+{
+    InsertCommitResult result;
+    result.parts.resize(request.parts.size());
+    result.attempts = attempts;
+    result.unknown_outcomes = unknown_outcomes;
+    UInt64 end = 0;
+    for (size_t i = 0; i < op_kinds.size(); ++i)
+    {
+        if (op_kinds[i].kind == OpKind::LogHeader)
+        {
+            end = std::max(end, sequenceOfCreated(request.paths, *responses[i]));
+        }
+        else if (op_kinds[i].kind == OpKind::LogPartNode)
+        {
+            /// The block number is `2 · seq` of the part's own node, from `path_created` (design section 5.4).
+            const UInt64 sequence = sequenceOfCreated(request.paths, *responses[i]);
+            result.parts[op_kinds[i].part] = {InsertCommitPartOutcome::Committed, 2 * sequence};
+            end = std::max(end, sequence);
+        }
+    }
+    result.position = end;
+    return result;
+}
+
+InsertCommitResult InsertCommit::resultFromApplier()
+{
+    /// Section 3.6, step 4: after a `sync`, the applier applies the log to its tip, and it reports the header with the
+    /// registered `commit_id` if the group was applied since the registration.
+    const auto status = tailer.syncAndApplyToTip();
+    const auto position = tailer.lookupRegisteredCommit(request.commit_id);
+    if (!position)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+            "The commit {} of blobset {} applied, but the catalog log applier did not find its group (applier status {}): "
+            "the outcome of the insert is unknown",
+            request.commit_id, request.blobset.id(), static_cast<int>(status));
+
+    InsertCommitResult result;
+    result.parts.resize(request.parts.size());
+    result.attempts = attempts;
+    result.unknown_outcomes = unknown_outcomes;
+    result.position = *position;
+
+    /// The applied group is the copy of the `multi` that applied; its parts are the ones whose records the applier
+    /// derived from their part nodes, with the same block numbers as `path_created` would have given.
+    const auto state = tailer.stateSnapshot();
+    for (size_t i = 0; i < request.parts.size(); ++i)
+    {
+        if (const auto * applied = state.findActivePart(request.parts[i].record.part_uuid))
+            result.parts[i] = {InsertCommitPartOutcome::Committed, applied->min_block};
+        else if (state.isPartKnown(request.parts[i].record.part_uuid))
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+                "Part {} of the commit {} applied but is no longer active at position {}", request.parts[i].record.part_uuid, request.commit_id,
+                state.position().value_or(0));
+        else
+            result.parts[i] = {InsertCommitPartOutcome::Deduplicated, 0};
+    }
+    return result;
+}
+
+InsertCommit::GuardState InsertCommit::readGuard(ZooKeeperWithFaultInjection & zookeeper) const
+{
+    const String path = CatalogPaths::blobsetPath(request.root, request.blobset.id());
+    zookeeper.sync(path);
+    String data;
+    Coordination::Stat stat;
+    if (!zookeeper.tryGet(path, data, &stat))
+        return GuardState::Missing;
+    if (stat.version == 0)
+        return GuardState::Unchanged;
+    switch (Blobset::parseState(data))
+    {
+        case BlobsetState::Committed:
+        case BlobsetState::Deleting:
+            return GuardState::Applied;
+        case BlobsetState::Abandoned:
+            return GuardState::Abandoned;
+        case BlobsetState::Writing:
+            break;
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `writing` at version {}", request.blobset.id(), stat.version);
+}
+
+bool InsertCommit::dropDuplicates(ZooKeeperWithFaultInjection & zookeeper)
+{
+    /// Protocol section 7.1, operation 2: call `sync`, read which of the commit's hashes exist, and drop every part
+    /// whose hashes all exist. The rest is retried with the same blobset, which is still `writing`.
+    zookeeper.sync(request.paths.dedup());
+    VectorWithMemoryTracking<size_t> rest;
+    for (size_t index : remaining)
+    {
+        const auto & part = request.parts[index];
+        size_t existing = 0;
+        for (const auto & hash : part.dedup_hashes)
+            if (zookeeper.exists(request.paths.dedupEntry(part.record.partition_id, hash)))
+                ++existing;
+        if (!part.dedup_hashes.empty() && existing == part.dedup_hashes.size())
+        {
+            LOG_INFO(log, "Part {} of partition {} is a duplicate, dropping it from the commit {}", part.record.part_uuid, part.record.partition_id, request.commit_id);
+            deduplicated[index] = true;
+        }
+        else if (existing != 0)
+        {
+            /// Only asynchronous inserts have several hashes per part, and they rewrite the part without the duplicated
+            /// sub-inserts (work item `P1.10`). The sink refuses them until then, so this cannot happen.
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} has {} of {} deduplication hashes in the catalog", part.record.part_uuid, existing, part.dedup_hashes.size());
+        }
+        else
+            rest.push_back(index);
+    }
+    if (rest.size() == remaining.size())
+    {
+        /// The node that failed was removed meanwhile by the dedup cleanup: retry unchanged.
+        LOG_INFO(log, "No duplicate found after a conflict of the commit {}, retrying", request.commit_id);
+    }
+    remaining = std::move(rest);
+    return !remaining.empty();
+}
+
+bool InsertCommit::abandonOwn(
+    const ZooKeeperGetter & get_zookeeper, const String & root, const Blobset & blobset, const String & reason, size_t max_retries, LoggerPtr log)
+{
+    const String path = CatalogPaths::blobsetPath(root, blobset.id());
+    Coordination::Requests abandon_ops;
+    abandon_ops.emplace_back(zkutil::makeSetRequest(path, blobset.recordWithState(BlobsetState::Abandoned, reason), 0));
+    abandon_ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(root, blobset.id()), -1));
+
+    for (size_t attempt = 0;; ++attempt)
+    {
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            Coordination::Responses responses;
+            const auto code = zookeeper->tryMulti(abandon_ops, responses);
+            if (code == Coordination::Error::ZOK)
+            {
+                LOG_INFO(log, "Abandoned blobset {}: {}", blobset.id(), reason);
+                return true;
+            }
+            if (code == Coordination::Error::ZNOTEMPTY)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `writing` but its `refs` container is not empty", blobset.id());
+            if (code != Coordination::Error::ZBADVERSION && code != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(code, path);
+
+            /// `ZBADVERSION` on the guard: the commit applied, or GC abandoned the blobset already (section 8.3).
+            zookeeper->sync(path);
+            String data;
+            Coordination::Stat stat;
+            if (!zookeeper->tryGet(path, data, &stat))
+                return true; /// GC abandoned it and removed it.
+            const auto state = Blobset::parseState(data);
+            if (state == BlobsetState::Abandoned)
+                return true;
+            if (state == BlobsetState::Committed || state == BlobsetState::Deleting)
+                return false;
+            /// Still `writing` at version 0: the failure was on `refs`; retry.
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
+                throw;
+            /// Unknown outcome: the re-issue is resolved by the same reading of the guard (section 3.7).
+            LOG_INFO(log, "Unknown outcome of abandoning blobset {}: {}", blobset.id(), e.message());
+        }
+        if (attempt >= max_retries)
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT, "Cannot abandon blobset {} after {} attempts", blobset.id(), attempt + 1);
+    }
+}
+
+InsertCommitResult InsertCommit::failDefinitively(int code, const String & message)
+{
+    if (!abandonOwn(get_zookeeper, request.root, request.blobset, message, max_retries, log))
+    {
+        /// A lost copy of the commit applied before the abandonment: the commit succeeded after all.
+        LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the commit {} applied", request.blobset.id(), request.commit_id);
+        return resultFromApplier();
+    }
+    throw Exception(code, "{}", message);
+}
+
+InsertCommitResult InsertCommit::run()
+{
+    tailer.registerCommitId(request.commit_id);
+    SCOPE_EXIT_SAFE(tailer.unregisterCommitId(request.commit_id));
+
+    buildOps();
+    /// Set after an unknown outcome until the guard is read (protocol section 3.6, step 1).
+    bool outcome_unknown = false;
+
+    for (size_t iteration = 0;; ++iteration)
+    {
+        if (iteration > max_retries)
+        {
+            /// `M-ABANDON-OWN` makes an unknown outcome definitive (protocol section 8.3): if it finds the blobset
+            /// `committed`, a lost copy applied, and the applier still knows the registered `commit_id`. If the
+            /// abandonment cannot be completed either, it raises `UNKNOWN_STATUS_OF_INSERT`.
+            return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                "The commit {} of blobset {} did not succeed after {} attempts{}; retry the INSERT", request.commit_id, request.blobset.id(),
+                iteration, outcome_unknown ? " (the last outcome was unknown, the abandonment made it definitive)" : ""));
+        }
+
+        Coordination::Error code = Coordination::Error::ZOK;
+        Coordination::Responses responses;
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            if (outcome_unknown)
+            {
+                switch (readGuard(*zookeeper))
+                {
+                    case GuardState::Unchanged:
+                        /// Step 2: not applied, but it still can be; issue the identical `multi` again.
+                        LOG_INFO(log, "The commit {} of blobset {} did not apply yet, re-issuing it", request.commit_id, request.blobset.id());
+                        break;
+                    case GuardState::Applied:
+                        /// Step 3: `committed` or `deleting` means applied.
+                        return resultFromApplier();
+                    case GuardState::Abandoned:
+                        /// Step 3: `abandoned` means not applied, definitively (GC abandoned the attempt).
+                        throw Exception(ErrorCodes::ABORTED,
+                            "Blobset {} was abandoned, the insert was not applied; retry the INSERT", request.blobset.id());
+                    case GuardState::Missing:
+                        /// Step 4: the blobset is gone; the log decides.
+                        if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running && !tailer.lookupRegisteredCommit(request.commit_id))
+                            throw Exception(ErrorCodes::ABORTED,
+                                "Blobset {} was abandoned and removed, the insert was not applied; retry the INSERT", request.blobset.id());
+                        return resultFromApplier();
+                }
+                outcome_unknown = false;
+            }
+
+            ++attempts;
+            fiu_do_on(FailPoints::scmt_insert_commit_before_multi, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
+            code = zookeeper->tryMulti(ops, responses);
+            fiu_do_on(FailPoints::scmt_insert_commit_lose_response,
+            {
+                /// The `multi` applied, but its response is lost (K12).
+                if (code == Coordination::Error::ZOK)
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS);
+            });
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code))
+                throw;
+            LOG_INFO(log, "Unknown outcome of the commit {} of blobset {}: {}", request.commit_id, request.blobset.id(), e.message());
+            outcome_unknown = true;
+            ++unknown_outcomes;
+            continue;
+        }
+
+        if (code == Coordination::Error::ZOK)
+            return resultFromResponses(responses);
+
+        const size_t failed = zkutil::getFailedOpIndex(code, responses);
+        const auto & op = op_kinds.at(failed);
+        const String failed_path = ops[failed]->getPath();
+        switch (op.kind)
+        {
+            case OpKind::CommitBlobset:
+                /// `ZBADVERSION`: a retry after an unknown outcome whose lost copy applied, or GC abandoned the attempt;
+                /// `ZNONODE`: GC removed the abandoned blobset. Both are decided by reading the guard (section 3.6).
+                if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
+                {
+                    outcome_unknown = true;
+                    continue;
+                }
+                break;
+            case OpKind::RemoveAttempt:
+                /// The attempt node exists while the blobset is `writing`, and the guard passed.
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The attempt node {} of a `writing` blobset is missing: {}", failed_path, code);
+            case OpKind::DedupHash:
+                if (code == Coordination::Error::ZNODEEXISTS)
+                {
+                    bool rest = false;
+                    try
+                    {
+                        rest = dropDuplicates(*get_zookeeper());
+                    }
+                    catch (const Coordination::Exception & e)
+                    {
+                        /// The `multi` failed, so it did not apply; read the hashes again on the next attempt.
+                        if (!Coordination::isHardwareError(e.code))
+                            throw;
+                        continue;
+                    }
+                    if (rest)
+                    {
+                        buildOps();
+                        continue;
+                    }
+                    /// Nothing remains: the owner abandons the attempt's blobset and reports the block as deduplicated.
+                    if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
+                        return resultFromApplier();
+                    InsertCommitResult result;
+                    result.parts.resize(request.parts.size());
+                    result.attempts = attempts;
+                    result.unknown_outcomes = unknown_outcomes;
+                    return result;
+                }
+                [[fallthrough]];
+            case OpKind::DedupPartition:
+                if (code == Coordination::Error::ZNONODE)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format("{} does not exist: the table is being purged", request.paths.dedup()));
+                break;
+            case OpKind::LayoutCheck:
+                if (code == Coordination::Error::ZBADVERSION)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                        "A layout-changing ALTER committed after layout version {} that the parts were written with; retry the INSERT",
+                        request.layout_version));
+                if (code == Coordination::Error::ZNONODE)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format("{} does not exist: the table is being purged", failed_path));
+                break;
+            case OpKind::PartRecord:
+                if (code == Coordination::Error::ZNONODE)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format("{} does not exist: the table is being purged", request.paths.parts()));
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot create the part record {}: {} (a collision of part UUIDs)", failed_path, code);
+            case OpKind::PartReference:
+                /// `b` is committed by operation 1 of the same `multi`, so `refs` exists.
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot create the reference {}: {}", failed_path, code);
+            case OpKind::LogHeader:
+            case OpKind::LogPartNode:
+                if (code == Coordination::Error::ZNONODE)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format("{} does not exist: the table was purged", request.paths.log()));
+                break;
+        }
+        throw zkutil::KeeperException::fromPath(code, failed_path);
+    }
+}
+
+}

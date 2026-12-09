@@ -97,6 +97,10 @@ public:
     /// The manifest key, `manifests/<blobset_uuid>/<part_uuid>`, identifies the part's contents.
     String getUniqueId() const override;
 
+    /// The checksum of the manifest document sealed by `commitTransaction`, recorded in the catalog record of the
+    /// part (protocol section 5.2). Throws `LOGICAL_ERROR` before the manifest is sealed.
+    UInt64 getManifestChecksum() const;
+
     ReplicatedFilesDescription getReplicatedFilesDescription(const NameSet & file_names) const override;
     ReplicatedFilesDescription getReplicatedFilesDescriptionForRemoteDisk(const NameSet & file_names) const override;
 

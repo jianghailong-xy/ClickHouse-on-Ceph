@@ -116,6 +116,19 @@ public:
         bool defer_fsync = false,
         const MergeTreeTransactionPtr & txn = nullptr);
 
+    /// Creates the storage of a temporary part from its directory name.
+    using PartStorageFactory = std::function<MutableDataPartStoragePtr(const String & part_dir)>;
+
+    /** `SharedCatalogMergeTree` (work item `P1.9`): writes the part into the storage that `make_part_storage` creates,
+      * the manifest writer of the attempt's blobset (design section 5.3), instead of a directory on a disk of the
+      * storage policy. The part has block number 0 until the catalog commit names it from its log position.
+      */
+    MergeTreeTemporaryPartPtr writeTempPartToStorage(
+        BlockWithPartition & block,
+        StorageMetadataPtr metadata_snapshot,
+        ContextPtr context,
+        const PartStorageFactory & make_part_storage);
+
     MergeTreeTemporaryPartPtr writeTempPatchPart(
         BlockWithPartition & block,
         StorageMetadataPtr metadata_snapshot,
@@ -171,7 +184,8 @@ private:
         UInt64 block_number,
         bool may_have_leftover,
         bool defer_fsync,
-        const MergeTreeTransactionPtr & txn = nullptr);
+        const MergeTreeTransactionPtr & txn = nullptr,
+        const PartStorageFactory * make_part_storage = nullptr);
 
     /// `is_insert` tells whether the parent part is created by an insert.
     static MergeTreeTemporaryPartPtr writeProjectionPartImpl(

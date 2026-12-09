@@ -3,8 +3,20 @@
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <base/UUID.h>
 
+#include <string_view>
+
 namespace DB::SharedCatalog
 {
+
+/// The state of `R/blobsets/{b}` (protocol section 8.1). The Keeper data version follows it: 0 `writing`, 1 `committed`
+/// or `abandoned`, 2 `deleting`. The state byte is the second byte of the record, after the format version.
+enum class BlobsetState : char
+{
+    Writing = 'W',
+    Committed = 'C',
+    Abandoned = 'A',
+    Deleting = 'D',
+};
 
 /// A writer obtains this handle only after Keeper has acknowledged all three creates in `M-INTENT`.
 class Blobset
@@ -24,9 +36,20 @@ public:
     String manifestKey(const UUID & part) const;
     String journalKey() const;
 
+    /// The full record with another state, for the versioned `set` of a transition: `COMMIT-BLOBSET` writes
+    /// `committed` with every other field unchanged, `M-ABANDON-OWN` writes `abandoned` and appends the reason
+    /// (protocol sections 3.3, 3.4, 8.3).
+    String recordWithState(BlobsetState state, const String & reason = {}) const;
+
+    /// Reads the state of a record. Throws `UNKNOWN_FORMAT_VERSION` for an unsupported format version (fail closed)
+    /// and `CORRUPTED_DATA` for a record too short or with an unknown state.
+    static BlobsetState parseState(std::string_view data);
+
 private:
-    explicit Blobset(UUID id_) : blobset_id(id_) {}
+    Blobset(UUID id_, String record_) : blobset_id(id_), record(std::move(record_)) {}
     UUID blobset_id;
+    /// The record written by `M-INTENT`, state `writing`.
+    String record;
 };
 
 }

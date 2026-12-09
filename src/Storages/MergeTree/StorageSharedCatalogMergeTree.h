@@ -1,10 +1,20 @@
 #pragma once
 
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
 
 namespace DB
 {
+
+namespace SharedCatalog
+{
+class CatalogNode;
+class CatalogLogTailer;
+class ICatalogMetaStore;
+class IPartManifestStore;
+}
 
 /** The `SharedCatalogMergeTree` family of table engines (design/clickhouse-on-ceph.md, section 5.1).
   *
@@ -19,6 +29,12 @@ namespace DB
   *  - `FREEZE` and `UNFREEZE` are refused, the data is not in a local directory;
   *  - every operation that needs the catalog is refused with `NOT_IMPLEMENTED` until the later work items add it,
   *    instead of silently doing something else.
+  *
+  * Work item `P1.9` connects the table to its catalog: the table's subtree is created by `M-TABLE-CREATE` at `CREATE`,
+  * the catalog log applier (`CatalogLogTailer`) runs between `startup` and `shutdown`, inserts are committed by
+  * `SharedCatalogMergeTreeSink`, and the parts this node committed are read from its working set. The data must be on
+  * one disk with an object storage (`s3` or `local_blob_storage`): the parts are written as blobs and manifests of
+  * blobsets, not into a directory of the disk.
   */
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
@@ -36,6 +52,21 @@ public:
     ~StorageSharedCatalogMergeTree() override;
 
     std::string getName() const override { return "SharedCatalog" + merging_params.getModeName() + "MergeTree"; }
+
+    void startup() override;
+    void shutdown(bool is_drop) override;
+
+    void read(
+        QueryPlan & query_plan,
+        const Names & column_names,
+        const StorageSnapshotPtr & storage_snapshot,
+        SelectQueryInfo & query_info,
+        ContextPtr context,
+        QueryProcessingStage::Enum processed_stage,
+        size_t max_block_size,
+        size_t num_streams) override;
+
+    SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
 
     /// Transactions are not supported: a commit is a single atomic `multi` in the catalog.
     bool supportsTransactions() const override { return false; }
@@ -58,6 +89,15 @@ public:
     CursorPromotersMap buildPromoters() override;
 
 private:
+    friend class SharedCatalogMergeTreeSink;
+
+    /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
+    /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
+    void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata);
+
+    /// The catalog log applier, or an exception if the table is not started or is shut down.
+    SharedCatalog::CatalogLogTailer & getTailer() const;
+
     void dropPartNoWaitNoThrow(const String & part_name) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
@@ -75,6 +115,14 @@ private:
 
     /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
     [[noreturn]] void throwNotImplemented(const char * operation) const;
+
+    std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
+    std::optional<SharedCatalog::CatalogTablePaths> catalog_paths;
+    ObjectStoragePtr object_storage;
+    String disk_name;
+    std::shared_ptr<SharedCatalog::ICatalogMetaStore> meta_store;
+    std::shared_ptr<SharedCatalog::IPartManifestStore> manifest_store;
+    std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
 };
 
 }
