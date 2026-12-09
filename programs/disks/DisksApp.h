@@ -71,6 +71,9 @@ private:
 
     std::vector<String> getCommandsToComplete(const String & command_prefix) const;
 
+    /// Whether a command has failed, for the exit code of `--query`.
+    bool had_errors = false;
+
     // Fields responsible for the REPL work
     String history_file;
     UInt32 history_max_entries = 0; /// Maximum number of entries in the history file. Needs to be initialized to 0 since we don't have a proper constructor. Worry not, actual value is set within the initializeHistoryFile method.

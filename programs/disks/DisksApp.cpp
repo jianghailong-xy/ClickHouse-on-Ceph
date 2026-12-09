@@ -253,6 +253,7 @@ bool DisksApp::processQueryText(const String & text)
         }
         if (error_string.has_value())
         {
+            had_errors = true;
             std::cerr << "Error: " << error_string.value() << "\n";
             LOG_ERROR(&Poco::Logger::root(), "{}", error_string.value());
         }
@@ -582,6 +583,11 @@ int DisksApp::main(const std::vector<String> & /*args*/)
 
     if (log_file)
         log_file->close();
+
+    /// A command of `--query` that failed makes the program fail, so that scripts can tell (the object storage
+    /// conformance suite, plan item `P1R.9`, checks reads that must fail). The interactive mode reports each error only.
+    if (query.has_value() && had_errors)
+        return Application::EXIT_SOFTWARE;
 
     return Application::EXIT_OK;
 }

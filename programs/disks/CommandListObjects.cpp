@@ -19,7 +19,11 @@ namespace ErrorCodes
 /// Lists the objects of the object storage of the current disk with `IObjectStorage::iterate` (plan item `P1R.7`), for the
 /// object storage conformance suite (`P1R.9`). On a `rados` disk also one PG slice of the listing, and with `--raw`
 /// every RADOS object, stripes included (design section 4.6), on which `P1R.10` builds the listing of objects that no
-/// local metadata references. Objects come in the order of the storage: hash order on RADOS.
+/// local metadata references. Objects come in the order of the storage: hash order on RADOS. A prefix is relative to the
+/// common key prefix of the storage (the key of the endpoint on `s3`, the path on `local_blob_storage`, nothing on
+/// `rados`, whose disk has a namespace of its own), so that a listing covers only the objects of the disk on every
+/// storage; the keys are printed in full, as the metadata of the files records them. With `--file`, the objects that
+/// the metadata of one file references, which the suite compares with the listing.
 class CommandListObjects final : public ICommand
 {
 public:
@@ -34,7 +38,8 @@ public:
             ("slices", po::value<size_t>(), "rados: the number of PG slices, with --slice")
             ("raw", "rados: every RADOS object of the namespace of the disk, stripes included")
             ("all-namespaces", "rados, with --raw: the objects of all namespaces of the pool, each after its namespace")
-            ("batch-size", po::value<size_t>(), "objects per listing request (default: the storage's)");
+            ("batch-size", po::value<size_t>(), "objects per listing request (default: the storage's)")
+            ("file", po::value<String>(), "instead of listing the storage, the objects that the metadata of this file references");
         positional_options_description.add("prefix", 1);
     }
 
@@ -43,7 +48,8 @@ public:
         const auto & disk = client.getCurrentDiskWithPath().getDisk();
         ObjectStoragePtr object_storage = disk->getObjectStorage();
 
-        const String prefix = getValueFromCommandLineOptionsWithDefault<String>(options, "prefix", "");
+        const String prefix
+            = object_storage->getCommonKeyPrefix() + getValueFromCommandLineOptionsWithDefault<String>(options, "prefix", "");
         const bool with_metadata = options.contains("metadata");
         const size_t batch_size = getValueFromCommandLineOptionsWithDefault<size_t>(options, "batch-size", 0);
         const bool raw = options.contains("raw");
@@ -54,6 +60,21 @@ public:
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "--all-namespaces needs --raw");
         if (sliced && !(options.contains("slice") && options.contains("slices")))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "--slice and --slices go together");
+
+        if (options.contains("file"))
+        {
+            if (options.contains("prefix") || raw || all_namespaces || sliced || options.contains("batch-size"))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "--file can be used only with --metadata");
+            const String path = client.getCurrentDiskWithPath().getRelativeFromRoot(getValueFromCommandLineOptions<String>(options, "file"));
+            for (const auto & object : disk->getStorageObjects(path))
+            {
+                std::cout << object.remote_path;
+                if (with_metadata)
+                    std::cout << '\t' << object_storage->getObjectMetadata(object.remote_path, /* with_tags= */ false).size_bytes;
+                std::cout << '\n';
+            }
+            return;
+        }
 
         const auto * rados = dynamic_cast<const RadosObjectStorage *>(object_storage.get());
         if ((raw || sliced) && !rados)
