@@ -1,0 +1,620 @@
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/IKeeper.h>
+#include <Common/ZooKeeper/KeeperException.h>
+
+#include <Poco/Event.h>
+
+#include <chrono>
+#include <vector>
+
+namespace DB
+{
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
+namespace FailPoints
+{
+    extern const char scmt_catalog_tailer_drop_watch[];
+    extern const char scmt_catalog_tailer_expire_mid_group[];
+    extern const char scmt_catalog_tailer_fail_mid_group[];
+}
+}
+
+namespace DB::SharedCatalog
+{
+
+CatalogLogTailer::CatalogLogTailer(
+    CatalogTablePaths paths_,
+    FaultInjectingZooKeeperGetter get_zookeeper_,
+    CatalogState initial_state,
+    UInt64 retry_backoff_ms_,
+    StatusCallback status_callback_,
+    UInt64 watch_fallback_poll_ms_)
+    : paths(std::move(paths_))
+    , get_zookeeper(std::move(get_zookeeper_))
+    , retry_backoff_ms(retry_backoff_ms_)
+    , watch_fallback_poll_ms(watch_fallback_poll_ms_)
+    , status_callback(std::move(status_callback_))
+    , log(getLogger("CatalogLogTailer"))
+    , wake_event(std::make_shared<Poco::Event>())
+    , state(std::move(initial_state))
+{
+}
+
+CatalogLogTailer::CatalogLogTailer(
+    CatalogTablePaths paths_,
+    RawZooKeeperGetter get_zookeeper_,
+    CatalogState initial_state,
+    UInt64 retry_backoff_ms_,
+    StatusCallback status_callback_,
+    UInt64 watch_fallback_poll_ms_)
+    : CatalogLogTailer(
+        std::move(paths_),
+        [raw_getter = std::move(get_zookeeper_)]() -> ZooKeeperWithFaultInjectionPtr
+        {
+            auto raw = raw_getter ? raw_getter() : nullptr;
+            if (!raw)
+                return nullptr;
+            return std::make_shared<ZooKeeperWithFaultInjection>(raw);
+        },
+        std::move(initial_state),
+        retry_backoff_ms_,
+        std::move(status_callback_),
+        watch_fallback_poll_ms_)
+{
+}
+
+CatalogLogTailer::~CatalogLogTailer()
+{
+    stop();
+}
+
+void CatalogLogTailer::start()
+{
+    std::lock_guard lock(state_mutex);
+    if (started)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CatalogLogTailer for `{}` is already started", paths.root);
+    stop_requested.store(false, std::memory_order_relaxed);
+    started = true;
+    worker_thread = ThreadFromGlobalPool([this]() { workerLoop(); });
+}
+
+void CatalogLogTailer::stop() noexcept
+{
+    stop_requested.store(true, std::memory_order_relaxed);
+    wake_event->set();
+    state_cv.notify_all();
+    if (worker_thread.joinable())
+        worker_thread.join();
+    {
+        std::lock_guard lock(state_mutex);
+        started = false;
+    }
+    state_cv.notify_all();
+}
+
+void CatalogLogTailer::notify()
+{
+    wake_event->set();
+}
+
+void CatalogLogTailer::transitionStatus(CatalogTailerStatus new_status, int error_code, String error_message)
+{
+    bool changed = false;
+    {
+        std::lock_guard lock(state_mutex);
+        if (tailer_status != new_status)
+        {
+            tailer_status = new_status;
+            changed = true;
+        }
+        if (error_code != 0)
+        {
+            fatal_error_code = error_code;
+            fatal_error_message = std::move(error_message);
+        }
+    }
+    if (changed)
+    {
+        state_cv.notify_all();
+        if (status_callback)
+            status_callback(new_status);
+    }
+}
+
+ZooKeeperWithFaultInjectionPtr CatalogLogTailer::ensureSession()
+{
+    auto is_same_raw = [this](const zkutil::ZooKeeperPtr & current)
+    {
+        return !last_raw_keeper.owner_before(current) && !current.owner_before(last_raw_keeper);
+    };
+
+    if (!active_zk || active_zk->expired())
+    {
+        active_zk = get_zookeeper ? get_zookeeper() : nullptr;
+        if (!active_zk || active_zk->expired())
+            throw zkutil::KeeperException(Coordination::Error::ZSESSIONEXPIRED);
+        need_session_recheck = true;
+    }
+    else if (!has_established_session || !is_same_raw(active_zk->getKeeper()))
+    {
+        need_session_recheck = true;
+    }
+    return active_zk;
+}
+
+CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
+    ZooKeeperWithFaultInjection & zk,
+    UInt64 next_seq,
+    bool arm_watches)
+{
+    Coordination::EventPtr watch = arm_watches ? wake_event : nullptr;
+    fiu_do_on(FailPoints::scmt_catalog_tailer_drop_watch, { watch = nullptr; });
+
+    String snapshot_data;
+    if (!zk.tryGet(paths.snapshot(), snapshot_data, nullptr, watch))
+    {
+        transitionStatus(CatalogTailerStatus::Purging);
+        return CatalogTailerStatus::Purging;
+    }
+
+    CatalogSnapshotPointer snapshot = CatalogSnapshotPointer::parse(snapshot_data);
+
+    std::optional<CatalogDroppedRecord> dropped_record;
+    if (zk.exists(paths.dropped(), nullptr, watch))
+    {
+        String dropped_data;
+        if (zk.tryGet(paths.dropped(), dropped_data, nullptr, watch))
+            dropped_record = CatalogDroppedRecord::parse(dropped_data);
+    }
+
+    {
+        std::lock_guard lock(state_mutex);
+        latest_snapshot = snapshot;
+        latest_dropped = dropped_record;
+    }
+
+    if (dropped_record.has_value() && dropped_record->state == CatalogTableDropState::Purging)
+    {
+        transitionStatus(CatalogTailerStatus::Purging);
+        return CatalogTailerStatus::Purging;
+    }
+
+    if (!zk.exists(paths.log()))
+    {
+        transitionStatus(CatalogTailerStatus::Purging);
+        return CatalogTailerStatus::Purging;
+    }
+
+    if (next_seq < snapshot.truncated_below)
+    {
+        transitionStatus(CatalogTailerStatus::Truncated);
+        return CatalogTailerStatus::Truncated;
+    }
+
+    return CatalogTailerStatus::Running;
+}
+
+CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
+{
+    UInt64 next_seq = 0;
+    {
+        std::lock_guard lock(state_mutex);
+        if (tailer_status != CatalogTailerStatus::Running)
+            return tailer_status;
+        next_seq = state.nextExpectedSequence();
+    }
+
+    try
+    {
+        auto zk = ensureSession();
+        const zkutil::ZooKeeperPtr current_raw = zk->getKeeper();
+        const bool same_raw = has_established_session
+            && !last_raw_keeper.owner_before(current_raw)
+            && !current_raw.owner_before(last_raw_keeper);
+        const bool is_reestablished = has_established_session && !same_raw;
+        const bool must_check_session = need_session_recheck || !same_raw;
+
+        auto health = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+        if (must_check_session)
+        {
+            last_raw_keeper = current_raw;
+            has_established_session = true;
+            need_session_recheck = false;
+            if (is_reestablished)
+            {
+                {
+                    std::lock_guard lock(state_mutex);
+                    ++session_reestablishments;
+                }
+                state_cv.notify_all();
+            }
+        }
+        if (health != CatalogTailerStatus::Running)
+            return health;
+
+        for (;;)
+        {
+            if (arm_watches && stop_requested.load(std::memory_order_relaxed))
+                return status();
+
+            String header_data;
+            if (!zk->tryGet(paths.logEntry(next_seq), header_data))
+            {
+                /// Tailing uses an `exists` watch on `T/log/entry-<next_seq>`, never a child watch on `T/log`.
+                Coordination::EventPtr entry_watch = arm_watches ? wake_event : nullptr;
+                fiu_do_on(FailPoints::scmt_catalog_tailer_drop_watch, { entry_watch = nullptr; });
+                if (entry_watch && zk->exists(paths.logEntry(next_seq), nullptr, entry_watch))
+                    continue;
+
+                /// Re-check `T/snapshot`, `T/dropped`, and `T/log` after observing the missing entry on the same
+                /// session so a concurrent truncation or purge is detected immediately (protocol sections 2 K9, 10.6).
+                return checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+            }
+
+            CatalogLogHeader header = CatalogLogHeader::parse(header_data);
+            VectorWithMemoryTracking<CatalogPartRecord> part_records;
+            part_records.reserve(header.part_count);
+
+            if (header.part_count > 0)
+            {
+                fiu_do_on(FailPoints::scmt_catalog_tailer_expire_mid_group,
+                {
+                    if (auto raw = zk->getKeeper())
+                        raw->finalize("scmt_catalog_tailer_expire_mid_group");
+                    throw zkutil::KeeperException(Coordination::Error::ZSESSIONEXPIRED);
+                });
+                fiu_do_on(FailPoints::scmt_catalog_tailer_fail_mid_group,
+                {
+                    throw zkutil::KeeperException(Coordination::Error::ZCONNECTIONLOSS);
+                });
+                std::vector<std::string> part_paths;
+                part_paths.reserve(header.part_count);
+                for (UInt64 i = 0; i < header.part_count; ++i)
+                    part_paths.push_back(paths.logEntry(next_seq + 1 + i));
+
+                auto responses = zk->tryGet(part_paths);
+                bool missing_part_node = false;
+                for (UInt64 i = 0; i < header.part_count; ++i)
+                {
+                    const auto & resp = responses[i];
+                    if (resp.error == Coordination::Error::ZNONODE)
+                    {
+                        missing_part_node = true;
+                        break;
+                    }
+                    if (resp.error != Coordination::Error::ZOK)
+                        throw zkutil::KeeperException::fromPath(resp.error, part_paths[i]);
+                    part_records.push_back(CatalogPartRecord::parse(resp.data));
+                }
+
+                if (missing_part_node)
+                {
+                    /// Whole-group application: never apply a partial group. A part node of an existing header can be
+                    /// absent only if truncation or purge deleted entries concurrently.
+                    auto mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                    if (mid_status != CatalogTailerStatus::Running)
+                        return mid_status;
+
+                    zk->sync(paths.log());
+                    mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                    if (mid_status != CatalogTailerStatus::Running)
+                        return mid_status;
+
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_DATA,
+                        "Catalog log group at sequence {} is missing one of its {} part nodes without truncation or purge",
+                        next_seq, header.part_count);
+                }
+            }
+
+            const UInt64 end_seq = next_seq + header.part_count;
+            {
+                std::lock_guard lock(state_mutex);
+                try
+                {
+                    state.applyGroup(next_seq, header, part_records);
+                    auto reg_it = registered_commits.find(header.commit_id);
+                    if (reg_it != registered_commits.end())
+                        reg_it->second = end_seq;
+                }
+                catch (const Exception & e)
+                {
+                    if (e.code() != ErrorCodes::LOGICAL_ERROR || state.position() != end_seq)
+                        throw;
+                    /// Defense-in-depth violation (protocol section 5.3): `state.applyGroup` skipped the group
+                    /// identically (`position() == end_seq`) and recorded `CatalogSkippedGroup`; log the
+                    /// `LOGICAL_ERROR` exception and continue tailing.
+                    tryLogCurrentException(log, "Catalog defense-in-depth violation while applying log group");
+                }
+            }
+            state_cv.notify_all();
+            next_seq = end_seq + 1;
+        }
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (Coordination::isHardwareError(e.code))
+        {
+            active_zk.reset();
+            need_session_recheck = true;
+        }
+        throw;
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
+            transitionStatus(CatalogTailerStatus::FailedClosed, e.code(), e.message());
+        throw;
+    }
+}
+
+CatalogTailerStatus CatalogLogTailer::pollOnce()
+{
+    std::lock_guard io_lock(io_mutex);
+    return stepImpl(/*arm_watches=*/false);
+}
+
+CatalogTailerStatus CatalogLogTailer::syncAndApplyToTip(size_t max_retries)
+{
+    std::lock_guard io_lock(io_mutex);
+    size_t attempt = 0;
+    for (;;)
+    {
+        {
+            std::lock_guard lock(state_mutex);
+            if (tailer_status != CatalogTailerStatus::Running)
+                return tailer_status;
+        }
+
+        try
+        {
+            auto zk = ensureSession();
+            zk->sync(paths.log());
+            return stepImpl(/*arm_watches=*/false);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (Coordination::isHardwareError(e.code))
+            {
+                active_zk.reset();
+                need_session_recheck = true;
+                if (attempt < max_retries)
+                {
+                    ++attempt;
+                    continue;
+                }
+            }
+            throw;
+        }
+    }
+}
+
+void CatalogLogTailer::resetFromState(CatalogState new_state)
+{
+    std::lock_guard io_lock(io_mutex);
+    {
+        std::lock_guard lock(state_mutex);
+        state = std::move(new_state);
+        tailer_status = CatalogTailerStatus::Running;
+        fatal_error_code = 0;
+        fatal_error_message.clear();
+    }
+    need_session_recheck = true;
+    state_cv.notify_all();
+    wake_event->set();
+}
+
+void CatalogLogTailer::workerLoop()
+{
+    while (!stop_requested.load(std::memory_order_relaxed))
+    {
+        CatalogTailerStatus cur_status = CatalogTailerStatus::Running;
+        bool had_transient_error = false;
+
+        {
+            std::lock_guard io_lock(io_mutex);
+            try
+            {
+                cur_status = stepImpl(/*arm_watches=*/true);
+            }
+            catch (const Coordination::Exception & e)
+            {
+                if (Coordination::isHardwareError(e.code))
+                {
+                    had_transient_error = true;
+                    LOG_TRACE(log, "Transient Keeper error while tailing `{}`: {}", paths.root, e.what());
+                }
+                else
+                {
+                    tryLogCurrentException(log, "Unexpected Keeper error while tailing catalog log");
+                    transitionStatus(CatalogTailerStatus::FailedClosed, static_cast<int>(e.code), e.message());
+                    break;
+                }
+            }
+            catch (const Exception & e)
+            {
+                if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
+                {
+                    tryLogCurrentException(log, "Stopping catalog log tailer (fail closed)");
+                    break;
+                }
+                tryLogCurrentException(log, "Unexpected exception while tailing catalog log");
+                had_transient_error = true;
+            }
+        }
+
+        if (stop_requested.load(std::memory_order_relaxed))
+            break;
+
+        if (cur_status == CatalogTailerStatus::Purging || cur_status == CatalogTailerStatus::FailedClosed)
+            break;
+
+        if (had_transient_error)
+        {
+            if (retry_backoff_ms > 0)
+                wake_event->tryWait(static_cast<long>(retry_backoff_ms));
+            continue;
+        }
+
+        /// Wait on the armed `exists` watch (`T/log/entry-<next_seq>`), `T/snapshot` watch, `T/dropped` watch,
+        /// `resetFromState`, `notify`, session expiry, `stop`, or bounded lost-watch fallback if configured.
+        if (watch_fallback_poll_ms > 0)
+            wake_event->tryWait(static_cast<long>(watch_fallback_poll_ms));
+        else
+            wake_event->wait();
+    }
+    state_cv.notify_all();
+}
+
+CatalogWaitResult CatalogLogTailer::waitForPosition(UInt64 target_position, std::optional<UInt64> timeout_ms) const
+{
+    std::unique_lock lock(state_mutex);
+
+    auto classify = [&]() -> std::optional<CatalogWaitResult>
+    {
+        if (state.hasPosition() && *state.position() >= target_position)
+            return CatalogWaitResult::Reached;
+        if (tailer_status == CatalogTailerStatus::Truncated)
+            return CatalogWaitResult::Truncated;
+        if (tailer_status == CatalogTailerStatus::Purging)
+            return CatalogWaitResult::Purging;
+        if (tailer_status == CatalogTailerStatus::FailedClosed)
+            return CatalogWaitResult::FailedClosed;
+        if (stop_requested.load(std::memory_order_relaxed) || !started)
+            return CatalogWaitResult::Stopped;
+        return std::nullopt;
+    };
+
+    if (auto immediate = classify())
+        return *immediate;
+
+    if (!timeout_ms.has_value())
+    {
+        std::optional<CatalogWaitResult> result;
+        state_cv.wait(lock, [&]()
+        {
+            result = classify();
+            return result.has_value();
+        });
+        return *result;
+    }
+
+    std::optional<CatalogWaitResult> result;
+    const bool done = state_cv.wait_for(lock, std::chrono::milliseconds(*timeout_ms), [&]()
+    {
+        result = classify();
+        return result.has_value();
+    });
+    return done ? *result : CatalogWaitResult::Timeout;
+}
+
+bool CatalogLogTailer::waitForStatus(CatalogTailerStatus expected, std::optional<UInt64> timeout_ms) const
+{
+    std::unique_lock lock(state_mutex);
+    auto pred = [&]() { return tailer_status == expected || stop_requested.load(std::memory_order_relaxed); };
+    if (!timeout_ms.has_value())
+    {
+        state_cv.wait(lock, pred);
+        return tailer_status == expected;
+    }
+    state_cv.wait_for(lock, std::chrono::milliseconds(*timeout_ms), pred);
+    return tailer_status == expected;
+}
+
+bool CatalogLogTailer::waitForSessionReestablishments(UInt64 target_count, std::optional<UInt64> timeout_ms) const
+{
+    std::unique_lock lock(state_mutex);
+    auto pred = [&]() { return session_reestablishments >= target_count || stop_requested.load(std::memory_order_relaxed); };
+    if (!timeout_ms.has_value())
+    {
+        state_cv.wait(lock, pred);
+        return session_reestablishments >= target_count;
+    }
+    state_cv.wait_for(lock, std::chrono::milliseconds(*timeout_ms), pred);
+    return session_reestablishments >= target_count;
+}
+
+void CatalogLogTailer::registerCommitId(const UUID & commit_id)
+{
+    std::lock_guard lock(state_mutex);
+    registered_commits.try_emplace(commit_id, std::nullopt);
+}
+
+void CatalogLogTailer::unregisterCommitId(const UUID & commit_id)
+{
+    std::lock_guard lock(state_mutex);
+    registered_commits.erase(commit_id);
+}
+
+std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & commit_id) const
+{
+    std::lock_guard lock(state_mutex);
+    auto it = registered_commits.find(commit_id);
+    if (it == registered_commits.end())
+        return std::nullopt;
+    return it->second;
+}
+
+CatalogState CatalogLogTailer::stateSnapshot() const
+{
+    std::lock_guard lock(state_mutex);
+    return state;
+}
+
+std::optional<UInt64> CatalogLogTailer::appliedPosition() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.position();
+}
+
+UInt64 CatalogLogTailer::nextExpectedSequence() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.nextExpectedSequence();
+}
+
+CatalogTailerStatus CatalogLogTailer::status() const
+{
+    std::lock_guard lock(state_mutex);
+    return tailer_status;
+}
+
+std::optional<CatalogSnapshotPointer> CatalogLogTailer::latestSnapshot() const
+{
+    std::lock_guard lock(state_mutex);
+    return latest_snapshot;
+}
+
+std::optional<CatalogDroppedRecord> CatalogLogTailer::latestDropped() const
+{
+    std::lock_guard lock(state_mutex);
+    return latest_dropped;
+}
+
+int CatalogLogTailer::fatalErrorCode() const
+{
+    std::lock_guard lock(state_mutex);
+    return fatal_error_code;
+}
+
+String CatalogLogTailer::fatalErrorMessage() const
+{
+    std::lock_guard lock(state_mutex);
+    return fatal_error_message;
+}
+
+UInt64 CatalogLogTailer::sessionReestablishments() const
+{
+    std::lock_guard lock(state_mutex);
+    return session_reestablishments;
+}
+
+}

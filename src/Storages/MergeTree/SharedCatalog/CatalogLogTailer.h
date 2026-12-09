@@ -1,0 +1,175 @@
+#pragma once
+
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/ThreadPool.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <optional>
+
+namespace DB::SharedCatalog
+{
+
+/// Operational status of `CatalogLogTailer` (design sections 5.4, 5.8, 5.12; protocol sections 4.3, 10.6).
+enum class CatalogTailerStatus : UInt8
+{
+    /// Actively tailing the log or ready to apply entries.
+    Running = 0,
+    /// Detected `nextExpectedSequence() < snapshot.truncated_below` (`applied + 1 < truncated_below`);
+    /// serving must stop until a snapshot is loaded and `resetFromState` is called (protocol section 10.6).
+    Truncated = 1,
+    /// Detected `T/dropped` in state `purging`, or `T/snapshot` or `T/log` missing; the table is being purged
+    /// and serving must stop (protocol sections 10.6, 11.4).
+    Purging = 2,
+    /// Stopped fail-closed due to an unsupported format version or corrupted catalog record (protocol section 4.3).
+    FailedClosed = 3,
+};
+
+/// Outcome of waiting for the applier to reach a catalog log position.
+enum class CatalogWaitResult : UInt8
+{
+    Reached = 0,
+    Truncated = 1,
+    Purging = 2,
+    FailedClosed = 3,
+    Stopped = 4,
+    Timeout = 5,
+};
+
+/// Tails and applies a table's catalog log `T/log/entry-<seq>` into a `CatalogState` (work item `P1.4`;
+/// design section 5.4; protocol specification, sections 3.6, 5.3, 10.6).
+///
+/// Protocol properties enforced:
+///  - Waits for new commits with an `exists` watch on the exact next expected entry `T/log/entry-<next_seq>`,
+///    never with a child watch (`getChildren`) on `T/log`.
+///  - Reads forward and applies whole groups only (`header` and all `header.part_count` part nodes together).
+///  - Watches `T/snapshot` and checks it on start, on every watch wake, after observing a missing entry, and
+///    after every Keeper session re-establishment; transitions to `Truncated` when `applied + 1 < truncated_below`
+///    (`0 < truncated_below` before entry 0 is applied).
+///  - Watches `T/dropped` (`exists` watch while absent, data watch once present), re-reads it on every
+///    `T/snapshot` watch event, and transitions to `Purging` when `T/dropped` is `Purging` or `T/snapshot` /
+///    `T/log` is missing.
+///  - Tracks registered `commit_id`s so a committer resolving an unknown outcome (protocol section 3.6, step 4)
+///    learns whether its header was applied after `syncAndApplyToTip`.
+class CatalogLogTailer
+{
+public:
+    using FaultInjectingZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
+    using RawZooKeeperGetter = std::function<zkutil::ZooKeeperPtr()>;
+    using StatusCallback = std::function<void(CatalogTailerStatus)>;
+
+    CatalogLogTailer(
+        CatalogTablePaths paths_,
+        FaultInjectingZooKeeperGetter get_zookeeper_,
+        CatalogState initial_state = {},
+        UInt64 retry_backoff_ms_ = 50,
+        StatusCallback status_callback_ = {},
+        UInt64 watch_fallback_poll_ms_ = 5000);
+
+    CatalogLogTailer(
+        CatalogTablePaths paths_,
+        RawZooKeeperGetter get_zookeeper_,
+        CatalogState initial_state = {},
+        UInt64 retry_backoff_ms_ = 50,
+        StatusCallback status_callback_ = {},
+        UInt64 watch_fallback_poll_ms_ = 5000);
+
+    ~CatalogLogTailer();
+
+    CatalogLogTailer(const CatalogLogTailer &) = delete;
+    CatalogLogTailer & operator=(const CatalogLogTailer &) = delete;
+
+    /// Starts the background tailing thread.
+    void start();
+
+    /// Stops and joins the background tailing thread. Safe to call multiple times.
+    void stop() noexcept;
+
+    /// Wakes the background tailer immediately (for example after a local commit).
+    void notify();
+
+    /// Performs one synchronous catch-up pass without arming background watches.
+    CatalogTailerStatus pollOnce();
+
+    /// Calls Keeper `sync` on `T/log` and applies all entries up to the tip, retrying transient Keeper hardware
+    /// errors up to `max_retries` times by re-acquiring a session from `get_zookeeper`.
+    CatalogTailerStatus syncAndApplyToTip(size_t max_retries = 10);
+
+    /// Replaces the applied state after loading a snapshot at `new_state.position()` and resumes `Running`
+    /// status so tailing continues from `new_state.nextExpectedSequence()`.
+    void resetFromState(CatalogState new_state);
+
+    /// Waits until `appliedPosition() >= target_position` or the tailer leaves `Running` / stops / times out.
+    CatalogWaitResult waitForPosition(UInt64 target_position, std::optional<UInt64> timeout_ms = std::nullopt) const;
+
+    /// Waits until `status() == expected` (returns `true`) or `timeout_ms` elapses (`false`).
+    bool waitForStatus(CatalogTailerStatus expected, std::optional<UInt64> timeout_ms = std::nullopt) const;
+
+    /// Waits until at least `target_count` session re-establishments have been completed by the tailer.
+    bool waitForSessionReestablishments(UInt64 target_count, std::optional<UInt64> timeout_ms = std::nullopt) const;
+
+    /// Registers a `commit_id` before issuing a commit `multi` (protocol section 3.6, step 4).
+    void registerCommitId(const UUID & commit_id);
+    void unregisterCommitId(const UUID & commit_id);
+    /// Returns the applied group end position if a valid group with `commit_id` was applied since registration.
+    std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
+
+    CatalogState stateSnapshot() const;
+    std::optional<UInt64> appliedPosition() const;
+    UInt64 nextExpectedSequence() const;
+    CatalogTailerStatus status() const;
+    std::optional<CatalogSnapshotPointer> latestSnapshot() const;
+    std::optional<CatalogDroppedRecord> latestDropped() const;
+    int fatalErrorCode() const;
+    String fatalErrorMessage() const;
+    UInt64 sessionReestablishments() const;
+
+private:
+    CatalogTailerStatus stepImpl(bool arm_watches);
+    ZooKeeperWithFaultInjectionPtr ensureSession();
+    CatalogTailerStatus checkSnapshotAndLifecycle(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, bool arm_watches);
+    void transitionStatus(CatalogTailerStatus new_status, int error_code = 0, String error_message = {});
+    void workerLoop();
+
+    const CatalogTablePaths paths;
+    const FaultInjectingZooKeeperGetter get_zookeeper;
+    const UInt64 retry_backoff_ms;
+    const UInt64 watch_fallback_poll_ms;
+    const StatusCallback status_callback;
+    LoggerPtr log;
+    Coordination::EventPtr wake_event;
+
+    mutable std::mutex io_mutex;
+    ZooKeeperWithFaultInjectionPtr active_zk;
+    std::weak_ptr<zkutil::ZooKeeper> last_raw_keeper;
+    bool has_established_session = false;
+    bool need_session_recheck = true;
+
+    mutable std::mutex state_mutex;
+    mutable std::condition_variable state_cv;
+    CatalogState state;
+    CatalogTailerStatus tailer_status = CatalogTailerStatus::Running;
+    std::optional<CatalogSnapshotPointer> latest_snapshot;
+    std::optional<CatalogDroppedRecord> latest_dropped;
+    /// Value is `std::nullopt` while registered and not yet observed, or the applied group's end position.
+    MapWithMemoryTracking<UUID, std::optional<UInt64>> registered_commits;
+    int fatal_error_code = 0;
+    String fatal_error_message;
+    UInt64 session_reestablishments = 0;
+
+    std::atomic<bool> stop_requested{false};
+    bool started = false;
+
+    /// Declared last so every member above outlives `worker_thread` during destruction.
+    ThreadFromGlobalPool worker_thread;
+};
+
+}
