@@ -286,8 +286,9 @@ private:
     bool markLostLocked(const char * reason);
     void wake();
     std::chrono::milliseconds nextBackoffLocked();
-    /// Cancels the pins of lost generations whose grace expired; returns them for invocation without `mutex`.
-    VectorWithMemoryTracking<std::shared_ptr<ReaderQueryPin>> collectExpiredPinsLocked(std::chrono::steady_clock::time_point now);
+    /// Selects the pins of lost generations whose grace expired; they are cancelled after `mutex` is released.
+    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> collectExpiredPinsLocked(std::chrono::steady_clock::time_point now);
+    static void cancelPins(const VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> & to_cancel);
     void armReaderNodeWatch(const zkutil::ZooKeeperPtr & keeper, const String & reader_id);
     bool isSameKeeperLocked(const zkutil::ZooKeeperPtr & current) const;
     /// Installs a registration whose `multi` applied (requires `attempt_mutex`).
@@ -333,7 +334,16 @@ private:
     std::chrono::steady_clock::time_point next_attempt_at{};
 
     UInt64 next_pin_id = 1;
-    MapWithMemoryTracking<UInt64, std::weak_ptr<ReaderQueryPin>> pins;
+    /// The running pins. Their position and generation are kept here, so that no `weak_ptr` is locked under `mutex`:
+    /// the last owner of a pin could then be this function, and the pin's destructor takes `mutex` (`releasePin`).
+    struct PinEntry
+    {
+        UInt64 position = 0;
+        UInt64 generation = 0;
+        bool cancel_requested = false;
+        std::weak_ptr<ReaderQueryPin> pin;
+    };
+    MapWithMemoryTracking<UInt64, PinEntry> pins;
     VectorWithMemoryTracking<LostGeneration> lost_generations;
 
     std::function<void()> wake_callback;
@@ -417,6 +427,10 @@ private:
     const ReaderRegistrySettings settings;
     LoggerPtr log;
     const std::shared_ptr<WakeState> wake_state;
+
+    /// Serializes `flush` and `flushUrgent`: two concurrent writers could apply an older value after a newer one, and a
+    /// reader node's values must never decrease (protocol section 10.4).
+    std::mutex write_mutex;
 
     mutable std::mutex mutex;
     VectorWithMemoryTracking<ReaderRegistrationPtr> registrations;

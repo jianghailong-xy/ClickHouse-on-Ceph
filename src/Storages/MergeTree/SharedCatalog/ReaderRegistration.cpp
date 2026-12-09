@@ -742,7 +742,7 @@ ReaderQueryPinPtr ReaderRegistration::acquireQueryPin()
 
     const UInt64 id = next_pin_id++;
     ReaderQueryPinPtr pin(new ReaderQueryPin(weak_from_this(), id, *applied, current_generation));
-    pins.emplace(id, pin);
+    pins.emplace(id, PinEntry{.position = *applied, .generation = current_generation, .cancel_requested = false, .pin = pin});
     return pin;
 }
 
@@ -758,10 +758,10 @@ size_t ReaderRegistration::runningPins() const
     return pins.size();
 }
 
-VectorWithMemoryTracking<std::shared_ptr<ReaderQueryPin>>
+VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>>
 ReaderRegistration::collectExpiredPinsLocked(std::chrono::steady_clock::time_point now)
 {
-    VectorWithMemoryTracking<std::shared_ptr<ReaderQueryPin>> result;
+    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> result;
     UInt64 cancel_up_to = 0;
     bool any = false;
     std::erase_if(lost_generations, [&](const LostGeneration & lost)
@@ -774,14 +774,23 @@ ReaderRegistration::collectExpiredPinsLocked(std::chrono::steady_clock::time_poi
     });
     if (!any)
         return result;
-    for (const auto & [id, weak_pin] : pins)
+    for (auto & [id, entry] : pins)
     {
-        auto pin = weak_pin.lock();
-        if (pin && pin->generation() <= cancel_up_to && !pin->isCancelled())
-            result.push_back(std::move(pin));
+        if (entry.generation <= cancel_up_to && !entry.cancel_requested)
+        {
+            entry.cancel_requested = true;
+            result.push_back(entry.pin);
+        }
     }
     counters.cancelled_pins += result.size();
     return result;
+}
+
+void ReaderRegistration::cancelPins(const VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> & to_cancel)
+{
+    for (const auto & weak_pin : to_cancel)
+        if (auto pin = weak_pin.lock())
+            pin->cancel();
 }
 
 void ReaderRegistration::checkSession()
@@ -860,7 +869,7 @@ std::optional<std::chrono::milliseconds> ReaderRegistration::runUpkeep()
     checkSession();
 
     const auto now = std::chrono::steady_clock::now();
-    VectorWithMemoryTracking<std::shared_ptr<ReaderQueryPin>> to_cancel;
+    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> to_cancel;
     bool attempt_due = false;
     bool rearm = false;
     zkutil::ZooKeeperPtr keeper;
@@ -879,11 +888,11 @@ std::optional<std::chrono::milliseconds> ReaderRegistration::runUpkeep()
         }
     }
 
-    for (const auto & pin : to_cancel)
+    if (!to_cancel.empty())
     {
-        LOG_WARNING(log, "Cancelling a query of `{}` pinned at {}: its reader registration was lost more than {} ms ago",
-            paths.root, pin->position(), settings.session_loss_query_grace_ms);
-        pin->cancel();
+        LOG_WARNING(log, "Cancelling {} queries of `{}`: their reader registration was lost more than {} ms ago",
+            to_cancel.size(), paths.root, settings.session_loss_query_grace_ms);
+        cancelPins(to_cancel);
     }
 
     if (rearm)
@@ -926,7 +935,7 @@ void ReaderRegistration::unregister()
 {
     std::lock_guard attempt_lock(attempt_mutex);
 
-    VectorWithMemoryTracking<std::shared_ptr<ReaderQueryPin>> to_cancel;
+    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> to_cancel;
     String id;
     zkutil::ZooKeeperPtr keeper;
     {
@@ -942,14 +951,15 @@ void ReaderRegistration::unregister()
         registered_positions.reset();
         last_written.reset();
         lost_generations.clear();
-        for (const auto & [pin_id, weak_pin] : pins)
-            if (auto pin = weak_pin.lock())
-                to_cancel.push_back(std::move(pin));
+        for (auto & [pin_id, entry] : pins)
+        {
+            entry.cancel_requested = true;
+            to_cancel.push_back(entry.pin);
+        }
         serving_cv.notify_all();
     }
 
-    for (const auto & pin : to_cancel)
-        pin->cancel();
+    cancelPins(to_cancel);
 
     /// `M-READER-UNREGISTER` (protocol section 10.4). The node of a lost session disappears with it.
     if (keeper && !keeper->expired() && !id.empty())
@@ -989,11 +999,10 @@ std::optional<ReaderRegistration::PendingUpdate> ReaderRegistration::pendingUpda
         /// Rule 3: the minimum pin of the running queries of this registration, or `applied` if none runs. A query
         /// that starts after this point pins at least this `applied` (pins are taken under the same mutex).
         std::optional<UInt64> minimum;
-        for (const auto & [id, weak_pin] : pins)
+        for (const auto & [id, entry] : pins)
         {
-            auto pin = weak_pin.lock();
-            if (pin && pin->generation() == current_generation)
-                minimum = minimum ? std::min(*minimum, pin->position()) : pin->position();
+            if (entry.generation == current_generation)
+                minimum = minimum ? std::min(*minimum, entry.position) : entry.position;
         }
         positions.pinned = minimum ? *minimum : actual_applied.value_or(last_written->applied);
         if (positions.pinned < last_written->pinned)
@@ -1030,9 +1039,13 @@ std::optional<ReaderRegistration::PendingUpdate> ReaderRegistration::pendingUpda
 void ReaderRegistration::markWritten(const PendingUpdate & update)
 {
     std::lock_guard lock(mutex);
-    if (update.generation != current_generation || update.reader_id != reader_id || !isLive(current_phase))
+    if (update.generation != current_generation || update.reader_id != reader_id || !isLive(current_phase) || !last_written)
         return;
-    last_written = update.record.positions;
+    const auto & written = update.record.positions;
+    if (written.pinned < last_written->pinned || written.applied < last_written->applied
+        || written.bucket_map_epoch < last_written->bucket_map_epoch)
+        return;
+    last_written = written;
 }
 
 ReaderPhase ReaderRegistration::phase() const
@@ -1139,6 +1152,7 @@ std::chrono::milliseconds ReaderRegistry::nextTickDelay() const
 
 ReaderRegistry::FlushStats ReaderRegistry::flush()
 {
+    std::lock_guard write_lock(write_mutex);
     FlushStats stats;
 
     auto zk = get_zookeeper ? get_zookeeper() : nullptr;
@@ -1243,6 +1257,7 @@ ReaderRegistry::FlushStats ReaderRegistry::flush()
 
 bool ReaderRegistry::flushUrgent(ReaderRegistration & registration)
 {
+    std::lock_guard write_lock(write_mutex);
     auto update = registration.pendingUpdate();
     if (!update)
         return false;

@@ -692,6 +692,69 @@ TEST(ReaderRegistry, BatchedChangeFilteredPositionUpdates)
     registry.remove(table_a.registration);
 }
 
+/// Query pins taken and dropped by many threads while the flusher computes positions, upkeep runs and the tailer applies
+/// new commits: rule 3 of protocol 10.4.1 (a computed `pinned` never exceeds a running query's pin), values only grow,
+/// and no deadlock when a query drops the last reference to its pin while the flusher looks at it.
+TEST(ReaderRegistration, ConcurrentQueryPinsAndFlushes)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 tip = reference.add(harness, "m0");
+
+    TableNode node(harness, &reference, "n1", reference.at.at(tip));
+    ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    ASSERT_TRUE(node.registration->checkServingGate());
+    ReaderRegistry registry([&] { return wrap(node.session()); });
+    registry.add(node.registration);
+
+    std::atomic<bool> done = false;
+    std::atomic<size_t> rule_violations = 0;
+    std::atomic<size_t> pins_taken = 0;
+    VectorWithMemoryTracking<std::future<void>> workers;
+    for (int t = 0; t < 4; ++t)
+    {
+        workers.push_back(std::async(std::launch::async, [&]
+        {
+            while (!done)
+            {
+                auto pin = node.registration->acquireQueryPin();
+                ++pins_taken;
+                if (auto update = node.registration->pendingUpdate(); update && update->record.positions.pinned > pin->position())
+                    ++rule_violations;
+            }
+        }));
+    }
+    workers.push_back(std::async(std::launch::async, [&]
+    {
+        while (!done)
+        {
+            registry.flush();
+            registry.runUpkeep();
+        }
+    }));
+
+    UInt64 last_pinned = 0;
+    for (int i = 0; i < 30; ++i)
+    {
+        reference.add(harness, "m" + std::to_string(i + 1));
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        const UInt64 pinned = node.readerNode().positions.pinned;
+        EXPECT_GE(pinned, last_pinned);
+        last_pinned = pinned;
+    }
+    done = true;
+    for (auto & worker : workers)
+        worker.get();
+
+    EXPECT_EQ(rule_violations, 0u);
+    EXPECT_GT(pins_taken, 0u);
+    EXPECT_EQ(node.registration->runningPins(), 0u);
+    registry.flush();
+    EXPECT_EQ(node.readerNode().positions.pinned, *reference.state.position());
+    registry.remove(node.registration);
+}
+
 /// Session loss: new queries are refused at once, running queries are cancelled after `session_loss_query_grace`, and
 /// the node registers again with a new reader ID and the serving gate before serving again (design 5.9).
 TEST(ReaderRegistration, SessionLossRefusesQueriesCancelsAfterGraceAndReregisters)
