@@ -8,9 +8,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 config="$CUR_DIR/04812_clickhouse_disks_move_directory.xml"
 
 base_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}"
-# The disk-level `remove -r` cannot empty a directory holding a virtual child on
-# `plain_rewritable`, so residue survives it. Own the backing directory outright to keep the
-# test repeatable (`clickhouse-test --database=X` shares one CLICKHOUSE_TMP across runs).
+# Own the backing directory outright, so that every run starts from empty disks
+# (`clickhouse-test --database=X` shares one CLICKHOUSE_TMP across runs).
 rm -rf "$base_dir"
 trap 'rm -rf "$base_dir"' EXIT
 mkdir -p \
@@ -22,19 +21,19 @@ export TEST_DISK_PLAIN_REWRITABLE_04812_PATH="$(realpath "$base_dir/plain_rewrit
 
 dir="$CLICKHOUSE_TEST_UNIQUE_NAME"
 
+# A failed command is reported by its exit code, with the name of the test directory masked.
 function disks()
 {
-    clickhouse-disks -C "$config" --disk "$disk" --query "$1" 2>/dev/null
+    clickhouse-disks -C "$config" --disk "$disk" --query "$1" 2>/dev/null || echo "failed: ${1//$dir/<dir>}"
 }
 
 # Renaming a directory must behave identically on the `local` and `plain_rewritable`
-# metadata backends. `clickhouse-disks` always exits 0, so assert the disk state.
+# metadata backends.
 function run_move_test()
 {
     local disk="$1"
     echo "# $disk"
 
-    disks "remove -r $dir"
     disks "mkdir --parents $dir/src"
 
     # Renaming to a name that does not exist yet moves the directory: the target
@@ -57,17 +56,14 @@ function run_move_test()
 function run_move_missing_parent_test()
 {
     local disk="$1"
-    # Own working directory: `remove -r` does not empty a directory that holds a
-    # virtual child on `plain_rewritable`, so reusing `$dir` would carry residue in.
     local mp="${dir}_mp"
     echo "# missing parent: $disk"
 
-    disks "remove -r $mp"
     disks "mkdir --parents $mp/src"
 
     disks "cd $mp; move src aa/bb/cc"
     # On `plain_rewritable` the source is gone and the moved directory is reachable at
-    # the full nested path. On a local disk the move failed and the source is still there.
+    # the full nested path. On a local disk the move fails and the source is still there.
     disks "list $mp"
     disks "list $mp/aa/bb"
 
