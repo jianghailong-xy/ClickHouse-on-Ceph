@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+
+# The object storage conformance suite (design/clickhouse-on-ceph.md section 10, plan item P1R.9): the same checks, with
+# the same expected output, on every object storage that a disk with `local` metadata can use. Each test of the suite
+# (`*_object_storage_conformance_<storage>.sh`) puts the settings of its storage in CONFORMANCE_STORAGE, defines
+# `conformance_storage_objects` (every object that the storage holds for the disk, one per line, below the logical
+# objects of `list-objects`), and calls `run_object_storage_conformance`. The checks go through `clickhouse disks`, so they exercise `IObjectStorage` the
+# way the server does (`DiskObjectStorage` with local metadata), without a table:
+# - round trip of files of several sizes, around the boundaries of RADOS stripes and of S3 parts;
+# - the objects of a file (from its metadata) exist with the sizes it records, and the listing of the storage holds the
+#   objects of the files of the disk and nothing else (no leaked object) after every step;
+# - ranged reads with a seek and with positional reads (`readBigAt`);
+# - append, overwrite, copy inside the disk and to and from another disk, move, hard links;
+# - concurrent writers, recursive removal, removal and read of a file whose objects are gone, reads of missing files.
+# The sizes are chosen for a RADOS stripe of 65536 bytes and S3 parts of 5 MiB, which the tests configure.
+
+CONFORMANCE_WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_object_storage_conformance"
+
+function conformance_disks()
+{
+    $CLICKHOUSE_BINARY disks -C "$CONFORMANCE_WORK/config.xml" --disk conformance --query "$1"
+}
+
+# The bytes of a file of the disk. `read` to stdout ends with a line feed.
+function conformance_read()
+{
+    conformance_disks "read $1" | head -c -1
+}
+
+function conformance_same()
+{
+    cmp -s "$1" "$2" && echo 1 || echo 0
+}
+
+# The keys of the objects that the files of the disk reference, from their metadata, against the listing of the
+# storage: equal sets mean that every object of a file exists and that no other object was left behind.
+CONFORMANCE_FILES=()
+function conformance_check_listing()
+{
+    local step=$1
+    local f
+    for f in "${CONFORMANCE_FILES[@]}"; do
+        conformance_disks "list-objects --file $f"
+    done | sort -u > "$CONFORMANCE_WORK/referenced"
+    conformance_disks "list-objects" | sort > "$CONFORMANCE_WORK/listed"
+    echo "listing after $step: $(conformance_same "$CONFORMANCE_WORK/referenced" "$CONFORMANCE_WORK/listed"), objects $(wc -l < "$CONFORMANCE_WORK/listed")"
+}
+
+function conformance_forget()
+{
+    local name=$1
+    local kept=() f
+    for f in "${CONFORMANCE_FILES[@]}"; do
+        [ "$f" != "$name" ] && kept+=("$f")
+    done
+    CONFORMANCE_FILES=("${kept[@]}")
+}
+
+# The sizes that the metadata of a file records for its objects equal the sizes of the objects in the storage
+# (`getObjectMetadata`), and add up to the size of the file.
+function conformance_check_objects()
+{
+    local name=$1 size=$2
+    local sizes total
+    sizes=$(conformance_disks "list-objects --file $name --metadata")
+    total=$(echo "$sizes" | awk -F'\t' '{ s += $2 } END { print s + 0 }')
+    echo "objects of $name: sizes add up $([ "$total" = "$size" ] && echo 1 || echo 0)"
+}
+
+function run_object_storage_conformance()
+{
+    rm -rf "$CONFORMANCE_WORK"
+    mkdir -p "$CONFORMANCE_WORK/root" "$CONFORMANCE_WORK/src"
+    cat > "$CONFORMANCE_WORK/config.xml" <<XML
+<clickhouse>
+    <path>$CONFORMANCE_WORK/root/</path>
+    <logger>
+        <console>0</console>
+        <log>$CONFORMANCE_WORK/disks.log</log>
+        <level>information</level>
+    </logger>
+    <storage_configuration>
+        <disks>
+            <conformance>
+                <type>object_storage</type>
+                <metadata_type>local</metadata_type>
+                <metadata_path>$CONFORMANCE_WORK/metadata/</metadata_path>
+$CONFORMANCE_STORAGE
+            </conformance>
+            <other>
+                <type>local</type>
+                <path>$CONFORMANCE_WORK/other/</path>
+            </other>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+XML
+
+    echo "empty storage: $(conformance_disks "list-objects" | wc -l)"
+
+    # Around a stripe of 65536 bytes, several stripes, and more than two S3 parts of 5 MiB.
+    local sizes=(0 1 65535 65536 65537 200000 12582915)
+    local size
+    for size in "${sizes[@]}"; do
+        head -c "$size" /dev/urandom > "$CONFORMANCE_WORK/src/f_$size"
+        conformance_disks "write f_$size" < "$CONFORMANCE_WORK/src/f_$size"
+        CONFORMANCE_FILES+=("f_$size")
+    done
+    echo "round trip"
+    for size in "${sizes[@]}"; do
+        echo "f_$size: $(conformance_same <(conformance_read "f_$size") "$CONFORMANCE_WORK/src/f_$size")"
+        conformance_check_objects "f_$size" "$size"
+    done
+    conformance_check_listing "writes"
+
+    # Ranged reads of the largest file: with a seek, and with `readBigAt` in chunks of 65537 bytes, so that the reads cross
+    # stripes and parts. Ranges: inside the first stripe, across a stripe boundary, across a part boundary, the last
+    # byte, at the end, past the end.
+    local big="f_12582915" src="$CONFORMANCE_WORK/src/f_12582915"
+    local ranges=("0 1" "1 70000" "65535 2" "65536 65536" "5242879 6000000" "100000 12582915" "12582914 10" "12582915 10" "20000000 1" "3000000 -")
+    local mode range offset length ok=0 total=0
+    for mode in "" "--read-at"; do
+        for range in "${ranges[@]}"; do
+            read -r offset length <<< "$range"
+            local args="--offset $offset"
+            [ "$length" != "-" ] && args="$args --length $length"
+            if [ "$length" = "-" ]; then
+                tail -c "+$((offset + 1))" "$src" > "$CONFORMANCE_WORK/expected"
+            else
+                tail -c "+$((offset + 1))" "$src" | head -c "$length" > "$CONFORMANCE_WORK/expected"
+            fi
+            conformance_disks "read $big $args $mode" | head -c -1 > "$CONFORMANCE_WORK/actual"
+            total=$((total + 1))
+            if cmp -s "$CONFORMANCE_WORK/expected" "$CONFORMANCE_WORK/actual"; then
+                ok=$((ok + 1))
+            else
+                echo "range $offset $length ${mode:-seek} differs: $(wc -c < "$CONFORMANCE_WORK/actual") bytes"
+            fi
+        done
+    done
+    echo "ranged reads: $ok of $total"
+
+    echo "append"
+    cat "$CONFORMANCE_WORK/src/f_65537" "$CONFORMANCE_WORK/src/f_200000" > "$CONFORMANCE_WORK/src/appended"
+    conformance_disks "write appended" < "$CONFORMANCE_WORK/src/f_65537"
+    conformance_disks "write --mode append appended" < "$CONFORMANCE_WORK/src/f_200000"
+    CONFORMANCE_FILES+=("appended")
+    echo "content: $(conformance_same <(conformance_read appended) "$CONFORMANCE_WORK/src/appended"), objects: $(conformance_disks "list-objects --file appended" | wc -l)"
+    conformance_check_objects appended 265537
+    conformance_check_listing "append"
+
+    echo "overwrite"
+    local old_keys
+    old_keys=$(conformance_disks "list-objects --file appended")
+    conformance_disks "write appended" < "$CONFORMANCE_WORK/src/f_65536"
+    echo "content: $(conformance_same <(conformance_read appended) "$CONFORMANCE_WORK/src/f_65536"), new keys: $(comm -12 <(echo "$old_keys" | sort) <(conformance_disks "list-objects --file appended" | sort) | wc -l)"
+    conformance_check_listing "overwrite"
+
+    echo "copy inside the disk"
+    conformance_disks "copy f_200000 copied"
+    CONFORMANCE_FILES+=("copied")
+    echo "content: $(conformance_same <(conformance_read copied) "$CONFORMANCE_WORK/src/f_200000"), shared keys: $(comm -12 <(conformance_disks "list-objects --file f_200000" | sort) <(conformance_disks "list-objects --file copied" | sort) | wc -l)"
+    conformance_check_listing "copy"
+
+    echo "copy to another disk and back"
+    $CLICKHOUSE_BINARY disks -C "$CONFORMANCE_WORK/config.xml" --query "copy --disk-from conformance --disk-to other $big $big"
+    echo "on the other disk: $(conformance_same "$CONFORMANCE_WORK/other/$big" "$src")"
+    $CLICKHOUSE_BINARY disks -C "$CONFORMANCE_WORK/config.xml" --query "copy --disk-from other --disk-to conformance $big back"
+    CONFORMANCE_FILES+=("back")
+    echo "back: $(conformance_same <(conformance_read back) "$src")"
+    conformance_check_objects back 12582915
+    conformance_check_listing "copy from another disk"
+
+    echo "move"
+    old_keys=$(conformance_disks "list-objects --file copied")
+    conformance_disks "mkdir dir"
+    conformance_disks "move copied dir/moved"
+    conformance_forget copied
+    CONFORMANCE_FILES+=("dir/moved")
+    echo "content: $(conformance_same <(conformance_read dir/moved) "$CONFORMANCE_WORK/src/f_200000"), same keys: $([ "$old_keys" = "$(conformance_disks "list-objects --file dir/moved")" ] && echo 1 || echo 0)"
+    conformance_check_listing "move"
+
+    echo "hard link"
+    conformance_disks "link f_65537 linked"
+    CONFORMANCE_FILES+=("linked")
+    echo "same keys: $([ "$(conformance_disks "list-objects --file f_65537")" = "$(conformance_disks "list-objects --file linked")" ] && echo 1 || echo 0)"
+    conformance_disks "remove f_65537"
+    conformance_forget f_65537
+    echo "after removing one name: $(conformance_same <(conformance_read linked) "$CONFORMANCE_WORK/src/f_65537")"
+    conformance_check_listing "removal of a linked name"
+    conformance_disks "remove linked"
+    conformance_forget linked
+    conformance_check_listing "removal of the last name"
+
+    echo "concurrent writers"
+    conformance_disks "mkdir dir/concurrent"
+    local i
+    for i in {1..8}; do
+        conformance_disks "write dir/concurrent/c_$i" < "$CONFORMANCE_WORK/src/f_200000" &
+    done
+    wait
+    ok=0
+    for i in {1..8}; do
+        CONFORMANCE_FILES+=("dir/concurrent/c_$i")
+        [ "$(conformance_same <(conformance_read "dir/concurrent/c_$i") "$CONFORMANCE_WORK/src/f_200000")" = 1 ] && ok=$((ok + 1))
+    done
+    echo "files: $ok"
+    conformance_check_listing "concurrent writes"
+
+    echo "recursive removal"
+    conformance_disks "remove -r dir"
+    local kept=() f
+    for f in "${CONFORMANCE_FILES[@]}"; do
+        [[ "$f" != dir/* ]] && kept+=("$f")
+    done
+    CONFORMANCE_FILES=("${kept[@]}")
+    conformance_check_listing "recursive removal"
+
+    # A second name for the objects of a file that its metadata does not count (a copy of the local metadata file, not
+    # a hard link): removing the file removes the objects, and the second name then refers to objects that are gone.
+    echo "objects that are gone"
+    cp "$CONFORMANCE_WORK/metadata/f_65536" "$CONFORMANCE_WORK/metadata/ghost"
+    conformance_disks "remove f_65536"
+    conformance_forget f_65536
+    conformance_check_listing "removal of the objects of the second name"
+    # `clickhouse disks --query` exits with 0 after a failed command, which prints a line `Error: ...`.
+    echo "read fails: $(conformance_disks "read ghost" 2>&1 > /dev/null | grep -c '^Error: ')"
+    echo "errors of its removal: $(conformance_disks "remove ghost" 2>&1 | grep -c '^Error: ')"
+    echo "read of a missing file: $(conformance_disks "read nothing" 2>&1 > /dev/null | grep -o 'FILE_DOESNT_EXIST' | head -n 1)"
+
+    echo "removal of everything"
+    for f in "${CONFORMANCE_FILES[@]}"; do
+        conformance_disks "remove $f"
+    done
+    echo "empty storage: $(conformance_disks "list-objects" | wc -l)"
+    # Below the logical objects: every object of the storage, such as the stripes of RADOS, which a logical listing
+    # does not show. Each test defines `conformance_storage_objects`.
+    echo "objects of the storage left: $(conformance_storage_objects | wc -l)"
+
+    rm -rf "$CONFORMANCE_WORK"
+}

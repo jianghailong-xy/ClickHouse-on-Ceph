@@ -105,7 +105,9 @@ Exit:
         report 0 failed checks; record the output in section 7 of the result document and tick this box.
 - [x] Every "to be verified" librados item of §4 has a written result (`P1R.4`: section 8 of
       `design/clickhouse-on-ceph-load-spike.md`, 113 checks passed on Reef 18.2.8).
-- [ ] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados`.
+- [x] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados` (`P1R.9`:
+      `tests/queries/0_stateless/object_storage_conformance.lib`, tests `05977`–`05979` with one reference; glibc
+      release build, 2026-12-10).
 - [ ] Manifest conformance suite passes on the omap layout.
 - [x] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
       erasure-coded data pool without `allow_ec_overwrites` (`P1R.12`: `tests/integration/test_rados_disk`, full and

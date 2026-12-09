@@ -1,0 +1,54 @@
+empty storage: 0
+round trip
+f_0: 1
+objects of f_0: sizes add up 1
+f_1: 1
+objects of f_1: sizes add up 1
+f_65535: 1
+objects of f_65535: sizes add up 1
+f_65536: 1
+objects of f_65536: sizes add up 1
+f_65537: 1
+objects of f_65537: sizes add up 1
+f_200000: 1
+objects of f_200000: sizes add up 1
+f_12582915: 1
+objects of f_12582915: sizes add up 1
+listing after writes: 1, objects 6
+ranged reads: 20 of 20
+append
+content: 1, objects: 2
+objects of appended: sizes add up 1
+listing after append: 1, objects 8
+overwrite
+content: 1, new keys: 0
+listing after overwrite: 1, objects 7
+copy inside the disk
+content: 1, shared keys: 0
+listing after copy: 1, objects 8
+copy to another disk and back
+on the other disk: 1
+back: 1
+objects of back: sizes add up 1
+listing after copy from another disk: 1, objects 9
+move
+content: 1, same keys: 1
+listing after move: 1, objects 9
+hard link
+same keys: 1
+after removing one name: 1
+listing after removal of a linked name: 1, objects 9
+listing after removal of the last name: 1, objects 8
+concurrent writers
+files: 8
+listing after concurrent writes: 1, objects 16
+recursive removal
+listing after recursive removal: 1, objects 7
+objects that are gone
+listing after removal of the objects of the second name: 1, objects 6
+read fails: 1
+errors of its removal: 0
+read of a missing file: FILE_DOESNT_EXIST
+removal of everything
+empty storage: 0
+objects of the storage left: 0
