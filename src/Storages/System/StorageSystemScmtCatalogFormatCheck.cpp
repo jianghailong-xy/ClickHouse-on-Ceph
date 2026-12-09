@@ -8,6 +8,8 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
+#include <fmt/format.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 
@@ -197,6 +199,32 @@ void StorageSystemScmtCatalogFormatCheck::fillData(MutableColumns & res_columns,
         String serialized = record.serialize();
         bool round_trip_ok = CatalogPartStateRecord::parse(serialized) == record;
         insert_row("part_record", "active", serialized.size(), round_trip_ok, "");
+    }
+
+    /// Bucket maps (`P4.3`, protocol Appendix A): a table's own initial map, a map of four shards with replicas after a
+    /// rebalance, and the reference of a table that uses a shared map.
+    {
+        TableBucketMapRecord initial;
+        initial.own = makeInitialBucketMap(16);
+        String serialized = initial.serialize();
+        bool round_trip_ok = TableBucketMapRecord::parse(serialized) == initial && BucketMap::parse(serialized) == *initial.own;
+        insert_row("bucket_map", "initial_16", serialized.size(), round_trip_ok, "epoch 1, shard all");
+
+        VectorWithMemoryTracking<BucketMapShard> shards;
+        for (size_t i = 0; i < 4; ++i)
+            shards.push_back(BucketMapShard{.name = fmt::format("s{}", i), .replicas = {fmt::format("n{}a", i), fmt::format("n{}b", i)}});
+        BucketMap rebalanced = makeInitialBucketMap(16, std::move(shards));
+        rebalanced.epoch = 7;
+        serialized = rebalanced.serialize();
+        round_trip_ok = BucketMap::parse(serialized) == rebalanced;
+        insert_row("bucket_map", "four_shards_16", serialized.size(), round_trip_ok, "epoch 7, 4 shards of 2 replicas");
+
+        TableBucketMapRecord reference;
+        reference.shared_name = "orders_customers";
+        reference.shared_bucket_count = 16;
+        serialized = reference.serialize();
+        round_trip_ok = TableBucketMapRecord::parse(serialized) == reference;
+        insert_row("bucket_map", "shared_reference", serialized.size(), round_trip_ok, sharedBucketMapRelativePath(reference.shared_name));
     }
 
     /// Sequence number names: the padded and the long form, parsed back, never ordered as strings.

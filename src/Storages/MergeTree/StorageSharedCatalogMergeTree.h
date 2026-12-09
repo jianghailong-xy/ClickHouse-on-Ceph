@@ -10,6 +10,7 @@ namespace DB
 
 namespace SharedCatalog
 {
+class BucketMapHolder;
 class CatalogNode;
 class CatalogLogTailer;
 class ICatalogMetaStore;
@@ -88,6 +89,11 @@ public:
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// The node's copy of the table's bucket map (design section 7.3): the table's own, or the holder shared by every
+    /// table on the node that uses the same `shared_bucket_map`. It is read from the catalog when the table is created
+    /// or attached; `SYSTEM REBALANCE` (`P4.6`) installs new epochs.
+    const std::shared_ptr<SharedCatalog::BucketMapHolder> & getBucketMap() const { return bucket_map; }
+
 private:
     friend class SharedCatalogMergeTreeSink;
 
@@ -97,6 +103,11 @@ private:
 
     /// The catalog log applier, or an exception if the table is not started or is shut down.
     SharedCatalog::CatalogLogTailer & getTailer() const;
+
+    /// Reads `T/bucket_map` (following a shared map) and installs it in the node's holder (`P4.3`).
+    void loadBucketMap();
+
+    std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
 
     void dropPartNoWaitNoThrow(const String & part_name) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
