@@ -2213,6 +2213,11 @@ public:
     {
         return dispatcher.in_flight_batches[batch_idx % dispatcher.in_flight_batches.size()].late_reads.add(read);
     }
+
+    static bool tryPopRequest(KeeperRequestDispatcher & dispatcher, KeeperRequestForSession & out)
+    {
+        return dispatcher.tryPopRequest(out);
+    }
 };
 
 class KeeperRequestDispatcherOldTestAccessor
@@ -2239,6 +2244,11 @@ public:
     static void setServer(KeeperDispatcher & dispatcher, std::unique_ptr<KeeperServer> server)
     {
         dispatcher.server = std::move(server);
+    }
+
+    static void setRequestDispatcher(KeeperDispatcher & dispatcher, std::unique_ptr<KeeperRequestDispatcher> req_dispatcher)
+    {
+        dispatcher.dispatcher = std::move(req_dispatcher);
     }
 
     static KeeperServer * server(KeeperDispatcher & dispatcher) { return dispatcher.server.get(); }
@@ -3014,6 +3024,149 @@ TEST(KeeperDispatcher, FourLetterCommandsDrainBeforeShutdown)
     ASSERT_EQ(commands_drained.wait_for(std::chrono::seconds(1)), std::future_status::ready)
         << "finishing a four-letter command did not unblock shutdown";
     commands_drained.get();
+}
+
+/// P1.21 / P0.8 Class L (`_late`): `KeeperDispatcher::putRequest` holds the target `M-INSERT` multi on session 1's
+/// thread while session 2's re-issued `M-INSERT` proceeds without blocking; when released, session 1's late request
+/// enters the queue second and fails on the blobset `v0` guard. Also verifies `keeper_dispatcher_pause_ephemeral_create`.
+TEST(KeeperDispatcher, ClassLPauseFailpointsInPutRequest)
+{
+    DispatcherFixture fixture;
+    DB::KeeperDispatcher keeper_dispatcher;
+    DispatcherAccessor::setKeeperContext(keeper_dispatcher, fixture.keeper_context);
+    DispatcherAccessor::setServer(keeper_dispatcher, std::move(fixture.server));
+    auto * raw_req_dispatcher = fixture.dispatcher.get();
+    DispatcherAccessor::setRequestDispatcher(keeper_dispatcher, std::move(fixture.dispatcher));
+
+    SCOPE_EXIT({
+        DB::FailPointInjection::disableFailPoint("scmt_m_insert_late");
+        DB::FailPointInjection::disableFailPoint("keeper_dispatcher_pause_ephemeral_create");
+        DB::FailPointInjection::disableFailPoint("keeper_dispatcher_pause_multi_request");
+        /// Clear raw pointers cleanly before fixture destroys the temporary directory.
+        DispatcherAccessor::setRequestDispatcher(keeper_dispatcher, nullptr);
+        DispatcherAccessor::setServer(keeper_dispatcher, nullptr);
+    });
+
+    auto make_insert_multi = [](int32_t xid)
+    {
+        auto multi = std::make_shared<Coordination::ZooKeeperMultiRequest>();
+        multi->xid = xid;
+        auto set_bs = std::make_shared<Coordination::ZooKeeperSetRequest>();
+        set_bs->path = "/clickhouse/scmt/blobsets/bs-1";
+        set_bs->data = "1C";
+        set_bs->version = 0;
+        auto create_log = std::make_shared<Coordination::ZooKeeperCreateRequest>();
+        create_log->path = "/clickhouse/scmt/tables/t1/log/entry-";
+        create_log->data = "hdr";
+        create_log->is_sequential = true;
+        multi->requests.push_back(std::move(set_bs));
+        multi->requests.push_back(std::move(create_log));
+        return multi;
+    };
+
+    /// 1. Arm `scmt_m_insert_late`: session 1 pauses in `putRequest`, session 2 is NOT blocked (PAUSEABLE_ONCE).
+    DB::FailPointInjection::enableFailPoint("scmt_m_insert_late");
+
+    auto session1_future = std::async(std::launch::async, [&]
+    {
+        return keeper_dispatcher.putRequest(make_insert_multi(/*xid=*/ 101), /*session_id=*/ 1, /*use_xid_64=*/ false);
+    });
+
+    DB::FailPointInjection::waitForPause("scmt_m_insert_late");
+
+    /// Session 2's re-issued identical `M-INSERT` must enter the queue immediately while session 1 is held.
+    ASSERT_TRUE(keeper_dispatcher.putRequest(make_insert_multi(/*xid=*/ 202), /*session_id=*/ 2, /*use_xid_64=*/ false));
+    ASSERT_EQ(session1_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+
+    /// Release session 1's late request: it now enters the queue AFTER session 2's request.
+    DB::FailPointInjection::notifyFailPoint("scmt_m_insert_late");
+    ASSERT_TRUE(session1_future.get());
+
+    /// Verify FIFO queue order: session 2's re-issue is first, session 1's late copy is second.
+    DB::KeeperRequestForSession first_out;
+    DB::KeeperRequestForSession second_out;
+    ASSERT_TRUE(RequestDispatcherAccessor::tryPopRequest(*raw_req_dispatcher, first_out));
+    ASSERT_TRUE(RequestDispatcherAccessor::tryPopRequest(*raw_req_dispatcher, second_out));
+    EXPECT_EQ(first_out.session_id, 2);
+    EXPECT_EQ(first_out.request->xid, 202);
+    EXPECT_EQ(second_out.session_id, 1);
+    EXPECT_EQ(second_out.request->xid, 101);
+
+    /// Execute both in order against real `KeeperStorage`: session 2 commits (`ZOK`), session 1's late copy fails (`ZBADVERSION`).
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", fixture.keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+    storage.addSessionID(1, 10'000);
+    storage.addSessionID(2, 10'000);
+    int64_t zxid = 1;
+    auto exec = [&](const Coordination::ZooKeeperRequestPtr & req, int64_t sid)
+    {
+        storage.preprocessRequest(req, sid, 0, zxid, /*check_acl=*/ true, /*log_idx=*/ 0);
+        auto res = storage.processRequest(req, sid, zxid);
+        ++zxid;
+        return res.at(0).response;
+    };
+    for (const char * p : {"/clickhouse", "/clickhouse/scmt", "/clickhouse/scmt/blobsets",
+                           "/clickhouse/scmt/tables", "/clickhouse/scmt/tables/t1", "/clickhouse/scmt/tables/t1/log"})
+    {
+        auto c = std::make_shared<Coordination::ZooKeeperCreateRequest>();
+        c->path = p;
+        ASSERT_EQ(exec(c, 2)->error, Coordination::Error::ZOK);
+    }
+    {
+        auto bs = std::make_shared<Coordination::ZooKeeperCreateRequest>();
+        bs->path = "/clickhouse/scmt/blobsets/bs-1";
+        bs->data = "1W";
+        ASSERT_EQ(exec(bs, 2)->error, Coordination::Error::ZOK);
+    }
+
+    auto resp_reissue = exec(first_out.request, first_out.session_id);
+    ASSERT_EQ(resp_reissue->error, Coordination::Error::ZOK);
+    const auto & reissue_multi = dynamic_cast<const Coordination::ZooKeeperMultiResponse &>(*resp_reissue);
+    EXPECT_EQ(reissue_multi.responses.at(0)->error, Coordination::Error::ZOK);
+    auto resp_late = exec(second_out.request, second_out.session_id);
+    const auto & late_multi = dynamic_cast<const Coordination::ZooKeeperMultiResponse &>(*resp_late);
+    EXPECT_EQ(late_multi.responses.at(0)->error, Coordination::Error::ZBADVERSION);
+
+    /// Exactly one log entry and guard version moved once (`v0 -> v1`).
+    DB::KeeperNodeStats bs_stats;
+    std::string bs_data;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/clickhouse/scmt/blobsets/bs-1", &bs_stats, &bs_data));
+    EXPECT_EQ(bs_stats.version, 1);
+    EXPECT_EQ(bs_data, "1C");
+    DB::KeeperNodeStats log_stats;
+    ASSERT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/clickhouse/scmt/tables/t1/log", &log_stats, nullptr));
+    EXPECT_EQ(log_stats.num_children, 1);
+
+    /// 2. Arm `keeper_dispatcher_pause_ephemeral_create` (K11 late ephemeral create after session close).
+    DB::FailPointInjection::enableFailPoint("keeper_dispatcher_pause_ephemeral_create");
+    auto eph_req = std::make_shared<Coordination::ZooKeeperCreateRequest>();
+    eph_req->path = "/clickhouse/scmt/tables/t1/late-ephemeral";
+    eph_req->is_ephemeral = true;
+    eph_req->xid = 303;
+
+    auto eph_future = std::async(std::launch::async, [&]
+    {
+        return keeper_dispatcher.putRequest(eph_req, /*session_id=*/ 1, /*use_xid_64=*/ false);
+    });
+    DB::FailPointInjection::waitForPause("keeper_dispatcher_pause_ephemeral_create");
+    DB::FailPointInjection::notifyFailPoint("keeper_dispatcher_pause_ephemeral_create");
+    ASSERT_TRUE(eph_future.get());
+
+    DB::KeeperRequestForSession popped_eph;
+    ASSERT_TRUE(RequestDispatcherAccessor::tryPopRequest(*raw_req_dispatcher, popped_eph));
+    EXPECT_EQ(popped_eph.session_id, 1);
+
+    /// Close session 1 first, then apply the late ephemeral create: K11 confirms it succeeds, re-registers session 1
+    /// with timeout 0, and the next `Close` removes the ephemeral node.
+    exec(std::make_shared<Coordination::ZooKeeperCloseRequest>(), 1);
+    ASSERT_EQ(exec(popped_eph.request, popped_eph.session_id)->error, Coordination::Error::ZOK);
+    EXPECT_TRUE(storage.nodes_storage->getCommittedNodeSimple("/clickhouse/scmt/tables/t1/late-ephemeral", nullptr, nullptr));
+    Stopwatch watch;
+    while (storage.getDeadSessions().empty() && watch.elapsedSeconds() < 10)
+        std::this_thread::yield();
+    ASSERT_EQ(storage.getDeadSessions(), std::vector<int64_t>{1});
+    exec(std::make_shared<Coordination::ZooKeeperCloseRequest>(), 1);
+    EXPECT_FALSE(storage.nodes_storage->getCommittedNodeSimple("/clickhouse/scmt/tables/t1/late-ephemeral", nullptr, nullptr));
 }
 
 #endif
