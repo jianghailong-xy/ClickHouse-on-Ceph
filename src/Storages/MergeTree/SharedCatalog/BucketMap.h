@@ -59,6 +59,11 @@ struct BucketMap
     VectorWithMemoryTracking<UInt64> bucketsOfShard(const String & shard_name) const;
     /// The index of the shard in `shards`, or nullopt.
     std::optional<size_t> findShard(const String & shard_name) const;
+    /// Whether the node serves the bucket (work item `P4.5`, design section 5.10): the bucket's shard names the node as
+    /// a replica, or has no replica list (the shard of the initial map, served by every query node).
+    bool isServedBy(UInt64 bucket, const String & node_id) const;
+    /// `isServedBy` for every bucket: element `b` is 1 if the node serves bucket `b`.
+    VectorWithMemoryTracking<UInt8> servedBuckets(const String & node_id) const;
 
     /// Throws `CORRUPTED_DATA` unless: `epoch ≥ 1`; `bucket_count` is a power of two; at least one shard; shard names
     /// are non-empty, unique, valid node names; every bucket names an existing shard; no node is a replica of two

@@ -1476,6 +1476,30 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P4.5` (lazy state per served bucket, 2026-12-11)
+
+- A node serves a bucket when the bucket's shard in the current map names the node (its `shared_catalog.node_id`) as a
+  replica, or has no replica list (the shard `all` of the initial map) (`BucketMap::servedBuckets`).
+- The working set of `SharedCatalogMergeTree` (`P1.8`) holds the active parts of the served buckets only, so manifests,
+  marks and primary indexes are loaded only for them (marks and primary indexes on first use, as before); the catalog
+  index keeps every record. `syncWorkingSet` follows the applied position and the map epoch: parts of buckets no longer
+  served become `Outdated` (a query that captured them keeps them, so they leave memory when the last query of the old
+  map ends, section 7.5 step 5), parts of newly served buckets are loaded. A new epoch schedules the sync. A record
+  whose bucket is not below `bucket_count` is `CORRUPTED_DATA` (fail closed).
+- Reads stay exact on any node (section 7.4: the map decides who does the work and whose cache is warm). A query
+  captures the working set together with the set of buckets it holds; the active parts of the other buckets are loaded
+  from their manifests for that query alone, from the applied state at a position at least the working set's and so at
+  least the pin. Each bucket is read once, from one state; merges never cross buckets, so each is consistent (per-bucket
+  snapshot). Until the initiator sends bucket lists (`P4.4`), every query reads all buckets this way. A working set
+  change that failed half way (a manifest that cannot be read after the removals) is never captured: the query fails
+  with the retryable `SCMT_TABLE_NOT_SERVED` until a sync completes.
+- The trivial `count`, `total_rows` and `total_bytes` are not answered from a working set that lacks a bucket.
+- `system.parts` has the column `bucket` (`Nullable(UInt64)`, `NULL` for other engines) and shows the working set; the
+  query setting `scmt_system_parts_all_buckets` (default 0) adds the active parts of the other buckets, loaded under a
+  query pin (section 5.13).
+- The mandatory prepare of a rebalance (section 7.5 step 2) is `P4.6`; until `P4.2` every part is in bucket 0.
+- No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.
+
 ### Changes in `P1.14` (range drops and part-level drops, 2026-12-11)
 
 - `DROP PARTITION`, `TRUNCATE` and `DROP PARTITION ALL` are `M-DROP-RANGE` (protocol section 7.7), `DROP PART` is

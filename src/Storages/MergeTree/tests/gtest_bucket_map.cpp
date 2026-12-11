@@ -53,6 +53,24 @@ CatalogTablePaths createBareTable(SharedKeeperHarness & harness, const String & 
 
 }
 
+/// The buckets a node serves (`P4.5`): those of the shard that names it, and those of a shard without a replica list.
+TEST(BucketMap, ServedBuckets)
+{
+    const BucketMap initial = makeInitialBucketMap(4);
+    EXPECT_EQ(initial.servedBuckets("any-node"), (VectorWithMemoryTracking<UInt8>{1, 1, 1, 1}));
+
+    BucketMap map = makeInitialBucketMap(8, shardsNamed({"a", "b"}));
+    map.shards.push_back(BucketMapShard{.name = "open", .replicas = {}});
+    map.assignment[7] = 2;
+    map.validate();
+    EXPECT_EQ(map.servedBuckets("a-r2"), (VectorWithMemoryTracking<UInt8>{1, 1, 1, 1, 0, 0, 0, 1}));
+    EXPECT_EQ(map.servedBuckets("b-r1"), (VectorWithMemoryTracking<UInt8>{0, 0, 0, 0, 1, 1, 1, 1}));
+    EXPECT_EQ(map.servedBuckets("stranger"), (VectorWithMemoryTracking<UInt8>{0, 0, 0, 0, 0, 0, 0, 1}));
+    for (UInt64 bucket = 0; bucket < 8; ++bucket)
+        EXPECT_EQ(map.isServedBy(bucket, "a-r1"), map.servedBuckets("a-r1")[bucket] == 1);
+    EXPECT_EQ(errorCodeOf([&] { map.isServedBy(8, "a-r1"); }), ErrorCodes::BAD_ARGUMENTS);
+}
+
 /// Appendix A encoding: round trip, the initial layout, and fail-closed parsing.
 TEST(BucketMap, FormatRoundTripAndFailClosed)
 {
