@@ -37,6 +37,12 @@ uuid=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.tables WHERE database = cu
 readers_path="/clickhouse/scmt/tables/${uuid}/readers"
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
+# The test configuration enables Keeper authentication at random (`zookeeper_auth.xml`), and the catalog is then not
+# readable without it: the Keeper clients of the test use the same identity whenever the server does.
+keeper_identity=""
+${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
+[ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 
 function reader_ids()
 {
@@ -68,7 +74,9 @@ wait_query "SELECT count() FROM system.processes WHERE query_id = '${long_query_
 echo "-- the reader node vanishes: the node registers again, paused by the failpoint, and serves no new query"
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT ${failpoint}"
 old_id=$(echo "$old_ids" | tr -d "[]'")
-${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "rm '${readers_path}/${old_id}'"
+# If the removal fails, the test stops at once: waiting for the failpoint would hold it paused, server-wide, until the
+# test times out.
+"${keeper_client[@]}" -q "rm '${readers_path}/${old_id}'" || exit 1
 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT ${failpoint} PAUSE"
 $CLICKHOUSE_CLIENT -q "SELECT count() FROM scmt_loss" 2>&1 | grep -o -m1 "SCMT_TABLE_NOT_SERVED"
 # No reader node while the registration is paused.

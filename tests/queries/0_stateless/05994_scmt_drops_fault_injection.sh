@@ -82,6 +82,12 @@ node2_definition=$(q "SHOW CREATE TABLE scmt_drop_fi FORMAT TSVRaw" \
     | sed -e 's/^CREATE TABLE [^ (]*//' -e "s|disk = disk([^)]*)|${disk_definition}|")
 keeper_host=$(q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$(q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
+# The test configuration enables Keeper authentication at random (`zookeeper_auth.xml`), and the catalog is then not
+# readable without it: the Keeper clients of the test use the same identity whenever the server does.
+keeper_identity=""
+${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+identity_xml=""
+[ -n "$keeper_identity" ] && identity_xml="<identity>${keeper_identity}</identity>"
 cat > "$node_dir/config.xml" <<EOF
 <clickhouse>
     <zookeeper>
@@ -89,6 +95,7 @@ cat > "$node_dir/config.xml" <<EOF
             <host>${keeper_host}</host>
             <port>${keeper_port}</port>
         </node>
+        ${identity_xml}
     </zookeeper>
     <shared_catalog>
         <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2</node_id>
