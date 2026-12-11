@@ -1465,6 +1465,55 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.21` (fault injection, 2026-12-11)
+
+- Single catalog write wrapper `SharedCatalog/CatalogWriteId.h` and `SharedCatalog/CatalogKeeper.{h,cpp}` (`catalogTryMulti`,
+  `catalogMulti`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES` enumerates
+  all 64 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 128 `ONCE` failpoints
+  (`scmt_m_<name>_before` throwing `ZCONNECTIONLOSS` before the Keeper call, Class B, and `scmt_m_<name>_after` throwing
+  `ZOPERATIONTIMEOUT` after `ZOK`, Class A) in `src/Common/FailPoint.cpp`. Every existing catalog write site routes through
+  `CatalogKeeper`: `M-BOOTSTRAP` (`CatalogNode::bootstrap`), `M-TABLE-CREATE` (`StorageSharedCatalogMergeTree::createCatalogIfNotExists`),
+  `M-NODE-START`/`M-NODE-HEARTBEAT`/`M-NODE-REMOVE` (`NodeRegistry`), `M-INTENT` (`Blobset::create`), `M-INSERT`/`M-ABANDON-OWN`
+  (`InsertCommit`), and `M-READER-REGISTER`/`M-READER-UPDATE`/`M-READER-UNREGISTER`/`M-HORIZON-ADVANCE` (`ReaderRegistration`).
+  No commit check, fence, `refs` container rule (R1), or GC horizon rule changed.
+- `ci/jobs/check_style.py` adds `check_scmt_catalog_writes`: verifies that `CatalogWriteId.h`, `design/clickhouse-on-ceph-protocol.md`,
+  and `src/Common/FailPoint.cpp` define the same set of `M-*` writes and that no `SharedCatalog` or `StorageSharedCatalogMergeTree`
+  source file bypasses `CatalogKeeper` with a raw `multi` or `tryMulti` call.
+- `ZooKeeperWithFaultInjection` (`src/Common/ZooKeeper/ZooKeeperWithFaultInjection.{h,cpp}`) extended with
+  `RandomFaultInjection::Mode` (`BeforeAndAfter`, `BeforeOnly`, `AfterOnly`), `setFaultMode`, and `existsWatch`. New query
+  settings `scmt_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_seed`, and `scmt_insert_blob_write_fail_after_n`
+  in `src/Core/Settings.cpp`. `ZooKeeperWithFaultInjection` now wraps every catalog Keeper path: `CatalogNode::bootstrap`,
+  `NodeRegistry` (`start`, `heartbeat`, `remove`, `isOwnerDead`), `StorageSharedCatalogMergeTree::createCatalogIfNotExists`,
+  `CatalogLogTailer`, `Blobset::create` (`M-INTENT`), `InsertCommit`, and `ReaderRegistration`/`ReaderRegistry`.
+- All named failpoints of `design/fault-injection-test-plan.md` (`P0.8`) sections 3.1–3.5, 5, and 7 are registered in
+  `src/Common/FailPoint.cpp`. Failpoints for currently implemented paths are wired in `SharedCatalogMergeTreeSink.cpp`
+  (`scmt_insert_before_intent`, `scmt_insert_after_intent`, `scmt_insert_before_ack`), `DataPartStorageFromManifest.cpp`
+  (`scmt_insert_before_blob_write`, `scmt_insert_after_blob_write`, `scmt_insert_blob_write_fail_after_n`,
+  `scmt_insert_between_blobs_and_manifest`, `scmt_insert_after_manifest_write`), `InsertCommit.cpp` (`scmt_insert_dedup_conflict`),
+  and `NodeRegistry.cpp` (`scmt_node_zombie`). Failpoints for downstream work items not yet implemented (`P1.14`–`P1.20`,
+  `P2.*`, `P5.*`) are registered in `FailPoint.cpp` ready for those items to wire.
+- Keeper server-side Class L (`_late`) pause failpoints added in `src/Coordination/KeeperDispatcher.cpp` (`KeeperDispatcher::putRequest`):
+  `keeper_dispatcher_pause_multi_request`, `keeper_dispatcher_pause_ephemeral_create`, `scmt_m_insert_late`, `scmt_m_merge_late`,
+  and `scmt_m_drop_range_late`. Pausing inside `putRequest` blocks only the issuing session's handler thread while other sessions
+  continue to commit; releasing the failpoint delivers the stale request late, including K11 late ephemeral create after close
+  (`P0.8` section 4.2).
+- Object-store fault paths (`P0.8` section 5): new `SharedCatalog/FaultInjectingObjectStorage.{h,cpp}` wrapping `StorageSharedCatalogMergeTree`'s
+  `IObjectStorage` with `scmt_object_storage_write_error`, `scmt_object_storage_write_lost_reply` (persists blob then throws),
+  `scmt_object_storage_read_error`, `scmt_object_storage_delete_error`, and `scmt_object_storage_list_omit_recent` (eventual listing).
+- Defects found and fixed during fault-injection wiring:
+  1. `CatalogNode::bootstrap` previously checked `Coordination::isHardwareError` on the return value of `tryMulti`, but `tryMulti`
+     throws `Coordination::Exception` on hardware errors, bypassing the `sync` + `exists(cluster_id)` resolution. Fixed with
+     `try`/`catch` and a fresh session.
+  2. `NodeRegistry::start` and `NodeRegistry::heartbeat` similarly did not catch thrown `Coordination::Exception` hardware errors
+     on `tryMulti`/`trySet` to resolve via `readAfterSync`. Fixed via `ZooKeeperGetter` overloads.
+  3. `SharedCatalogMergeTreeSink::consume` previously called `Blobset::create` (`M-INTENT`) on the raw Keeper session before
+     constructing `ZooKeeperWithFaultInjection`. Now `M-INTENT` runs through `ZooKeeperWithFaultInjection` and retries hardware
+     errors with a fresh blobset UUID per protocol section 3.7.
+- Verification: `gtest_scmt_fault_injection` (`ScmtFaultInjection.*`), `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`,
+  stateless tests `05984_scmt_fault_injection_failpoints`, `05985_scmt_fault_injection_keeper_probabilistic` (exercising
+  `insert_keeper_fault_injection_probability` and `scmt_keeper_fault_injection_probability` with the section 2 resolution oracle),
+  and `05986_scmt_fault_injection_object_storage`, plus negative tests proving each new test and style check catches its target break.
+
 ### Changes in `P1.9` (insert commit, 2026-12-10)
 
 - New `SharedCatalogMergeTreeSink.{h,cpp}` and `SharedCatalog/InsertCommit.{h,cpp}`. Writes, by the identifiers of the

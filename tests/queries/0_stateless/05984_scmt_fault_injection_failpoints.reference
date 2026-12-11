@@ -1,0 +1,23 @@
+generated write failpoints	128
+named insert failpoints	12
+table_create_faults	1	2
+scmt_insert_before_intent failed as expected
+scmt_m_intent_before recovered
+scmt_m_intent_after recovered
+scmt_insert_after_intent paused and resumed
+scmt_insert_before_blob_write failed as expected
+scmt_insert_after_blob_write failed as expected
+scmt_insert_between_blobs_and_manifest failed as expected
+scmt_insert_after_manifest_write failed as expected
+scmt_insert_blob_write_fail_after_n failed as expected
+scmt_m_abandon_own_before exercised
+scmt_m_abandon_own_after exercised
+scmt_m_insert_before recovered
+scmt_m_insert_after recovered
+scmt_insert_before_ack paused and acknowledged
+scmt_m_insert_late paused in KeeperDispatcher and resumed
+scmt_insert_dedup_conflict handled
+committed_rows	7	98	[11,12,13,14,15,16,17]
+parts_match_keeper	1
+r1_violations	0
+ibs1_violations	0
