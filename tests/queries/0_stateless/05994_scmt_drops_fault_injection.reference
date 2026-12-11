@@ -1,0 +1,32 @@
+-- M-DROP-RANGE: _before (not sent) and _after (applied, response lost)
+before: rows 0, fence 1, new log entries 1
+after: rows 0, fence 1, new log entries 1
+after, present fence: fence 2, new log entries 2
+TRUNCATE after: rows 0, table_fence +1, new log entries 1
+-- M-PART-DROP: _before and _after
+part drops: rows [303], new log entries 2, fence 0
+-- M-DROP-RANGE _late: the lost copy arrives after an insert that follows the drop
+resolved drop: rows 0, fence 1
+drop: rc=0
+late copy failed: rows 7	500, fence 1, new log entries 3
+-- a lagging committer: another node creates the fence after the basis of DROP PART (CHECK_NOT_EXISTS fails)
+server DROP PART: NO_SUCH_DATA_PART
+rows 0, fence 1, new log entries 1
+-- a lagging committer: another node bumps the fence after the basis of DROP PARTITION (versioned set fails)
+server DROP PARTITION: rc=0
+rows 0, fence 3, new log entries 2
+-- a lagging committer: another node bumps the fence after the basis of DROP PART (versioned check fails)
+server DROP PART: NO_SUCH_DATA_PART
+rows 0, fence 4, new log entries 1
+-- a lagging committer: another node truncates the table after the basis of DROP PART (table_fence check fails)
+server DROP PART: NO_SUCH_DATA_PART
+rows 0, table_fence +1, new log entries 1
+-- a lagging committer: another node drops the same part after the basis (the record removal fails)
+server DROP PART: NO_SUCH_DATA_PART
+rows [902], new log entries 1
+-- random Keeper faults: every drop applies at most once, and a successful one exactly once
+inconsistent rounds: 0
+failures within bounds
+-- every node agrees: the server after DETACH / ATTACH, and a fresh start of the second node
+same rows after ATTACH
+same rows on both nodes

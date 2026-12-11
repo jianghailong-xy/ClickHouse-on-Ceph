@@ -1,0 +1,76 @@
+-- before any drop: no fence exists, table_fence is at version 0
+0	10	135
+1	15	655
+2	10	155
+0
+0
+-- DROP PARTITION: the first range drop of the partition creates its fence at version 1
+0	10	135
+2	10	155
+0
+1	1
+0
+1
+-- the deduplication hashes of the dropped partition are cleared, those of the others are kept
+0
+1
+0	10	135
+1	15	655
+2	10	155
+-- a second drop of the partition bumps its fence to version 2 and covers the new parts
+0	10	135
+2	10	155
+1	2
+-- a drop of a partition without parts commits too, and creates its fence
+1	2
+7	1
+0	10
+2	10
+-- DETACH PARTITION is not implemented yet
+-- TRUNCATE is a table-wide range drop: table_fence moves to version 1, the fences do not change
+0
+0
+1
+1	2
+7	1
+0
+0	10	135
+1	10	145
+2	10	155
+-- DROP PARTITION ALL is table-wide as well
+0
+2
+-- the state is replayed from the catalog log after DETACH TABLE / ATTACH TABLE
+2	1	1000
+1
+0
+3
+-- DROP PART
+0_4_4_0
+0_8_8_0
+1_12_12_0
+-- a part of a partition without a fence: CHECK_NOT_EXISTS of the fence; nothing is bumped
+2
+3
+0_8_8_0
+1_12_12_0
+0
+0
+2
+8
+-- a part that is no longer active, or that never existed, is not dropped
+2
+3
+-- a part of a partition with a fence: a versioned check of the fence
+0_8_8_0
+1_20_20_0
+1_24_24_0
+2
+5
+1	1
+-- after a TRUNCATE (table_fence at version 1)
+0_32_32_0
+0_36_36_0
+7
+1
+7

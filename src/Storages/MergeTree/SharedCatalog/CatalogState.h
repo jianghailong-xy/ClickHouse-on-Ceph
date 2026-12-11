@@ -33,6 +33,10 @@ struct CatalogSnapshotPointer
     bool operator==(const CatalogSnapshotPointer &) const = default;
 };
 
+/// The base partition of a part (protocol section 3.4): for a patch partition `patch-<hash>-<q>`, the partition `q`
+/// whose range fence and patch fence the part belongs to; otherwise its own partition.
+String basePartitionIdOf(const CatalogPartRecord & part);
+
 /// Drop lifecycle state in `T/dropped` (protocol specification, sections 4.2, 10.6, 11.4).
 enum class CatalogTableDropState : UInt8
 {

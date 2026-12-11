@@ -1500,6 +1500,51 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 - The mandatory prepare of a rebalance (section 7.5 step 2) is `P4.6`; until `P4.2` every part is in bucket 0.
 - No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.
 
+### Changes in `P1.14` (range drops and part-level drops, 2026-12-11)
+
+- `DROP PARTITION`, `TRUNCATE` and `DROP PARTITION ALL` are `M-DROP-RANGE` (protocol section 7.7), `DROP PART` is
+  `M-PART-DROP` (section 7.3), both in `SharedCatalog/DropCommit.*`, issued by `StorageSharedCatalogMergeTree`. The
+  `multi`s follow the operation lists exactly: `M-DROP-RANGE` is `FENCE-BUMP(Q)` (`create T/fences/<q>` and
+  `set ... v0` for an absent fence, `set ... v<v>` for a present one) or `set T/table_fence v<t>`, then
+  `GROUP(DROP_RANGE)`; `M-PART-DROP` is `remove T/parts/<s_i> v0` per part, `FENCE-CHECK(Q)` (`CHECK_NOT_EXISTS` for an
+  absent fence, a versioned `check` for a present one, then `check T/table_fence v<t>`), then
+  `GROUP(REPLACE_PARTS {kind: drop_part})`, without `SCHED-FENCE` and without an assignment (it is issued by
+  `ALTER TABLE ... DROP PART`, not by the scheduler). `M-DEDUP-CLEAR` (section 11.6) follows every range drop. Every
+  version comes from the applied state (`CatalogCommitBasis`); nothing is read from Keeper to build a commit.
+- `FENCE-CHECK` and `FENCE-BUMP` are reusable fragments (`appendFenceCheck`, `appendFenceBump`) for the later commits
+  that consume parts (`M-MERGE` of `P1.18`, `M-DETACH` of `P5.3`). `FENCE-CHECK` throws `SUPPORT_IS_DISABLED` when the
+  Keeper client lacks the `CHECK_NOT_EXISTS` feature flag: the `create` + `remove` fallback of
+  `zkutil::addCheckNotExistsRequest` is not used for a fence.
+- The issuer takes its basis after `sync` and applying the log to its tip, and the working set is brought to the same
+  position before `MergeTreeData` checks the part or partition (`checkPartCanBeDropped`), so `DROP PART` finds a part
+  committed by another node. The range itself does not depend on the basis: a `DROP_RANGE` group covers every part of
+  its partitions below `2 · s` of its header (protocol section 5.3). A drop of a partition without parts commits too
+  and creates the fence. `DROP PARTITION ALL` is a table-wide drop, like `TRUNCATE`. A user partition is one catalog
+  partition until `P4.2` adds buckets and expands it to its bucket partitions (section 7.1).
+- Conflicts (protocol 7.3, 7.7): a fence `create` failing with `ZNODEEXISTS`, a `set` or `check` with `ZBADVERSION`,
+  `CHECK_NOT_EXISTS` with `ZNODEEXISTS`, or `table_fence` with `ZBADVERSION` rebuild the commit on a new basis; for
+  `M-PART-DROP` the covered part is no longer active there, which raises `NO_SUCH_DATA_PART`. A failed record removal
+  (`ZNONODE`, `ZBADVERSION`) raises `NO_SUCH_DATA_PART` and never drops a merged part instead. `ZNONODE` on
+  `T/table_fence` or `T/log` means the table is being purged (`ABORTED`); a missing fence that the basis says exists is
+  a `LOGICAL_ERROR` exception (fences are never deleted).
+- Unknown outcomes follow section 3.6 with the `commit_id` registered with the applier before the first `multi`: read the
+  guard after `sync` (the first fence operation, `table_fence`, or the first part record); unchanged re-issues the
+  identical `multi`; changed asks the applier, after `sync` and applying the log to the tip, whether a header with the
+  `commit_id` was applied. A conflict that follows an earlier unknown outcome is checked against the log the same way
+  before it is taken as a conflict, because it may be the lost copy's own effect. When the attempts
+  (`insert_keeper_max_retries`) run out with the outcome still unknown, the query fails with
+  `UNKNOWN_STATUS_OF_TRANSACTION`. The query returns once this node applied the drop and its working set no longer
+  contains the dropped parts.
+- `M-DEDUP-CLEAR` runs after the commit, compares the `czxid` of each hash with that of the drop's header, and removes
+  in batches of 100. If it fails, the query fails with a message saying that the drop was committed and that identical
+  inserts are deduplicated until the hashes are gone (GC does it as well, `P1.15`). The records and references of
+  covered parts stay until `M-GC-COLLECT-PART` (`P1.15`); `M-PART-DROP` removes the records itself.
+- `DETACH PART` and `DETACH PARTITION` still throw `NOT_IMPLEMENTED` (`P5.3`).
+- Failpoints added for the tests (fault-injection test plan, section 3.2): `scmt_drop_after_basis` and
+  `scmt_drop_range_before_late_copy`; `scmt_m_drop_range_late` is now used. Tests: `05993_scmt_range_and_part_drops`,
+  `05994_scmt_drops_fault_injection`.
+- No commit check, fence, rule R1 or horizon rule changed.
+
 ### Changes in `P1.13` (read path, per-bucket snapshot with `bucket_count = 1`, 2026-12-11)
 
 - Every table registers its node as a reader at `startup` (`ReaderRegistration` of `P1.12`, up to 10 attempts, then

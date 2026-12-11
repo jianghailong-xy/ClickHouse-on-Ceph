@@ -34,11 +34,13 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
+#include <Parsers/ASTPartition.h>
 #include <Storages/PartitionCommands.h>
 
 #include <algorithm>
@@ -61,11 +63,13 @@ namespace ErrorCodes
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
+    extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
     extern const int SCMT_TABLE_NOT_SERVED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace Setting
@@ -87,6 +91,9 @@ namespace MergeTreeSetting
 
 namespace
 {
+
+/// How long a drop waits for this node to apply its own commit.
+constexpr UInt64 APPLY_OWN_DROP_TIMEOUT_MS = 300'000;
 
 /// Attempts of `M-READER-REGISTER` at startup; the registry thread retries after that.
 constexpr size_t STARTUP_REGISTER_ATTEMPTS = 10;
@@ -1033,12 +1040,94 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
             case PartitionCommand::UNFREEZE_ALL_PARTITIONS:
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "`FREEZE` and `UNFREEZE` are not supported by {}: the data is in object storage, not in a local directory", getName());
+            case PartitionCommand::DROP_PARTITION:
+                /// `MergeTreeData` checks the part or partition against the working set before the drop
+                /// (`checkPartCanBeDropped`): it must contain what other nodes committed before the query.
+                if (!command.detach)
+                    syncWorkingSetToCatalogTip();
+                break;
             default:
                 break;
         }
     }
 
     return MergeTreeData::alterPartition(metadata_snapshot, commands, query_context);
+}
+
+void StorageSharedCatalogMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr query_context, TableExclusiveLockHolder &)
+{
+    SharedCatalog::DropCommitRequest request;
+    request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
+    request.table_wide = true;
+    commitDrop(std::move(request), query_context);
+}
+
+void StorageSharedCatalogMergeTree::syncWorkingSetToCatalogTip()
+{
+    const auto status = getTailer().syncAndApplyToTip();
+    if (status != SharedCatalog::CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): the table does not serve",
+            getStorageID().getNameForLogs(), static_cast<int>(status));
+    syncWorkingSetForQuery();
+}
+
+void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context)
+{
+    using namespace SharedCatalog;
+    catalog_node->checkNotZombie();
+    auto & catalog_tailer = getTailer();
+    const auto effective_context = query_context ? query_context : getContext();
+    const size_t max_retries = effective_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+
+    auto faulty_zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+        effective_context, "StorageSharedCatalogMergeTree::drop", log.load(), /*is_insert=*/ false);
+    DropCommit::ZooKeeperGetter get_zookeeper = [faulty_zookeeper, node = catalog_node]
+    {
+        /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
+        if (faulty_zookeeper->expired())
+            faulty_zookeeper->setKeeper(node->getZooKeeper());
+        return faulty_zookeeper;
+    };
+
+    request.root = catalog_node->root();
+    request.table_root = catalog_paths->root;
+    request.issuer_node = catalog_node->registry().nodeId();
+    request.issuer_incarnation = catalog_node->registry().incarnation();
+    request.commit_id = UUIDHelpers::generateV4();
+
+    const bool range = request.kind == DropCommitRequest::Kind::Range;
+    const bool table_wide = request.table_wide;
+    const VectorWithMemoryTracking<String> partitions = request.partitions;
+
+    DropCommit commit(std::move(request), get_zookeeper, catalog_tailer, max_retries);
+    const auto result = commit.run();
+    LOG_INFO(log, "Committed the {} at catalog position {} (basis {}, {} attempts, {} unknown outcomes, {} new bases{})",
+        range ? (table_wide ? "table-wide range drop" : "range drop") : "part-level drop",
+        result.position, result.basis, result.attempts, result.unknown_outcomes, result.new_bases,
+        result.resolved_by_log ? ", resolved by the log" : "");
+
+    /// The query returns once this node applied the drop and its working set no longer contains the dropped parts.
+    const auto wait = catalog_tailer.waitForPosition(result.position, APPLY_OWN_DROP_TIMEOUT_MS);
+    if (wait != CatalogWaitResult::Reached)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
+    syncWorkingSet();
+
+    if (!range)
+        return;
+
+    try
+    {
+        DropCommit::clearDeduplication(get_zookeeper, *catalog_paths, result.position, table_wide, partitions, max_retries, log.load());
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The range drop of table {} was committed at catalog position {}, but its deduplication hashes were not "
+            "cleared: an identical insert into the dropped partitions is deduplicated until they are",
+            getStorageID().getNameForLogs(), result.position);
+        throw;
+    }
 }
 
 MutationCounters StorageSharedCatalogMergeTree::getMutationCounters() const
@@ -1071,14 +1160,47 @@ void StorageSharedCatalogMergeTree::dropPartNoWaitNoThrow(const String &)
     /// Must not throw. There is no part to drop until the engine can hold parts.
 }
 
-void StorageSharedCatalogMergeTree::dropPart(const String &, bool, ContextPtr)
+void StorageSharedCatalogMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)
 {
-    throwNotImplemented("`DROP PART`");
+    if (detach)
+        throwNotImplemented("`DETACH PART` (work item P5.3)");
+
+    /// The part is named by the working set at the catalog tip; the commit checks that it is still active at its
+    /// basis, and never drops a part that merged it instead (protocol section 7.3).
+    syncWorkingSetToCatalogTip();
+    const auto part = getPartIfExists(part_name, {MergeTreeDataPartState::Active});
+    if (!part)
+        throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "No active part {} in table {}", part_name, getStorageID().getNameForLogs());
+    if (part->uuid == UUIDHelpers::Nil)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID", part_name, getStorageID().getNameForLogs());
+
+    SharedCatalog::DropCommitRequest request;
+    request.kind = SharedCatalog::DropCommitRequest::Kind::Parts;
+    request.parts.push_back(part->uuid);
+    commitDrop(std::move(request), query_context);
 }
 
-void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr &, bool, ContextPtr)
+void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
 {
-    throwNotImplemented("`DROP PARTITION`");
+    if (detach)
+        throwNotImplemented("`DETACH PARTITION` (work item P5.3)");
+
+    SharedCatalog::DropCommitRequest request;
+    request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
+    const auto * partition_ast = partition->as<ASTPartition>();
+    if (partition_ast && partition_ast->all)
+    {
+        /// `DROP PARTITION ALL` drops every partition at once: a table-wide range drop, like `TRUNCATE`.
+        request.table_wide = true;
+    }
+    else
+    {
+        /// The range covers every part of the partition committed before the drop, whatever this node has applied: the
+        /// basis only provides the fence version. With one bucket, a user partition is one catalog partition; work item
+        /// `P4.2` expands it to its bucket partitions (design section 7.1).
+        request.partitions.push_back(getPartitionIDFromQuery(partition, query_context));
+    }
+    commitDrop(std::move(request), query_context);
 }
 
 PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
