@@ -47,6 +47,15 @@ function drop_state()
     $CLICKHOUSE_CLIENT -q "SELECT hex(substring(value, 2, 1)) FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables/$1' AND name = 'dropped'"
 }
 
+# The catalogs of other tables that are dropped or being purged, which a GC round purges as well.
+function other_dropped_catalogs()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SELECT count() FROM system.zookeeper
+        WHERE path IN (SELECT '/clickhouse/scmt/tables/' || name FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND name != '$1')
+            AND name = 'dropped' AND hex(substring(value, 2, 1)) != '00'"
+}
+
 function gc_until()
 {
     local query=$1 expected=$2 result=""
@@ -106,6 +115,8 @@ $CLICKHOUSE_CLIENT -q "
 "
 $CLICKHOUSE_CLIENT $settings -q "INSERT INTO scmt_purge_2 SELECT number FROM numbers(10)"
 uuid_2=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_purge_2'")
+# The one-shot failpoint fires in the first purge of a round: the tables other tests dropped are purged first.
+gc_until "other_dropped_catalogs $uuid_2" "0" > /dev/null
 $CLICKHOUSE_CLIENT $drop_settings -q "DROP TABLE scmt_purge_2"
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT scmt_table_purge_between_steps"
 gc_until "drop_state $uuid_2" "02"
