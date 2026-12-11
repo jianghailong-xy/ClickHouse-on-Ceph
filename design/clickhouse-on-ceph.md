@@ -1221,6 +1221,14 @@ Physical buckets are kept only if they win on the target workloads. The catalog 
 `epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas in a shard serve the same
 buckets. Every node knows the whole map.
 
+A table with the setting `shared_bucket_map = '<name>'` uses `R/bucket_maps/<name>`; its `T/bucket_map` only names it.
+All tables of one shared map have the same `bucket_count`, and one `M-BUCKET-MAP` changes the map of all of them, so a
+join of such tables reads both sides from one map snapshot and each bucket of both sides goes to the same shard. The
+map `M-TABLE-CREATE` writes has epoch 1 and a single shard `all` without a replica list, served by every query node;
+the first rebalance names the shards. On a node, the tables of one map share one in-memory copy; a query takes a lease
+on the current snapshot, and the node publishes in `readers/*` the oldest epoch still leased (section 5.9). Formats and
+writes are in the protocol specification (sections 11.4, 11.7, 11.8 and Appendix A).
+
 ### 7.4 Distributed queries
 
 The initiator reads the map at `epoch`, sends to each shard the explicit list of buckets to read and its catalog
@@ -1468,14 +1476,14 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 ### Changes in `P1.21` (fault injection, 2026-12-11)
 
 - Single catalog write wrapper `SharedCatalog/CatalogWriteId.h` and `SharedCatalog/CatalogKeeper.{h,cpp}` (`catalogTryMulti`,
-  `catalogMulti`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES` enumerates
-  all 64 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 128 `ONCE` failpoints
+  `catalogMulti`, `catalogTryCreate`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES`
+  enumerates all 65 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 130 `ONCE` failpoints
   (`scmt_m_<name>_before` throwing `ZCONNECTIONLOSS` before the Keeper call, Class B, and `scmt_m_<name>_after` throwing
   `ZOPERATIONTIMEOUT` after `ZOK`, Class A) in `src/Common/FailPoint.cpp`. Every existing catalog write site routes through
   `CatalogKeeper`: `M-BOOTSTRAP` (`CatalogNode::bootstrap`), `M-TABLE-CREATE` (`StorageSharedCatalogMergeTree::createCatalogIfNotExists`),
   `M-NODE-START`/`M-NODE-HEARTBEAT`/`M-NODE-REMOVE` (`NodeRegistry`), `M-INTENT` (`Blobset::create`), `M-INSERT`/`M-ABANDON-OWN`
-  (`InsertCommit`), and `M-READER-REGISTER`/`M-READER-UPDATE`/`M-READER-UNREGISTER`/`M-HORIZON-ADVANCE` (`ReaderRegistration`).
-  No commit check, fence, `refs` container rule (R1), or GC horizon rule changed.
+  (`InsertCommit`), `M-READER-REGISTER`/`M-READER-UPDATE`/`M-READER-UNREGISTER`/`M-HORIZON-ADVANCE` (`ReaderRegistration`), and
+  `M-BUCKET-MAP`/`M-BUCKET-MAP-SHARED-CREATE` (`BucketMap`). No commit check, fence, `refs` container rule (R1), or GC horizon rule changed.
 - `ci/jobs/check_style.py` adds `check_scmt_catalog_writes`: verifies that `CatalogWriteId.h`, `design/clickhouse-on-ceph-protocol.md`,
   and `src/Common/FailPoint.cpp` define the same set of `M-*` writes and that no `SharedCatalog` or `StorageSharedCatalogMergeTree`
   source file bypasses `CatalogKeeper` with a raw `multi` or `tryMulti` call.
@@ -1484,7 +1492,8 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   settings `scmt_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_seed`, and `scmt_insert_blob_write_fail_after_n`
   in `src/Core/Settings.cpp`. `ZooKeeperWithFaultInjection` now wraps every catalog Keeper path: `CatalogNode::bootstrap`,
   `NodeRegistry` (`start`, `heartbeat`, `remove`, `isOwnerDead`), `StorageSharedCatalogMergeTree::createCatalogIfNotExists`,
-  `CatalogLogTailer`, `Blobset::create` (`M-INTENT`), `InsertCommit`, and `ReaderRegistration`/`ReaderRegistry`.
+  `StorageSharedCatalogMergeTree::loadBucketMap`, `BucketMap`, `CatalogLogTailer`, `Blobset::create` (`M-INTENT`),
+  `InsertCommit`, and `ReaderRegistration`/`ReaderRegistry`.
 - All named failpoints of `design/fault-injection-test-plan.md` (`P0.8`) sections 3.1–3.5, 5, and 7 are registered in
   `src/Common/FailPoint.cpp`. Failpoints for currently implemented paths are wired in `SharedCatalogMergeTreeSink.cpp`
   (`scmt_insert_before_intent`, `scmt_insert_after_intent`, `scmt_insert_before_ack`), `DataPartStorageFromManifest.cpp`
@@ -1510,9 +1519,39 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
      constructing `ZooKeeperWithFaultInjection`. Now `M-INTENT` runs through `ZooKeeperWithFaultInjection` and retries hardware
      errors with a fresh blobset UUID per protocol section 3.7.
 - Verification: `gtest_scmt_fault_injection` (`ScmtFaultInjection.*`), `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`,
-  stateless tests `05984_scmt_fault_injection_failpoints`, `05985_scmt_fault_injection_keeper_probabilistic` (exercising
-  `insert_keeper_fault_injection_probability` and `scmt_keeper_fault_injection_probability` with the section 2 resolution oracle),
-  and `05986_scmt_fault_injection_object_storage`, plus negative tests proving each new test and style check catches its target break.
+  stateless tests `05985_scmt_fault_injection_keeper_probabilistic` (exercising `insert_keeper_fault_injection_probability` and
+  `scmt_keeper_fault_injection_probability` with the section 2 resolution oracle), `05986_scmt_fault_injection_object_storage`,
+  and `05987_scmt_fault_injection_failpoints`, plus negative tests proving each new test and style check catches its target break.
+
+### Changes in `P4.3` (bucket map, 2026-12-10)
+
+- New `src/Storages/MergeTree/SharedCatalog/BucketMap.{h,cpp}`. Writes, by the identifiers of the protocol
+  specification: step 7 of `M-TABLE-CREATE` (11.4) is `bucketMapCreateRequests`; `M-BUCKET-MAP` (11.7) is
+  `commitBucketMap`; the new `M-BUCKET-MAP-SHARED-CREATE` (11.8) is `ensureSharedBucketMap`. No commit check, fence,
+  rule R1 or horizon rule changed.
+- Shared maps defined (section 7.3, protocol 4.1 rule 6): `R/bucket_maps/<name>` holds the map, `T/bucket_map` a
+  reference with the table's `bucket_count`, which a reader checks against the map (fail closed). Shared maps are never
+  removed, so a reference never dangles. New table setting `shared_bucket_map`; `CREATE` refuses another
+  `bucket_count` for an existing shared map.
+- Byte encodings of the map and the reference added to protocol Appendix A. The map carries a random `change_id` per
+  `M-BUCKET-MAP`, so an unknown outcome is decided by the map it writes (protocol 3.7), as the model's `Decide` for
+  `rebalance` already does (`utils/scmt-model/SCMT.tla`, `InvBucketMap`); no model change. A write proven not applied is
+  reported as `NotApplied` and never re-issued.
+- The initial map has the single shard `all` with no replica list; a shard is a name and the node IDs of its replicas,
+  and a node is a replica of at most one shard.
+- `BucketMapHolder` is a node's copy of one map, shared by the node's tables that use it (`SharedBucketMapRegistry`
+  for shared maps). `oldestEpochInUse` (the minimum epoch of live query leases, or the current epoch) is the
+  `BucketMapEpochGetter` of `ReaderRegistration` (`P1.12`), so it reaches `readers/*`; an epoch listener triggers the
+  urgent `M-READER-UPDATE`. `listReaderBucketMapEpochs` / `minReaderBucketMapEpoch` read it back for the shard-removal
+  wait of `P4.6`. `acquireColocated` gives the tables of one map a single lease.
+- `system.bucket_map`: one row per bucket of every `SharedCatalog*MergeTree` table, with `map_path`, `shared_map`,
+  `epoch`, `oldest_epoch_in_use`, `shard` and `shard_replicas`. The storage writes step 7 in its `M-TABLE-CREATE`
+  (`P1.9`), runs `M-BUCKET-MAP-SHARED-CREATE` first for a shared map, and loads the map from the catalog at `CREATE`
+  and `ATTACH`; a map that does not match the table's `bucket_count` and `shared_bucket_map` fails closed. The storage
+  does not register readers yet (`P1.13`), so the published epoch reaches `readers/*` only in the gtest.
+- Verification: `tests/queries/0_stateless/05984_scmt_bucket_map.sql` (SQL side) and
+  `src/Storages/MergeTree/tests/gtest_bucket_map.cpp` against `TestKeeper` (Keeper writes, unknown outcomes, the epoch
+  published through `ReaderRegistry`).
 
 ### Changes in `P1.9` (insert commit, 2026-12-10)
 

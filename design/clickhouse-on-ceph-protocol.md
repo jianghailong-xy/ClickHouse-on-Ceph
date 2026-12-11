@@ -257,7 +257,8 @@ copy impossible (by re-issuing the write, or by a change of the guarded node).
 | `M-REASSIGN`, `M-CANCEL` | the assignment's version | Read the assignment and decide again. |
 | `M-BOOTSTRAP`, `M-TABLE-CREATE` | `create` of `R/cluster_id`, of `T` | Read: it exists means done (by us or by another node). |
 | `M-TABLE-DROP`, `M-TABLE-UNDROP`, `M-TABLE-PURGE` step 1 | `T/dropped`'s version, and its `entry` | Read: the state and `entry` we would have written means applied. |
-| `M-BUCKET-MAP` | `bucket_map`'s version | Read: epoch `e + 1` with our map means applied. |
+| `M-BUCKET-MAP` | the map node's version | `sync` and read: our `change_id` in the node means applied; anything else means not applied (fail; never re-issue the same `set`). |
+| `M-BUCKET-MAP-SHARED-CREATE` | `create` | Issue it again: `ZNODEEXISTS` means done. |
 
 ### 3.8 Sizes
 
@@ -293,6 +294,8 @@ are in section 12.3.
         <backup_id>                        in-place backup: state, owner
             batches/
                 <k>                        blobsets referenced by the backup, per batch
+    bucket_maps/
+        <name>                             bucket map shared by tables (P4.3); data version = map version
     tables/
         <table_uuid>/                      T
             metadata                       full metadata at the latest ALTER_METADATA; data version = metadata version
@@ -318,7 +321,8 @@ are in section 12.3.
                 <op_id>                    multi-step operation; data version = operation version
                     batches/
                         <k>                blobsets referenced by the operation, per batch
-            bucket_map                     epoch, bucket -> shard (formats of P4)
+            bucket_map                     the table's map (epoch, shards, bucket -> shard), or a reference to
+                                           R/bucket_maps/<name> (P4.3)
             merges/
                 queue/
                     assignment-<seq>       persistent sequential: merge assignment; data version = lease version
@@ -367,7 +371,8 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/readers/<r>` | ephemeral | `node`, `incarnation`, `pinned`, `applied`, `bucket_map_epoch` | — | `M-READER-REGISTER` | `M-READER-UPDATE` | session end, `M-READER-UNREGISTER`, `M-TABLE-PURGE` |
 | `T/ops/<o>` | persistent | `kind`, `state`, `owner` (`node`, `incarnation`, `process`), `pinned`, `target`, `backup`, `batch` (restore progress) | operation version | `M-OP-PIN`, `M-OP-START` | `M-OP-COMMIT-*`, `M-OP-DONE`, `M-OP-ABANDON-OWN`, `M-BACKUP-ACTIVATE`, `M-RESTORE-ATTACH`, `M-ATTACH-COPY`, `M-GC-OP-ABANDON` | `M-OP-FINISH`, `M-GC-OP-CLEANUP` |
 | `T/ops/<o>/batches/<k>` | persistent | `blobsets` | — | `M-OP-REF` | never | `M-OP-RELEASE`, `M-OP-BACKUP-CONVERT`, `M-GC-OP-CLEANUP` |
-| `T/bucket_map` | persistent | `epoch`, `map` | serializes map changes | `M-TABLE-CREATE` | `M-BUCKET-MAP` | `M-TABLE-PURGE` |
+| `T/bucket_map` | persistent | own map: `epoch`, `change_id`, `shards` (name, replica node IDs), `assignment` (bucket → shard); or a reference: `shared` (name), `bucket_count` | own map: serializes map changes; a reference never changes | `M-TABLE-CREATE` | `M-BUCKET-MAP` (own map only) | `M-TABLE-PURGE` |
+| `R/bucket_maps/<name>` | persistent | `epoch`, `change_id`, `shards`, `assignment` | serializes map changes of all tables that use it | `M-BUCKET-MAP-SHARED-CREATE` | `M-BUCKET-MAP` | never (a few hundred bytes; a later table may use the name again) |
 | `T/merges/queue/assignment-<seq>` | persistent sequential | section 11.5 | lease version | `M-ASSIGN` | `M-CLAIM`, `M-RELEASE`, `M-REASSIGN` | `M-MERGE`, `M-PART-DROP` (commit), `M-CANCEL`, `M-TABLE-PURGE` |
 | `T/leaders/scheduler/candidate-<seq>` | ephemeral sequential | `node`, `incarnation`, `process` | — | `M-LEADER-CANDIDATE` | never | session end, resignation |
 | `T/dropped` | persistent | `state` (`live`, `dropped`, `purging`), `entry` (the `Replicated` database log entry that set it) | guard: every state change is a versioned `set` | `M-TABLE-DROP` | `M-TABLE-DROP`, `M-TABLE-UNDROP`, `M-TABLE-PURGE` | `M-TABLE-PURGE` |
@@ -387,8 +392,8 @@ that creates their parent (`M-BOOTSTRAP`, `M-NODE-START`, `M-TABLE-CREATE`, `M-O
 5. Versions with a meaning (section 4.2) are Keeper data versions (`int32`, K5). The fastest-growing are
    `R/nodes/<n>` (one per heartbeat), `R/gc/clock` (one per `M-GC-CLOCK`), and `T/gc_horizon` and `T/snapshot` (one
    per registration, horizon advance, publication, truncation). At one write per second they last 68 years.
-6. Reserved for `P4`, which defines their formats: `R/bucket_maps/` (bucket maps shared by tables, design §7.3) and
-   `T/rebalance/` (readiness of rebalance preparation, design §7.5).
+6. `R/bucket_maps/` (bucket maps shared by tables, design §7.3) is defined by `P4.3` (section 11.8, Appendix A).
+   Reserved for `P4.6`, which defines its format: `T/rebalance/` (readiness of rebalance preparation, design §7.5).
 7. Partition IDs in paths are the IDs computed by `MergeTreePartition`, including the bucket (design §7.1). They
    consist of digits, letters, and `-`, so they are valid node names.
 
@@ -1549,7 +1554,10 @@ Once per Keeper cluster, by any node, idempotent:
    `create T/gc_horizon {position: 0}`.
 6. `create T/parts {}`, `T/fences`, `T/patch_fences`, `T/dedup`, `T/readers`, `T/ops`, `T/merges`, `T/merges/queue`,
    `T/leaders`, `T/leaders/scheduler`.
-7. `create T/bucket_map {epoch: 1, map}`.
+7. `create T/bucket_map {epoch: 1, map}`: the initial map, every bucket on the single shard `all` with no replica list
+   (served by every query node until the first rebalance names shards). For a table with `shared_bucket_map = <name>`
+   instead `check R/bucket_maps/<name>` (exists; created by `M-BUCKET-MAP-SHARED-CREATE` before this `multi`) and
+   `create T/bucket_map {shared: <name>, bucket_count}`.
 
 On failure: 1, `ZNODEEXISTS`: another node (or an earlier attempt) initialized the catalog. Attach to it; never
 initialize it again.
@@ -1665,11 +1673,33 @@ symmetric window.
 
 ### 11.7 `M-BUCKET-MAP` (design §7.3, §7.5)
 
-1. `set T/bucket_map v<x> {epoch: e + 1, map}`.
+1. `set M v<x> {epoch: e + 1, change_id, shards, assignment}`, where `M` is `T/bucket_map` for a table with its own map and
+   `R/bucket_maps/<name>` for a shared map (one write changes the map of every table that uses it). The new map keeps
+   `bucket_count`. `change_id` is a new random UUID per issue: it identifies the write, so that an unknown outcome is
+   decided by the map it writes (section 3.7), even when a concurrent rebalance wrote the same assignment.
 
 Issued by the coordinator of `SYSTEM REBALANCE` after the mandatory preparation. `ZBADVERSION`: a concurrent
-rebalance; fail. Formats, readiness nodes (`T/rebalance/`), and shared maps (`R/bucket_maps/`) are defined by `P4.3` and
-`P4.6`.
+rebalance; fail. Readiness nodes (`T/rebalance/`) are defined by `P4.6`. Implemented by `commitBucketMap`
+(`src/Storages/MergeTree/SharedCatalog/BucketMap.cpp`).
+
+A node publishes in `T/readers/<r>` (`bucket_map_epoch`, section 10.4) the oldest epoch any of its running queries
+on the table still uses, or the current epoch if none. It only grows: queries take the current map, and a node never
+installs a lower epoch. An urgent `M-READER-UPDATE` (10.4.1, rule 4) follows when the published value changes because
+the map reached a new epoch. A shard is stopped only when the minimum `bucket_map_epoch` over `readers/*` of every
+table that uses the map is at least the epoch of the map without it; a reader with epoch 0 holds it back.
+
+### 11.8 `M-BUCKET-MAP-SHARED-CREATE` (design §7.3, `P4.3`)
+
+By the node that executes the `CREATE` of a table with `shared_bucket_map = <name>`, before `M-TABLE-CREATE`:
+
+1. `create R/bucket_maps {}` if absent; `ZNODEEXISTS`: done.
+2. `create R/bucket_maps/<name> {epoch: 1, initial map for bucket_count}`; `ZNODEEXISTS`: another table created it.
+
+Then read `R/bucket_maps/<name>`: a `bucket_count` other than the table's refuses the `CREATE` (`BAD_ARGUMENTS`),
+because tables that share a map must have the same buckets. Each step is idempotent, so an unknown outcome is
+resolved by issuing it again. Implemented by `ensureSharedBucketMap`; the `check` of `M-TABLE-CREATE` step 7 makes
+the reference fail if the map is absent, and since shared maps are never removed, a reference never dangles. A reader
+of a reference whose `bucket_count` differs from the shared map fails closed (`CORRUPTED_DATA`).
 
 ## 12. Cross-checks
 
@@ -2012,6 +2042,14 @@ Keeper memory per part low (design section 6).
 - **`T/readers/<r>`** (`P1.12`): format version, the node ID as a string, then the incarnation, `pinned`, `applied` and
   `bucket_map_epoch` as varints (section 4.2). `<r>` is the node ID, `-`, and 16 hexadecimal digits of a random
   64-bit number (section 10.3).
+- **Bucket maps** (`P4.3`): `T/bucket_map` and `R/bucket_maps/<name>`. Byte 0 is the format version, byte 1 the kind.
+  Kind `'M'` (a map): `epoch`, `change_id` (a UUID; nil in an initial map), the number of shards, per shard its name (string) and its replica node IDs (count, then
+  strings), then `bucket_count` and per bucket the index of its shard, all integers varints. Kind `'S'` (only in
+  `T/bucket_map`, a reference): the shared map name (string) and the table's `bucket_count`. A parser rejects: epoch 0;
+  a `bucket_count` that is not a power of two up to 65536; no shards; empty, duplicate or non-node-name shard names
+  (1 to 128 of `[A-Za-z0-9_-]`); a node that is a replica of two shards; a shard index out of range; a count larger
+  than the remaining bytes (before it allocates). Sizes (`system.scmt_catalog_format_check`): the initial map of 16
+  buckets is 42 bytes, 4 shards of 2 replicas over 16 buckets 85 bytes, a reference 20 bytes.
 - **`R/blobsets/<b>`** (`P1.7`, `P1.9`): format version, one state byte (`'W'` writing, `'C'` committed, `'A'`
   abandoned, `'D'` deleting; redundant with the Keeper data version, as for part records), the owner's node ID as a
   string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the

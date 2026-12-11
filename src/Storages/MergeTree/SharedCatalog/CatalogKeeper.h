@@ -40,7 +40,15 @@ Coordination::Responses catalogMulti(
     const Coordination::Requests & ops,
     bool check_session_valid = false);
 
-/// Single-operation `set` write wrapper (for 1-op protocol writes such as `M-NODE-HEARTBEAT` and `M-NODE-START`).
+/// Single-operation `create` write wrapper (for 1-op protocol writes such as `M-BUCKET-MAP-SHARED-CREATE`).
+Coordination::Error catalogTryCreate(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const String & path,
+    const String & data,
+    int32_t mode);
+
+/// Single-operation `set` write wrapper (for 1-op protocol writes such as `M-NODE-HEARTBEAT`, `M-NODE-START`, and `M-BUCKET-MAP`).
 Coordination::Error catalogTrySet(
     CatalogWriteId write_id,
     ZooKeeperWithFaultInjection & zk,

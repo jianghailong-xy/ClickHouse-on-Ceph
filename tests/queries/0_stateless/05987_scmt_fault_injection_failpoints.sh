@@ -4,7 +4,7 @@
 # no-parallel: arms server-global failpoints.
 #
 # P1.21 / P0.8: end-to-end fault injection on `SharedCatalogMergeTree` covering:
-#  - registration of all 64x2 generated `scmt_m_*_{before,after}` failpoints and named P0.8 failpoints;
+#  - registration of all 65x2 generated `scmt_m_*_{before,after}` failpoints and named P0.8 failpoints;
 #  - section 3.1 insert path failpoints (`M-INTENT`, blobs, manifest, `M-INSERT`, ack, dedup conflict, `M-ABANDON-OWN`);
 #  - `M-TABLE-CREATE` `_before` and `_after`;
 #  - section 2 resolution oracle (exact rows & hash, part records == active parts, R1 and I-BS1 on `R/blobsets`).

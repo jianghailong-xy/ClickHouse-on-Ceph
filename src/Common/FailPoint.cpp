@@ -162,7 +162,9 @@ static struct InitFiu
     ONCE(scmt_m_dedup_clear_before) \
     ONCE(scmt_m_dedup_clear_after) \
     ONCE(scmt_m_bucket_map_before) \
-    ONCE(scmt_m_bucket_map_after)
+    ONCE(scmt_m_bucket_map_after) \
+    ONCE(scmt_m_bucket_map_shared_create_before) \
+    ONCE(scmt_m_bucket_map_shared_create_after)
 
 #define APPLY_FOR_FAILPOINTS(ONCE, REGULAR, PAUSEABLE_ONCE, PAUSEABLE) \
     ONCE(replicated_merge_tree_commit_zk_fail_after_op) \

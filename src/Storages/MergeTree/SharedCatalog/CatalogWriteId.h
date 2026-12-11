@@ -80,7 +80,8 @@ namespace DB::SharedCatalog
     M(MCancel, "M-CANCEL", scmt_m_cancel) \
     M(MDedupCleanup, "M-DEDUP-CLEANUP", scmt_m_dedup_cleanup) \
     M(MDedupClear, "M-DEDUP-CLEAR", scmt_m_dedup_clear) \
-    M(MBucketMap, "M-BUCKET-MAP", scmt_m_bucket_map)
+    M(MBucketMap, "M-BUCKET-MAP", scmt_m_bucket_map) \
+    M(MBucketMapSharedCreate, "M-BUCKET-MAP-SHARED-CREATE", scmt_m_bucket_map_shared_create)
 
 enum class CatalogWriteId : UInt8
 {

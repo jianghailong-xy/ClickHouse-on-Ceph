@@ -85,6 +85,7 @@
 #include <Storages/System/StorageSystemDisks.h>
 #include <Storages/System/StorageSystemDiskTypes.h>
 #include <Storages/System/StorageSystemScmtCatalogFormatCheck.h>
+#include <Storages/System/StorageSystemBucketMap.h>
 #include <Storages/System/StorageSystemStoragePolicies.h>
 #include <Storages/System/StorageSystemZeros.h>
 #include <Storages/System/StorageSystemUsers.h>
@@ -4184,6 +4185,15 @@ SELECT * FROM system.fail_points WHERE enabled = 1
 │ replicated_merge_tree_insert_retry_pause  │ pauseable_once  │       1 │
 └───────────────────────────────────────────┴─────────────────┴─────────┘
 ```
+)DOCS_MD");
+
+    attach<StorageSystemBucketMap>(context, system_database, "bucket_map", R"DOCS_MD(
+.description
+The bucket maps of `SharedCatalogMergeTree` tables as this node knows them: one row per bucket of every table, with
+the epoch of the map, the shard that serves the bucket and its replicas. Tables that share a bucket map (the
+`shared_bucket_map` setting) show the same `map_path` and `epoch`, so each bucket is served by the same shard for all
+of them. `oldest_epoch_in_use` is the oldest epoch that a running query on this node still uses, the value the node
+publishes in the catalog for rebalancing.
 )DOCS_MD");
 
     attach<StorageSystemScmtCatalogFormatCheck>(context, system_database, "scmt_catalog_format_check", R"DOCS_MD(

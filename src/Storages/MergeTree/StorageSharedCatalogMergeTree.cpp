@@ -29,14 +29,22 @@
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 
 
 namespace DB
 {
 
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 bucket_count;
+    extern const MergeTreeSettingsString shared_bucket_map;
+}
+
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
@@ -140,8 +148,14 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     catalog_node = SharedCatalog::CatalogNode::get(getContext());
     catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_id_.uuid));
 
+    const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+    if (!shared_bucket_map.empty() && !SharedCatalog::isValidBucketMapName(shared_bucket_map))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Invalid `shared_bucket_map` '{}': 1 to 128 letters, digits, `_` or `-`", shared_bucket_map);
+
     if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
         createCatalogIfNotExists(metadata_, context_);
+    loadBucketMap(context_);
 }
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
@@ -210,7 +224,17 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
     create(paths.mergeQueue(), "");
     create(paths.root + "/leaders", "");
     create(paths.root + "/leaders/scheduler", "");
-    /// `T/bucket_map` is created by `P4.3`, which defines its format.
+    /// Step 7 (`P4.3`): the table's own initial map, or the reference to a shared map, which
+    /// `M-BUCKET-MAP-SHARED-CREATE` creates first (protocol sections 11.4, 11.8).
+    const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
+    const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+    if (!shared_bucket_map.empty())
+    {
+        auto zk = get_zookeeper();
+        ensureSharedBucketMap(*zk, catalog_node->root(), shared_bucket_map, bucket_count);
+    }
+    for (auto & request : bucketMapCreateRequests(catalog_node->root(), paths, bucket_count, shared_bucket_map))
+        ops.emplace_back(std::move(request));
 
     for (size_t attempt = 0;; ++attempt)
     {
@@ -260,6 +284,33 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
         }
         throw zkutil::KeeperException::fromPath(code, ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
     }
+}
+
+void StorageSharedCatalogMergeTree::loadBucketMap(const ContextPtr & query_context)
+{
+    using namespace SharedCatalog;
+    const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
+    const String shared_name = (*getSettings())[MergeTreeSetting::shared_bucket_map];
+    const auto effective_context = query_context ? query_context : getContext();
+    auto zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+        effective_context, "StorageSharedCatalogMergeTree::loadBucketMap", log.load(), /*is_insert=*/ false);
+    LoadedBucketMap loaded = SharedCatalog::loadBucketMap(*zookeeper, catalog_node->root(), *catalog_paths);
+    /// The catalog and the table's settings come from the same `CREATE`; a difference is corruption (fail closed).
+    if (loaded.shared_name != shared_name || loaded.map->bucketCount() != bucket_count)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The bucket map of table {} in the catalog ({}, bucket_count {}) does not match its settings "
+            "(shared_bucket_map '{}', bucket_count {})",
+            getStorageID().getNameForLogs(), loaded.path, loaded.map->bucketCount(), shared_name, bucket_count);
+
+    if (shared_name.empty())
+    {
+        bucket_map = std::make_shared<BucketMapHolder>(tableBucketMapRelativePath(getStorageID().uuid), "", *loaded.map);
+        return;
+    }
+    bucket_map = SharedBucketMapRegistry::instance().getOrCreate(shared_name, bucket_count, [&] { return *loaded.map; });
+    /// Another table on the node may hold the map at an older epoch.
+    if (loaded.map->epoch > bucket_map->currentEpoch())
+        bucket_map->update(*loaded.map);
 }
 
 void StorageSharedCatalogMergeTree::startup()

@@ -1,0 +1,14 @@
+shared_bucket_map		String
+scmt_own	1		1	1	4	0	all	[]
+scmt_own	1		1	1	4	1	all	[]
+scmt_own	1		1	1	4	2	all	[]
+scmt_own	1		1	1	4	3	all	[]
+scmt_one_bucket	1	0	0	1	1
+scmt_own	4	0	3	1	1
+scmt_customers	bucket_maps/p43_05984_orders	p43_05984_orders	1	8	8
+scmt_orders	bucket_maps/p43_05984_orders	p43_05984_orders	1	8	8
+8
+0
+scmt_orders	p43_05984_orders	8	8
+scmt_own	1	4	1
+0

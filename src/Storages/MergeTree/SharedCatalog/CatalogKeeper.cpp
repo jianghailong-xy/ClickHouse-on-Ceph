@@ -130,6 +130,20 @@ Coordination::Responses catalogMulti(
     return responses;
 }
 
+Coordination::Error catalogTryCreate(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const String & path,
+    const String & data,
+    int32_t mode)
+{
+    injectBeforeWrite(write_id);
+    const auto code = zk.tryCreate(path, data, mode);
+    if (code == Coordination::Error::ZOK)
+        injectAfterWrite(write_id);
+    return code;
+}
+
 Coordination::Error catalogTrySet(
     CatalogWriteId write_id,
     ZooKeeperWithFaultInjection & zk,

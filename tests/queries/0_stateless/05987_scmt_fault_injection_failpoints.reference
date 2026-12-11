@@ -1,4 +1,4 @@
-generated write failpoints	128
+generated write failpoints	130
 named insert failpoints	12
 table_create_faults	1	2
 scmt_insert_before_intent failed as expected

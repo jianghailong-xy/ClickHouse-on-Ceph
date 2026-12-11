@@ -1,3 +1,6 @@
+bucket_map	four_shards_16	85	1	epoch 7, 4 shards of 2 replicas
+bucket_map	initial_16	42	1	epoch 1, shard all
+bucket_map	shared_reference	20	1	bucket_maps/orders_customers
 header	ADD_PARTS	51	1	
 header	ALTER_METADATA	101	1	
 header	ATTACH	69	1	

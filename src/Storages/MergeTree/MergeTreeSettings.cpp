@@ -3089,6 +3089,12 @@ Only for the `SharedCatalogMergeTree` family. The number of buckets of the table
 `_bucket = sipHash64(<sharding key>) % bucket_count`. It is set at `CREATE TABLE`, must be a power of two, and never changes for the table.
 )", 0, \
         {"26.12", 16, 16, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(String, shared_bucket_map, "", R"(
+Only for the `SharedCatalogMergeTree` family. The name of a bucket map shared with other tables. Tables that share a bucket map must have the same
+`bucket_count`; each bucket is then served by the same shard for all of them, which is what a co-located join needs. Empty means that the table has its
+own bucket map. It is set at `CREATE TABLE` and never changes for the table.
+)", 0, \
+        {"26.12", "", "", "New setting, only for the `SharedCatalogMergeTree` engines"}) \
     DECLARE(Seconds, orphan_grace, 24 * 60 * 60, R"(
 Only for the `SharedCatalogMergeTree` family. How long a blob that no blobset references must stay unreferenced before the orphan scan may delete it.
 It protects against operational accidents, not against races.

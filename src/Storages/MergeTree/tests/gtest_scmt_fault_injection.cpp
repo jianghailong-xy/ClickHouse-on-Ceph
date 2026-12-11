@@ -1,5 +1,5 @@
 /// Fault-injection test suite for `SharedCatalogMergeTree` (work items `P0.8`, `P1.21`):
-///  - `CatalogWriteId` / `CatalogKeeper` coverage of all 64 protocol writes and their `_before` / `_after` failpoints;
+///  - `CatalogWriteId` / `CatalogKeeper` coverage of all 65 protocol writes and their `_before` / `_after` failpoints;
 ///  - `ZooKeeperWithFaultInjection` modes (`BeforeOnly`, `AfterOnly`, `BeforeAndAfter`) and `existsWatch`;
 ///  - `CatalogNode::bootstrap`, `NodeRegistry`, `Blobset`, `InsertCommit`, `CatalogLogTailer`, `ReaderRegistration`,
 ///    and `advanceGcHorizon` under failpoints and probabilistic Keeper fault injection;
@@ -164,7 +164,7 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
     APPLY_FOR_SCMT_PROTOCOL_WRITES(CHECK_WRITE_FP)
 #undef CHECK_WRITE_FP
 
-    EXPECT_EQ(write_count, 64u);
+    EXPECT_EQ(write_count, 65u);
 
     /// Verify key named P0.8 failpoints (sections 3.1-3.5, Class L, object storage) are registered with expected types.
     const std::pair<const char *, FailPointInjection::FailPointType> expected_named[] = {
