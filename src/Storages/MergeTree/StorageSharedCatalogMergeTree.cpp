@@ -43,6 +43,8 @@
 #include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
 #include <Parsers/ASTPartition.h>
 #include <Storages/PartitionCommands.h>
+
+#include <algorithm>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 
 
@@ -418,10 +420,15 @@ void StorageSharedCatalogMergeTree::startup()
         ReaderRegistration::SnapshotLoader{},
         registration_settings,
         [holder = bucket_map]() { return holder->oldestEpochInUse(); });
-    /// A new epoch of the bucket map is published at once (rule 4 of protocol section 10.4.1).
+    /// A new epoch of the bucket map is published at once (rule 4 of protocol section 10.4.1), and the working set
+    /// follows the buckets the new map assigns to the node (work item `P4.5`). The task may be deactivated by then.
     bucket_map_listener_id = bucket_map->addEpochListener(
-        [weak_registration = std::weak_ptr<ReaderRegistration>(reader_registration), node = catalog_node, logger = log.load()](UInt64)
+        [weak_registration = std::weak_ptr<ReaderRegistration>(reader_registration),
+         weak_task = std::weak_ptr<BackgroundSchedulePoolTaskInfo>(working_set_task.getTaskInfoPtr()),
+         node = catalog_node, logger = log.load()](UInt64)
         {
+            if (auto task = weak_task.lock())
+                task->schedule();
             auto registration = weak_registration.lock();
             if (!registration)
                 return;
@@ -581,7 +588,63 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCat
             name, getStorageID().getNameForLogs(), part->uuid, record.part_uuid);
     part->uuid = record.part_uuid;
     part->modification_time = static_cast<time_t>(record.creation_time_sec);
+    part->bucket = record.bucket;
     return part;
+}
+
+bool StorageSharedCatalogMergeTree::workingSetHoldsAllBuckets() const
+{
+    return working_set_position.has_value() && working_set_consistent && !working_set_buckets.empty()
+        && std::find(working_set_buckets.begin(), working_set_buckets.end(), 0) == working_set_buckets.end();
+}
+
+UInt64 StorageSharedCatalogMergeTree::checkedBucket(const SharedCatalog::CatalogPartRecord & record) const
+{
+    if (record.bucket >= bucket_map->bucketCount())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} of table {} is in bucket {} of its catalog record, the table has {} buckets",
+            record.part_uuid, getStorageID().getNameForLogs(), record.bucket, bucket_map->bucketCount());
+    return record.bucket;
+}
+
+MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOutsideBuckets(
+    const SharedCatalog::CatalogState & state, const VectorWithMemoryTracking<UInt8> & skip_buckets) const
+{
+    if (skip_buckets.size() != bucket_map->bucketCount())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} has {} buckets, the bucket set to skip has {}",
+            getStorageID().getNameForLogs(), bucket_map->bucketCount(), skip_buckets.size());
+
+    DataPartsVector parts;
+    for (const auto & [part_uuid, record] : state.activeParts())
+    {
+        if (skip_buckets[checkedBucket(record)])
+            continue;
+        auto part = loadPartFromCatalog(record);
+        /// Outside the working set: never `Temporary` (nothing to roll back) and never `Outdated` (no removal pending).
+        part->setState(DataPartState::Active);
+        parts.push_back(std::move(part));
+    }
+    return parts;
+}
+
+MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOfUnservedBuckets(const ContextPtr &) const
+{
+    if (!reader_registration)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
+    auto & catalog_tailer = getTailer();
+
+    /// The pin keeps the manifests the state names from garbage collection while they are read (design section 5.9).
+    auto pin = reader_registration->acquireQueryPin();
+    VectorWithMemoryTracking<UInt8> held_buckets;
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        held_buckets = working_set_buckets;
+    }
+    /// Before the first build the working set holds no bucket.
+    if (held_buckets.empty())
+        held_buckets.assign(bucket_map->bucketCount(), 0);
+    if (std::find(held_buckets.begin(), held_buckets.end(), 0) == held_buckets.end())
+        return {};
+    return loadActivePartsOutsideBuckets(catalog_tailer.stateSnapshot(), held_buckets);
 }
 
 void StorageSharedCatalogMergeTree::syncWorkingSet()
@@ -591,8 +654,11 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
     auto & catalog_tailer = getTailer();
     const auto applied = catalog_tailer.appliedPosition();
-    if (!applied || applied == working_set_position)
+    /// The buckets the node serves in the current map (work item `P4.5`, design section 5.10).
+    const auto map = bucket_map->current();
+    if (!applied || (applied == working_set_position && map->epoch == working_set_epoch))
         return;
+    auto served = map->servedBuckets(catalog_node->registry().nodeId());
 
     const CatalogState state = catalog_tailer.stateSnapshot();
     if (!working_set_position)
@@ -612,14 +678,23 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
         if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
                 part->name, getStorageID().getNameForLogs(), part->uuid);
-        if (!active_records.contains(part->uuid))
+        auto record_it = active_records.find(part->uuid);
+        /// A bucket the node no longer serves: its parts leave the working set. A query that reads them still holds
+        /// them, so they leave memory when the last query that uses the old map ends (design section 7.5, step 5).
+        if (record_it == active_records.end() || !served[checkedBucket(record_it->second)])
             to_remove.push_back(part);
     }
 
     /// Loading reads the manifests, outside the parts lock.
     MutableDataPartsVector to_add;
+    size_t unserved = 0;
     for (const auto & [part_uuid, record] : active_records)
     {
+        if (!served[checkedBucket(record)])
+        {
+            ++unserved;
+            continue;
+        }
         auto it = current.find(part_uuid);
         if (it == current.end())
         {
@@ -635,6 +710,9 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
     if (!to_add.empty() || !to_remove.empty())
     {
+        /// Until the change is complete, the working set matches neither the old nor the new position and buckets: a
+        /// query must not capture it (`createPinnedStorageSnapshot`), it would miss the removed parts.
+        working_set_consistent = false;
         auto parts_lock = lockParts();
         /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
         /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
@@ -642,10 +720,14 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
         removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
         addLoadedPartsToWorkingSet(to_add, parts_lock);
     }
+    working_set_consistent = true;
 
     working_set_position = state.position();
-    LOG_DEBUG(log, "The working set is at catalog position {}: {} parts loaded, {} parts outdated, {} active",
-        *working_set_position, to_add.size(), to_remove.size(), active_records.size());
+    working_set_epoch = map->epoch;
+    working_set_buckets = std::move(served);
+    LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
+        "{} active, of which {} in buckets the node does not serve",
+        *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
 }
 
 void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()
@@ -700,6 +782,9 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr query_
             return std::nullopt;
         if (*working_set_position < min_version)
             return std::nullopt;
+        /// The working set lacks the buckets the node does not serve: the query reads them (work item `P4.5`).
+        if (!workingSetHoldsAllBuckets())
+            return std::nullopt;
     }
 
     UInt64 res = 0;
@@ -711,6 +796,11 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr query_
 
 std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytes(ContextPtr) const
 {
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        if (!workingSetHoldsAllBuckets())
+            return std::nullopt;
+    }
     UInt64 res = 0;
     auto lock = readLockParts();
     for (const auto & part : getDataPartsStateRange(DataPartState::Active, MergeTreePartInfo::Kind::Regular))
@@ -720,6 +810,11 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytes(ContextPtr) cons
 
 std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytesUncompressed(const Settings &) const
 {
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        if (!workingSetHoldsAllBuckets())
+            return std::nullopt;
+    }
     UInt64 res = 0;
     auto lock = readLockParts();
     for (const auto & part : getDataPartsStateRange(DataPartState::Active, MergeTreePartInfo::Kind::Regular))
@@ -824,18 +919,48 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(co
     auto bucket_map_lease = bucket_map->acquire();
 
     syncWorkingSetForQuery();
+    /// The parts of the working set are captured together with the buckets they cover, under the lock that every change
+    /// of the working set holds, so that each bucket is read either from the working set or from the catalog state below,
+    /// exactly once.
+    StorageSnapshotPtr snapshot;
+    VectorWithMemoryTracking<UInt8> held_buckets;
     {
         std::lock_guard sync_lock(working_set_mutex);
         if (!working_set_position || *working_set_position < pin->position())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is at position {}, below the query's pin {}",
                 getStorageID().getNameForLogs(), working_set_position ? std::to_string(*working_set_position) : "none", pin->position());
+        /// A change that failed half way, after the sync above, by another thread.
+        if (!working_set_consistent)
+            throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+                "The working set of table {} failed to follow its catalog; retry the query", getStorageID().getNameForLogs());
+        held_buckets = working_set_buckets;
+        snapshot = createStorageSnapshot(metadata_snapshot, query_context, /*without_data=*/ false);
+    }
+    const auto & base = assert_cast<const SnapshotData &>(*snapshot->data);
+
+    /// The buckets the node does not serve are read cold (design sections 5.10, 7.4): their active parts are loaded for
+    /// this query from the applied state, at a position at least the working set's and so at least the pin. Merges never
+    /// cross buckets, so each bucket is consistent at its own position (the per-bucket snapshot).
+    RangesInDataPartsPtr parts = base.parts;
+    if (std::find(held_buckets.begin(), held_buckets.end(), 0) != held_buckets.end())
+    {
+        auto cold_parts = loadActivePartsOutsideBuckets(catalog_tailer.stateSnapshot(), held_buckets);
+        if (!cold_parts.empty())
+        {
+            DataPartsVector all_parts;
+            all_parts.reserve(base.parts->size() + cold_parts.size());
+            for (const auto & range : *base.parts)
+                all_parts.push_back(range.data_part);
+            for (auto & part : cold_parts)
+                all_parts.push_back(std::move(part));
+            std::sort(all_parts.begin(), all_parts.end(), [](const DataPartPtr & lhs, const DataPartPtr & rhs) { return lhs->info < rhs->info; });
+            parts = std::make_shared<const RangesInDataParts>(all_parts);
+        }
     }
 
-    auto snapshot = createStorageSnapshot(metadata_snapshot, query_context, /*without_data=*/ false);
-    const auto & base = assert_cast<const SnapshotData &>(*snapshot->data);
     auto data = std::make_shared<SharedCatalogSnapshotData>();
     data->storage = base.storage;
-    data->parts = base.parts;
+    data->parts = std::move(parts);
     data->mutations_snapshot = base.mutations_snapshot;
     data->uk_read_snapshot = base.uk_read_snapshot;
     data->pin = std::move(pin);

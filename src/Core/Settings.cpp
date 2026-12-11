@@ -9757,6 +9757,15 @@ Possible values:
 How long a query on a `SharedCatalogMergeTree` table waits until the node has applied `scmt_min_catalog_version`, in milliseconds. When it expires, the query fails with the retryable `TIMEOUT_EXCEEDED` error.
 )", 0, \
         {"26.12", 60000, 60000, "New setting for read-your-writes on `SharedCatalogMergeTree` tables."}) \
+    DECLARE(Bool, scmt_system_parts_all_buckets, false, R"(
+Whether `system.parts` shows the parts of all buckets of a `SharedCatalogMergeTree` table. A node keeps in memory only the parts of the buckets it serves (the bucket map); with this setting, the active parts of the other buckets are loaded from the catalog for the query, which reads their manifests.
+
+Possible values:
+
+- 0 — Only the parts of the buckets the node serves.
+- 1 — The parts of all buckets.
+)", 0, \
+        {"26.12", false, false, "New setting to show the parts of all buckets of `SharedCatalogMergeTree` tables in `system.parts`."}) \
     DECLARE(Bool, force_aggregation_in_order, false, R"(
 The setting is used by the server itself to support distributed queries. Do not change it manually, because it will break normal operations. (Forces use of aggregation in order on remote nodes during distributed aggregation).
 )", IMPORTANT) \

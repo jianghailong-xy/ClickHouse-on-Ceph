@@ -10,9 +10,11 @@
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Core/Settings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/ProcessList.h>
@@ -63,6 +65,11 @@ std::string_view getRemovalStateDescription(DB::DataPartRemovalState state)
 
 namespace DB
 {
+
+namespace Setting
+{
+    extern const SettingsBool scmt_system_parts_all_buckets;
+}
 
 StorageSystemParts::StorageSystemParts(const StorageID & table_id_)
     : StorageSystemPartsBase(table_id_,
@@ -160,6 +167,9 @@ Name of the data part. The part naming structure can be used to determine many a
 
         {"last_removal_attempt_time",                   std::make_shared<DataTypeDateTime>(), "The last time the server tried to delete this part."},
         {"removal_state",                               std::make_shared<DataTypeString>(), "The current state of part removal process."},
+        {"bucket",                                      std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>()),
+            "The bucket of the part of a `SharedCatalogMergeTree` table (the implicit `_bucket` partition component), `NULL` for other engines. "
+            "A `SharedCatalogMergeTree` table shows the parts of the buckets this node serves; the setting `scmt_system_parts_all_buckets` shows the parts of all buckets."},
     }
     )
 {
@@ -175,6 +185,17 @@ void StorageSystemParts::processNextStorage(
     QueryStatusPtr query_status = context->getProcessListElement();
 
     all_parts = info.getParts(all_parts_state, has_state_column, query_status);
+
+    /// A `SharedCatalogMergeTree` node keeps only the parts of the buckets it serves (design section 5.13); on request,
+    /// the active parts of the other buckets are loaded from the catalog for this query.
+    if (context->getSettingsRef()[Setting::scmt_system_parts_all_buckets])
+    {
+        for (auto & part : info.data->loadActivePartsOfUnservedBuckets(context))
+        {
+            all_parts.push_back(std::move(part));
+            all_parts_state.push_back(State::Active);
+        }
+    }
 
     DeleteBitmapStore * delete_bitmap_store
         = info.data->hasUniqueKey() ? &info.data->uniqueKeyTxnManager().deleteBitmapStore() : nullptr;
@@ -415,6 +436,8 @@ void StorageSystemParts::processNextStorage(
             columns[res_index++]->insert(static_cast<UInt64>(part->last_removal_attempt_time.load(std::memory_order_relaxed)));
         if (columns_mask[src_index++])
             columns[res_index++]->insert(getRemovalStateDescription(part->removal_state.load(std::memory_order_relaxed)));
+        if (columns_mask[src_index++])
+            columns[res_index++]->insert(part->bucket ? Field(*part->bucket) : Field());
 
         /// _state column should be the latest.
         /// Do not use part->getState*, it can be changed from different thread

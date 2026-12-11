@@ -25,8 +25,9 @@ node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_node2"
 node2_id="${CLICKHOUSE_TEST_UNIQUE_NAME}-node2"
 rm -rf "$node_dir" "$disk_path"
 
-# The reads of the missing-blob check must reach the object storage, not a cache of the server.
-server_settings="use_query_cache = 0, use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0"
+# The reads of the missing-blob check must reach the object storage, not a cache of the server. The columns cache is
+# pinned off as well: the randomized `use_columns_cache = 1` serves `src` from the read before the blob is removed.
+server_settings="use_query_cache = 0, use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0, use_page_cache_for_object_storage = 0, use_columns_cache = 0"
 
 $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_rp;
