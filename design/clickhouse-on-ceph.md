@@ -1515,7 +1515,11 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   removed (`M-LOG-DELETE`) and then `T/log` (`ZNOTEMPTY` restarts the loop), and the rest of the subtree bottom-up in
   fenced batches; a later round resumes a purge that stopped. Without snapshots (`P1.17`) no final snapshot is written,
   and a log entry is removed only after every part it names is collected. The purge refuses (`NOT_IMPLEMENTED`) while
-  `T/ops` has children, until `P1.20` defines their abandonment.
+  `T/ops` has children, until `P1.20` defines their abandonment. A blobset whose disk the leader does not know (a
+  table-level `disk(...)` definition is gone after a restart) fails closed: nothing of it is deleted, and the purge of
+  its table stops at that blobset in every round until an operator acts. The failpoint
+  `scmt_table_purge_between_steps` is `REGULAR`, not `ONCE`, so that a test holds its own table in `purging` whatever
+  other catalogs, purgeable or not, the round meets first.
 - Configuration: `shared_catalog.gc_leader_eligible` (default true on a server, false in `clickhouse-local`),
   `shared_catalog.gc.interval_ms` (30 s; 0 runs GC only on `SYSTEM SCMT GC`), `blobset_owner_timeout_ms` (10 minutes,
   the default of the engine setting `blobset_owner_timeout` of `P1.1`, which GC does not read: a round judges the

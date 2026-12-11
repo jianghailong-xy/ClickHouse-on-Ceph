@@ -220,7 +220,7 @@ static struct InitFiu
     ONCE(scmt_snapshot_between_write_and_publish) \
     PAUSEABLE_ONCE(scmt_node_zombie) \
     PAUSEABLE_ONCE(scmt_leader_paused_after_win) \
-    ONCE(scmt_table_purge_between_steps) \
+    REGULAR(scmt_table_purge_between_steps) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_multi_request) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_ephemeral_create) \
     ONCE(scmt_object_storage_write_error) \

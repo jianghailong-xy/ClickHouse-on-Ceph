@@ -18,7 +18,7 @@ UNKNOWN_TABLE
 1
 -- a purge that fails after the point of no return is resumed by the next round; UNDROP fails meanwhile
 02
-0
 1
 UNKNOWN_TABLE
+02
 0
