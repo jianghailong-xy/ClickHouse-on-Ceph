@@ -427,6 +427,7 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
 
 void CatalogLogTailer::workerLoop()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogLogTailer");
     while (!stop_requested.load(std::memory_order_relaxed))
     {
         CatalogTailerStatus cur_status = CatalogTailerStatus::Running;

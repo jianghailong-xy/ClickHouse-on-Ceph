@@ -95,6 +95,8 @@ SharedCatalogMergeTreeSink::~SharedCatalogMergeTreeSink() = default;
 void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 {
     using namespace SharedCatalog;
+    /// On a thread of the insert pipeline, not on the one that created the sink.
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalogMergeTreeSink::consume");
 
     /// Before any part is written: the first build of the working set checks the table definition against the catalog,
     /// so a node whose definition differs never commits parts written by it.
