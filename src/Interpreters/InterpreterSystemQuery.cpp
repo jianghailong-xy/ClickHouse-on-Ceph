@@ -1196,6 +1196,7 @@ BlockIO InterpreterSystemQuery::execute()
             /// One round of the garbage collector of the shared catalog on this node, which must be the GC leader
             /// (work item `P1.15`). It deletes data, like `SYSTEM WAIT BLOBS CLEANUP` waits for deletions: the same grant.
             getContext()->checkAccess(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
+            auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::scmtGc");
             const auto stats = SharedCatalog::CatalogNode::get(getContext())->runGarbageCollection();
             LOG_INFO(log, "SYSTEM SCMT GC: {}", stats.toString());
             break;

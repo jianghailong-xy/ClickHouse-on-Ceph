@@ -28,8 +28,9 @@ struct GarbageCollectorSettings
     /// The interval of background rounds. 0: no background rounds, only `SYSTEM SCMT GC`.
     UInt64 interval_ms = 30'000;
     /// `blobset_owner_timeout`: an owner whose heartbeat is older than this in Keeper time is dead (protocol section
-    /// 8.4). Must exceed the clock offset between Keeper servers and the heartbeat interval by a wide margin.
-    Int64 blobset_owner_timeout_ms = 120'000;
+    /// 8.4). Must exceed the clock offset between Keeper servers and the heartbeat interval by a wide margin. The default
+    /// is that of the engine setting of the same name (design section 13, `P1.1`): GC acts on all tables of a root.
+    Int64 blobset_owner_timeout_ms = 600'000;
     /// `old_parts_lifetime` in Keeper time (protocol section 8.6): a removed part is collected only when the group that
     /// removed it is older than this. Hygiene, not safety.
     Int64 old_parts_lifetime_ms = 480'000;

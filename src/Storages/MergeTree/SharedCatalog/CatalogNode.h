@@ -38,7 +38,7 @@ namespace DB::SharedCatalog
 ///         <gc_leader_eligible>true</gc_leader_eligible>
 ///         <gc>
 ///             <interval_ms>30000</interval_ms>                   <!-- 0: only `SYSTEM SCMT GC` -->
-///             <blobset_owner_timeout_ms>120000</blobset_owner_timeout_ms>
+///             <blobset_owner_timeout_ms>600000</blobset_owner_timeout_ms>
 ///             <old_parts_lifetime_ms>480000</old_parts_lifetime_ms>
 ///             <drop_delay_sec>...</drop_delay_sec>               <!-- default: `database_atomic_delay_before_drop_table_sec` -->
 ///         </gc>

@@ -500,6 +500,7 @@ void StorageSharedCatalogMergeTree::shutdown(bool is_drop)
     /// first. Other nodes keep serving the table until then: it is dropped where the query ran.
     if (is_drop && catalog_paths)
     {
+        auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
         const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
         SharedCatalog::TableLifecycle::markDropped(
             makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::shutdown"), *catalog_paths, /*entry=*/ "",
@@ -1100,6 +1101,7 @@ StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(const ContextPtr & que
 void StorageSharedCatalogMergeTree::undropInCatalog()
 {
     catalog_node->checkNotZombie();
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::undropInCatalog");
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     SharedCatalog::TableLifecycle::markUndropped(
         makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::undropInCatalog"), *catalog_paths, /*entry=*/ "",

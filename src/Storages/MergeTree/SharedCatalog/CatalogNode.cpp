@@ -271,6 +271,7 @@ GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
 
 void CatalogNode::runBackgroundGarbageCollection()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::GarbageCollector");
     try
     {
         if (!zombie.load())

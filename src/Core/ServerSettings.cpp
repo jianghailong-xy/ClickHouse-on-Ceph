@@ -2518,6 +2518,8 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         "merge_tree",
         "replicated_merge_tree",
         "database_replicated",
+        /// The shared catalog of `SharedCatalogMergeTree`: node identity, reader registration and GC (`CatalogNode`).
+        "shared_catalog",
         "filesystem_caches",
         "custom_cached_disks_base_directory",
         "custom_local_disks_base_directory",
