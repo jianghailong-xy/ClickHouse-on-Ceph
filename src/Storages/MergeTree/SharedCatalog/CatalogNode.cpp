@@ -145,6 +145,8 @@ CatalogNode::CatalogNode(
     , log(getLogger("SharedCatalogNode"))
     , self_cleanup_interval_ms(self_cleanup_interval_ms_)
 {
+    /// The bootstrap and the node record: the first table of the node, or `SYSTEM SCMT GC`, creates the node.
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNode");
     auto getter = [this]()
     {
         return getZooKeeperWithFaultInjection(nullptr, "CatalogNode", log);
@@ -213,6 +215,8 @@ CatalogNode::CatalogNode(
 
 CatalogNode::~CatalogNode()
 {
+    /// The GC leader resigns and the reader registry stops: both write to Keeper.
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNode::shutdown");
     if (heartbeat_task)
         heartbeat_task->deactivate();
     /// The tracker outlives the node in the handles of its records: no trigger may reach the task once it is gone.
@@ -346,6 +350,7 @@ void CatalogNode::heartbeat()
 {
     if (zombie.load())
         return;
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNodeHeartbeat");
     try
     {
         auto getter = [this]()

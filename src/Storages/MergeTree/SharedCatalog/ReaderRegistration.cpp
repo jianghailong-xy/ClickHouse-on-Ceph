@@ -1242,6 +1242,8 @@ ReaderRegistry::FlushStats ReaderRegistry::flush()
 
 bool ReaderRegistry::flushUrgent(ReaderRegistration & registration)
 {
+    /// Runs on the thread that publishes a new bucket map epoch, not on the registry thread.
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::ReaderRegistry::flushUrgent");
     std::lock_guard write_lock(write_mutex);
     auto update = registration.pendingUpdate();
     if (!update)
@@ -1311,6 +1313,7 @@ void ReaderRegistry::stop() noexcept
 
 void ReaderRegistry::workerLoop()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::ReaderRegistry");
     auto next_tick = std::chrono::steady_clock::now() + nextTickDelay();
     while (true)
     {

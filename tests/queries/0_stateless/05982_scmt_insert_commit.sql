@@ -1,5 +1,6 @@
--- Tags: no-ordinary-database, no-fasttest
+-- Tags: no-ordinary-database, no-fasttest, no-parallel
 -- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+-- no-parallel: arms server-global failpoints, which an insert of a concurrent test would hit instead.
 --
 -- P1.9: the insert commit of `SharedCatalogMergeTree` (design section 5.5, protocol section 7.1): an insert block is
 -- committed with one Keeper `multi`; the block number of a part is `2 * seq` of its part node in the catalog log; the

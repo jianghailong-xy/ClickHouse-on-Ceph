@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: no-ordinary-database, no-fasttest
+# Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-fasttest: needs Keeper.
+# no-parallel: arms a server-global failpoint, which the applier of a concurrent test's table would hit instead.
 #
 # P1.8 (with the end-to-end coverage of the catalog log applier of P1.4): two catalog nodes share the catalog of one
 # `SharedCatalogMergeTree` table. The server is one node; `clickhouse-local`, with the same Keeper and the same object
@@ -35,6 +36,12 @@ node2_definition=$($CLICKHOUSE_CLIENT -q "SHOW CREATE TABLE scmt_two FORMAT TSVR
     | sed -e 's/^CREATE TABLE [^ (]*//' -e "s|disk = disk([^)]*)|${disk_definition}|")
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
+# The test configuration enables Keeper authentication at random (`zookeeper_auth.xml`), and the catalog is then not
+# readable without it: the Keeper clients of the test use the same identity whenever the server does.
+keeper_identity=""
+${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+identity_xml=""
+[ -n "$keeper_identity" ] && identity_xml="<identity>${keeper_identity}</identity>"
 
 mkdir -p "$node_dir"
 cat > "$node_dir/config.xml" <<EOF
@@ -44,6 +51,7 @@ cat > "$node_dir/config.xml" <<EOF
             <host>${keeper_host}</host>
             <port>${keeper_port}</port>
         </node>
+        ${identity_xml}
     </zookeeper>
     <shared_catalog>
         <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2</node_id>

@@ -200,6 +200,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         keeper_fault_injection_seed = query_settings[Setting::scmt_keeper_fault_injection_seed];
     }
 
+    /// The catalog node, the `M-TABLE-CREATE` of the table and its bucket map.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree");
     catalog_node = SharedCatalog::CatalogNode::get(getContext());
     catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_id_.uuid));
 
@@ -215,6 +217,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree");
     /// The registration refers to the applier: the registry must not use it any more when the applier is destroyed.
     stopReaderRegistration();
     /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
@@ -376,6 +379,7 @@ void StorageSharedCatalogMergeTree::loadBucketMap(const ContextPtr & query_conte
 void StorageSharedCatalogMergeTree::startup()
 {
     using namespace SharedCatalog;
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::startup");
     working_set_task = getContext()->getSchedulePool()->createTask(
         getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog working set)", [this] { runWorkingSetTask(); });
     /// A new task is active: the applied callback would run it once per group of the replay below, concurrently with
@@ -495,12 +499,13 @@ void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
 
 void StorageSharedCatalogMergeTree::shutdown(bool is_drop)
 {
+    /// `M-TABLE-DROP` and `M-READER-UNREGISTER`.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
     /// `DROP TABLE` marks the catalog `dropped` (`M-TABLE-DROP`, work item `P1.15`) before anything stops, so that a
     /// failure leaves the table attached and running; GC purges the catalog after `drop_delay` unless `UNDROP` comes
     /// first. Other nodes keep serving the table until then: it is dropped where the query ran.
     if (is_drop && catalog_paths)
     {
-        auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
         const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
         SharedCatalog::TableLifecycle::markDropped(
             makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::shutdown"), *catalog_paths, /*entry=*/ "",
@@ -867,6 +872,8 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::getStorageSnapshot(const Stora
 StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
 {
     using namespace SharedCatalog;
+    /// Every read takes its snapshot here; the first one may apply the log to its tip.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::read");
     auto & catalog_tailer = getTailer();
     if (!reader_registration)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
@@ -1043,6 +1050,8 @@ void StorageSharedCatalogMergeTree::alter(const AlterCommands &, ContextPtr, Alt
 Pipe StorageSharedCatalogMergeTree::alterPartition(
     const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context)
 {
+    /// `DROP PART` and `DROP PARTITION` apply the log to its tip and commit the drop.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::alterPartition");
     for (const auto & command : commands)
     {
         switch (command.type)
@@ -1069,6 +1078,7 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
 
 void StorageSharedCatalogMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr query_context, TableExclusiveLockHolder &)
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::truncate");
     SharedCatalog::DropCommitRequest request;
     request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
     request.table_wide = true;
@@ -1199,6 +1209,7 @@ void StorageSharedCatalogMergeTree::dropPartNoWaitNoThrow(const String &)
 
 void StorageSharedCatalogMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::dropPart");
     if (detach)
         throwNotImplemented("`DETACH PART` (work item P5.3)");
 
@@ -1219,6 +1230,7 @@ void StorageSharedCatalogMergeTree::dropPart(const String & part_name, bool deta
 
 void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::dropPartition");
     if (detach)
         throwNotImplemented("`DETACH PARTITION` (work item P5.3)");
 
