@@ -23,6 +23,13 @@ namespace ErrorCodes
 namespace DB::SharedCatalog
 {
 
+String basePartitionIdOf(const CatalogPartRecord & part)
+{
+    if (isPatchPartitionId(part.partition_id))
+        return getOriginalPartitionIdOfPatch(part.partition_id);
+    return part.partition_id;
+}
+
 namespace
 {
 
@@ -136,13 +143,6 @@ UInt64 expectedBumpedFenceVersion(const MapWithMemoryTracking<String, UInt64> & 
 {
     auto current = lookupFence(fences, partition_id);
     return current ? (*current + 1) : 1;
-}
-
-String basePartitionIdOf(const CatalogPartRecord & part)
-{
-    if (isPatchPartitionId(part.partition_id))
-        return getOriginalPartitionIdOfPatch(part.partition_id);
-    return part.partition_id;
 }
 
 void hashString(SipHash & hash, std::string_view value)
