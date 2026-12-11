@@ -3,6 +3,7 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
 
@@ -60,6 +61,16 @@ struct CatalogPartRecord;
   * stays at or below the position of the parts the query reads. A query whose pin outlives a session loss by
   * `session_loss_query_grace` is cancelled. A blob missing on read fails the query with the retryable
   * `SCMT_BLOB_MISSING` and never marks the part broken.
+  *
+  * Work item `P4.5` keeps state only for the buckets the node serves (design section 5.10): the catalog index (the
+  * part records of the applied state) covers every bucket, but the working set, and with it the manifests, marks and
+  * primary indexes of loaded parts, holds only the parts of the buckets the bucket map assigns to the node's shard. A new
+  * epoch of the map brings the working set to it: parts of buckets no longer served become `Outdated` (a query that
+  * still reads them keeps them until it ends), and parts of newly served buckets are loaded. A query that reads a bucket
+  * the node does not serve (until the initiator sends bucket lists, `P4.4`, every query reads all buckets) loads that
+  * bucket's active parts from their manifests for the query alone, cold, at a position at least its pin. `system.parts`
+  * shows the working set with the column `bucket`; `scmt_system_parts_all_buckets` adds the parts of the other buckets.
+  * Marks and primary indexes of a loaded part are read on first use, as for any `MergeTree` part.
   */
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
@@ -117,6 +128,11 @@ public:
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
     std::optional<UInt64> totalBytesUncompressed(const Settings & settings) const override;
 
+    /// The active parts of the buckets this node does not serve, loaded from their manifests at the applied catalog
+    /// position for one query (`system.parts` with `scmt_system_parts_all_buckets`), outside the working set. The
+    /// manifests are read under a query pin, so garbage collection keeps them (design section 5.9).
+    DataPartsVector loadActivePartsOfUnservedBuckets(const ContextPtr & query_context) const override;
+
     /// Everything is in the shared catalog: there is no local state to flush or to stop.
     void drop() override {}
 
@@ -155,10 +171,12 @@ private:
     /// Reads `T/bucket_map` (following a shared map) and installs it in the node's holder (`P4.3`).
     void loadBucketMap(const ContextPtr & query_context);
 
-    /// Makes the working set of parts equal to the active parts of the applied catalog state (work item `P1.8`):
-    /// loads the parts that are active in the state and not in the working set, and moves the parts that are no longer
-    /// active to `Outdated`, in one change under the parts lock. A no-op when the working set is at the applied
-    /// position already. Throws if a part cannot be loaded; the working set then stays at its previous position.
+    /// Makes the working set of parts equal to the active parts of the applied catalog state in the buckets this node
+    /// serves (work items `P1.8`, `P4.5`): loads the parts that are active in the state, in a served bucket, and not in
+    /// the working set, and moves the parts that are no longer active or whose bucket is no longer served to
+    /// `Outdated`, in one change under the parts lock. A no-op when the working set is at the applied position and the
+    /// current bucket map already. Throws if a part cannot be loaded; the working set then stays at its previous
+    /// position and map.
     void syncWorkingSet();
 
     /// Builds the working set when it was never built (catching up with the log first), then brings it to the applied
@@ -178,8 +196,19 @@ private:
     /// parts no query uses any more.
     void runWorkingSetTask();
 
-    /// Loads one part from its manifest (design section 5.3) with the name, block range and level of its catalog record.
+    /// Loads one part from its manifest (design section 5.3) with the name, block range, level and bucket of its catalog
+    /// record.
     MutableDataPartPtr loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const;
+
+    /// Loads the active parts of `state` whose bucket is not marked in `skip_buckets` (one element per bucket),
+    /// outside the working set (work item `P4.5`).
+    DataPartsVector loadActivePartsOutsideBuckets(const SharedCatalog::CatalogState & state, const VectorWithMemoryTracking<UInt8> & skip_buckets) const;
+
+    /// Whether the working set is built and holds the parts of every bucket; called under `working_set_mutex`.
+    bool workingSetHoldsAllBuckets() const;
+
+    /// The bucket of a catalog record; a bucket outside the table's `bucket_count` is corruption (fail closed).
+    UInt64 checkedBucket(const SharedCatalog::CatalogPartRecord & record) const;
 
     /// Checks the table metadata of the catalog against the table, at the first build of the working set: the data
     /// format version, kept there instead of in `format_version.txt` (design section 5.3).
@@ -217,6 +246,12 @@ private:
     mutable std::mutex working_set_mutex;
     /// The applied position the working set was built at; empty before the first build.
     std::optional<UInt64> working_set_position;
+    /// The epoch of the bucket map the working set was built for, and the buckets it holds (one element per bucket,
+    /// 1 for a served bucket): the working set has the active parts of these buckets only (work item `P4.5`).
+    UInt64 working_set_epoch = 0;
+    VectorWithMemoryTracking<UInt8> working_set_buckets;
+    /// False while a change of the working set is incomplete (after a failed load), until a sync completes.
+    bool working_set_consistent = true;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
     /// The node's registration as a reader of the table (work item `P1.12`), from `startup` on. Declared after
     /// `tailer`, which it refers to; `shutdown` removes it from the node's registry, which waits until the registry

@@ -259,6 +259,26 @@ std::optional<size_t> BucketMap::findShard(const String & shard_name) const
     return std::nullopt;
 }
 
+bool BucketMap::isServedBy(UInt64 bucket, const String & node_id) const
+{
+    const auto & replicas = shardOfBucket(bucket).replicas;
+    return replicas.empty() || std::find(replicas.begin(), replicas.end(), node_id) != replicas.end();
+}
+
+VectorWithMemoryTracking<UInt8> BucketMap::servedBuckets(const String & node_id) const
+{
+    VectorWithMemoryTracking<UInt8> served_by_shard(shards.size());
+    for (size_t i = 0; i < shards.size(); ++i)
+    {
+        const auto & replicas = shards[i].replicas;
+        served_by_shard[i] = replicas.empty() || std::find(replicas.begin(), replicas.end(), node_id) != replicas.end();
+    }
+    VectorWithMemoryTracking<UInt8> result(assignment.size());
+    for (UInt64 bucket = 0; bucket < assignment.size(); ++bucket)
+        result[bucket] = served_by_shard[assignment[bucket]];
+    return result;
+}
+
 VectorWithMemoryTracking<UInt64> BucketMap::bucketsOfShard(const String & shard_name) const
 {
     VectorWithMemoryTracking<UInt64> result;

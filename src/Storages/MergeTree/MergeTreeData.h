@@ -1152,6 +1152,11 @@ public:
     /// The local cleanup is then disabled: those methods do nothing, or throw `LOGICAL_ERROR` if calling them is a bug.
     virtual bool removesPartsFromDisks() const { return true; }
 
+    /// For a table whose node keeps only the parts of the buckets it serves (`SharedCatalogMergeTree`, design section
+    /// 5.10): loads the active parts of the other buckets for one query, outside the working set. They are shown by
+    /// `system.parts` with `scmt_system_parts_all_buckets`. Empty for a table that keeps all its parts.
+    virtual DataPartsVector loadActivePartsOfUnservedBuckets(const ContextPtr & /*query_context*/) const { return {}; }
+
     /// For a table that does not remove its parts from its disks: removes the outdated parts that nobody uses from
     /// memory, never from storage. Returns the number of removed parts.
     size_t removeOldPartsFromMemory(bool force);
