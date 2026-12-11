@@ -1201,6 +1201,18 @@ BlockIO InterpreterSystemQuery::execute()
             LOG_INFO(log, "SYSTEM SCMT GC: {}", stats.toString());
             break;
         }
+        case Type::SCMT_SELF_CLEANUP:
+        {
+            /// One pass of the owner's self-cleanup of this process (protocol section 8.3): it abandons the untracked
+            /// attempts and operations of this process, which GC then deletes. The same grant as `SYSTEM SCMT GC`.
+            getContext()->checkAccess(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
+            auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::scmtSelfCleanup");
+            const auto stats = SharedCatalog::CatalogNode::get(getContext())->runSelfCleanup();
+            LOG_INFO(log, "SYSTEM SCMT SELF CLEANUP: {}", stats.toString());
+            if (stats.errors)
+                throw Exception(ErrorCodes::ABORTED, "The self-cleanup could not process {} records, see the server log: {}", stats.errors, stats.toString());
+            break;
+        }
         case Type::WAIT_BLOBS_CLEANUP:
         {
             getContext()->checkAccess(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
@@ -3495,6 +3507,7 @@ AccessRightsElements InterpreterSystemQuery::getRequiredAccessForDDLOnCluster() 
         }
         case Type::WAIT_BLOBS_CLEANUP:
         case Type::SCMT_GC:
+        case Type::SCMT_SELF_CLEANUP:
         {
             required_access.emplace_back(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
             break;

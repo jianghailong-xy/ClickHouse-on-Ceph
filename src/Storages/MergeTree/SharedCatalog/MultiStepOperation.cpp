@@ -278,10 +278,27 @@ std::unique_ptr<MultiStepOperation> MultiStepOperation::pin(
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation kind `{}` does not pin its table", static_cast<char>(request.kind));
     if (request.owner.node.empty() || request.owner.incarnation == 0 || request.owner.process.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "A multi-step operation needs a registered owner (node, incarnation, process)");
+    if (!request.own_records)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A multi-step operation needs the record tracker of its owner's process");
 
     std::unique_ptr<MultiStepOperation> operation(new MultiStepOperation(
         std::move(root), table_uuid, toString(UUIDHelpers::generateV4()), std::move(get_zookeeper), std::move(settings), std::move(log)));
-    operation->doPin(request);
+    /// Tracked from before `M-OP-PIN` is sent (protocol section 8.3).
+    operation->tracking = request.own_records->trackOperation(operation->paths.root, operation->op_id);
+    try
+    {
+        operation->doPin(request);
+    }
+    catch (...)
+    {
+        /// The owner gives up on this operation ID. If the outcome of the pin is unknown, it may apply later with nobody
+        /// tracking it: ask for a self-cleanup once it is untracked.
+        const bool definitive = currentExceptionIsDefinitiveKeeperError();
+        operation.reset();
+        if (!definitive)
+            request.own_records->notifyUnknownOutcome();
+        throw;
+    }
     return operation;
 }
 

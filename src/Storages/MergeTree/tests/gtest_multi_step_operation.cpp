@@ -6,6 +6,8 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
+#include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
 
@@ -16,6 +18,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <base/scope_guard.h>
 
@@ -131,7 +134,70 @@ struct OpEnv
         request.applied_position = applied;
         request.target_table = makeUUID("target-table");
         request.target_partitions = {"all"};
+        request.own_records = owner_registry.ownRecords();
         return MultiStepOperation::pin(root, harness.table_uuid, request, getter(), settings(per_batch), getLogger("MultiStepOperationTest"));
+    }
+
+    /// `M-OP-PIN` by the process of `registry`, which tracks the operation.
+    std::unique_ptr<MultiStepOperation> pinAs(const NodeRegistry & registry, size_t max_retries = 10)
+    {
+        MultiStepOperation::PinRequest request;
+        request.kind = OperationKind::Attach;
+        request.owner = registry.owner();
+        request.target_table = makeUUID("target-table");
+        request.target_partitions = {"all"};
+        request.own_records = registry.ownRecords();
+        auto op_settings = settings();
+        op_settings.max_retries = max_retries;
+        return MultiStepOperation::pin(root, harness.table_uuid, request, getter(), op_settings, getLogger("MultiStepOperationTest"));
+    }
+
+    /// `M-OP-PIN` whose response is lost (`scmt_m_op_pin_after`) and that is not re-read: the record exists, and its
+    /// owner gave up on it. Returns its ID.
+    String lostPin(const NodeRegistry & registry)
+    {
+        const Strings before = children(paths.ops());
+        {
+            FailPointGuard lose_response("scmt_m_op_pin_after");
+            EXPECT_THROW(pinAs(registry, /*max_retries=*/ 0), Coordination::Exception);
+        }
+        const Strings after = children(paths.ops());
+        Strings added;
+        std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(added));
+        EXPECT_EQ(added.size(), 1u);
+        return added.empty() ? String() : added.front();
+    }
+
+    /// `M-INTENT` by `registry` whose response is lost (`scmt_m_intent_after`). Returns the blobset UUID.
+    UUID lostIntent(const NodeRegistry & registry)
+    {
+        const String attempts = CatalogPaths::nodeAttemptsPath(root, registry.nodeId());
+        const Strings before = children(attempts);
+        {
+            FailPointGuard lose_response("scmt_m_intent_after");
+            auto session = getter()();
+            EXPECT_THROW(Blobset::create(*session, root, registry, harness.table_uuid, "insert", "test_disk", ""), Coordination::Exception);
+        }
+        const Strings after = children(attempts);
+        Strings added;
+        std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(added));
+        EXPECT_EQ(added.size(), 1u);
+        return added.empty() ? UUIDHelpers::Nil : parse<UUID>(added.front());
+    }
+
+    /// The state of blobset `blobset` and the reason of an abandonment; `-` once the node is gone.
+    std::pair<char, String> blobsetState(const UUID & blobset) const
+    {
+        String data;
+        if (!zk->tryGet(CatalogPaths::blobsetPath(root, blobset), data))
+            return {'-', ""};
+        const auto parsed = BlobsetRecord::parse(data);
+        return {static_cast<char>(parsed.state), parsed.reason};
+    }
+
+    OwnerSelfCleanup selfCleanup(const NodeRegistry & registry) const
+    {
+        return OwnerSelfCleanup(root, registry.owner(), registry.ownRecords(), getter(), getLogger("OwnerSelfCleanupTest"));
     }
 
     /// A `committed` blobset with one blob object in its journal; with `part_ref`, also referenced by a part.
@@ -668,4 +734,152 @@ TEST(MultiStepOperation, PurgeAbandonsOperations)
 
     EXPECT_EQ(errorCodeOf([&] { op->reference({env.committedBlobset(/*part_ref=*/ true)}); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
     EXPECT_EQ(errorCodeOf([&] { env.pin(/*applied=*/ 0); }), ErrorCodes::TABLE_IS_DROPPED);
+}
+
+/// The record tracker of the owner's self-cleanup (protocol section 8.3): a record is tracked while a copy of its
+/// handle exists, and each blobset or operation is tracked at most once.
+TEST(OwnerSelfCleanup, Tracker)
+{
+    auto tracker = OwnRecordTracker::create();
+    const UUID blobset = makeUUID("tracked-blobset");
+    {
+        auto handle = tracker->trackAttempt(blobset);
+        auto copy = handle;
+        EXPECT_TRUE(tracker->isAttemptTracked(blobset));
+        EXPECT_EQ(errorCodeOf([&] { tracker->trackAttempt(blobset); }), ErrorCodes::LOGICAL_ERROR);
+        handle.reset();
+        EXPECT_TRUE(tracker->isAttemptTracked(blobset));
+    }
+    EXPECT_FALSE(tracker->isAttemptTracked(blobset));
+
+    {
+        auto handle = tracker->trackOperation("/t1", "op-1");
+        EXPECT_TRUE(tracker->isOperationTracked("/t1", "op-1"));
+        EXPECT_FALSE(tracker->isOperationTracked("/t2", "op-1"));
+    }
+    EXPECT_FALSE(tracker->isOperationTracked("/t1", "op-1"));
+    /// The table is remembered after its operation ended: a lost write of it may still apply.
+    EXPECT_EQ(tracker->operationTables(), VectorWithMemoryTracking<String>{"/t1"});
+
+    size_t calls = 0;
+    tracker->setUnknownOutcomeCallback([&] { ++calls; });
+    tracker->notifyUnknownOutcome();
+    tracker->setUnknownOutcomeCallback({});
+    tracker->notifyUnknownOutcome();
+    EXPECT_EQ(calls, 1u);
+}
+
+/// A pass abandons exactly the untracked `writing` attempts and the untracked operations of its own process: those
+/// whose creating write was lost (`M-INTENT`, `M-OP-PIN` applied with the response lost, which also asks for a pass) and
+/// those whose handle was dropped. Tracked ones, including an attempt whose handle is not returned yet, are kept. The
+/// abandoned records are then GC's, as for an abandonment by their owner.
+TEST(OwnerSelfCleanup, AbandonsUntrackedRecordsOfItsProcess)
+{
+    OpEnv env;
+    auto & registry = env.owner_registry;
+    size_t notified = 0;
+    registry.ownRecords()->setUnknownOutcomeCallback([&] { ++notified; });
+    SCOPE_EXIT(registry.ownRecords()->setUnknownOutcomeCallback({}));
+    auto cleanup = env.selfCleanup(registry);
+
+    auto session = env.getter()();
+    auto tracked = Blobset::create(*session, env.root, registry, env.harness.table_uuid, "insert", "test_disk", "");
+    const UUID dropped = Blobset::create(*session, env.root, registry, env.harness.table_uuid, "insert", "test_disk", "").id();
+    EXPECT_EQ(notified, 0u);
+    const UUID lost = env.lostIntent(registry);
+    EXPECT_EQ(notified, 1u);
+
+    auto tracked_op = env.pin(/*applied=*/ 0);
+    const String lost_op = env.lostPin(registry);
+    EXPECT_EQ(notified, 2u);
+    EXPECT_EQ(env.record(lost_op).state, OperationState::Running);
+
+    /// The pass runs while another attempt is being created: `M-INTENT` applied, the handle is not returned yet.
+    FailPointInjection::enableFailPoint("scmt_intent_after_multi");
+    auto creating = std::async(std::launch::async, [&]
+    {
+        auto own_session = env.getter()();
+        return Blobset::create(*own_session, env.root, registry, env.harness.table_uuid, "insert", "test_disk", "");
+    });
+    FailPointInjection::waitForPause("scmt_intent_after_multi");
+    const auto stats = cleanup.run();
+    FailPointInjection::notifyFailPoint("scmt_intent_after_multi");
+    auto created = creating.get();
+
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.attempts_listed, 4u);
+    EXPECT_EQ(stats.attempts_tracked, 2u);
+    EXPECT_EQ(stats.attempts_abandoned, 2u);
+    EXPECT_EQ(stats.operations_listed, 2u);
+    EXPECT_EQ(stats.operations_tracked, 1u);
+    EXPECT_EQ(stats.operations_abandoned, 1u);
+
+    EXPECT_EQ(env.blobsetState(tracked.id()), std::make_pair('W', String()));
+    EXPECT_EQ(env.blobsetState(created.id()), std::make_pair('W', String()));
+    EXPECT_EQ(env.blobsetState(dropped), std::make_pair('A', String("self-cleanup: untracked by its owner")));
+    EXPECT_EQ(env.blobsetState(lost), std::make_pair('A', String("self-cleanup: untracked by its owner")));
+    /// R1: an abandoned blobset has no reference container.
+    EXPECT_FALSE(env.exists(CatalogPaths::blobsetRefsPath(env.root, lost)));
+    EXPECT_EQ(env.record(tracked_op->id()).state, OperationState::Running);
+    EXPECT_EQ(env.record(lost_op).state, OperationState::Abandoned);
+    EXPECT_EQ(env.record(lost_op).reason, "self-cleanup: untracked by its owner");
+
+    /// The tracked operation's writes still succeed.
+    tracked_op->reference({env.committedBlobset(/*part_ref=*/ true)});
+
+    /// A second pass finds nothing new; GC deletes the abandoned records although their owner is alive.
+    const auto again = cleanup.run();
+    EXPECT_EQ(again.attempts_abandoned + again.operations_abandoned + again.errors, 0u);
+    const auto gc_stats = env.gcRound();
+    EXPECT_EQ(gc_stats.attempts_abandoned, 0u);
+    EXPECT_EQ(env.blobsetState(lost).first, '-');
+    EXPECT_EQ(env.blobsetState(dropped).first, '-');
+    EXPECT_FALSE(env.exists(env.paths.op(lost_op)));
+    EXPECT_EQ(env.blobsetState(tracked.id()).first, 'W');
+    EXPECT_EQ(env.record(tracked_op->id()).state, OperationState::Running);
+}
+
+/// A pass never touches the records of another incarnation or another process of the same node: after a restart, the
+/// new process leaves the old one's untracked records to GC, and the old (zombie) identity's pass leaves the new one's.
+TEST(OwnerSelfCleanup, NeverTouchesAnotherIncarnationOrProcess)
+{
+    OpEnv env;
+    auto & old_registry = env.owner_registry;
+    const UUID old_attempt = Blobset::create(*env.getter()(), env.root, old_registry, env.harness.table_uuid, "insert", "test_disk", "").id();
+    const String old_op = env.lostPin(old_registry);
+
+    /// The node restarts: same node ID, a new process ID and incarnation.
+    NodeRegistry new_registry{env.root, old_registry.nodeId(), "owner-process-2", "host", "query"};
+    new_registry.start(env.getter());
+    ASSERT_EQ(new_registry.incarnation(), old_registry.incarnation() + 1);
+    const UUID new_attempt = Blobset::create(*env.getter()(), env.root, new_registry, env.harness.table_uuid, "insert", "test_disk", "").id();
+    const String new_op = env.lostPin(new_registry);
+
+    const auto new_stats = env.selfCleanup(new_registry).run();
+    EXPECT_EQ(new_stats.errors, 0u);
+    EXPECT_EQ(new_stats.attempts_listed, 2u);
+    EXPECT_EQ(new_stats.attempts_abandoned, 1u);
+    EXPECT_EQ(new_stats.operations_listed, 2u);
+    EXPECT_EQ(new_stats.operations_abandoned, 1u);
+    EXPECT_EQ(env.blobsetState(old_attempt).first, 'W');
+    EXPECT_EQ(env.record(old_op).state, OperationState::Running);
+    EXPECT_EQ(env.blobsetState(new_attempt).first, 'A');
+    EXPECT_EQ(env.record(new_op).state, OperationState::Abandoned);
+
+    /// The same with the roles reversed: a third process's untracked records survive the old identity's pass.
+    NodeRegistry third_registry{env.root, old_registry.nodeId(), "owner-process-3", "host", "query"};
+    third_registry.start(env.getter());
+    const UUID third_attempt = Blobset::create(*env.getter()(), env.root, third_registry, env.harness.table_uuid, "insert", "test_disk", "").id();
+    const String third_op = env.lostPin(third_registry);
+    const auto old_stats = env.selfCleanup(old_registry).run();
+    EXPECT_EQ(old_stats.errors, 0u);
+    EXPECT_EQ(env.blobsetState(third_attempt).first, 'W');
+    EXPECT_EQ(env.record(third_op).state, OperationState::Running);
+
+    /// GC abandons the records of the dead identities (protocol sections 8.8, 9.6): the first two processes are dead now.
+    const auto gc_stats = env.gcRound();
+    EXPECT_EQ(gc_stats.errors, 0u);
+    EXPECT_EQ(env.blobsetState(old_attempt).first, '-');
+    EXPECT_FALSE(env.exists(env.paths.op(old_op)));
+    EXPECT_EQ(env.blobsetState(third_attempt).first, 'W');
 }

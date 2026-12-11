@@ -137,11 +137,13 @@ CatalogNode::CatalogNode(
     String node_id_,
     UInt64 reader_position_update_interval_ms,
     bool gc_leader_eligible,
-    GarbageCollectorSettings gc_settings)
+    GarbageCollectorSettings gc_settings,
+    UInt64 self_cleanup_interval_ms_)
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
     , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), "query")
     , log(getLogger("SharedCatalogNode"))
+    , self_cleanup_interval_ms(self_cleanup_interval_ms_)
 {
     auto getter = [this]()
     {
@@ -189,14 +191,34 @@ CatalogNode::CatalogNode(
         }
     }
 
+    /// The owner's self-cleanup (protocol section 8.3). A new process has no records yet, so the first periodic pass
+    /// runs after one interval.
+    self_cleanup = std::make_unique<OwnerSelfCleanup>(
+        catalog_root,
+        node_registry.owner(),
+        node_registry.ownRecords(),
+        [this]() { return getZooKeeperWithFaultInjection(nullptr, "OwnerSelfCleanup", log); },
+        getLogger("SharedCatalogSelfCleanup"));
+    self_cleanup_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTSelfCleanup", [this] { runBackgroundSelfCleanup(); });
+    self_cleanup_task->activate();
+    if (self_cleanup_interval_ms > 0)
+        self_cleanup_task->scheduleAfter(self_cleanup_interval_ms);
+
     heartbeat_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTNodeHeartbeat", [this] { heartbeat(); });
     heartbeat_task->activateAndSchedule();
+
+    /// Last: nothing after it can throw, so the callback never outlives a node whose constructor failed.
+    node_registry.ownRecords()->setUnknownOutcomeCallback([this] { self_cleanup_task->schedule(); });
 }
 
 CatalogNode::~CatalogNode()
 {
     if (heartbeat_task)
         heartbeat_task->deactivate();
+    /// The tracker outlives the node in the handles of its records: no trigger may reach the task once it is gone.
+    node_registry.ownRecords()->setUnknownOutcomeCallback({});
+    if (self_cleanup_task)
+        self_cleanup_task->deactivate();
     if (gc_task)
         gc_task->deactivate();
     if (garbage_collector)
@@ -239,8 +261,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "`shared_catalog.gc.blobset_owner_timeout_ms` must exceed the heartbeat interval of {} ms", HEARTBEAT_INTERVAL_MS);
 
+    const UInt64 self_cleanup_interval_ms = config.getUInt64("shared_catalog.self_cleanup_interval_ms", 60'000);
+
     std::shared_ptr<CatalogNode> created(new CatalogNode(
-        global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, gc_settings));
+        global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, gc_settings,
+        self_cleanup_interval_ms));
     instance = created;
     return created;
 }
@@ -283,6 +308,30 @@ void CatalogNode::runBackgroundGarbageCollection()
         tryLogCurrentException(log, "GC round failed");
     }
     gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
+}
+
+OwnerSelfCleanupStats CatalogNode::runSelfCleanup()
+{
+    /// A zombie stops all catalog work (protocol section 11.1).
+    checkNotZombie();
+    return self_cleanup->run();
+}
+
+void CatalogNode::runBackgroundSelfCleanup()
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::OwnerSelfCleanup");
+    try
+    {
+        if (!zombie.load())
+            self_cleanup->run();
+    }
+    catch (...)
+    {
+        /// The next pass starts over: it reads every record before it writes.
+        tryLogCurrentException(log, "Self-cleanup failed");
+    }
+    if (self_cleanup_interval_ms > 0)
+        self_cleanup_task->scheduleAfter(self_cleanup_interval_ms);
 }
 
 void CatalogNode::checkNotZombie() const
