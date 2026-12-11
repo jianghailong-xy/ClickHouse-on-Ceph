@@ -218,3 +218,13 @@ ci/praktika/json.html.gz
 # nvcomp is not redistributed here, it is unpacked into place - see
 # contrib/nvcomp-cmake/CMakeLists.txt
 /contrib/nvcomp
+
+# Test-server local_blob_storage disks (tests/config/config.d/storage_conf_local.xml)
+/local_disk/
+/local_disk_2/
+/local_disk_3/
+
+# gtest run artifacts at the root
+/lru_cache_test/
+/sw_provider_config_for_test.xml
+/test

@@ -1,8 +1,0 @@
-columns substreams version: 1
-2 columns:
-2 substreams for column `k`:
-	k.sparse.idx
-	k
-2 substreams for column `s`:
-	s.size
-	s
