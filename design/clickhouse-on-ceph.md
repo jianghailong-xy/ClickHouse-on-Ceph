@@ -538,10 +538,12 @@ and deletes outdated parts itself (`grabOldParts`). The new pieces:
 - `DataPartStorageFromManifest` (a new `MergeTreeDataPartStorageType`): reads part files through the manifest and
   the object storage directly. A writer variant accumulates the manifest while writing blobs into the attempt's
   blobset; "renaming" a temporary part to its final name is a no-op because nothing in storage depends on the name.
-- `SharedCatalogMergeTree::loadDataParts` builds the part set from the catalog (snapshot + log), not from disks.
+- `SharedCatalogMergeTree::loadDataParts` builds the part set from the catalog (snapshot + log), not from disks. The
+  working set follows the applied catalog state: every change of it loads the parts that became active from their
+  manifests and moves the parts that are no longer active to `Outdated` (`syncWorkingSet`, `P1.8`).
 - Local cleanup of outdated parts (`grabOldParts`, `clearOldPartsFromFilesystem`) and of temporary directories is
-  disabled for the engine; garbage collection (section 5.6) replaces it.
-- `format_version.txt` moves into the table metadata.
+  disabled for the engine; garbage collection (section 5.6) replaces it. Outdated parts only leave memory.
+- `format_version.txt` moves into the table metadata (the `data format version` line of the catalog's table metadata).
 - `DETACH PART` / `ATTACH PART` become catalog operations: a detached part keeps its `parts/` record (state
   `detached`) and its blobset references, so it is not garbage-collected.
 
@@ -1472,6 +1474,35 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1.8` (`loadDataParts` from the catalog, 2026-12-11)
+
+- `MergeTreeData::removesPartsFromDisks` (virtual, `false` for `SharedCatalogMergeTree`) disables the local cleanup:
+  `clearOldTemporaryDirectories` and `clearEmptyParts` do nothing; `loadDataParts`, `initializeDirectoriesAndFormatVersion`,
+  `clearPartsFromFilesystem*` and `tryRemovePartImmediately` throw a `LOGICAL_ERROR` exception, because calling them for
+  the engine is a bug; `IMergeTreeDataPart::removeIfNeeded` rolls back the manifest transaction of a temporary part and
+  removes nothing (its objects belong to the attempt's blobset, which GC removes). `removeOldPartsFromMemory` takes
+  the place of `grabOldParts` + `clearPartsFromFilesystem`: outdated parts that no query uses leave memory, never storage.
+- The working set is built from the applied catalog state, never from the sink or a disk.
+  `StorageSharedCatalogMergeTree::syncWorkingSet` compares the active parts of the state (by part UUID) with the
+  working set, loads the new ones from their manifests (`DataPartStorageFromManifest`, `P1.6`) under the name of their
+  record (protocol 3.1: block range, level, data version as the mutation version when it differs from the minimum
+  block), checks the rows and the UUID of the manifest against the record (`CORRUPTED_DATA` otherwise), and applies
+  removals and additions in one change under the parts lock. The applier calls a new `CatalogLogTailer` applied
+  callback after every applied group and after `resetFromState`; it schedules the sync on the schedule pool.
+- `startup` is the table's `loadDataParts`: the applier catches up with the log (`syncAndApplyToTip`) and the working
+  set is built before the table is used. If Keeper is not available, the table still starts and the background task
+  or the first query builds the working set. A query brings the working set to the applied position and fails with
+  `TABLE_IS_READ_ONLY` while the applier is not running. The sink acknowledges an insert after the working set has
+  loaded its parts, like the parts of any other node (this replaces the local add of `P1.9`).
+- Snapshots: the applier starts at entry 0. A table whose log is truncated (`truncated_below > 0`) does not serve
+  (`Truncated`) until the start from a snapshot of `P1.17` loads the snapshot and calls `resetFromState`; the working
+  set then follows like for any other change of the applied state.
+- The format version is checked against the `data format version` of the catalog's table metadata at the first build
+  of the working set (fail closed with `CORRUPTED_DATA`); there is no `format_version.txt`. The deprecated syntax with a
+  date column (format version 0) is refused with `SUPPORT_IS_DISABLED`, its part names need dates that are not in the
+  catalog. Patch parts (`P2.8`) and omap manifests (`P1R.13`) are refused with `NOT_IMPLEMENTED` when loaded.
+- No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.
 
 ### Changes in `P4.3` (bucket map, 2026-12-10)
 

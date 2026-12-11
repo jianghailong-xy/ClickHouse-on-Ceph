@@ -1240,6 +1240,11 @@ void IMergeTreeDataPart::removeIfNeeded()
             part_storage.undoTransaction();
         }
 
+        /// The objects of a part that is not on the table's disks (`SharedCatalogMergeTree`) belong to a blobset, which
+        /// garbage collection removes; there is no directory to remove here.
+        if (!storage.removesPartsFromDisks())
+            return;
+
         if (!getDataPartStorage().exists()) // path
             return;
 

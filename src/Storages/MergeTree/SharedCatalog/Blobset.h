@@ -33,7 +33,9 @@ public:
 
     UUID id() const { return blobset_id; }
     String newBlobKey() const;
-    String manifestKey(const UUID & part) const;
+    String manifestKey(const UUID & part) const { return manifestKey(blobset_id, part); }
+    /// `manifests/<blobset_uuid>/<part_uuid>` (design section 5.3): the manifest of a part from its catalog record.
+    static String manifestKey(const UUID & blobset, const UUID & part);
     String journalKey() const;
 
     /// The full record with another state, for the versioned `set` of a transition: `COMMIT-BLOBSET` writes

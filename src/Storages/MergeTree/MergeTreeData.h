@@ -1143,6 +1143,19 @@ public:
     /// If the part is Obsolete and not used by anybody else, immediately delete it from filesystem and remove from memory.
     bool tryRemovePartImmediately(DataPartPtr && part);
 
+    /// Whether the parts of the table are directories on its disks that the table loads by scanning the disks and removes
+    /// itself, after they become outdated (`grabOldParts` with `clearPartsFromFilesystem*`) or when an attempt leaves
+    /// a temporary directory (`clearOldTemporaryDirectories`, `IMergeTreeDataPart::removeIfNeeded`).
+    /// `false` for `SharedCatalogMergeTree` (design section 5.3): its parts are loaded from the shared catalog, nothing
+    /// is read from or written to a table directory (including `format_version.txt`, which is in the catalog's table
+    /// metadata), and garbage collection (design section 5.6) removes the objects of parts and of failed attempts.
+    /// The local cleanup is then disabled: those methods do nothing, or throw `LOGICAL_ERROR` if calling them is a bug.
+    virtual bool removesPartsFromDisks() const { return true; }
+
+    /// For a table that does not remove its parts from its disks: removes the outdated parts that nobody uses from
+    /// memory, never from storage. Returns the number of removed parts.
+    size_t removeOldPartsFromMemory(bool force);
+
     /// Returns old inactive parts that can be deleted. At the same time removes them from the list of parts but not from the disk.
     /// If 'force' - don't wait for old_parts_lifetime.
     DataPartsVector grabOldParts(bool force = false);
@@ -1951,6 +1964,8 @@ protected:
 
     struct TagByInfo{};
     struct TagByStateAndInfo{};
+
+    [[noreturn]] void throwBecausePartsAreNotOnDisks(const char * operation) const;
 
     void initializeDirectoriesAndFormatVersion(const std::string & relative_data_path_, bool attach, const std::string & date_column_name, bool need_create_directories = true);
 

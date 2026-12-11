@@ -266,27 +266,18 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
             for (size_t i = 0; i < written.size(); ++i)
             {
-                auto & part = written[i].temp_part->part;
+                const auto & part = written[i].temp_part->part;
                 const auto & outcome = result.parts[i];
                 if (outcome.outcome != InsertCommitPartOutcome::Committed)
-                {
                     LOG_INFO(log, "Part {} in partition {} is a duplicate", part->uuid, part->info.getPartitionId());
-                    continue;
-                }
-
-                /// The block range is `[2 · seq, 2 · seq]` of the part node, the level of an inserted part is 0
-                /// (protocol section 3.1).
-                part->info.min_block = static_cast<Int64>(outcome.block_number);
-                part->info.max_block = static_cast<Int64>(outcome.block_number);
-                part->info.level = 0;
-                part->setName(part->getNewName(part->info));
-
-                MergeTreeData::Transaction transaction(storage, nullptr);
-                auto lock = storage.lockParts();
-                storage.renameTempPartAndAdd(part, transaction, lock, /*rename_in_transaction=*/ false, /*check_table_size_limits=*/ false);
-                transaction.commit(lock);
-                LOG_DEBUG(log, "Committed part {} ({}) of blobset {} at position {}", part->name, part->uuid, blobset.id(), *result.position);
+                else
+                    LOG_DEBUG(log, "Committed part {} of blobset {} at block {}, position {}", part->uuid, blobset.id(), outcome.block_number, *result.position);
             }
+
+            /// The working set is built from the applied catalog state, never from the sink (work item `P1.8`): the
+            /// committed parts are loaded from their manifests like the parts of any other node, and the insert is
+            /// acknowledged once they are in the working set.
+            storage.syncWorkingSet();
         }
         catch (...)
         {

@@ -80,9 +80,9 @@ String Blobset::newBlobKey() const
     return toString(blobset_id) + "/" + toString(UUIDHelpers::generateV4());
 }
 
-String Blobset::manifestKey(const UUID & part) const
+String Blobset::manifestKey(const UUID & blobset, const UUID & part)
 {
-    return "manifests/" + toString(blobset_id) + "/" + toString(part);
+    return "manifests/" + toString(blobset) + "/" + toString(part);
 }
 
 String Blobset::journalKey() const

@@ -1,9 +1,12 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <Common/Exception.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+#include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
@@ -15,9 +18,12 @@
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <QueryPipeline/Pipe.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/DataPartStorageFromManifest.h>
+#include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
@@ -43,6 +49,7 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
@@ -109,6 +116,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
             "{} does not support a storage policy with several volumes, the policy of table {} has {}",
             getName(), getStorageID().getNameForLogs(), volumes_count);
 
+    /// Parts are named from their catalog records with the names of custom partitioning; the old month-partitioned
+    /// syntax names parts by dates that are not in the catalog.
+    if (format_version < MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support the deprecated syntax with a date column", getName());
+
     if (metadata_.hasUniqueKey())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support `UNIQUE KEY`", getName());
 
@@ -148,8 +160,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
 {
+    /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
     if (tailer)
         tailer->stop();
+    if (working_set_task)
+        working_set_task->deactivate();
 }
 
 void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemoryMetadata & metadata)
@@ -276,16 +291,201 @@ void StorageSharedCatalogMergeTree::loadBucketMap()
 void StorageSharedCatalogMergeTree::startup()
 {
     using namespace SharedCatalog;
+    working_set_task = getContext()->getSchedulePool()->createTask(
+        getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog working set)", [this] { runWorkingSetTask(); });
+
+    /// The applier starts from an empty state at entry 0 of the log. A table whose log is truncated
+    /// (`truncated_below > 0`) needs its snapshot (design section 5.8): the applier reports `Truncated`, the table
+    /// does not serve, and the start from a snapshot of work item `P1.17` loads it and calls `resetFromState`, which
+    /// rebuilds the working set like any other change of the applied state.
     tailer = std::make_unique<CatalogLogTailer>(
         *catalog_paths,
         CatalogLogTailer::RawZooKeeperGetter([node = catalog_node] { return node->getZooKeeper(); }));
+    tailer->setAppliedCallback([this] { working_set_task->schedule(); });
+
+    /// `loadDataParts`: catch up with the log and build the working set before the table is used. Keeper may be
+    /// unavailable while the server starts; the table must still start, it then serves once the background task has
+    /// built the working set, and a query that comes first builds it itself or fails (`syncWorkingSetForQuery`).
+    try
+    {
+        const auto status = tailer->syncAndApplyToTip();
+        if (status == CatalogTailerStatus::Running)
+            syncWorkingSet();
+        else
+            LOG_ERROR(log, "The catalog of the table is not applied at startup (status {}), the table does not serve", static_cast<int>(status));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot load the parts of the table from its catalog at startup, retrying in the background");
+    }
+
     tailer->start();
+    working_set_task->activateAndSchedule();
 }
 
 void StorageSharedCatalogMergeTree::shutdown(bool)
 {
     if (tailer)
         tailer->stop();
+    if (working_set_task)
+        working_set_task->deactivate();
+}
+
+void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const
+{
+    /// The table metadata of the `CREATE_TABLE` group, or of the last `ALTER_METADATA` group (protocol section 5.1).
+    const auto from_catalog = ReplicatedMergeTreeTableMetadata::parseRaw(state.metadata());
+    if (from_catalog.data_format_version != format_version)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The data format version of table {} in its catalog is {}, the table has {}",
+            getStorageID().getNameForLogs(), from_catalog.data_format_version.toUnderType(), format_version.toUnderType());
+}
+
+MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const
+{
+    using namespace SharedCatalog;
+    if (record.kind != CatalogPartKind::Regular)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Part {} of table {} is a patch part, which is not implemented yet for {} (work item P2.8)",
+            record.part_uuid, getStorageID().getNameForLogs(), getName());
+    if (record.storage_type != CatalogPartStorageType::PlainObject)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Part {} of table {} has a manifest in the omap layout, which is not implemented yet (work item P1R.13)",
+            record.part_uuid, getStorageID().getNameForLogs());
+
+    /// The name follows from the record (protocol section 3.1): the block range and level, and the data version as
+    /// the mutation version when it is not the minimum block, as for any `MergeTree` part.
+    MergeTreePartInfo info(
+        record.partition_id,
+        static_cast<Int64>(record.min_block),
+        static_cast<Int64>(record.max_block),
+        record.level,
+        record.data_version == record.min_block ? 0 : static_cast<Int64>(record.data_version));
+    const String name = info.getPartNameV1();
+
+    /// Nothing in storage depends on the name: the part directory is the name only for the paths of the caches.
+    auto part_storage = std::make_shared<DataPartStorageFromManifest>(
+        getRelativeDataPath(), name, manifest_store, Blobset::manifestKey(record.manifest_blobset, record.part_uuid), object_storage);
+
+    auto part = MergeTreeDataPartBuilder(*this, name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
+        .withPartInfo(info)
+        .withPartFormatFromDisk()
+        .build();
+    part->loadColumnsChecksumsIndexes(/*require_columns_checksums=*/ true, /*check_consistency=*/ true);
+
+    /// The record and the manifest are written by the same attempt: a difference is corruption (fail closed).
+    if (part->rows_count != record.rows)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} ({}) of table {} has {} rows in its manifest and {} in its catalog record",
+            name, record.part_uuid, getStorageID().getNameForLogs(), part->rows_count, record.rows);
+    if (part->uuid != UUIDHelpers::Nil && part->uuid != record.part_uuid)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} of table {} has UUID {} in its manifest and {} in its catalog record",
+            name, getStorageID().getNameForLogs(), part->uuid, record.part_uuid);
+    part->uuid = record.part_uuid;
+    part->modification_time = static_cast<time_t>(record.creation_time_sec);
+    return part;
+}
+
+void StorageSharedCatalogMergeTree::syncWorkingSet()
+{
+    using namespace SharedCatalog;
+    std::lock_guard sync_lock(working_set_mutex);
+
+    auto & catalog_tailer = getTailer();
+    const auto applied = catalog_tailer.appliedPosition();
+    if (!applied || applied == working_set_position)
+        return;
+
+    const CatalogState state = catalog_tailer.stateSnapshot();
+    if (!working_set_position)
+        checkCatalogTableMetadata(state);
+
+    const auto & active_records = state.activeParts();
+
+    MapWithMemoryTracking<UUID, DataPartPtr> current;
+    DataPartsVector to_remove;
+    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
+    {
+        if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
+                part->name, getStorageID().getNameForLogs(), part->uuid);
+        if (!active_records.contains(part->uuid))
+            to_remove.push_back(part);
+    }
+
+    /// Loading reads the manifests, outside the parts lock.
+    MutableDataPartsVector to_add;
+    for (const auto & [part_uuid, record] : active_records)
+    {
+        auto it = current.find(part_uuid);
+        if (it == current.end())
+        {
+            to_add.push_back(loadPartFromCatalog(record));
+            continue;
+        }
+        /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
+        if (it->second->info.min_block != static_cast<Int64>(record.min_block) || it->second->info.max_block != static_cast<Int64>(record.max_block)
+            || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
+                it->second->name, part_uuid, getStorageID().getNameForLogs());
+    }
+
+    if (!to_add.empty() || !to_remove.empty())
+    {
+        Transaction transaction(*this, nullptr);
+        auto parts_lock = lockParts();
+        /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one.
+        removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
+        for (auto & part : to_add)
+        {
+            if (!renameTempPartAndAdd(part, transaction, parts_lock, /*rename_in_transaction=*/ false, /*check_table_size_limits=*/ false))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} from the catalog is covered by a part of the working set",
+                    part->name, getStorageID().getNameForLogs());
+        }
+        transaction.commit(parts_lock);
+    }
+
+    working_set_position = state.position();
+    LOG_DEBUG(log, "The working set is at catalog position {}: {} parts loaded, {} parts outdated, {} active",
+        *working_set_position, to_add.size(), to_remove.size(), active_records.size());
+}
+
+void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()
+{
+    using namespace SharedCatalog;
+    auto & catalog_tailer = getTailer();
+    bool built = false;
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        built = working_set_position.has_value();
+    }
+    if (!built)
+        catalog_tailer.syncAndApplyToTip();
+
+    const auto status = catalog_tailer.status();
+    if (status != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The catalog of table {} is not applied (status {}{}): the table does not serve",
+            getStorageID().getNameForLogs(), static_cast<int>(status),
+            status == CatalogTailerStatus::Truncated ? ", the log is truncated and the start from a snapshot is work item P1.17" : "");
+    syncWorkingSet();
+}
+
+void StorageSharedCatalogMergeTree::runWorkingSetTask()
+{
+    try
+    {
+        syncWorkingSet();
+        /// Outdated parts leave memory once no query uses them, never storage (design section 5.6).
+        removeOldPartsFromMemory(/*force=*/ true);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot bring the working set of the table to its catalog");
+        working_set_task->scheduleAfter(1000);
+        return;
+    }
+
+    /// A query still uses an outdated part: come back for it.
+    if (!getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
+        working_set_task->scheduleAfter(1000);
 }
 
 SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
@@ -305,8 +505,10 @@ void StorageSharedCatalogMergeTree::read(
     size_t max_block_size,
     size_t num_streams)
 {
-    /// The parts of the working set. The per-query pin of the catalog position, `scmt_min_catalog_version`, and the
-    /// parts committed by other nodes are the read path of `P1.13`, on top of the catalog loading of `P1.8`.
+    /// The parts of the working set, at least at the position the applier has applied when the query starts. The
+    /// per-query pin of the catalog position and `scmt_min_catalog_version` are the read path of `P1.13`.
+    syncWorkingSetForQuery();
+
     QueryPlanPtr plan = MergeTreeDataSelectExecutor(*this).read(
         column_names,
         storage_snapshot,

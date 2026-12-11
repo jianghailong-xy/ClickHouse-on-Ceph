@@ -76,6 +76,14 @@ CatalogLogTailer::~CatalogLogTailer()
     stop();
 }
 
+void CatalogLogTailer::setAppliedCallback(AppliedCallback callback)
+{
+    std::lock_guard lock(state_mutex);
+    if (started)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The applied callback of CatalogLogTailer for `{}` is set after start", paths.root);
+    applied_callback = std::move(callback);
+}
+
 void CatalogLogTailer::start()
 {
     std::lock_guard lock(state_mutex);
@@ -336,6 +344,8 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
                 }
             }
             state_cv.notify_all();
+            if (applied_callback)
+                applied_callback();
             next_seq = end_seq + 1;
         }
     }
@@ -410,6 +420,8 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
     need_session_recheck = true;
     state_cv.notify_all();
     wake_event->set();
+    if (applied_callback)
+        applied_callback();
 }
 
 void CatalogLogTailer::workerLoop()
