@@ -31,24 +31,199 @@ static struct InitFiu
 /// - PAUSEABLE_ONCE: the failpoint will be blocked one time when pauseFailPoint is called, until disableFailPoint is called.
 /// - PAUSEABLE: the failpoint will be blocked every time when pauseFailPoint is called, until disableFailPoint is called.
 
+/// Generated Class B (`_before`) and Class A (`_after`) failpoints for every `M-*` write of
+/// `design/clickhouse-on-ceph-protocol.md` sections 7-11 (work items `P0.8`, `P1.21`).
+/// Kept in exact sync with `APPLY_FOR_SCMT_PROTOCOL_WRITES` in `CatalogWriteId.h`.
+#define APPLY_FOR_SCMT_WRITE_FAILPOINTS(ONCE) \
+    ONCE(scmt_m_insert_before) \
+    ONCE(scmt_m_insert_after) \
+    ONCE(scmt_m_merge_before) \
+    ONCE(scmt_m_merge_after) \
+    ONCE(scmt_m_part_drop_before) \
+    ONCE(scmt_m_part_drop_after) \
+    ONCE(scmt_m_detach_before) \
+    ONCE(scmt_m_detach_after) \
+    ONCE(scmt_m_drop_detached_before) \
+    ONCE(scmt_m_drop_detached_after) \
+    ONCE(scmt_m_attach_detached_before) \
+    ONCE(scmt_m_attach_detached_after) \
+    ONCE(scmt_m_drop_range_before) \
+    ONCE(scmt_m_drop_range_after) \
+    ONCE(scmt_m_mutation_before) \
+    ONCE(scmt_m_mutation_after) \
+    ONCE(scmt_m_kill_mutation_before) \
+    ONCE(scmt_m_kill_mutation_after) \
+    ONCE(scmt_m_alter_before) \
+    ONCE(scmt_m_alter_after) \
+    ONCE(scmt_m_patch_before) \
+    ONCE(scmt_m_patch_after) \
+    ONCE(scmt_m_intent_before) \
+    ONCE(scmt_m_intent_after) \
+    ONCE(scmt_m_abandon_own_before) \
+    ONCE(scmt_m_abandon_own_after) \
+    ONCE(scmt_m_release_before) \
+    ONCE(scmt_m_release_after) \
+    ONCE(scmt_m_gc_collect_part_before) \
+    ONCE(scmt_m_gc_collect_part_after) \
+    ONCE(scmt_m_gc_delete_before) \
+    ONCE(scmt_m_gc_delete_after) \
+    ONCE(scmt_m_gc_remove_blobset_before) \
+    ONCE(scmt_m_gc_remove_blobset_after) \
+    ONCE(scmt_m_gc_abandon_before) \
+    ONCE(scmt_m_gc_abandon_after) \
+    ONCE(scmt_m_gc_orphan_recheck_before) \
+    ONCE(scmt_m_gc_orphan_recheck_after) \
+    ONCE(scmt_m_gc_released_before) \
+    ONCE(scmt_m_gc_released_after) \
+    ONCE(scmt_m_gc_op_abandon_before) \
+    ONCE(scmt_m_gc_op_abandon_after) \
+    ONCE(scmt_m_gc_op_cleanup_before) \
+    ONCE(scmt_m_gc_op_cleanup_after) \
+    ONCE(scmt_m_gc_generation_before) \
+    ONCE(scmt_m_gc_generation_after) \
+    ONCE(scmt_m_gc_latch_before) \
+    ONCE(scmt_m_gc_latch_after) \
+    ONCE(scmt_m_gc_clock_before) \
+    ONCE(scmt_m_gc_clock_after) \
+    ONCE(scmt_m_op_pin_before) \
+    ONCE(scmt_m_op_pin_after) \
+    ONCE(scmt_m_op_start_before) \
+    ONCE(scmt_m_op_start_after) \
+    ONCE(scmt_m_op_ref_before) \
+    ONCE(scmt_m_op_ref_after) \
+    ONCE(scmt_m_op_commit_attach_before) \
+    ONCE(scmt_m_op_commit_attach_after) \
+    ONCE(scmt_m_op_commit_replace_before) \
+    ONCE(scmt_m_op_commit_replace_after) \
+    ONCE(scmt_m_op_release_before) \
+    ONCE(scmt_m_op_release_after) \
+    ONCE(scmt_m_op_finish_before) \
+    ONCE(scmt_m_op_finish_after) \
+    ONCE(scmt_m_op_done_before) \
+    ONCE(scmt_m_op_done_after) \
+    ONCE(scmt_m_op_abandon_own_before) \
+    ONCE(scmt_m_op_abandon_own_after) \
+    ONCE(scmt_m_op_backup_convert_before) \
+    ONCE(scmt_m_op_backup_convert_after) \
+    ONCE(scmt_m_backup_activate_before) \
+    ONCE(scmt_m_backup_activate_after) \
+    ONCE(scmt_m_backup_delete_before) \
+    ONCE(scmt_m_backup_delete_after) \
+    ONCE(scmt_m_backup_release_before) \
+    ONCE(scmt_m_backup_release_after) \
+    ONCE(scmt_m_backup_finish_before) \
+    ONCE(scmt_m_backup_finish_after) \
+    ONCE(scmt_m_attach_copy_before) \
+    ONCE(scmt_m_attach_copy_after) \
+    ONCE(scmt_m_restore_attach_before) \
+    ONCE(scmt_m_restore_attach_after) \
+    ONCE(scmt_m_snapshot_publish_before) \
+    ONCE(scmt_m_snapshot_publish_after) \
+    ONCE(scmt_m_truncate_before) \
+    ONCE(scmt_m_truncate_after) \
+    ONCE(scmt_m_log_delete_before) \
+    ONCE(scmt_m_log_delete_after) \
+    ONCE(scmt_m_reader_register_before) \
+    ONCE(scmt_m_reader_register_after) \
+    ONCE(scmt_m_reader_update_before) \
+    ONCE(scmt_m_reader_update_after) \
+    ONCE(scmt_m_reader_unregister_before) \
+    ONCE(scmt_m_reader_unregister_after) \
+    ONCE(scmt_m_horizon_advance_before) \
+    ONCE(scmt_m_horizon_advance_after) \
+    ONCE(scmt_m_node_start_before) \
+    ONCE(scmt_m_node_start_after) \
+    ONCE(scmt_m_node_heartbeat_before) \
+    ONCE(scmt_m_node_heartbeat_after) \
+    ONCE(scmt_m_node_remove_before) \
+    ONCE(scmt_m_node_remove_after) \
+    ONCE(scmt_m_leader_candidate_before) \
+    ONCE(scmt_m_leader_candidate_after) \
+    ONCE(scmt_m_bootstrap_before) \
+    ONCE(scmt_m_bootstrap_after) \
+    ONCE(scmt_m_table_create_before) \
+    ONCE(scmt_m_table_create_after) \
+    ONCE(scmt_m_table_drop_before) \
+    ONCE(scmt_m_table_drop_after) \
+    ONCE(scmt_m_table_undrop_before) \
+    ONCE(scmt_m_table_undrop_after) \
+    ONCE(scmt_m_table_purge_before) \
+    ONCE(scmt_m_table_purge_after) \
+    ONCE(scmt_m_assign_before) \
+    ONCE(scmt_m_assign_after) \
+    ONCE(scmt_m_claim_before) \
+    ONCE(scmt_m_claim_after) \
+    ONCE(scmt_m_reassign_before) \
+    ONCE(scmt_m_reassign_after) \
+    ONCE(scmt_m_cancel_before) \
+    ONCE(scmt_m_cancel_after) \
+    ONCE(scmt_m_dedup_cleanup_before) \
+    ONCE(scmt_m_dedup_cleanup_after) \
+    ONCE(scmt_m_dedup_clear_before) \
+    ONCE(scmt_m_dedup_clear_after) \
+    ONCE(scmt_m_bucket_map_before) \
+    ONCE(scmt_m_bucket_map_after)
+
 #define APPLY_FOR_FAILPOINTS(ONCE, REGULAR, PAUSEABLE_ONCE, PAUSEABLE) \
     ONCE(replicated_merge_tree_commit_zk_fail_after_op) \
-    ONCE(scmt_m_intent_after) \
+    APPLY_FOR_SCMT_WRITE_FAILPOINTS(ONCE) \
+    ONCE(scmt_insert_before_intent) \
+    PAUSEABLE_ONCE(scmt_insert_after_intent) \
     ONCE(scmt_insert_before_blob_write) \
     ONCE(scmt_insert_after_blob_write) \
+    ONCE(scmt_insert_blob_write_fail_after_n) \
     ONCE(scmt_insert_between_blobs_and_manifest) \
     ONCE(scmt_insert_after_manifest_write) \
     ONCE(scmt_insert_commit_before_multi) \
     ONCE(scmt_insert_commit_lose_response) \
+    PAUSEABLE_ONCE(scmt_insert_before_ack) \
+    REGULAR(scmt_insert_dedup_conflict) \
+    ONCE(scmt_merge_after_blob_write) \
+    ONCE(scmt_merge_after_manifest_write) \
+    ONCE(scmt_patch_after_blob_write) \
+    ONCE(scmt_patch_after_manifest_write) \
+    ONCE(scmt_attach_copy_after_blob_write) \
+    ONCE(scmt_attach_copy_after_manifest_write) \
+    ONCE(scmt_restore_attach_after_blob_write) \
+    ONCE(scmt_restore_attach_after_manifest_write) \
+    PAUSEABLE_ONCE(scmt_m_insert_late) \
+    PAUSEABLE_ONCE(scmt_m_merge_late) \
+    PAUSEABLE_ONCE(scmt_m_patch_late) \
+    PAUSEABLE_ONCE(scmt_m_drop_range_late) \
+    PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
+    PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
+    PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
+    PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
+    PAUSEABLE_ONCE(scmt_patch_between_p_and_q) \
+    ONCE(scmt_m_op_commit_attach_after_n_batches) \
+    ONCE(scmt_m_op_commit_replace_after_n_batches) \
     REGULAR(scmt_catalog_tailer_drop_watch) \
     ONCE(scmt_catalog_tailer_expire_mid_group) \
     ONCE(scmt_catalog_tailer_fail_mid_group) \
-    ONCE(scmt_m_reader_register_before) \
-    ONCE(scmt_m_reader_register_after) \
-    ONCE(scmt_m_reader_update_after) \
     ONCE(scmt_reader_node_vanished) \
     ONCE(scmt_gc_before_horizon_advance) \
-    ONCE(scmt_m_horizon_advance_after) \
+    PAUSEABLE_ONCE(scmt_gc_between_deleting_and_object_delete) \
+    ONCE(scmt_gc_after_n_object_deletes) \
+    ONCE(scmt_gc_between_object_delete_and_remove_blobset) \
+    PAUSEABLE_ONCE(scmt_gc_orphan_scan_between_list_and_recheck) \
+    REGULAR(scmt_gc_orphan_fraction_trip) \
+    PAUSEABLE_ONCE(scmt_gc_zombie_leader) \
+    PAUSEABLE_ONCE(scmt_op_after_pin) \
+    PAUSEABLE_ONCE(scmt_op_after_ref_batch_k) \
+    PAUSEABLE_ONCE(scmt_op_before_final_commit) \
+    PAUSEABLE_ONCE(scmt_op_after_final_commit) \
+    PAUSEABLE_ONCE(scmt_op_between_release_steps) \
+    ONCE(scmt_snapshot_between_write_and_publish) \
+    PAUSEABLE_ONCE(scmt_node_zombie) \
+    PAUSEABLE_ONCE(scmt_leader_paused_after_win) \
+    ONCE(scmt_table_purge_between_steps) \
+    PAUSEABLE_ONCE(keeper_dispatcher_pause_multi_request) \
+    PAUSEABLE_ONCE(keeper_dispatcher_pause_ephemeral_create) \
+    ONCE(scmt_object_storage_write_error) \
+    ONCE(scmt_object_storage_write_lost_reply) \
+    ONCE(scmt_object_storage_read_error) \
+    ONCE(scmt_object_storage_delete_error) \
+    REGULAR(scmt_object_storage_list_omit_recent) \
     ONCE(replicated_queue_fail_next_entry) \
     ONCE(rados_head_write_lost_reply) \
     ONCE(rados_head_write_retry_with_other_id) \
