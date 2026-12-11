@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 
 #include <Common/Exception.h>
@@ -29,7 +30,6 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int LOGICAL_ERROR;
-    extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
@@ -89,9 +89,11 @@ String GarbageCollectorRoundStats::toString() const
     return fmt::format(
         "leader {}, latched {}, generation {}, tables {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
+        "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "tables purged {}, errors {}",
         leader, latched, generation, tables, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
-        attempts_abandoned, objects_deleted, dedup_hashes_cleared, tables_purged, errors);
+        attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
+        operation_refs_released, released_records_processed, tables_purged, errors);
 }
 
 struct GarbageCollector::Round
@@ -332,6 +334,7 @@ GarbageCollectorRoundStats GarbageCollector::runRound()
     std::erase_if(tables, [&](const auto & item) { return !present.contains(item.first); });
 
     collectAttempts(round);
+    collectReleased(round);
 
     LOG_INFO(log, "GC round done: {}", round.stats.toString());
     return round.stats;
@@ -372,6 +375,9 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         table->tailer = std::make_unique<CatalogLogTailer>(paths, getter);
     }
 
+    /// Before the horizon: an operation abandoned now no longer pins in this round (protocol section 9.6).
+    collectOperations(round, paths, /*purge=*/ false);
+
     auto & tailer = *table->tailer;
     const GcApplyAtLeast apply_at_least = [&](UInt64 position) -> UInt64
     {
@@ -389,7 +395,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     {
         try
         {
-            horizon = advanceGcHorizon(zk, paths, apply_at_least, fence(round));
+            horizon = advanceGcHorizon(zk, paths, apply_at_least, fence(round), parseOperationPin);
         }
         catch (const Exception & e)
         {
@@ -679,6 +685,234 @@ void GarbageCollector::deleteBlobsetObjectsAndNode(Round & round, const UUID & b
     });
 }
 
+void GarbageCollector::collectOperations(Round & round, const CatalogTablePaths & paths, bool purge)
+{
+    round.zk->sync(paths.ops());
+    Strings op_ids;
+    const auto code = round.zk->tryGetChildren(paths.ops(), op_ids);
+    if (code == Coordination::Error::ZNONODE)
+        return;
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, paths.ops());
+
+    for (const auto & op_id : op_ids)
+    {
+        try
+        {
+            collectOperation(round, paths, op_id, purge);
+        }
+        catch (const Exception & e)
+        {
+            if (purge || isRoundEnding(e))
+                throw;
+            if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, *round.zk))
+                throw;
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("Cannot collect multi-step operation {} of `{}`", op_id, paths.root));
+        }
+    }
+}
+
+void GarbageCollector::collectOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, bool purge)
+{
+    const String path = paths.op(op_id);
+    std::optional<int32_t> abandoned_version;
+    retryUnknown(round, "M-GC-OP-ABANDON", [&]
+    {
+        for (size_t retry = 0;; ++retry)
+        {
+            round.zk->sync(path);
+            String data;
+            Coordination::Stat stat;
+            if (!round.zk->tryGet(path, data, &stat))
+                return;
+            auto record = OperationRecord::parse(data);
+            if (record.state == OperationState::Abandoned)
+            {
+                abandoned_version = stat.version;
+                return;
+            }
+
+            /// Owner liveness in Keeper time, as for attempts (protocol section 8.4).
+            if (!purge && !NodeRegistry::isOwnerDead(*round.zk, root, record.owner, round.clock_ms, settings.blobset_owner_timeout_ms))
+                return;
+
+            /// `M-GC-OP-ABANDON` (protocol section 9.6). The versioned `set` changes the operation version, so every later
+            /// `multi` of the owner fails, including the final commit of a zombie owner.
+            record.state = OperationState::Abandoned;
+            record.reason = purge ? "table purged" : "owner dead";
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeSetRequest(path, record.serialize(), stat.version));
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MGcOpAbandon, ops, failed);
+            if (code == Coordination::Error::ZOK)
+            {
+                ++round.stats.operations_abandoned;
+                LOG_INFO(log, "Abandoned multi-step operation {} of `{}` (owner `{}`, incarnation {}): {}",
+                    op_id, paths.root, record.owner.node, record.owner.incarnation, record.reason);
+                continue;
+            }
+            /// The owner changed the record meanwhile (a commit, its own abandonment, the finish): read again.
+            if ((code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE) && retry < settings.max_retries)
+                continue;
+            throw zkutil::KeeperException::fromPath(code, path);
+        }
+    });
+
+    if (abandoned_version)
+        cleanupOperation(round, paths, op_id, *abandoned_version);
+}
+
+void GarbageCollector::cleanupOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, int32_t abandoned_version)
+{
+    const String path = paths.op(op_id);
+    const String ref_id = operationRefId(op_id);
+
+    /// `M-GC-OP-CLEANUP`, per batch. Only GC changes an `abandoned` record, and only the owner (whose writes now fail on
+    /// the operation version) and GC create or remove the batch records and `op-<o>` references, so the reads after
+    /// `sync` are exact.
+    Strings batch_names;
+    const auto list_code = round.zk->tryGetChildren(paths.opBatches(op_id), batch_names);
+    if (list_code != Coordination::Error::ZOK && list_code != Coordination::Error::ZNONODE)
+        throw zkutil::KeeperException::fromPath(list_code, paths.opBatches(op_id));
+
+    for (const auto & name : batch_names)
+    {
+        UInt64 batch = 0;
+        if (!tryParse(batch, name) || std::to_string(batch) != name)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.opBatches(op_id));
+        const String batch_path = paths.opBatch(op_id, batch);
+        retryUnknown(round, "M-GC-OP-CLEANUP", [&]
+        {
+            for (size_t retry = 0;; ++retry)
+            {
+                round.zk->sync(batch_path);
+                String data;
+                if (!round.zk->tryGet(batch_path, data))
+                    return;
+                const auto blobsets = BlobsetListRecord::parse(data).blobsets;
+
+                std::vector<String> ref_paths;
+                ref_paths.reserve(blobsets.size());
+                for (const auto & blobset_uuid : blobsets)
+                    ref_paths.push_back(CatalogPaths::blobsetRefPath(root, blobset_uuid, ref_id));
+                auto refs = round.zk->exists(ref_paths);
+
+                Coordination::Requests ops;
+                ops.emplace_back(zkutil::makeCheckRequest(path, abandoned_version));
+                BlobsetListRecord released;
+                for (size_t i = 0; i < ref_paths.size(); ++i)
+                {
+                    if (refs[i].error == Coordination::Error::ZOK)
+                    {
+                        ops.emplace_back(zkutil::makeRemoveRequest(ref_paths[i], -1));
+                        released.blobsets.push_back(blobsets[i]);
+                    }
+                    else if (refs[i].error != Coordination::Error::ZNONODE)
+                        throw zkutil::KeeperException::fromPath(refs[i].error, ref_paths[i]);
+                }
+                ops.emplace_back(zkutil::makeRemoveRequest(batch_path, -1));
+                if (!released.blobsets.empty())
+                    ops.emplace_back(zkutil::makeCreateRequest(
+                        CatalogPaths::gcReleasedPath(root, operationReleaseId(op_id, batch)), released.serialize(), zkutil::CreateMode::Persistent));
+
+                size_t failed = 0;
+                const auto code = fencedMulti(round, CatalogWriteId::MGcOpCleanup, ops, failed);
+                if (code == Coordination::Error::ZOK)
+                {
+                    round.stats.operation_refs_released += released.blobsets.size();
+                    return;
+                }
+                if (failed == 0)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR,
+                        "Protocol violation: the abandoned operation record {} changed from version {} during its cleanup ({})", path, abandoned_version, code);
+                /// An earlier attempt of GC applied meanwhile: read again.
+                if (code == Coordination::Error::ZNONODE && retry < settings.max_retries)
+                    continue;
+                throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+            }
+        });
+    }
+
+    /// Then the record, which releases nothing more: an `abandoned` record no longer pins (protocol section 9.6).
+    retryUnknown(round, "M-GC-OP-CLEANUP", [&]
+    {
+        for (size_t retry = 0;; ++retry)
+        {
+            round.zk->sync(path);
+            Coordination::Stat stat;
+            if (!round.zk->exists(path, &stat))
+                return;
+            if (stat.version != abandoned_version)
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "Protocol violation: the abandoned operation record {} changed from version {} to {}", path, abandoned_version, stat.version);
+            Coordination::Requests ops;
+            if (round.zk->exists(paths.opBatches(op_id)))
+                ops.emplace_back(zkutil::makeRemoveRequest(paths.opBatches(op_id), -1));
+            ops.emplace_back(zkutil::makeRemoveRequest(path, abandoned_version));
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MGcOpCleanup, ops, failed);
+            if (code == Coordination::Error::ZOK)
+            {
+                ++round.stats.operations_removed;
+                LOG_INFO(log, "Removed the abandoned multi-step operation {} of `{}`", op_id, paths.root);
+                return;
+            }
+            if (code == Coordination::Error::ZNOTEMPTY)
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "Protocol violation: `{}` of the abandoned operation {} got a batch during its cleanup", ops[failed]->getPath(), op_id);
+            if (code == Coordination::Error::ZNONODE && retry < settings.max_retries)
+                continue;
+            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+        }
+    });
+}
+
+void GarbageCollector::collectReleased(Round & round)
+{
+    const String dir = CatalogPaths::gcReleasedDirPath(root);
+    round.zk->sync(dir);
+    Strings release_ids;
+    const auto code = round.zk->tryGetChildren(dir, release_ids);
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, dir);
+
+    for (const auto & release_id : release_ids)
+    {
+        const String path = CatalogPaths::gcReleasedPath(root, release_id);
+        try
+        {
+            String data;
+            if (!round.zk->tryGet(path, data))
+                continue;
+            /// Step 2 for every listed blobset; it returns once the blobset is still referenced, deleted completely, or
+            /// owned by step 3 (protocol section 8.10). An error keeps the record for a later round.
+            for (const auto & blobset_uuid : BlobsetListRecord::parse(data).blobsets)
+                deleteUnreferencedBlobset(round, blobset_uuid);
+
+            retryUnknown(round, "M-GC-RELEASED", [&]
+            {
+                Coordination::Requests ops;
+                ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
+                size_t failed = 0;
+                const auto remove_code = fencedMulti(round, CatalogWriteId::MGcReleased, ops, failed);
+                if (remove_code != Coordination::Error::ZOK && remove_code != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(remove_code, path);
+            });
+            ++round.stats.released_records_processed;
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                throw;
+            if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, *round.zk))
+                throw;
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("Cannot process the release record `{}`", path));
+        }
+    }
+}
+
 void GarbageCollector::collectAttempts(Round & round)
 {
     Strings nodes;
@@ -832,12 +1066,6 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in the purge of table {} after it became `purging`", table_uuid);
     });
 
-    /// Multi-step operations come with `P1.20`; until then the purge refuses to remove references it cannot account for.
-    Strings op_ids;
-    if (zk.tryGetChildren(paths.ops(), op_ids) == Coordination::Error::ZOK && !op_ids.empty())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "The purge of table {} found {} multi-step operations, whose abandonment is not implemented yet (P1.20)", table_uuid, op_ids.size());
-
     /// Step 2 without snapshots (they come with `P1.17`): the log is the only description of the parts that are no
     /// longer in `T/parts` (consumed by a merge, dropped by `DROP PART`), so no entry is removed before every part it
     /// names was collected. The log is never truncated before `P1.17`, so its remaining entries, together with the
@@ -953,6 +1181,12 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
             break;
         LOG_INFO(log, "A node committed into table {} while it was purged (pass {}): collecting its parts", table_uuid, pass + 1);
     }
+
+    /// Step 3: no operation can pin the table any more (`M-OP-PIN` checks `T/log`), so the listing of `T/ops/*` is
+    /// complete. Every operation is abandoned, whether or not its owner is alive, and its references are released through
+    /// `R/gc/released/*`, which this round's `M-GC-RELEASED` processes. An error stops the purge before the subtree is
+    /// removed, so no batch record is lost while its references exist.
+    collectOperations(round, paths, /*purge=*/ true);
 
     /// From here on no commit can add a part (each commit creates a log entry, which now fails with `ZNONODE`). Records
     /// that remain under `T/parts` belong to commits that applied before the log was removed.

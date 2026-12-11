@@ -2055,6 +2055,16 @@ Keeper memory per part low (design section 6).
   string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the
   storage (disk name) and the blob namespace as strings. A state change rewrites only the state byte; `abandoned`
   appends the reason as a string. **`R/nodes/<n>/attempts/<b>`**: format version, then the table UUID.
+- **`T/ops/<o>`** (`P1.20`, section 9.1): format version, the kind byte (`'A'` attach, `'R'` replace, `'B'` backup,
+  `'S'` restore, `'C'` copy), the state byte (`'R'` running, `'C'` committed, `'A'` abandoned; redundant with the
+  operation version, as for part records), the owner's node ID as a string, its incarnation as a varint, its process ID
+  as a string, the pinned position `P` as a varint (only for the pinning kinds attach, replace and backup), the target
+  table UUID (nil if none), the target partitions (a varint count, then strings), the backup ID as a string (empty if
+  none), the restore progress `batch` as a varint, and for `abandoned` the reason as a string. Every change is a
+  versioned `set` of the whole record. `<o>` is a random UUID in its text form.
+- **Blobset lists** (`P1.20`): `T/ops/<o>/batches/<k>`, `R/gc/released/<release_id>` and `R/backups/<id>/batches/<k>`:
+  format version, a varint count, then the blobset UUIDs. `<k>` is the batch number in decimal; the `release_id` of
+  `M-OP-RELEASE` and `M-GC-OP-CLEANUP` is `<o>-<k>`. The containers `T/ops/<o>/batches` have no data.
 - **`T/dedup/<q>/<h>`** (`P1.9`): format version, the blobset UUID, then the part UUID. `<h>` is the block ID of
   `ReplicatedMergeTree` (`<partition>_<hash>`); the container `T/dedup/<q>` has no data.
 - **`R/cluster_id`** (`P1.9`): format version, then a random UUID. **`R/gc_generation`**: format version, then the

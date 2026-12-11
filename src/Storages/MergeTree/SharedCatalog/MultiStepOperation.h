@@ -1,0 +1,247 @@
+#pragma once
+
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
+#include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+
+#include <Common/Logger.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
+#include <Common/ZooKeeper/Types.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <base/types.h>
+#include <base/UUID.h>
+
+#include <functional>
+#include <optional>
+#include <string_view>
+
+namespace DB::SharedCatalog
+{
+
+/// The kind of a multi-step operation record `T/ops/<o>` (protocol section 9.1). `attach`, `replace` and `backup`
+/// live in the source table and pin it (pinning operations); `restore` and `copy` live in the target table and only
+/// guard its commits.
+enum class OperationKind : char
+{
+    Attach = 'A',
+    Replace = 'R',
+    Backup = 'B',
+    Restore = 'S',
+    Copy = 'C',
+};
+
+/// `attach`, `replace`, `backup`: the record pins its table from `M-OP-PIN` until it is removed or abandoned.
+bool isPinningOperationKind(OperationKind kind);
+
+/// The state of `T/ops/<o>` (protocol section 9.1). Every change is a versioned `set` of the record, whose Keeper data
+/// version is the operation version `w` (design section 5.7).
+enum class OperationState : char
+{
+    Running = 'R',
+    Committed = 'C',
+    Abandoned = 'A',
+};
+
+/// The content of `T/ops/<o>` (protocol sections 4.2, 9.1; Appendix A): format version, kind byte, state byte, the
+/// owner's node ID (string), incarnation (varint) and process ID (string), the pinned position `P` (varint, only for a
+/// pinning kind), the target table UUID (nil if none), the target partitions (count, then strings), the backup ID
+/// (string, empty if none), the restore progress `batch` (varint), and for `abandoned` the reason (string).
+struct OperationRecord
+{
+    OperationKind kind = OperationKind::Attach;
+    OperationState state = OperationState::Running;
+    NodeOwner owner;
+    /// `P`, only for a pinning kind.
+    UInt64 pinned = 0;
+    UUID target_table{};
+    VectorWithMemoryTracking<String> target_partitions;
+    String backup_id;
+    UInt64 batch = 0;
+    /// Only for `abandoned`.
+    String reason;
+
+    /// Whether the record holds back `gc_horizon` and log truncation: a pinning kind that is not `abandoned`.
+    bool pins() const { return isPinningOperationKind(kind) && state != OperationState::Abandoned; }
+
+    String serialize() const;
+    /// Throws `UNKNOWN_FORMAT_VERSION` for an unsupported format version and `CORRUPTED_DATA` for a malformed record
+    /// (fail closed).
+    static OperationRecord parse(std::string_view data);
+
+    bool operator==(const OperationRecord & other) const;
+};
+
+/// A list of blobsets: `T/ops/<o>/batches/<k>`, `R/gc/released/<release_id>`, `R/backups/<id>/batches/<k>` (protocol
+/// section 4.2; Appendix A): format version, the count (varint), then the blobset UUIDs.
+struct BlobsetListRecord
+{
+    VectorWithMemoryTracking<UUID> blobsets;
+
+    String serialize() const;
+    static BlobsetListRecord parse(std::string_view data);
+};
+
+/// The `OpPinParser` of `M-HORIZON-ADVANCE` and `M-TRUNCATE` (protocol sections 10.2, 10.5): the pinned position of a
+/// pinning operation that is not abandoned, nullopt otherwise. A record that does not parse throws (fail closed).
+std::optional<UInt64> parseOperationPin(const String & op_id, const String & data);
+
+/// `<ref_id>` of the reference of operation `op_id` (`op-<o>`, protocol section 4.1).
+String operationRefId(const String & op_id);
+/// `<release_id>` of the release record of batch `batch` of operation `op_id` (`<o>-<k>`, protocol section 9.5).
+String operationReleaseId(const String & op_id, UInt64 batch);
+
+struct MultiStepOperationSettings
+{
+    /// The most blobsets one `M-OP-REF` references (`max_parts_per_commit`, design section 5.7).
+    size_t max_blobsets_per_batch = 100;
+    /// Attempts of a write after an unknown outcome or a version conflict (protocol sections 3.7, 9.2).
+    size_t max_retries = 10;
+    /// The upper bound of the random delay before the pin is retried after a conflict on `gc_horizon` or `snapshot`
+    /// (design section 5.9: many nodes register at once).
+    UInt64 pin_retry_jitter_ms = 50;
+    /// The batch after which the pauseable failpoint `scmt_op_after_ref_batch_k` stops the operation (fault-injection
+    /// test plan, section 3.4: "k as a setting").
+    UInt64 pause_after_ref_batch = 0;
+};
+
+/// The owner's side of a multi-step operation (work item `P1.20`; design section 5.7; protocol sections 9.2, 9.3,
+/// 9.5): a persistent record `T_s/ops/<o>` in the source table, whose Keeper data version is the operation version
+/// `w`. Every `multi` of the operation checks or sets `w` (I-OP), so once GC (or the owner) set the record
+/// `abandoned`, every later write of the operation fails, including those of a zombie owner.
+///
+///  - `pin` (`M-OP-PIN`): creates the record with `P = max(A, H)` together with the versioned same-value `set`s of
+///    `gc_horizon` and `snapshot` and a `check` of `T/log`, so the pin is serialized with horizon advances and log
+///    truncation exactly as a reader's registration is (design section 5.9). The caller applies the log up to `P`
+///    before it takes the source parts (`checkSourcePosition`).
+///  - `reference` (`M-OP-REF`): references the source blobsets, each once, in batches, each `multi` with the
+///    operation-version `check`, the batch record `T_s/ops/<o>/batches/<k>` and the references `op-<o>`. A `multi`
+///    with an unknown outcome is re-issued with `CREATE_IF_NOT_EXISTS` for the batch record and the references. There
+///    is no check of the source parts: the pin keeps them from being collected (R3 for operations), and a `ZNONODE` on
+///    a reference is a protocol violation (`LOGICAL_ERROR`, fail closed).
+///  - The final commit is the caller's (`M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` of `P5.4`): it puts
+///    `commitGuard` first into its `multi` and reports the result with `commitApplied`; or `markDone` (`M-OP-DONE`)
+///    ends an operation whose result was committed elsewhere.
+///  - `releaseAndFinish` (`M-OP-RELEASE` per batch, handing the blobsets to GC through `R/gc/released/<o>-<k>`, then
+///    `M-OP-FINISH`), which releases the pin.
+///  - `abandon` (`M-OP-ABANDON-OWN`): ends a failed or cancelled operation; GC cleans it up. The destructor abandons an
+///    operation that was not finished.
+///
+/// A failed operation-version check throws `SCMT_OPERATION_ABANDONED`. Unknown outcomes are resolved as protocol
+/// section 3.7 says; the record is persistent, so a new Keeper session continues the operation.
+class MultiStepOperation
+{
+public:
+    using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
+
+    struct PinRequest
+    {
+        OperationKind kind = OperationKind::Attach;
+        NodeOwner owner;
+        /// `A`: the issuer's applied position of the source table. It must satisfy `A + 1 >= truncated_below`;
+        /// otherwise the issuer loads the snapshot first, and `pin` throws the retryable `SCMT_TABLE_NOT_SERVED`.
+        UInt64 applied_position = 0;
+        UUID target_table{};
+        VectorWithMemoryTracking<String> target_partitions;
+        String backup_id;
+    };
+
+    /// `M-OP-PIN` (protocol section 9.2). Throws `TABLE_IS_DROPPED` if the source table is being purged.
+    static std::unique_ptr<MultiStepOperation> pin(
+        String root,
+        const UUID & table_uuid,
+        PinRequest request,
+        ZooKeeperGetter get_zookeeper,
+        MultiStepOperationSettings settings,
+        LoggerPtr log);
+
+    /// Abandons an operation that is neither finished nor abandoned (`M-OP-ABANDON-OWN`); errors are logged.
+    ~MultiStepOperation();
+
+    MultiStepOperation(const MultiStepOperation &) = delete;
+    MultiStepOperation & operator=(const MultiStepOperation &) = delete;
+
+    const String & id() const { return op_id; }
+    String path() const { return paths.op(op_id); }
+    const CatalogTablePaths & tablePaths() const { return paths; }
+    UInt64 pinnedPosition() const { return record.pinned; }
+    /// The operation version `w` the owner expects.
+    int32_t version() const { return record_version; }
+    OperationState state() const { return record.state; }
+    bool finished() const { return is_finished; }
+    const OperationRecord & currentRecord() const { return record; }
+    /// The blobsets referenced so far, per batch.
+    const MapWithMemoryTracking<UInt64, VectorWithMemoryTracking<UUID>> & referencedBatches() const { return batches; }
+
+    /// The serving gate of the operation (protocol sections 9.2, 10.3): throws `LOGICAL_ERROR` unless the state the
+    /// source parts are taken from is at or above `P`.
+    void checkSourcePosition(UInt64 applied_position) const;
+
+    /// `M-OP-REF` (protocol section 9.3) for the blobsets not referenced yet. Returns how many it referenced.
+    size_t reference(const VectorWithMemoryTracking<UUID> & blobsets);
+
+    /// The guard of a final commit (protocol section 9.4, operation 1): `set T_s/ops/<o> v<w> {state: committed}`.
+    Coordination::RequestPtr commitGuard() const;
+    /// Called after the final commit applied, with the version that `commitGuard` wrote (the `SetResponse` of it).
+    void commitApplied(int32_t new_version);
+    /// Resolves an unknown outcome of a final commit by the guard (protocol sections 3.6, 3.7): `committed` at `w + 1`
+    /// means applied (adopted); `running` at `w` means not applied yet; anything else throws
+    /// `SCMT_OPERATION_ABANDONED`.
+    bool resolveCommitGuard();
+
+    /// `M-OP-DONE` (protocol section 9.5).
+    void markDone();
+
+    /// `M-OP-RELEASE` for every batch, then `M-OP-FINISH` (protocol section 9.5); the operation must be `committed`.
+    /// Returns false if GC abandoned the committed operation meanwhile and took over the cleanup.
+    bool releaseAndFinish();
+
+    /// `M-OP-ABANDON-OWN` (protocol section 9.5). Returns true if this call or an earlier write of GC or the owner
+    /// left the record `abandoned` or removed it.
+    bool abandon(const String & reason);
+
+private:
+    MultiStepOperation(
+        String root_,
+        const UUID & table_uuid_,
+        String op_id_,
+        ZooKeeperGetter get_zookeeper_,
+        MultiStepOperationSettings settings_,
+        LoggerPtr log_);
+
+    void doPin(const PinRequest & request);
+    /// Reads the record after `sync`; nullopt if it is gone.
+    std::optional<std::pair<OperationRecord, int32_t>> readRecord(ZooKeeperWithFaultInjection & zk) const;
+    [[noreturn]] void throwAbandoned(const char * write, const std::optional<std::pair<OperationRecord, int32_t>> & current);
+    struct SetStateOutcome
+    {
+        bool applied = false;
+        /// When not applied: the record and version found (nullopt: the record is gone).
+        std::optional<std::pair<OperationRecord, int32_t>> current;
+    };
+    /// A versioned `set` of the record to `target` (`M-OP-DONE`, `M-OP-ABANDON-OWN`), resolved as protocol section 3.7
+    /// says.
+    SetStateOutcome setState(CatalogWriteId write_id, const OperationRecord & target);
+    /// Returns false if GC took over.
+    bool releaseBatch(UInt64 batch, const VectorWithMemoryTracking<UUID> & blobsets);
+    bool finish();
+
+    const String root;
+    const UUID table_uuid;
+    const CatalogTablePaths paths;
+    const String op_id;
+    const ZooKeeperGetter get_zookeeper;
+    const MultiStepOperationSettings settings;
+    const LoggerPtr log;
+
+    OperationRecord record;
+    int32_t record_version = -1;
+    bool is_finished = false;
+
+    SetWithMemoryTracking<UUID> referenced;
+    MapWithMemoryTracking<UInt64, VectorWithMemoryTracking<UUID>> batches;
+    UInt64 next_batch = 0;
+};
+
+}
