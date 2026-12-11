@@ -192,6 +192,8 @@ static struct InitFiu
     PAUSEABLE_ONCE(scmt_m_merge_late) \
     PAUSEABLE_ONCE(scmt_m_patch_late) \
     PAUSEABLE_ONCE(scmt_m_drop_range_late) \
+    PAUSEABLE_ONCE(scmt_drop_range_before_late_copy) \
+    PAUSEABLE_ONCE(scmt_drop_after_basis) \
     PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \

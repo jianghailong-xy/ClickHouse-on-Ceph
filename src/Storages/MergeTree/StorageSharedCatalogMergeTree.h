@@ -18,6 +18,7 @@ class ICatalogMetaStore;
 class IPartManifestStore;
 class CatalogState;
 struct CatalogPartRecord;
+struct DropCommitRequest;
 }
 
 /** The `SharedCatalogMergeTree` family of table engines (design/clickhouse-on-ceph.md, section 5.1).
@@ -98,6 +99,10 @@ public:
 
     void alter(const AlterCommands & commands, ContextPtr context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
 
+    /// `TRUNCATE` is a table-wide range drop (`M-DROP-RANGE`, work item `P1.14`): one `DROP_RANGE` group that bumps
+    /// `table_fence` and covers every part committed before it.
+    void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder &) override;
+
     /// Refuses `FREEZE` and `UNFREEZE`, delegates the rest to `MergeTreeData`.
     Pipe alterPartition(
         const StorageMetadataPtr & metadata_snapshot,
@@ -165,6 +170,15 @@ private:
         const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
     void startBackgroundMovesIfNeeded() override;
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
+
+    /// Commits a range drop or a part-level drop (work item `P1.14`; protocol sections 7.3, 7.7), waits until this node
+    /// applied it, and brings the working set to it, so that the next query on this node does not see the dropped parts.
+    /// A range drop then clears the deduplication hashes of the dropped partitions (`M-DEDUP-CLEAR`, section 11.6).
+    void commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context);
+
+    /// Applies the catalog log to its tip after `sync` and brings the working set to it: a drop acts on every part
+    /// committed before it, on any node, and `DROP PART` must find a part another node committed.
+    void syncWorkingSetToCatalogTip();
 
     /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
     [[noreturn]] void throwNotImplemented(const char * operation) const;
