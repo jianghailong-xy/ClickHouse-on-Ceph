@@ -15,9 +15,8 @@ scmt_m_abandon_own_after exercised
 scmt_m_insert_before recovered
 scmt_m_insert_after recovered
 scmt_insert_before_ack paused and acknowledged
-scmt_m_insert_late paused in KeeperDispatcher and resumed
 scmt_insert_dedup_conflict handled
-committed_rows	7	98	[11,12,13,14,15,16,17]
+committed_rows	6	81	[11,12,13,14,15,16]
 parts_match_keeper	1
 r1_violations	0
 ibs1_violations	0

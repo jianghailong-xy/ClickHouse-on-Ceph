@@ -3067,16 +3067,23 @@ TEST(KeeperDispatcher, ClassLPauseFailpointsInPutRequest)
     /// 1. Arm `scmt_m_insert_late`: session 1 pauses in `putRequest`, session 2 is NOT blocked (PAUSEABLE_ONCE).
     DB::FailPointInjection::enableFailPoint("scmt_m_insert_late");
 
+    std::atomic<bool> session1_returned{false};
     auto session1_future = std::async(std::launch::async, [&]
     {
-        return keeper_dispatcher.putRequest(make_insert_multi(/*xid=*/ 101), /*session_id=*/ 1, /*use_xid_64=*/ false);
+        const bool ok = keeper_dispatcher.putRequest(make_insert_multi(/*xid=*/ 101), /*session_id=*/ 1, /*use_xid_64=*/ false);
+        /// If `scmt_m_insert_late` did not pause this thread, disabling it wakes `waitForPause` immediately so the
+        /// assertion below fails cleanly instead of hanging.
+        session1_returned.store(true);
+        DB::FailPointInjection::disableFailPoint("scmt_m_insert_late");
+        return ok;
     });
 
     DB::FailPointInjection::waitForPause("scmt_m_insert_late");
+    ASSERT_FALSE(session1_returned.load()) << "scmt_m_insert_late did not pause session 1 in KeeperDispatcher::putRequest";
 
     /// Session 2's re-issued identical `M-INSERT` must enter the queue immediately while session 1 is held.
     ASSERT_TRUE(keeper_dispatcher.putRequest(make_insert_multi(/*xid=*/ 202), /*session_id=*/ 2, /*use_xid_64=*/ false));
-    ASSERT_EQ(session1_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    ASSERT_FALSE(session1_returned.load());
 
     /// Release session 1's late request: it now enters the queue AFTER session 2's request.
     DB::FailPointInjection::notifyFailPoint("scmt_m_insert_late");
@@ -3144,11 +3151,16 @@ TEST(KeeperDispatcher, ClassLPauseFailpointsInPutRequest)
     eph_req->is_ephemeral = true;
     eph_req->xid = 303;
 
+    std::atomic<bool> eph_returned{false};
     auto eph_future = std::async(std::launch::async, [&]
     {
-        return keeper_dispatcher.putRequest(eph_req, /*session_id=*/ 1, /*use_xid_64=*/ false);
+        const bool ok = keeper_dispatcher.putRequest(eph_req, /*session_id=*/ 1, /*use_xid_64=*/ false);
+        eph_returned.store(true);
+        DB::FailPointInjection::disableFailPoint("keeper_dispatcher_pause_ephemeral_create");
+        return ok;
     });
     DB::FailPointInjection::waitForPause("keeper_dispatcher_pause_ephemeral_create");
+    ASSERT_FALSE(eph_returned.load()) << "keeper_dispatcher_pause_ephemeral_create did not pause in KeeperDispatcher::putRequest";
     DB::FailPointInjection::notifyFailPoint("keeper_dispatcher_pause_ephemeral_create");
     ASSERT_TRUE(eph_future.get());
 

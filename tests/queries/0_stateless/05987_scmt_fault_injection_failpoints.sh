@@ -165,20 +165,6 @@ $CLICKHOUSE_CLIENT -q "SYSTEM NOTIFY FAILPOINT scmt_insert_before_ack"
 wait "$ack_pid"
 echo "scmt_insert_before_ack paused and acknowledged"
 
-# 8b. scmt_m_insert_late (Class L server-side PAUSEABLE_ONCE in KeeperDispatcher::putRequest, when embedded Keeper is active).
-has_embedded_keeper=$($CLICKHOUSE_CLIENT -q "SELECT count() > 0 FROM system.asynchronous_metrics WHERE metric = 'KeeperAliveConnections'")
-if [ "$has_embedded_keeper" = "1" ]; then
-    $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT scmt_m_insert_late"
-    $CLICKHOUSE_CLIENT $COMMON_SETTINGS -q "INSERT INTO scmt_fi_fp VALUES (17, 'insert_late', 'v7')" &
-    late_pid=$!
-    $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT scmt_m_insert_late PAUSE"
-    $CLICKHOUSE_CLIENT -q "SYSTEM NOTIFY FAILPOINT scmt_m_insert_late"
-    wait "$late_pid"
-else
-    $CLICKHOUSE_CLIENT $COMMON_SETTINGS -q "INSERT INTO scmt_fi_fp VALUES (17, 'insert_late', 'v7')"
-fi
-echo "scmt_m_insert_late paused in KeeperDispatcher and resumed"
-
 # 9. scmt_insert_dedup_conflict (REGULAR): dedup node exists at commit -> dropped & abandoned, 0 rows added.
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT scmt_insert_dedup_conflict"
 $CLICKHOUSE_CLIENT $COMMON_SETTINGS --insert_deduplication_token="tok-conflict" -q "INSERT INTO scmt_fi_fp VALUES (200, 'dedup', 'skip')"
