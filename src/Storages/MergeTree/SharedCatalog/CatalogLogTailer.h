@@ -65,6 +65,9 @@ public:
     using FaultInjectingZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
     using RawZooKeeperGetter = std::function<zkutil::ZooKeeperPtr()>;
     using StatusCallback = std::function<void(CatalogTailerStatus)>;
+    /// Called without locks after the applied state changed: a group was applied, or `resetFromState` replaced it.
+    /// Must not throw and must not block (it runs on the tailing thread).
+    using AppliedCallback = std::function<void()>;
 
     CatalogLogTailer(
         CatalogTablePaths paths_,
@@ -86,6 +89,10 @@ public:
 
     CatalogLogTailer(const CatalogLogTailer &) = delete;
     CatalogLogTailer & operator=(const CatalogLogTailer &) = delete;
+
+    /// Sets the callback of every change of the applied state (work item `P1.8`: the table rebuilds its working set
+    /// of parts from the applied state). Must be called before `start`; whatever the callback uses must outlive `stop`.
+    void setAppliedCallback(AppliedCallback callback);
 
     /// Starts the background tailing thread.
     void start();
@@ -147,6 +154,7 @@ private:
     const UInt64 retry_backoff_ms;
     const UInt64 watch_fallback_poll_ms;
     const StatusCallback status_callback;
+    AppliedCallback applied_callback;
     LoggerPtr log;
     Coordination::EventPtr wake_event;
 

@@ -719,6 +719,9 @@ void MergeTreeData::releaseTableDiskRoots()
 
 void MergeTreeData::initializeDirectoriesAndFormatVersion(const std::string & relative_data_path_, bool attach, const std::string & date_column_name, bool need_create_directories)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("initializeDirectoriesAndFormatVersion");
+
     auto settings = getSettings();
     if ((*settings)[MergeTreeSetting::table_disk])
     {
@@ -3802,6 +3805,9 @@ bool MergeTreeData::isDiskEligibleForOrphanedPartsSearch(DiskPtr disk) const
 
 void MergeTreeData::loadDataParts(bool skip_sanity_checks, std::optional<std::unordered_set<std::string>> expected_parts)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("loadDataParts");
+
     auto component_guard = Coordination::setCurrentComponent("MergeTreeData::loadDataParts");
     Stopwatch watch;
     LOG_DEBUG(log, "Loading data parts");
@@ -5041,6 +5047,10 @@ static bool isOldPartDirectory(const DiskPtr & disk, const String & directory_pa
 
 size_t MergeTreeData::clearOldTemporaryDirectories(size_t custom_directories_lifetime_seconds, std::span<const std::string_view> valid_prefixes)
 {
+    /// There are no temporary directories: a failed attempt leaves only objects of its blobset, which GC removes.
+    if (!removesPartsFromDisks())
+        return 0;
+
     size_t cleared_count = 0;
 
     cleared_count += clearOldTemporaryDirectories(relative_data_path, custom_directories_lifetime_seconds, valid_prefixes);
@@ -5057,6 +5067,10 @@ size_t MergeTreeData::clearOldTemporaryDirectories(size_t custom_directories_lif
 
 size_t MergeTreeData::clearOldTemporaryDirectories(const String & root_path, size_t custom_directories_lifetime_seconds, std::span<const std::string_view> valid_prefixes)
 {
+    /// There are no temporary directories: a failed attempt leaves only objects of its blobset, which GC removes.
+    if (!removesPartsFromDisks())
+        return 0;
+
     /// If the method is already called from another thread, then we don't need to do anything.
     std::unique_lock lock(clear_old_temporary_directories_mutex, std::defer_lock);
     if (!lock.try_lock())
@@ -5209,6 +5223,80 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::asMutableDeletingPart(const Dat
             "Cannot remove part {}, because it has state: {}", part->name, magic_enum::enum_name(state));
 
     return std::const_pointer_cast<IMergeTreeDataPart>(part);
+}
+
+void MergeTreeData::throwBecausePartsAreNotOnDisks(const char * operation) const
+{
+    throw Exception(ErrorCodes::LOGICAL_ERROR,
+        "{} is called for table {} of engine {}, whose parts are not directories on its disks: they are loaded from "
+        "its catalog and removed by its garbage collection",
+        operation, getStorageID().getNameForLogs(), getName());
+}
+
+size_t MergeTreeData::removeOldPartsFromMemory(bool force)
+{
+    if (removesPartsFromDisks())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "removeOldPartsFromMemory is called for table {}, which removes its parts from its disks",
+            getStorageID().getNameForLogs());
+
+    /// The parts move to `Deleting` and leave the working set, nothing in storage is touched.
+    auto parts = grabOldParts(force);
+    removePartsFinally(parts);
+    return parts.size();
+}
+
+void MergeTreeData::addLoadedPartsToWorkingSet(const MutableDataPartsVector & parts, DataPartsLock & lock)
+{
+    if (removesPartsFromDisks())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "addLoadedPartsToWorkingSet is called for table {}, which loads its parts from its disks",
+            getStorageID().getNameForLogs());
+
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        const auto & part = parts[i];
+        part->assertState({DataPartState::Temporary});
+        if (part->info.getPartitionId() != part->partition.getID(*this))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has partition ID {} in its name and {} in its data",
+                part->name, getStorageID().getNameForLogs(), part->info.getPartitionId(), part->partition.getID(*this));
+
+        const auto hierarchy = getPartHierarchy(part->info, DataPartState::Active, lock);
+        if (hierarchy.duplicate_part || !hierarchy.covering_parts.empty() || !hierarchy.covered_parts.empty() || !hierarchy.intersected_parts.empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded part {} of table {} is a duplicate of, is covered by, covers or intersects an active part",
+                part->name, getStorageID().getNameForLogs());
+
+        for (size_t j = 0; j < i; ++j)
+            if (!parts[j]->info.isDisjoint(part->info))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded parts {} and {} of table {} intersect",
+                    parts[j]->name, part->name, getStorageID().getNameForLogs());
+    }
+
+    /// The insertion into the index can fail on memory: then none of the parts stays in the working set.
+    size_t inserted = 0;
+    try
+    {
+        for (; inserted < parts.size(); ++inserted)
+        {
+            if (!data_parts_indexes.insert(parts[inserted]).second)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded part {} of table {} is already in the working set",
+                    parts[inserted]->name, getStorageID().getNameForLogs());
+        }
+    }
+    catch (...)
+    {
+        for (size_t i = 0; i < inserted; ++i)
+            data_parts_indexes.erase(data_parts_by_info.find(parts[i]->info));
+        throw;
+    }
+
+    for (const auto & part : parts)
+    {
+        modifyPartState(part, DataPartState::Active, lock);
+        addPartContributionToColumnAndSecondaryIndexSizes(part);
+        addPartContributionToDataVolume(part);
+        addPartContributionToUncompressedBytesInPatches(part);
+        if (part->hasLightweightDelete())
+            has_lightweight_delete_parts.store(true);
+    }
 }
 
 MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
@@ -5446,6 +5534,9 @@ catch (...)
 
 void MergeTreeData::clearPartsFromFilesystemImpl(const DataPartsVector & parts, bool throw_on_error, NameSet * parts_failed_to_delete)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("clearPartsFromFilesystemImpl");
+
     NameSet part_names_succeed;
 
     auto get_failed_parts = [&part_names_succeed, &parts_failed_to_delete, &parts] ()
@@ -5481,6 +5572,9 @@ void MergeTreeData::clearPartsFromFilesystemImpl(const DataPartsVector & parts, 
 
 void MergeTreeData::clearPartsFromFilesystemImplMaybeInParallel(const DataPartsVector & parts_to_remove, NameSet * part_names_succeed)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("clearPartsFromFilesystemImplMaybeInParallel");
+
     if (parts_to_remove.empty())
         return;
 
@@ -5729,6 +5823,9 @@ void MergeTreeData::clearPartsFromFilesystemImplMaybeInParallel(const DataPartsV
 
 size_t MergeTreeData::clearPartsFromFilesystemAndRollbackIfError(const DataPartsVector & parts_to_delete, const String & parts_type)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("clearPartsFromFilesystemAndRollbackIfError");
+
     NameSet parts_failed_to_delete;
     clearPartsFromFilesystemImpl(parts_to_delete, false, &parts_failed_to_delete);
 
@@ -5841,6 +5938,10 @@ void MergeTreeData::dropUniqueKeyBitmaps(const DataPartsVector & parts)
 
 size_t MergeTreeData::clearEmptyParts()
 {
+    /// Which parts are active is decided by the shared catalog, not by this replica.
+    if (!removesPartsFromDisks())
+        return 0;
+
     const auto settings = getSettings();
     if (!(*settings)[MergeTreeSetting::remove_empty_parts])
         return 0;
@@ -8622,11 +8723,18 @@ void MergeTreeData::removePartsFromWorkingSet(MergeTreeTransaction * txn, const 
 
     /// Write the removal metadata of the whole batch before touching the part states: without a
     /// transaction a partially applied batch cannot be rolled back, see NonTransactionalRemovalLocks.
-    NonTransactionalRemovalLocks removal_locks;
-    for (const DataPartPtr & part : remove)
-        if (part->version->getInfo().creation_csn != Tx::RolledBackCSN)
-            MergeTreeTransaction::removeOldPart(shared_from_this(), part, txn, LockKind::REMOVAL, &removal_locks);
-    removal_locks.store();
+    /// A table whose parts are not on its disks has no transactions, and its catalog records the removal: nothing is
+    /// written into the part.
+    if (removesPartsFromDisks())
+    {
+        NonTransactionalRemovalLocks removal_locks;
+        for (const DataPartPtr & part : remove)
+            if (part->version->getInfo().creation_csn != Tx::RolledBackCSN)
+                MergeTreeTransaction::removeOldPart(shared_from_this(), part, txn, LockKind::REMOVAL, &removal_locks);
+        removal_locks.store();
+    }
+    else if (txn)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} does not support transactions", getStorageID().getNameForLogs());
 
     for (const DataPartPtr & part : remove)
     {
@@ -9074,6 +9182,9 @@ void MergeTreeData::forcefullyMovePartToDetachedAndRemoveFromMemory(const MergeT
 
 bool MergeTreeData::tryRemovePartImmediately(DataPartPtr && part)
 {
+    if (!removesPartsFromDisks())
+        throwBecausePartsAreNotOnDisks("tryRemovePartImmediately");
+
     DataPartPtr part_to_delete;
     {
         auto lock = lockParts();

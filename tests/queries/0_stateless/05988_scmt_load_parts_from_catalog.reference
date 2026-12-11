@@ -1,0 +1,53 @@
+-- before DETACH
+0_12_12_0	10	1
+0_4_4_0	34	1
+1_6_6_0	33	1
+2_8_8_0	33	1
+7_16_16_0	50	1
+160	116220	159
+	17
+0	20
+1	20
+2	20
+3	20
+4	20
+x	10
+y	17
+yy	16
+-- after ATTACH: the same parts, loaded from the catalog
+0_12_12_0	10
+0_4_4_0	34
+1_6_6_0	33
+2_8_8_0	33
+7_16_16_0	50
+5
+160	116220	159
+	17
+0	20
+1	20
+2	20
+3	20
+4	20
+x	10
+y	17
+yy	16
+5	0
+1003	x
+2049	y
+160	1	1
+1
+160
+-- inserts continue after ATTACH, and deduplication still sees the earlier blocks
+161	119220
+0_12_12_0
+0_4_4_0
+1_20_20_0
+1_6_6_0
+2_8_8_0
+7_16_16_0
+-- a second DETACH / ATTACH
+161	119220	160
+6
+-- an empty table
+0
+1
