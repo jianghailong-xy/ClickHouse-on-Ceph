@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: no-ordinary-database, no-fasttest
+# Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-fasttest: needs Keeper.
+# no-parallel: arms a server-global failpoint, which the applier of a concurrent test's table would hit instead.
 #
 # P1.8 (with the end-to-end coverage of the catalog log applier of P1.4): two catalog nodes share the catalog of one
 # `SharedCatalogMergeTree` table. The server is one node; `clickhouse-local`, with the same Keeper and the same object
