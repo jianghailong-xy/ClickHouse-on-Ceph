@@ -429,17 +429,12 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
     if (!to_add.empty() || !to_remove.empty())
     {
-        Transaction transaction(*this, nullptr);
         auto parts_lock = lockParts();
-        /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one.
+        /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
+        /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
+        /// the new ones again.
         removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
-        for (auto & part : to_add)
-        {
-            if (!renameTempPartAndAdd(part, transaction, parts_lock, /*rename_in_transaction=*/ false, /*check_table_size_limits=*/ false))
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} from the catalog is covered by a part of the working set",
-                    part->name, getStorageID().getNameForLogs());
-        }
-        transaction.commit(parts_lock);
+        addLoadedPartsToWorkingSet(to_add, parts_lock);
     }
 
     working_set_position = state.position();

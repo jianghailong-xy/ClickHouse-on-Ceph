@@ -1483,12 +1483,15 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   the engine is a bug; `IMergeTreeDataPart::removeIfNeeded` rolls back the manifest transaction of a temporary part and
   removes nothing (its objects belong to the attempt's blobset, which GC removes). `removeOldPartsFromMemory` takes
   the place of `grabOldParts` + `clearPartsFromFilesystem`: outdated parts that no query uses leave memory, never storage.
+  `addLoadedPartsToWorkingSet` adds loaded parts as `Active` like `loadDataParts` does, all or none, without the
+  version metadata a `MergeTreeData::Transaction` writes into the part; `removePartsFromWorkingSet` writes no removal
+  metadata into the part either (the engine has no transactions; the catalog records the removal).
 - The working set is built from the applied catalog state, never from the sink or a disk.
   `StorageSharedCatalogMergeTree::syncWorkingSet` compares the active parts of the state (by part UUID) with the
   working set, loads the new ones from their manifests (`DataPartStorageFromManifest`, `P1.6`) under the name of their
   record (protocol 3.1: block range, level, data version as the mutation version when it differs from the minimum
   block), checks the rows and the UUID of the manifest against the record (`CORRUPTED_DATA` otherwise), and applies
-  removals and additions in one change under the parts lock. The applier calls a new `CatalogLogTailer` applied
+  removals and additions under one hold of the parts lock. The applier calls a new `CatalogLogTailer` applied
   callback after every applied group and after `resetFromState`; it schedules the sync on the schedule pool.
 - `startup` is the table's `loadDataParts`: the applier catches up with the log (`syncAndApplyToTip`) and the working
   set is built before the table is used. If Keeper is not available, the table still starts and the background task

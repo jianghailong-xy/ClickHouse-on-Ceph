@@ -5245,6 +5245,60 @@ size_t MergeTreeData::removeOldPartsFromMemory(bool force)
     return parts.size();
 }
 
+void MergeTreeData::addLoadedPartsToWorkingSet(const MutableDataPartsVector & parts, DataPartsLock & lock)
+{
+    if (removesPartsFromDisks())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "addLoadedPartsToWorkingSet is called for table {}, which loads its parts from its disks",
+            getStorageID().getNameForLogs());
+
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        const auto & part = parts[i];
+        part->assertState({DataPartState::Temporary});
+        if (part->info.getPartitionId() != part->partition.getID(*this))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has partition ID {} in its name and {} in its data",
+                part->name, getStorageID().getNameForLogs(), part->info.getPartitionId(), part->partition.getID(*this));
+
+        const auto hierarchy = getPartHierarchy(part->info, DataPartState::Active, lock);
+        if (hierarchy.duplicate_part || !hierarchy.covering_parts.empty() || !hierarchy.covered_parts.empty() || !hierarchy.intersected_parts.empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded part {} of table {} is a duplicate of, is covered by, covers or intersects an active part",
+                part->name, getStorageID().getNameForLogs());
+
+        for (size_t j = 0; j < i; ++j)
+            if (!parts[j]->info.isDisjoint(part->info))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded parts {} and {} of table {} intersect",
+                    parts[j]->name, part->name, getStorageID().getNameForLogs());
+    }
+
+    /// The insertion into the index can fail on memory: then none of the parts stays in the working set.
+    size_t inserted = 0;
+    try
+    {
+        for (; inserted < parts.size(); ++inserted)
+        {
+            if (!data_parts_indexes.insert(parts[inserted]).second)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Loaded part {} of table {} is already in the working set",
+                    parts[inserted]->name, getStorageID().getNameForLogs());
+        }
+    }
+    catch (...)
+    {
+        for (size_t i = 0; i < inserted; ++i)
+            data_parts_indexes.erase(data_parts_by_info.find(parts[i]->info));
+        throw;
+    }
+
+    for (const auto & part : parts)
+    {
+        modifyPartState(part, DataPartState::Active, lock);
+        addPartContributionToColumnAndSecondaryIndexSizes(part);
+        addPartContributionToDataVolume(part);
+        addPartContributionToUncompressedBytesInPatches(part);
+        if (part->hasLightweightDelete())
+            has_lightweight_delete_parts.store(true);
+    }
+}
+
 MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
 {
     DataPartsVector res;
@@ -8669,11 +8723,18 @@ void MergeTreeData::removePartsFromWorkingSet(MergeTreeTransaction * txn, const 
 
     /// Write the removal metadata of the whole batch before touching the part states: without a
     /// transaction a partially applied batch cannot be rolled back, see NonTransactionalRemovalLocks.
-    NonTransactionalRemovalLocks removal_locks;
-    for (const DataPartPtr & part : remove)
-        if (part->version->getInfo().creation_csn != Tx::RolledBackCSN)
-            MergeTreeTransaction::removeOldPart(shared_from_this(), part, txn, LockKind::REMOVAL, &removal_locks);
-    removal_locks.store();
+    /// A table whose parts are not on its disks has no transactions, and its catalog records the removal: nothing is
+    /// written into the part.
+    if (removesPartsFromDisks())
+    {
+        NonTransactionalRemovalLocks removal_locks;
+        for (const DataPartPtr & part : remove)
+            if (part->version->getInfo().creation_csn != Tx::RolledBackCSN)
+                MergeTreeTransaction::removeOldPart(shared_from_this(), part, txn, LockKind::REMOVAL, &removal_locks);
+        removal_locks.store();
+    }
+    else if (txn)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} does not support transactions", getStorageID().getNameForLogs());
 
     for (const DataPartPtr & part : remove)
     {

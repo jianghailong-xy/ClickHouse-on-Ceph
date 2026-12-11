@@ -1156,6 +1156,13 @@ public:
     /// memory, never from storage. Returns the number of removed parts.
     size_t removeOldPartsFromMemory(bool force);
 
+    /// For a table that does not remove its parts from its disks: adds parts that are complete in storage and were
+    /// loaded from outside the table's disks (the catalog of `SharedCatalogMergeTree`) to the working set as `Active`,
+    /// like `loadDataParts` adds the parts it finds. Nothing is written to storage. Every check is done before the
+    /// first part is added, so either all parts are added or none: a part must be `Temporary`, must not intersect,
+    /// cover or be covered by an active part, and the parts must not intersect each other (`LOGICAL_ERROR` otherwise).
+    void addLoadedPartsToWorkingSet(const MutableDataPartsVector & parts, DataPartsLock & lock);
+
     /// Returns old inactive parts that can be deleted. At the same time removes them from the list of parts but not from the disk.
     /// If 'force' - don't wait for old_parts_lifetime.
     DataPartsVector grabOldParts(bool force = false);
