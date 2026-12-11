@@ -34,6 +34,9 @@ yy	16
 5	0
 1003	x
 2049	y
+160	1	1
+1
+160
 -- inserts continue after ATTACH, and deduplication still sees the earlier blocks
 161	119220
 0_12_12_0

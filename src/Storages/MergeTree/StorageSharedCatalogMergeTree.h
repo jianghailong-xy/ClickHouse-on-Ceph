@@ -83,6 +83,13 @@ public:
     /// Transactions are not supported: a commit is a single atomic `multi` in the catalog.
     bool supportsTransactions() const override { return false; }
 
+    /// The totals of the active parts of the working set, which the applier callback keeps at the applied position.
+    /// `totalRows` answers a trivial `count`: it is unknown while the table does not serve, so the query reads instead
+    /// and fails like `read` does, rather than counting a working set that does not follow the catalog.
+    std::optional<UInt64> totalRows(ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytesUncompressed(const Settings & settings) const override;
+
     /// Everything is in the shared catalog: there is no local state to flush or to stop.
     void drop() override {}
 
@@ -171,7 +178,7 @@ private:
     /// Declared before `tailer`: the applier schedules the task until it is stopped.
     BackgroundSchedulePoolTaskHolder working_set_task;
     /// Serializes `syncWorkingSet`; guards `working_set_position`.
-    std::mutex working_set_mutex;
+    mutable std::mutex working_set_mutex;
     /// The applied position the working set was built at; empty before the first build.
     std::optional<UInt64> working_set_position;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;

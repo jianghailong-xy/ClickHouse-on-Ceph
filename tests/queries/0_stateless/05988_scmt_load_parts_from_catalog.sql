@@ -35,6 +35,10 @@ WHERE p.database = currentDatabase() AND p.table = 'scmt_load' AND p.active;
 SELECT count(), sum(k), sum(length(v)) FROM scmt_load;
 SELECT v, count() FROM scmt_load GROUP BY v ORDER BY v SETTINGS optimize_use_projections = 1, force_optimize_projection = 1;
 SELECT k, v FROM scmt_load WHERE k IN (5, 1003, 2049) ORDER BY k;
+-- The totals of the loaded working set: `system.tables` and a trivial `count` answered without reading.
+SELECT total_rows, total_bytes > 0, total_bytes_uncompressed > 0 FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_load';
+SELECT count() FROM (EXPLAIN SELECT count() FROM scmt_load SETTINGS optimize_trivial_count_query = 1) WHERE explain LIKE '%trivial count%';
+SELECT count() FROM scmt_load SETTINGS optimize_trivial_count_query = 1;
 
 SELECT '-- inserts continue after ATTACH, and deduplication still sees the earlier blocks';
 INSERT INTO scmt_load SELECT number, number % 3, toString(number % 5) FROM numbers(100) ORDER BY ALL;

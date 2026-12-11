@@ -1497,7 +1497,11 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   set is built before the table is used. If Keeper is not available, the table still starts and the background task
   or the first query builds the working set. A query brings the working set to the applied position and fails with
   `TABLE_IS_READ_ONLY` while the applier is not running. The sink acknowledges an insert after the working set has
-  loaded its parts, like the parts of any other node (this replaces the local add of `P1.9`).
+  loaded its parts, like the parts of any other node (this replaces the local add of `P1.9`). The working set task is
+  activated only after this startup load.
+- `totalRows`, `totalBytes` and `totalBytesUncompressed` are the totals of the working set (`system.tables`, the
+  trivial `count`). `totalRows` is unknown while the table does not serve, so a trivial `count` reads and fails like
+  any query; `ServerAsynchronousMetrics` skips a table with unknown totals instead of throwing for every table.
 - Snapshots: the applier starts at entry 0. A table whose log is truncated (`truncated_below > 0`) does not serve
   (`Truncated`) until the start from a snapshot of `P1.17` loads the snapshot and calls `resetFromState`; the working
   set then follows like for any other change of the applied state.

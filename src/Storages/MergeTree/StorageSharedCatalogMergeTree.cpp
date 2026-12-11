@@ -533,6 +533,39 @@ void StorageSharedCatalogMergeTree::runWorkingSetTask()
         working_set_task->scheduleAfter(1000);
 }
 
+std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr) const
+{
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        if (!tailer || !working_set_position || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
+            return std::nullopt;
+    }
+
+    UInt64 res = 0;
+    auto lock = readLockParts();
+    for (const auto & part : getDataPartsStateRange(DataPartState::Active, MergeTreePartInfo::Kind::Regular))
+        res += part->rows_count;
+    return res;
+}
+
+std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytes(ContextPtr) const
+{
+    UInt64 res = 0;
+    auto lock = readLockParts();
+    for (const auto & part : getDataPartsStateRange(DataPartState::Active, MergeTreePartInfo::Kind::Regular))
+        res += part->getBytesOnDisk();
+    return res;
+}
+
+std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytesUncompressed(const Settings &) const
+{
+    UInt64 res = 0;
+    auto lock = readLockParts();
+    for (const auto & part : getDataPartsStateRange(DataPartState::Active, MergeTreePartInfo::Kind::Regular))
+        res += part->getBytesUncompressedOnDisk();
+    return res;
+}
+
 SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
 {
     if (!tailer)
