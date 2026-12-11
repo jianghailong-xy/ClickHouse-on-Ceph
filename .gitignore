@@ -223,3 +223,8 @@ ci/praktika/json.html.gz
 /local_disk/
 /local_disk_2/
 /local_disk_3/
+
+# gtest run artifacts at the root
+/lru_cache_test/
+/sw_provider_config_for_test.xml
+/test
