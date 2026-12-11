@@ -75,8 +75,10 @@ $CLICKHOUSE_CLIENT $settings -q "INSERT INTO scmt_sc SELECT number FROM numbers(
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_m_intent_after"
 created=$(new_blobsets "$before")
 echo "$created" | wc -l
-# Bounded by far less than the periodic interval (60 s): only the trigger after the unknown outcome can end it in time.
-for _ in $(seq 1 300); do
+# Bounded in wall-clock time by far less than the periodic interval (60 s): only the trigger after the unknown outcome
+# ends it in time.
+deadline=$((SECONDS + 20))
+while [ "$SECONDS" -lt "$deadline" ]; do
     [ "$(states_of "$created" | grep -c '^W')" == "0" ] && break
     sleep 0.1
 done
