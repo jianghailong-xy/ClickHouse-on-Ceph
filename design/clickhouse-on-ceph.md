@@ -1009,7 +1009,8 @@ Consistency, decided per query:
   exception.
 
 Read-your-writes from a different client connection: the client passes the position returned by its insert
-(`scmt_min_catalog_version`), forwarded to shards; nodes wait until they have applied it.
+(`scmt_min_catalog_version`), forwarded to shards; nodes wait until they have applied it. The client reads that
+position with `scmtCatalogPosition(database, table)` on the node of the insert (`P1.13`).
 
 ### 5.11 Deduplication
 
@@ -1516,9 +1517,40 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   covered parts stay until `M-GC-COLLECT-PART` (`P1.15`); `M-PART-DROP` removes the records itself.
 - `DETACH PART` and `DETACH PARTITION` still throw `NOT_IMPLEMENTED` (`P5.3`).
 - Failpoints added for the tests (fault-injection test plan, section 3.2): `scmt_drop_after_basis` and
-  `scmt_drop_range_before_late_copy`; `scmt_m_drop_range_late` is now used. Tests: `05990_scmt_range_and_part_drops`,
-  `05991_scmt_drops_fault_injection`.
+  `scmt_drop_range_before_late_copy`; `scmt_m_drop_range_late` is now used. Tests: `05993_scmt_range_and_part_drops`,
+  `05994_scmt_drops_fault_injection`.
 - No commit check, fence, rule R1 or horizon rule changed.
+
+### Changes in `P1.13` (read path, per-bucket snapshot with `bucket_count = 1`, 2026-12-11)
+
+- Every table registers its node as a reader at `startup` (`ReaderRegistration` of `P1.12`, up to 10 attempts, then
+  in the background) and removes the reader node at `shutdown` (`M-READER-UNREGISTER`). The node's single
+  `ReaderRegistry` lives in `CatalogNode`; its interval is the server setting
+  `shared_catalog.reader_position_update_interval_ms` (default 30000). `ReaderRegistry::remove` now waits for the
+  worker's round in progress, because the registration refers to the table's applier, which the table destroys next.
+  The registration publishes `BucketMapHolder::oldestEpochInUse` as `bucket_map_epoch`, and an epoch listener writes a
+  new epoch at once (`flushUrgent`, rule 4 of protocol section 10.4.1).
+- Per-query pin (section 5.9): `StorageSharedCatalogMergeTree::getStorageSnapshot` waits until the node applied
+  `scmt_min_catalog_version`, takes the query pin (`acquireQueryPin`), brings the working set to at least the pinned
+  position, and only then captures its parts. The pin and a bucket map lease are held by the storage snapshot and by
+  the query plan's resources until the pipeline is destroyed. A query whose table is not served (not registered, behind
+  the serving gate, after a session loss) fails with the retryable `SCMT_TABLE_NOT_SERVED` at once instead of waiting.
+  When `session_loss_query_grace` expires after a loss, the pin's cancel callback cancels the query with
+  `SCMT_TABLE_NOT_SERVED`. The snapshot is taken under the same rules as `MergeTreeData::getStorageSnapshot` (pinned
+  snapshots of `CREATE MATERIALIZED VIEW ... POPULATE`, the snapshot shared within a query), but never reuses an
+  unpinned one; `read` pins a snapshot it gets without a pin (for example one without data).
+- Read-your-writes (section 5.10): query settings `scmt_min_catalog_version` (0: no bound) and
+  `scmt_min_catalog_version_timeout_ms` (default 60000; on expiry the retryable `TIMEOUT_EXCEEDED`). An insert does
+  not return a value to the client in the native protocol, so the position is read with the new function
+  `scmtCatalogPosition(database, table)`: the node's applied position, which an insert raises to at least its own
+  position before it is acknowledged (section 5.10), so it is a valid lower bound for any node.
+- Missing blobs (section 5.6): the engine's object storage wrapper (`FaultInjectingObjectStorage`) checks, when opening
+  or reading an object fails, whether the object exists; if not, the read fails with the new retryable error
+  `SCMT_BLOB_MISSING` (code 1513), whatever the backend reported. `reportBrokenPart` does nothing for the engine, so a
+  read error never marks a part broken.
+- Parallel replicas are refused on a follower (`SUPPORT_IS_DISABLED`): with the per-bucket snapshot, a bucket is read by
+  one node at one position. Initiator-side forwarding of the initiator's position to shards is `P4.4`.
+- No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.
 
 ### Changes in `P1.8` (`loadDataParts` from the catalog, 2026-12-11)
 

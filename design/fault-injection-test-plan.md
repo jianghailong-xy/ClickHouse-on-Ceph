@@ -84,7 +84,7 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
   keeps the first `multi` back as the lost copy, and `scmt_drop_range_before_late_copy` (P) pauses after the drop is
-  resolved, so the test inserts into the partition before the late copy is sent (`05991_scmt_drops_fault_injection`).
+  resolved, so the test inserts into the partition before the late copy is sent (`05994_scmt_drops_fault_injection`).
 - `scmt_drop_after_basis` (P, `P1.14`): `M-DROP-RANGE` and `M-PART-DROP` pause after their basis is taken; another
   node commits a range drop, a `TRUNCATE`, or drops the same part. The paused commit fails on `CHECK_NOT_EXISTS` of the
   fence, on its versioned `check` or `set`, on `table_fence`, or on the record removal, and retries on a new basis or

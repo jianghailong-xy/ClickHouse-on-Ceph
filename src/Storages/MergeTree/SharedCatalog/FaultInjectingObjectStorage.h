@@ -17,7 +17,10 @@ namespace DB::SharedCatalog
 ///  - `scmt_object_storage_list_omit_recent`: hides objects recently written through this wrapper from `listObjects` /
 ///    `iterate` (eventual listing).
 ///
-/// When no failpoint is enabled, all calls delegate directly to the underlying storage.
+/// When no failpoint is enabled, all calls delegate directly to the underlying storage, except that a read of a blob
+/// that does not exist fails with the retryable `SCMT_BLOB_MISSING` (work item `P1.13`, design section 5.6), whatever
+/// error the underlying storage reports for it: `readObject` checks the existence of the object when opening or reading
+/// it fails.
 class FaultInjectingObjectStorage final : public IObjectStorage
 {
 public:

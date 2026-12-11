@@ -4,6 +4,7 @@
 #include <Common/FailPoint.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/ReadBufferFromFileBase.h>
+#include <IO/ReadBufferFromFileDecorator.h>
 #include <IO/WriteBufferFromFileDecorator.h>
 
 #include <algorithm>
@@ -14,6 +15,9 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int SCMT_BLOB_MISSING;
 }
 
 namespace FailPoints
@@ -32,6 +36,98 @@ namespace DB::SharedCatalog
 
 namespace
 {
+
+/// Called while an exception of a read of `object` is handled. If the object does not exist, throws the retryable
+/// `SCMT_BLOB_MISSING` instead (design section 5.6: a blob missing on read raises a retryable exception and never
+/// marks a part broken). Otherwise, or if the existence cannot be checked, rethrows the original exception.
+[[noreturn]] void rethrowReadError(const IObjectStorage & storage, const StoredObject & object)
+{
+    const auto original = std::current_exception();
+    try
+    {
+        throw;
+    }
+    catch (const Exception & e)
+    {
+        /// Not an error of the object: nothing to check.
+        if (e.code() == ErrorCodes::MEMORY_LIMIT_EXCEEDED || e.code() == ErrorCodes::QUERY_WAS_CANCELLED)
+            throw;
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): every other error is checked below
+    {
+    }
+
+    bool exists = true;
+    try
+    {
+        exists = storage.exists(object);
+    }
+    catch (...)
+    {
+        /// The existence is unknown: report the read error as it is, never guess that the blob is missing.
+        std::rethrow_exception(original);
+    }
+    if (exists)
+        std::rethrow_exception(original);
+
+    throw Exception(ErrorCodes::SCMT_BLOB_MISSING,
+        "Blob {} does not exist in the object storage: its part was removed from the catalog and collected after this "
+        "query started, or the object storage lost it. The part is not marked broken; retry the query. The read failed with: {}",
+        object.remote_path, getExceptionMessage(original, /*with_stacktrace=*/ false));
+}
+
+/// Translates the read errors of a blob that does not exist (see `rethrowReadError`), for reads that fail after the
+/// object was opened.
+class MissingBlobCheckingReadBuffer final : public ReadBufferFromFileDecorator
+{
+public:
+    MissingBlobCheckingReadBuffer(std::unique_ptr<ReadBufferFromFileBase> impl_, ObjectStoragePtr storage_, StoredObject object_)
+        : ReadBufferFromFileDecorator(std::move(impl_), object_.local_path)
+        , storage(std::move(storage_))
+        , object(std::move(object_))
+    {
+    }
+
+    bool nextImpl() override
+    {
+        try
+        {
+            return ReadBufferFromFileDecorator::nextImpl();
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+    off_t seek(off_t off, int whence) override
+    {
+        try
+        {
+            return ReadBufferFromFileDecorator::seek(off, whence);
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+    size_t readBigAt(char * to, size_t n, size_t offset, const std::function<bool(size_t)> & progress_callback) const override
+    {
+        try
+        {
+            return ReadBufferFromFileDecorator::readBigAt(to, n, offset, progress_callback);
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+private:
+    const ObjectStoragePtr storage;
+    const StoredObject object;
+};
 
 class LostReplyWriteBuffer final : public WriteBufferFromFileDecorator
 {
@@ -180,7 +276,16 @@ std::unique_ptr<ReadBufferFromFileBase> FaultInjectingObjectStorage::readObject(
     {
         throw Exception(ErrorCodes::ABORTED, "Injected object storage read error for {}", object.remote_path);
     });
-    return underlying->readObject(object, read_settings, read_hint, use_external_buffer, restrict_seek);
+    std::unique_ptr<ReadBufferFromFileBase> impl;
+    try
+    {
+        impl = underlying->readObject(object, read_settings, read_hint, use_external_buffer, restrict_seek);
+    }
+    catch (...)
+    {
+        rethrowReadError(*underlying, object);
+    }
+    return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object);
 }
 
 std::unique_ptr<WriteBufferFromFileBase> FaultInjectingObjectStorage::writeObject(

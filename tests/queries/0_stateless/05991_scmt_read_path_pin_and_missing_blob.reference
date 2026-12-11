@@ -1,0 +1,14 @@
+-- read-your-writes across nodes: the server reads at the position of the second node's insert
+55
+node2	5	510
+server	50	1225
+-- a running query on the second node keeps its reader's pinned position
+pinned at the query's position: 1
+while the query runs: pinned stays at the query's position: 1, applied moved past it: 1, bucket_map_epoch is the epoch of the map: 1
+after the query: pinned follows applied: 1
+-- a missing blob: a retryable error, the part is not broken
+node2	5	510
+server	56	2731
+SCMT_BLOB_MISSING
+same active parts: 1
+0

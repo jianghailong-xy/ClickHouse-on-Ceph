@@ -17,6 +17,8 @@ class CatalogLogTailer;
 class ICatalogMetaStore;
 class IPartManifestStore;
 class CatalogState;
+class ReaderRegistration;
+class ReaderQueryPin;
 struct CatalogPartRecord;
 struct DropCommitRequest;
 }
@@ -48,6 +50,17 @@ struct DropCommitRequest;
   * is built from the result, and an insert is acknowledged only once its parts are in the working set. Outdated parts
   * leave memory once no query uses them; nothing is removed from storage, there are no temporary directories, and
   * the format version is in the catalog's table metadata, not in `format_version.txt`.
+  *
+  * Work item `P1.13` is the read path with the per-bucket snapshot of design section 5.10 for `bucket_count = 1`. The
+  * node registers as a reader of the table (`ReaderRegistration` of `P1.12`, in the node's `ReaderRegistry`) at
+  * startup. Every query pins the catalog position the node has applied (`getStorageSnapshot`): it waits until the node
+  * has applied `scmt_min_catalog_version`, takes the pin (refused with the retryable `SCMT_TABLE_NOT_SERVED` while the
+  * table is not served: before registration, before the serving gate, after a Keeper session loss), brings the working
+  * set to at least the pinned position, and only then captures its parts. The storage snapshot holds the pin and a
+  * lease on the bucket map until the query ends, so the node's published `pinned` position, and with it `gc_horizon`,
+  * stays at or below the position of the parts the query reads. A query whose pin outlives a session loss by
+  * `session_loss_query_grace` is cancelled. A blob missing on read fails the query with the retryable
+  * `SCMT_BLOB_MISSING` and never marks the part broken.
   */
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
@@ -80,6 +93,20 @@ public:
         size_t num_streams) override;
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
+
+    /// A snapshot of the working set at a pinned catalog position (work item `P1.13`): see the class comment. The
+    /// snapshot holds the pin until the query ends.
+    StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
+
+    /// Never marks a part broken (design section 5.6): the data of a part in the catalog is in the object storage
+    /// exactly once, there is no other replica to fetch it from, and a read error, including a missing blob, is
+    /// reported to the query as it is.
+    void reportBrokenPart(DataPartPtr data_part) const override;
+
+    /// The catalog position this node has applied for the table, or nullopt if the table is not started or its catalog
+    /// is not applied. An insert is acknowledged after the node applied it, so the value read after an insert is at
+    /// least the insert's position: the `scmt_min_catalog_version` of a later query on any node.
+    std::optional<UInt64> appliedCatalogPosition() const;
 
     /// Transactions are not supported: a commit is a single atomic `multi` in the catalog.
     bool supportsTransactions() const override { return false; }
@@ -143,6 +170,15 @@ private:
     /// position. Throws `TABLE_IS_READ_ONLY` while the applier is not running (truncated log, purge, fail-closed stop).
     void syncWorkingSetForQuery();
 
+    /// Waits until the node has applied `scmt_min_catalog_version`, pins the applied position for the query and brings
+    /// the working set to at least that position, then captures the parts of the working set in a storage snapshot
+    /// that holds the pin and a bucket map lease.
+    StorageSnapshotPtr createPinnedStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
+
+    /// Removes the registration from the node's registry, waiting until the registry thread no longer uses it, and
+    /// removes the reader node (`M-READER-UNREGISTER`). Called by `shutdown` and the destructor.
+    void stopReaderRegistration() noexcept;
+
     /// The background task scheduled by the applier: `syncWorkingSet`, and the removal from memory of outdated
     /// parts no query uses any more.
     void runWorkingSetTask();
@@ -196,6 +232,11 @@ private:
     /// The applied position the working set was built at; empty before the first build.
     std::optional<UInt64> working_set_position;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
+    /// The node's registration as a reader of the table (work item `P1.12`), from `startup` on. Declared after
+    /// `tailer`, which it refers to; `shutdown` removes it from the node's registry, which waits until the registry
+    /// thread no longer uses it.
+    std::shared_ptr<SharedCatalog::ReaderRegistration> reader_registration;
+    UInt64 bucket_map_listener_id = 0;
     double keeper_fault_injection_probability = 0.0;
     UInt64 keeper_fault_injection_seed = 0;
 };

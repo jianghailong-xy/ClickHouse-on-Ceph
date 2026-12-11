@@ -1,0 +1,11 @@
+-- the table is served once the node is registered in T/readers
+40
+1
+-- the reader node vanishes: the node registers again, paused by the failpoint, and serves no new query
+SCMT_TABLE_NOT_SERVED
+0
+-- the node registers again under a new reader ID and serves
+40
+1	0
+-- the query that ran during the loss is cancelled after session_loss_query_grace
+SCMT_TABLE_NOT_SERVED

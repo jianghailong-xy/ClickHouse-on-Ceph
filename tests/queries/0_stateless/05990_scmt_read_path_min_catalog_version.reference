@@ -1,0 +1,8 @@
+-- every insert raises the applied position
+1	1
+-- a position the node has applied: the query reads at once
+15	555
+15	555
+-- a position nobody committed: the query waits and fails with a retryable error
+-- the position of other tables
+0

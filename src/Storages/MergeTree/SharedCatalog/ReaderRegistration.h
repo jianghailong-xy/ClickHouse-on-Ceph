@@ -380,6 +380,8 @@ public:
     ReaderRegistry & operator=(const ReaderRegistry &) = delete;
 
     void add(const ReaderRegistrationPtr & registration);
+    /// Removes the registration and waits until the worker no longer uses it (a round of upkeep and flush in progress
+    /// finishes first), so that the caller may destroy what the registration refers to, such as the table's applier.
     void remove(const ReaderRegistrationPtr & registration);
 
     void start();
@@ -431,6 +433,9 @@ private:
     /// Serializes `flush` and `flushUrgent`: two concurrent writers could apply an older value after a newer one, and a
     /// reader node's values must never decrease (protocol section 10.4).
     std::mutex write_mutex;
+
+    /// Held by the worker for one round of upkeep and flush; `remove` takes it to wait for the round.
+    std::mutex round_mutex;
 
     mutable std::mutex mutex;
     VectorWithMemoryTracking<ReaderRegistrationPtr> registrations;
