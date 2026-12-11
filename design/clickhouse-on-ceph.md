@@ -1506,9 +1506,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   table attached; `UNDROP TABLE` writes `M-TABLE-UNDROP` in `DatabaseCatalog::undropTable` under its lock and before
   the metadata file moves back, and fails with `UNKNOWN_TABLE` once `T/dropped` is `purging` or gone
   (`SharedCatalog/TableLifecycle.*`). Other nodes keep serving the table until the purge. The `entry` of `T/dropped` is
-  empty for now: the `Replicated` database integration (`P1.19`) passes the DDL entry. A dropped table whose storage
-  could not be loaded after a restart is attached again by `UNDROP` without `M-TABLE-UNDROP` (the engine is unknown
-  then); GC would purge its catalog.
+  empty for now: the `Replicated` database integration (`P1.19`) passes the DDL entry. After a restart the server
+  loads the storage of a table that is still in the dropped queue from its metadata, so `UNDROP` writes
+  `M-TABLE-UNDROP` as before; when that load fails, the server removes the table's metadata at once and `UNDROP`
+  fails with `UNKNOWN_TABLE`, while GC purges the catalog that stays `dropped`.
 - The purge (`M-TABLE-PURGE`): step 1 sets `purging` (versioned on the `dropped` state GC read, after `drop_delay` in
   Keeper time); then the parts named by the log and by `T/parts` are collected with their blobsets, the log entries are
   removed (`M-LOG-DELETE`) and then `T/log` (`ZNOTEMPTY` restarts the loop), and the rest of the subtree bottom-up in
