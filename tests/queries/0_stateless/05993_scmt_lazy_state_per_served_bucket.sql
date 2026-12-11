@@ -79,6 +79,7 @@ ATTACH TABLE scmt_lazy;
 SELECT epoch, bucket, shard FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_lazy' ORDER BY bucket;
 SELECT count(), groupUniqArray(bucket), sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_lazy' AND active;
 SELECT count(), sum(k) FROM scmt_lazy;
+SELECT '-- bucket 1 moved to the other node: the totals are unknown again';
 SELECT total_rows FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_lazy';
 
 DROP TABLE scmt_lazy SYNC;

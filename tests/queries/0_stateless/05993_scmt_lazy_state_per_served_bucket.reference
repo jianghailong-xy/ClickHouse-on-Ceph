@@ -1,0 +1,35 @@
+-- the initial map: every bucket is served, the parts are in the working set with their bucket
+2	[0]	150
+150	11175
+150
+-- other engines have no bucket
+\N
+-- the map is in the catalog under the table
+1
+-- bucket 0 is served by another node
+2	0	remote	['p45-remote']
+2	1	all	[]
+-- the working set has no part of bucket 0
+0
+-- the trivial count and the totals are not answered from the working set
+\N	\N
+-- queries read bucket 0 cold, exactly
+150	11175	0	99
+150
+0	0
+42	42
+149	149
+0
+-- scmt_system_parts_all_buckets shows the parts of all buckets
+2	[0]	150	2
+-- an insert into a bucket the node does not serve is acknowledged and read
+160	12720
+0
+3	160
+-- bucket 0 served again: its parts are loaded into the working set
+3	0	all
+3	1	remote
+3	[0]	160
+160	12720
+-- bucket 1 moved to the other node: the totals are unknown again
+\N
