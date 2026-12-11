@@ -28,6 +28,7 @@ namespace FailPoints
 {
     extern const char scmt_insert_before_blob_write[];
     extern const char scmt_insert_after_blob_write[];
+    extern const char scmt_insert_blob_write_fail_after_n[];
     extern const char scmt_insert_between_blobs_and_manifest[];
     extern const char scmt_insert_after_manifest_write[];
 }
@@ -43,6 +44,8 @@ struct DataPartStorageFromManifest::State
     bool sealed = false;
     bool aborted = false;
     UInt64 manifest_checksum = 0;
+    UInt64 fail_blob_write_after_n = 1;
+    UInt64 blob_writes = 0;
 };
 
 namespace
@@ -128,7 +131,8 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
 
 DataPartStorageFromManifest::DataPartStorageFromManifest(
     String root_path_, String part_dir_, SharedCatalog::PartManifestStorePtr manifest_store_,
-    SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_)
+    SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_,
+    UInt64 fail_blob_write_after_n_)
     : root_path(std::move(root_path_))
     , part_dir(std::move(part_dir_))
     , object_storage(std::move(object_storage_))
@@ -142,6 +146,7 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
     state->store = std::move(manifest_store_);
     state->journal = std::move(journal_);
     state->part_uuid = part_uuid_;
+    state->fail_blob_write_after_n = std::max<UInt64>(1, fail_blob_write_after_n_);
 }
 
 DataPartStorageFromManifest::DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_)
@@ -491,7 +496,21 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
     else
     {
         key = state->journal->allocateBlob();
+        UInt64 blob_index = 0;
+        UInt64 target_n = 1;
+        {
+            std::lock_guard lock(state->mutex);
+            blob_index = ++state->blob_writes;
+            target_n = state->fail_blob_write_after_n;
+        }
         fiu_do_on(FailPoints::scmt_insert_before_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure before blob write"); });
+        if (blob_index == target_n)
+        {
+            fiu_do_on(FailPoints::scmt_insert_blob_write_fail_after_n,
+            {
+                throw Exception(ErrorCodes::ABORTED, "Injected failure on blob write {}", blob_index);
+            });
+        }
         out = object_storage->writeObject(StoredObject(key), mode, {}, buf_size, settings);
     }
 

@@ -93,7 +93,7 @@ private:
 
     /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
     /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
-    void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata);
+    void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context);
 
     /// The catalog log applier, or an exception if the table is not started or is shut down.
     SharedCatalog::CatalogLogTailer & getTailer() const;
@@ -123,6 +123,8 @@ private:
     std::shared_ptr<SharedCatalog::ICatalogMetaStore> meta_store;
     std::shared_ptr<SharedCatalog::IPartManifestStore> manifest_store;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
+    double keeper_fault_injection_probability = 0.0;
+    UInt64 keeper_fault_injection_seed = 0;
 };
 
 }
