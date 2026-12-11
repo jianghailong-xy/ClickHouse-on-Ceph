@@ -729,6 +729,7 @@
     M(1501, RADOS_ERROR) \
     M(1512, SCMT_TABLE_NOT_SERVED) \
     M(1513, SCMT_BLOB_MISSING) \
+    M(1514, SCMT_OPERATION_ABANDONED) \
     /* Error codes do not have to be contiguous, they only have to be unique - this is checked by a `static_assert` below. */
 
 #ifdef APPLY_FOR_EXTERNAL_ERROR_CODES

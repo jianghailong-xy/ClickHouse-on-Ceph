@@ -42,7 +42,8 @@ String clusterIdPath(const String & root) { return root + "/cluster_id"; }
 String gcGenerationPath(const String & root) { return root + "/gc_generation"; }
 String gcClockPath(const String & root) { return root + "/gc/clock"; }
 String gcLatchPath(const String & root) { return root + "/gc/latch"; }
-String gcReleasedPath(const String & root, const String & release_id) { return root + "/gc/released/" + release_id; }
+String gcReleasedDirPath(const String & root) { return root + "/gc/released"; }
+String gcReleasedPath(const String & root, const String & release_id) { return gcReleasedDirPath(root) + "/" + release_id; }
 String gcLeaderCandidatePrefix(const String & root) { return root + "/leaders/gc/candidate-"; }
 
 String nodePath(const String & root, const String & node_id) { return root + "/nodes/" + node_id; }

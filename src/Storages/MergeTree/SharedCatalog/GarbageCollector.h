@@ -59,6 +59,12 @@ struct GarbageCollectorRoundStats
     UInt64 attempts_abandoned = 0;
     UInt64 objects_deleted = 0;
     UInt64 dedup_hashes_cleared = 0;
+    /// Multi-step operations (`P1.20`): set `abandoned` by GC (`M-GC-OP-ABANDON`), removed after their cleanup
+    /// (`M-GC-OP-CLEANUP`), their `op-<o>` references removed, and release records processed (`M-GC-RELEASED`).
+    UInt64 operations_abandoned = 0;
+    UInt64 operations_removed = 0;
+    UInt64 operation_refs_released = 0;
+    UInt64 released_records_processed = 0;
     UInt64 tables_purged = 0;
     UInt64 errors = 0;
 
@@ -78,7 +84,7 @@ struct BlobsetStorage
 using BlobsetStorageResolver = std::function<BlobsetStorage(const String & storage, const String & objects_namespace)>;
 
 /// The GC leader of one Keeper cluster (work item `P1.15`; design sections 5.6, 5.9, 5.12, 5.16; protocol sections
-/// 8.5–8.8, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6; the orphan scan, the regression checks against
+/// 8.5–8.8, 9.6, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6; the orphan scan, the regression checks against
 /// the meta store and snapshots are `P1.16` and `P1.17`.
 ///
 /// A round (`runRound`), on the leader only (`CatalogLeaderElection` under `R/leaders/gc`):
@@ -88,13 +94,20 @@ using BlobsetStorageResolver = std::function<BlobsetStorage(const String & stora
 ///     round: the leader lost its candidate (a session loss), another round bumped the generation, or the latch is set.
 ///  3. `M-GC-CLOCK`: the round's Keeper time, the `mtime` of `R/gc/clock`, against which owner heartbeats, the age of
 ///     removing groups (`old_parts_lifetime`) and of `T/dropped` are measured. The local clock is never used.
-///  4. Per table: `M-HORIZON-ADVANCE` through GC's own applier of the table's log, then step 1 for every part removed
+///  4. Per table: the multi-step operations (`T/ops/*`, work item `P1.20`, protocol section 9.6): `M-GC-OP-ABANDON` for a
+///     `running` or `committed` operation whose owner is dead in Keeper time, then `M-GC-OP-CLEANUP` of every
+///     `abandoned` one (abandoned by GC or by its owner): per batch record, the removal of its `op-<o>` references with
+///     the operation-version `check`, handing the blobsets to step 2 through `R/gc/released/<o>-<k>`, and finally the
+///     record. Then `M-HORIZON-ADVANCE` through GC's own applier of the table's log, with the pins of the operations that
+///     are not abandoned (`parseOperationPin`), then step 1 for every part removed
 ///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`), `M-DEDUP-CLEAR` for the partitions of
 ///     parts covered by a range drop, and step 2 (`M-GC-DELETE`, the objects of the journal, the journal,
 ///     `M-GC-REMOVE-BLOBSET`) for their blobsets. A table whose `T/dropped` is `purging`, or `dropped` for longer than
 ///     the drop delay, is purged instead (`M-TABLE-PURGE`).
 ///  5. Step 3: the attempts of every node (`R/nodes/*/attempts/*`): `M-GC-ABANDON` for a `writing` blobset whose
 ///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
+///  6. `M-GC-RELEASED`: step 2 for the blobsets of every `R/gc/released/*` record, which is removed once each of them is
+///     still referenced or deleted (protocol section 8.7).
 ///
 /// Objects are deleted only of a blobset read as `deleting` or `abandoned`, which by R1 has no reference and can never
 /// get one, and only keys that name that blobset. Every write's unknown outcome is resolved by reading the state after
@@ -154,6 +167,15 @@ private:
     /// Deletes the objects of the journal, the journal, then `M-GC-REMOVE-BLOBSET`. `data` is the record read with
     /// `version` (2 for `deleting`, 1 for `abandoned`).
     void deleteBlobsetObjectsAndNode(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version);
+
+    /// Multi-step operations of a table (protocol section 9.6). `purge`: every operation is abandoned, whether or not
+    /// its owner is alive (`M-TABLE-PURGE` step 3, protocol section 11.4), and errors propagate.
+    void collectOperations(Round & round, const CatalogTablePaths & paths, bool purge);
+    void collectOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, bool purge);
+    /// `M-GC-OP-CLEANUP` of an `abandoned` record read at version `abandoned_version`.
+    void cleanupOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, int32_t abandoned_version);
+    /// `M-GC-RELEASED` (protocol section 8.7).
+    void collectReleased(Round & round);
 
     void collectAttempts(Round & round);
     void collectAttempt(Round & round, const String & node_id, const String & attempt);

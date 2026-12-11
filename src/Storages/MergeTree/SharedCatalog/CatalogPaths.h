@@ -21,6 +21,8 @@ namespace CatalogPaths
     String gcGenerationPath(const String & root);
     String gcClockPath(const String & root);
     String gcLatchPath(const String & root);
+    /// The parent of the release records (`R/gc/released`).
+    String gcReleasedDirPath(const String & root);
     String gcReleasedPath(const String & root, const String & release_id);
     /// Prefix for the ephemeral sequential GC leader candidate nodes (design section 5.16).
     String gcLeaderCandidatePrefix(const String & root);
