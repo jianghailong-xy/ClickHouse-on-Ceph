@@ -535,6 +535,17 @@ TEST(MultiStepOperation, GcAbandonsOperationsOfDeadOwnersAndZombiesFail)
     EXPECT_EQ(env.zk->tryMulti(commit, responses), Coordination::Error::ZBADVERSION);
     EXPECT_EQ(errorCodeOf([&] { paused->resolveCommitGuard(); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
 
+    /// The same for `M-OP-REF` of a zombie whose record is `abandoned` but not removed yet: it fails on the operation
+    /// version and creates neither a batch record nor a reference.
+    auto referencing = env.pin(/*applied=*/ 0, dead_owner);
+    record = env.record(referencing->id());
+    record.state = OperationState::Abandoned;
+    record.reason = "owner dead";
+    env.zk->set(env.paths.op(referencing->id()), record.serialize(), 0);
+    EXPECT_EQ(errorCodeOf([&] { referencing->reference({later}); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
+    EXPECT_FALSE(env.opRef(later, referencing->id()));
+    EXPECT_TRUE(env.children(env.paths.opBatches(referencing->id())).empty());
+
     live->abandon("test");
     env.gcRound();
     EXPECT_TRUE(env.children(env.paths.ops()).empty());
