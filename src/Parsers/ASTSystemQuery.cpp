@@ -721,6 +721,7 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         case Type::STOP_REPLICATED_DDL_QUERIES:
         case Type::START_REPLICATED_DDL_QUERIES:
         case Type::RECONNECT_ZOOKEEPER:
+        case Type::SCMT_GC:
         case Type::FREE_MEMORY:
         case Type::RESET_DDL_WORKER:
         case Type::DISABLE_ALL_FAILPOINTS:

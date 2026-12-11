@@ -1,0 +1,1050 @@
+#include <Storages/MergeTree/SharedCatalog/GarbageCollector.h>
+
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/DropCommit.h>
+#include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <Core/UUID.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
+
+#include <algorithm>
+
+namespace DB
+{
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
+    extern const int LOGICAL_ERROR;
+    extern const int NOT_IMPLEMENTED;
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
+namespace FailPoints
+{
+    extern const char scmt_gc_zombie_leader[];
+    extern const char scmt_gc_between_deleting_and_object_delete[];
+    extern const char scmt_gc_after_n_object_deletes[];
+    extern const char scmt_gc_between_object_delete_and_remove_blobset[];
+    extern const char scmt_table_purge_between_steps[];
+}
+}
+
+namespace DB::SharedCatalog
+{
+
+namespace
+{
+
+/// The content of `R/gc_generation` (protocol section 4.2), as `M-BOOTSTRAP` writes it.
+UInt64 parseGcGeneration(std::string_view data)
+{
+    if (data.empty() || static_cast<UInt8>(data[0]) != CATALOG_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unsupported format of `gc_generation` ({} bytes)", data.size());
+    ReadBufferFromMemory in(data.data() + 1, data.size() - 1);
+    UInt64 generation = 0;
+    readVarUInt(generation, in);
+    if (!in.eof())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Trailing bytes in `gc_generation`");
+    return generation;
+}
+
+String serializeGcGeneration(UInt64 generation)
+{
+    WriteBufferFromOwnString out;
+    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
+    writeVarUInt(generation, out);
+    return out.str();
+}
+
+/// The fence failed, or the session is gone: the round must stop, never retry.
+bool isRoundEnding(const Exception & e)
+{
+    return e.code() == ErrorCodes::ABORTED;
+}
+
+bool isSessionGone(const Coordination::Exception & e, const ZooKeeperWithFaultInjection & zk)
+{
+    return Coordination::isHardwareError(e.code) && zk.expired();
+}
+
+}
+
+String GarbageCollectorRoundStats::toString() const
+{
+    return fmt::format(
+        "leader {}, latched {}, generation {}, tables {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
+        "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
+        "tables purged {}, errors {}",
+        leader, latched, generation, tables, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
+        attempts_abandoned, objects_deleted, dedup_hashes_cleared, tables_purged, errors);
+}
+
+struct GarbageCollector::Round
+{
+    ZooKeeperWithFaultInjectionPtr zk;
+    Coordination::RequestPtr leader_fence;
+    /// `w_gen`: the version of `R/gc_generation` written by this round's `M-GC-GENERATION`.
+    int32_t generation_version = -1;
+    /// The round's Keeper time (`M-GC-CLOCK`), in milliseconds.
+    Int64 clock_ms = 0;
+    GarbageCollectorRoundStats stats;
+    MapWithMemoryTracking<String, BlobsetStorage> storages;
+};
+
+struct GarbageCollector::TableState
+{
+    std::unique_ptr<CatalogLogTailer> tailer;
+    /// The range drops (`removal_position/partition`) whose deduplication hashes GC cleared already.
+    SetWithMemoryTracking<String> cleared_dedup;
+};
+
+GarbageCollector::GarbageCollector(
+    String root_,
+    NodeOwner owner_,
+    ZooKeeperGetter get_zookeeper_,
+    BlobsetStorageResolver resolve_storage_,
+    GarbageCollectorSettings settings_,
+    LoggerPtr log_)
+    : root(std::move(root_))
+    , owner(std::move(owner_))
+    , get_zookeeper(std::move(get_zookeeper_))
+    , resolve_storage(std::move(resolve_storage_))
+    , settings(std::move(settings_))
+    , log(std::move(log_))
+    , election(root + "/leaders/gc", owner, log)
+{
+}
+
+GarbageCollector::~GarbageCollector() = default;
+
+void GarbageCollector::setWakeCallback(std::function<void()> callback)
+{
+    election.setWakeCallback(std::move(callback));
+}
+
+void GarbageCollector::resign() noexcept
+{
+    try
+    {
+        auto zk = get_zookeeper();
+        if (zk && !zk->expired())
+            election.resign(*zk);
+        else
+            election.reset();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot resign as the GC leader");
+        election.reset();
+    }
+}
+
+Coordination::Requests GarbageCollector::fence(const Round & round) const
+{
+    Coordination::Requests ops;
+    ops.emplace_back(round.leader_fence);
+    ops.emplace_back(zkutil::makeCheckRequest(CatalogPaths::gcGenerationPath(root), round.generation_version));
+    ops.emplace_back(zkutil::makeCheckRequest(CatalogPaths::gcLatchPath(root), -1, /*not_exists=*/ true));
+    return ops;
+}
+
+Coordination::Error GarbageCollector::fencedMulti(
+    Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses_out)
+{
+    Coordination::Requests all = fence(round);
+    const size_t fence_size = all.size();
+    all.insert(all.end(), ops.begin(), ops.end());
+
+    Coordination::Responses responses;
+    const auto code = catalogTryMulti(write_id, *round.zk, all, responses);
+    if (code == Coordination::Error::ZOK)
+    {
+        if (responses_out)
+            responses_out->assign(responses.begin() + fence_size, responses.end());
+        return code;
+    }
+
+    const size_t index = zkutil::getFailedOpIndex(code, responses);
+    if (index < fence_size)
+        throw Exception(ErrorCodes::ABORTED,
+            "GC-FENCE failed on `{}` ({}) in {}: this process is no longer the GC leader of this round, another round "
+            "moved `gc_generation`, or `gc/latch` is set; the round stops",
+            all[index]->getPath(), code, catalogWriteName(write_id));
+    failed = index - fence_size;
+    return code;
+}
+
+void GarbageCollector::checkFence(Round & round)
+{
+    if (!round.zk || round.zk->expired())
+        throw Exception(ErrorCodes::ABORTED, "The Keeper session of the GC round is gone; the round stops");
+    round.zk->sync(root);
+    Coordination::Stat generation_stat;
+    const bool fence_holds = round.zk->exists(round.leader_fence->getPath())
+        && round.zk->exists(CatalogPaths::gcGenerationPath(root), &generation_stat)
+        && generation_stat.version == round.generation_version
+        && !round.zk->exists(CatalogPaths::gcLatchPath(root));
+    if (!fence_holds)
+        throw Exception(ErrorCodes::ABORTED, "GC-FENCE no longer holds; the round stops");
+}
+
+template <typename F>
+auto GarbageCollector::retryUnknown(Round & round, const char * what, F && step)
+{
+    for (size_t attempt = 0;; ++attempt)
+    {
+        try
+        {
+            return step();
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || round.zk->expired() || attempt >= settings.max_retries)
+                throw;
+            /// Unknown outcome (protocol section 3.7): the step reads the state after `sync` and issues what is missing.
+            LOG_INFO(log, "Unknown outcome of {} (attempt {}), reading the state again: {}", what, attempt + 1, e.message());
+        }
+    }
+}
+
+void GarbageCollector::bumpGeneration(Round & round)
+{
+    const String path = CatalogPaths::gcGenerationPath(root);
+    std::optional<UInt64> written;
+    retryUnknown(round, "M-GC-GENERATION", [&]
+    {
+        round.zk->sync(path);
+        Coordination::Stat stat;
+        const UInt64 generation = parseGcGeneration(round.zk->get(path, &stat));
+        /// Only the GC leader writes `gc_generation`: the value we wrote means our write applied (protocol section 3.7).
+        if (written && generation == *written)
+        {
+            round.generation_version = stat.version;
+            round.stats.generation = generation;
+            return;
+        }
+
+        Coordination::Requests ops;
+        ops.emplace_back(round.leader_fence);
+        ops.emplace_back(zkutil::makeCheckRequest(CatalogPaths::gcLatchPath(root), -1, /*not_exists=*/ true));
+        ops.emplace_back(zkutil::makeSetRequest(path, serializeGcGeneration(generation + 1), stat.version));
+        written = generation + 1;
+
+        Coordination::Responses responses;
+        const auto code = catalogTryMulti(CatalogWriteId::MGcGeneration, *round.zk, ops, responses);
+        if (code != Coordination::Error::ZOK)
+            throw Exception(ErrorCodes::ABORTED,
+                "M-GC-GENERATION failed on `{}` ({}): the leadership was lost, the latch is set, or another leader wrote "
+                "`gc_generation`; the round stops",
+                ops[zkutil::getFailedOpIndex(code, responses)]->getPath(), code);
+        round.generation_version = dynamic_cast<const Coordination::SetResponse &>(*responses.at(2)).stat.version;
+        round.stats.generation = generation + 1;
+    });
+}
+
+void GarbageCollector::readClock(Round & round)
+{
+    retryUnknown(round, "M-GC-CLOCK", [&]
+    {
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeSetRequest(CatalogPaths::gcClockPath(root), "format version: 1\nleader: " + owner.node + "\n", -1));
+        Coordination::Responses responses;
+        size_t failed = 0;
+        const auto code = fencedMulti(round, CatalogWriteId::MGcClock, ops, failed, &responses);
+        if (code != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(code, CatalogPaths::gcClockPath(root));
+        round.clock_ms = dynamic_cast<const Coordination::SetResponse &>(*responses.at(0)).stat.mtime;
+    });
+}
+
+GarbageCollectorRoundStats GarbageCollector::runRound()
+{
+    std::lock_guard round_lock(round_mutex);
+
+    Round round;
+    round.zk = get_zookeeper();
+    if (!election.refresh(*round.zk))
+        return round.stats;
+    round.stats.leader = true;
+    round.leader_fence = election.fence();
+
+    round.zk->sync(root);
+    if (round.zk->exists(CatalogPaths::gcLatchPath(root)))
+    {
+        /// Only an operator removes the latch (protocol section 8.5): no deletion until then.
+        LOG_WARNING(log, "GC is latched (`{}` exists): no GC round until an operator removes it", CatalogPaths::gcLatchPath(root));
+        round.stats.latched = true;
+        return round.stats;
+    }
+
+    bumpGeneration(round);
+    /// The adversary "zombie GC leader" (fault-injection plan section 3.3): the leader is paused after it took the
+    /// generation, loses its candidate meanwhile, and continues; every later write of the round fails on `GC-FENCE`.
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_zombie_leader);
+    readClock(round);
+
+    Strings table_names;
+    const auto tables_code = round.zk->tryGetChildren(root + "/tables", table_names);
+    if (tables_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(tables_code, root + "/tables");
+
+    SetWithMemoryTracking<UUID> present;
+    for (const auto & name : table_names)
+    {
+        UUID table_uuid;
+        if (!tryParse(table_uuid, name))
+        {
+            LOG_WARNING(log, "Skipping `{}/tables/{}`: not a table UUID", root, name);
+            continue;
+        }
+        present.insert(table_uuid);
+        ++round.stats.tables;
+        try
+        {
+            collectTable(round, table_uuid);
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                throw;
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("GC of table {} failed", table_uuid));
+            /// A failed fence inside a shared primitive (`advanceGcHorizon`, `M-DEDUP-CLEAR`) ends the round here.
+            checkFence(round);
+        }
+    }
+    /// Tables purged by an earlier leader, or never seen again.
+    std::erase_if(tables, [&](const auto & item) { return !present.contains(item.first); });
+
+    collectAttempts(round);
+
+    LOG_INFO(log, "GC round done: {}", round.stats.toString());
+    return round.stats;
+}
+
+void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
+{
+    const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
+    auto & zk = *round.zk;
+
+    String dropped_data;
+    Coordination::Stat dropped_stat;
+    if (zk.tryGet(paths.dropped(), dropped_data, &dropped_stat))
+    {
+        const auto dropped = CatalogDroppedRecord::parse(dropped_data);
+        if (dropped.state == CatalogTableDropState::Purging)
+        {
+            purgeTable(round, table_uuid, dropped_data, dropped_stat.version, /*already_purging=*/ true);
+            return;
+        }
+        /// The age of the drop in Keeper time (protocol section 11.4).
+        if (dropped.state == CatalogTableDropState::Dropped && round.clock_ms - dropped_stat.mtime >= settings.drop_delay_ms)
+        {
+            purgeTable(round, table_uuid, dropped_data, dropped_stat.version, /*already_purging=*/ false);
+            return;
+        }
+    }
+
+    /// A table being purged by an earlier leader may have lost parts of its subtree already.
+    if (!zk.exists(paths.gcHorizon()) || !zk.exists(paths.log()))
+        return;
+
+    auto & table = tables[table_uuid];
+    if (!table)
+    {
+        table = std::make_unique<TableState>();
+        CatalogLogTailer::FaultInjectingZooKeeperGetter getter = get_zookeeper;
+        table->tailer = std::make_unique<CatalogLogTailer>(paths, getter);
+    }
+
+    auto & tailer = *table->tailer;
+    const GcApplyAtLeast apply_at_least = [&](UInt64 position) -> UInt64
+    {
+        const auto status = tailer.syncAndApplyToTip(settings.max_retries);
+        if (status != CatalogTailerStatus::Running)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "GC's applier of table {} stopped (status {}) below gc_horizon {}", table_uuid, static_cast<int>(status), position);
+        return tailer.appliedPosition().value_or(0);
+    };
+
+    /// `M-HORIZON-ADVANCE` (protocol section 10.5). After a conflict (a registration in between) recompute; whatever
+    /// value `gc_horizon` holds is safe to collect below (I-H1), so an unconfirmed advance falls back to the old value.
+    HorizonAdvanceResult horizon;
+    for (size_t attempt = 0; attempt < 3; ++attempt)
+    {
+        try
+        {
+            horizon = advanceGcHorizon(zk, paths, apply_at_least, fence(round));
+        }
+        catch (const Exception & e)
+        {
+            /// GC's applier stopped: the table is being purged (or its log was truncated).
+            if (e.code() == ErrorCodes::TABLE_IS_READ_ONLY)
+            {
+                LOG_INFO(log, "Skipping table {} in this round: {}", table_uuid, e.message());
+                return;
+            }
+            throw;
+        }
+        if (horizon.status != HorizonAdvanceResult::Status::Conflict)
+            break;
+    }
+    UInt64 collect_below = horizon.old_horizon;
+    if (horizon.status == HorizonAdvanceResult::Status::Advanced || horizon.status == HorizonAdvanceResult::Status::Unchanged)
+        collect_below = horizon.new_horizon;
+    if (horizon.status == HorizonAdvanceResult::Status::Advanced)
+    {
+        ++round.stats.horizons_advanced;
+        LOG_DEBUG(log, "Advanced gc_horizon of table {} from {} to {}", table_uuid, horizon.old_horizon, horizon.new_horizon);
+    }
+
+    collectRemovedParts(round, table_uuid, *table, collect_below);
+}
+
+void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon)
+{
+    const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
+    auto & zk = *round.zk;
+
+    VectorWithMemoryTracking<UUID> collected;
+    /// The partitions of parts covered by a range drop, per removing group (`M-DEDUP-CLEAR`, protocol section 11.6).
+    MapWithMemoryTracking<UInt64, SetWithMemoryTracking<String>> drops;
+
+    for (const auto & [part_uuid, removed] : table.tailer->pendingRemovals())
+    {
+        /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
+        if (removed.removal_position > horizon)
+            continue;
+
+        /// Hygiene: the removing group must be older than `old_parts_lifetime` in Keeper time.
+        if (settings.old_parts_lifetime_ms > 0)
+        {
+            Coordination::Stat entry_stat;
+            if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat)
+                && round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
+                continue;
+        }
+
+        try
+        {
+            collectPart(round, paths, part_uuid, removed.blobsets, /*purge=*/ false);
+            ++round.stats.parts_collected;
+            for (const auto & blobset_uuid : removed.blobsets)
+                deleteUnreferencedBlobset(round, blobset_uuid);
+            if (removed.covered_by_range_drop)
+                drops[removed.removal_position].insert(removed.partition_id);
+            collected.push_back(part_uuid);
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                throw;
+            if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, zk))
+                throw;
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("Cannot collect part {} of table {}", part_uuid, table_uuid));
+        }
+    }
+
+    /// If the issuer of a range drop died before it cleared the deduplication hashes, GC does it (protocol section
+    /// 11.6): the hashes created before the drop's group, with `GC-FENCE` in every `multi`.
+    for (const auto & [position, partitions] : drops)
+    {
+        VectorWithMemoryTracking<String> to_clear;
+        for (const auto & partition_id : partitions)
+            if (!table.cleared_dedup.contains(fmt::format("{}/{}", position, partition_id)))
+                to_clear.push_back(partition_id);
+        if (to_clear.empty())
+            continue;
+        auto zk_ptr = round.zk;
+        round.stats.dedup_hashes_cleared += DropCommit::clearDeduplication(
+            [zk_ptr] { return zk_ptr; }, paths, position, /*table_wide=*/ false, to_clear, settings.max_retries, log, fence(round));
+        for (const auto & partition_id : to_clear)
+            table.cleared_dedup.insert(fmt::format("{}/{}", position, partition_id));
+    }
+
+    /// A part leaves the pending-removal list only once its record, its references and its blobsets are done
+    /// (protocol section 8.10).
+    table.tailer->markPartsCollected(collected);
+}
+
+void GarbageCollector::collectPart(
+    Round & round, const CatalogTablePaths & paths, const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets, bool purge)
+{
+    const String record_path = paths.part(part_uuid);
+    std::vector<String> ref_paths;
+    ref_paths.reserve(blobsets.size());
+    for (const auto & blobset_uuid : blobsets)
+        ref_paths.push_back(CatalogPaths::blobsetRefPath(root, blobset_uuid, toString(part_uuid)));
+
+    retryUnknown(round, "M-GC-COLLECT-PART", [&]
+    {
+        for (size_t attempt = 0;; ++attempt)
+        {
+            /// Existence is read after `sync`: only GC removes these records and references (protocol section 8.6).
+            round.zk->sync(record_path);
+            Coordination::Requests ops;
+            Coordination::Stat record_stat;
+            if (round.zk->exists(record_path, &record_stat))
+            {
+                /// A covered part cannot be detached (`M-DETACH` checks fences); only a purge finds detached records.
+                if (!purge && record_stat.version != 0)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR,
+                        "Protocol violation: the record {} of a part removed from the catalog has version {}", record_path, record_stat.version);
+                ops.emplace_back(zkutil::makeRemoveRequest(record_path, record_stat.version));
+            }
+            auto refs = round.zk->exists(ref_paths);
+            for (size_t i = 0; i < ref_paths.size(); ++i)
+            {
+                if (refs[i].error == Coordination::Error::ZOK)
+                    ops.emplace_back(zkutil::makeRemoveRequest(ref_paths[i], -1));
+                else if (refs[i].error != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(refs[i].error, ref_paths[i]);
+            }
+            if (ops.empty())
+                return;
+
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MGcCollectPart, ops, failed);
+            if (code == Coordination::Error::ZOK)
+                return;
+            /// An earlier attempt of GC applied meanwhile: read again (protocol section 8.6).
+            if (code == Coordination::Error::ZNONODE && attempt < settings.max_retries)
+                continue;
+            if (code == Coordination::Error::ZBADVERSION)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: {} changed its version while GC collected it", ops[failed]->getPath());
+            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+        }
+    });
+}
+
+bool GarbageCollector::deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid)
+{
+    const String path = CatalogPaths::blobsetPath(root, blobset_uuid);
+    return retryUnknown(round, "M-GC-DELETE", [&]() -> bool
+    {
+        for (size_t attempt = 0;; ++attempt)
+        {
+            round.zk->sync(path);
+            String data;
+            Coordination::Stat stat;
+            if (!round.zk->tryGet(path, data, &stat))
+                return true;
+
+            const auto record = BlobsetRecord::parse(data);
+            switch (record.state)
+            {
+                case BlobsetState::Writing:
+                case BlobsetState::Abandoned:
+                    /// Not a blobset of a committed part: step 3 owns it, through its attempt entry.
+                    return false;
+                case BlobsetState::Deleting:
+                    deleteBlobsetObjectsAndNode(round, blobset_uuid, record, stat.version);
+                    ++round.stats.blobsets_deleted;
+                    return true;
+                case BlobsetState::Committed:
+                    break;
+            }
+
+            /// `M-GC-DELETE` (protocol section 8.7): the plain `remove` of `refs` fails while a reference exists (R1).
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeSetRequest(path, BlobsetRecord::withState(data, BlobsetState::Deleting), stat.version));
+            ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(root, blobset_uuid), -1));
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MGcDelete, ops, failed);
+            if (code == Coordination::Error::ZOK)
+                continue;
+            if (failed == 1 && code == Coordination::Error::ZNOTEMPTY)
+            {
+                ++round.stats.blobsets_still_referenced;
+                return false;
+            }
+            /// The state changed in between (an earlier attempt applied): read again.
+            if (failed == 0 && (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE) && attempt < settings.max_retries)
+                continue;
+            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+        }
+    });
+}
+
+BlobsetStorage GarbageCollector::resolveStorage(Round & round, const String & storage, const String & objects_namespace)
+{
+    const String key = storage + '\n' + objects_namespace;
+    auto it = round.storages.find(key);
+    if (it == round.storages.end())
+        it = round.storages.emplace(key, resolve_storage(storage, objects_namespace)).first;
+    return it->second;
+}
+
+void GarbageCollector::deleteBlobsetObjectsAndNode(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version)
+{
+    const bool abandoned = record.state == BlobsetState::Abandoned;
+    if (!abandoned && record.state != BlobsetState::Deleting)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Deleting the objects of blobset {} that is neither `deleting` nor `abandoned`", blobset_uuid);
+    if (version != (abandoned ? 1 : 2))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: blobset {} in state `{}` has version {}",
+            blobset_uuid, static_cast<char>(record.state), version);
+
+    const auto storage = resolveStorage(round, record.storage, record.objects_namespace);
+
+    /// The blobset is `deleting` or `abandoned`, which by R1 has no reference and can never get one: a commit or a
+    /// reference to it fails, whichever way this pause ends.
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_between_deleting_and_object_delete);
+
+    /// Every object of the attempt is recorded in its journal before it is written (design section 5.6). Only keys
+    /// that name this blobset are deleted: a journal naming another blobset's object fails closed.
+    const String journal_key = "journals/" + toString(blobset_uuid);
+    const String blob_prefix = toString(blobset_uuid) + "/";
+    const String manifest_prefix = "manifests/" + toString(blobset_uuid) + "/";
+    StoredObjects blobs;
+    VectorWithMemoryTracking<String> manifests;
+    for (const auto & [key, _] : storage.meta_store->mapRead(journal_key, std::nullopt))
+    {
+        if (key.starts_with(blob_prefix) && key.size() > blob_prefix.size())
+            blobs.emplace_back(key);
+        else if (key.starts_with(manifest_prefix) && key.size() > manifest_prefix.size())
+            manifests.push_back(key);
+        else
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The journal of blobset {} names the object `{}` of another blobset", blobset_uuid, key);
+    }
+
+    /// Deleting a missing object is not an error: a zombie leader, or an earlier round, deleted it already.
+    for (size_t begin = 0; begin < blobs.size(); begin += settings.object_delete_batch)
+    {
+        const size_t end = std::min(blobs.size(), begin + settings.object_delete_batch);
+        storage.object_storage->removeObjectsIfExist(StoredObjects(blobs.begin() + begin, blobs.begin() + end));
+        round.stats.objects_deleted += end - begin;
+        fiu_do_on(FailPoints::scmt_gc_after_n_object_deletes,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after {} object deletes of blobset {}", end, blobset_uuid);
+        });
+    }
+    for (const auto & manifest : manifests)
+    {
+        storage.meta_store->remove(manifest);
+        ++round.stats.objects_deleted;
+    }
+    storage.meta_store->mapRemove(journal_key);
+
+    fiu_do_on(FailPoints::scmt_gc_between_object_delete_and_remove_blobset,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before M-GC-REMOVE-BLOBSET of blobset {}", blobset_uuid);
+    });
+
+    /// `M-GC-REMOVE-BLOBSET` (protocol section 8.7); for `abandoned`, with the attempt entry.
+    const String path = CatalogPaths::blobsetPath(root, blobset_uuid);
+    const String attempt_path = CatalogPaths::nodeAttemptPath(root, record.owner.node, blobset_uuid);
+    retryUnknown(round, "M-GC-REMOVE-BLOBSET", [&]
+    {
+        for (size_t attempt = 0;; ++attempt)
+        {
+            round.zk->sync(path);
+            Coordination::Requests ops;
+            Coordination::Stat stat;
+            if (round.zk->exists(path, &stat))
+            {
+                if (stat.version != version)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: blobset {} changed its version from {} to {} after `{}`",
+                        blobset_uuid, version, stat.version, abandoned ? "abandoned" : "deleting");
+                ops.emplace_back(zkutil::makeRemoveRequest(path, version));
+            }
+            if (abandoned && round.zk->exists(attempt_path))
+                ops.emplace_back(zkutil::makeRemoveRequest(attempt_path, -1));
+            if (ops.empty())
+                return;
+
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MGcRemoveBlobset, ops, failed);
+            if (code == Coordination::Error::ZOK)
+                return;
+            if (code == Coordination::Error::ZNONODE && attempt < settings.max_retries)
+                continue;
+            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+        }
+    });
+}
+
+void GarbageCollector::collectAttempts(Round & round)
+{
+    Strings nodes;
+    const auto code = round.zk->tryGetChildren(root + "/nodes", nodes);
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, root + "/nodes");
+
+    for (const auto & node_id : nodes)
+    {
+        Strings attempts;
+        if (round.zk->tryGetChildren(CatalogPaths::nodeAttemptsPath(root, node_id), attempts) != Coordination::Error::ZOK)
+            continue;
+        for (const auto & attempt : attempts)
+        {
+            try
+            {
+                collectAttempt(round, node_id, attempt);
+            }
+            catch (const Exception & e)
+            {
+                if (isRoundEnding(e))
+                    throw;
+                if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, *round.zk))
+                    throw;
+                ++round.stats.errors;
+                tryLogCurrentException(log, fmt::format("Cannot collect the attempt {} of node `{}`", attempt, node_id));
+            }
+        }
+    }
+}
+
+void GarbageCollector::collectAttempt(Round & round, const String & node_id, const String & attempt)
+{
+    UUID blobset_uuid;
+    if (!tryParse(blobset_uuid, attempt))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Attempt entry `{}` of node `{}` is not a blobset UUID", attempt, node_id);
+    const String path = CatalogPaths::blobsetPath(root, blobset_uuid);
+    const String attempt_path = CatalogPaths::nodeAttemptPath(root, node_id, blobset_uuid);
+
+    retryUnknown(round, "M-GC-ABANDON", [&]
+    {
+        for (size_t retry = 0;; ++retry)
+        {
+            String data;
+            Coordination::Stat stat;
+            if (!round.zk->tryGet(path, data, &stat))
+            {
+                /// The listing and the read are not one snapshot: a removal may have happened in between (8.8).
+                round.zk->sync(attempt_path);
+                if (!round.zk->exists(attempt_path))
+                    return;
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: attempt entry {} without its blobset node", attempt_path);
+            }
+
+            const auto record = BlobsetRecord::parse(data);
+            if (record.owner.node != node_id)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: attempt entry {} names a blobset of node `{}`", attempt_path, record.owner.node);
+
+            switch (record.state)
+            {
+                case BlobsetState::Writing:
+                {
+                    if (stat.version != 0)
+                        throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: `writing` blobset {} has version {}", blobset_uuid, stat.version);
+                    /// Owner liveness in Keeper time: the heartbeat's `mtime` against the round's clock (protocol 8.4).
+                    if (!NodeRegistry::isOwnerDead(*round.zk, root, record.owner, round.clock_ms, settings.blobset_owner_timeout_ms))
+                        return;
+
+                    /// `M-GC-ABANDON` (protocol section 8.8).
+                    Coordination::Requests ops;
+                    ops.emplace_back(zkutil::makeSetRequest(path, BlobsetRecord::withState(data, BlobsetState::Abandoned, "owner dead"), 0));
+                    ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(root, blobset_uuid), -1));
+                    size_t failed = 0;
+                    const auto code = fencedMulti(round, CatalogWriteId::MGcAbandon, ops, failed);
+                    if (code == Coordination::Error::ZOK)
+                    {
+                        ++round.stats.attempts_abandoned;
+                        LOG_INFO(log, "Abandoned blobset {} of dead owner `{}` (incarnation {})", blobset_uuid, record.owner.node, record.owner.incarnation);
+                        continue;
+                    }
+                    /// The owner committed or abandoned meanwhile: read again.
+                    if (failed == 0 && code == Coordination::Error::ZBADVERSION && retry < settings.max_retries)
+                    {
+                        round.zk->sync(path);
+                        continue;
+                    }
+                    if (failed == 1 && code == Coordination::Error::ZNOTEMPTY)
+                        throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: the `writing` blobset {} has references", blobset_uuid);
+                    throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+                }
+                case BlobsetState::Abandoned:
+                    deleteBlobsetObjectsAndNode(round, blobset_uuid, record, stat.version);
+                    ++round.stats.blobsets_deleted;
+                    return;
+                case BlobsetState::Committed:
+                case BlobsetState::Deleting:
+                {
+                    /// `COMMIT-BLOBSET` removes the entry in the same `multi`: re-read it after `sync` (8.8).
+                    round.zk->sync(attempt_path);
+                    if (!round.zk->exists(attempt_path))
+                        return;
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: attempt entry {} next to a `{}` blobset",
+                        attempt_path, record.state == BlobsetState::Committed ? "committed" : "deleting");
+                }
+            }
+        }
+    });
+}
+
+void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging)
+{
+    const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
+    auto & zk = *round.zk;
+
+    if (!already_purging)
+    {
+        /// Step 1, the point of no return: `UNDROP` fails from here on (protocol section 11.4).
+        auto record = CatalogDroppedRecord::parse(dropped_data);
+        record.state = CatalogTableDropState::Purging;
+        const bool proceed = retryUnknown(round, "M-TABLE-PURGE", [&]() -> bool
+        {
+            zk.sync(paths.dropped());
+            String current;
+            Coordination::Stat stat;
+            if (!zk.tryGet(paths.dropped(), current, &stat))
+                return false;
+            const auto current_record = CatalogDroppedRecord::parse(current);
+            if (current_record.state == CatalogTableDropState::Purging)
+                return true;
+            /// An `UNDROP` or a later `DROP` in between: decide again in a later round.
+            if (stat.version != dropped_version || current_record != CatalogDroppedRecord::parse(dropped_data))
+                return false;
+
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), record.serialize(), dropped_version));
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MTablePurge, ops, failed);
+            if (code == Coordination::Error::ZOK)
+                return true;
+            if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
+                return false;
+            throw zkutil::KeeperException::fromPath(code, paths.dropped());
+        });
+        if (!proceed)
+            return;
+        LOG_INFO(log, "Purging dropped table {}", table_uuid);
+    }
+
+    fiu_do_on(FailPoints::scmt_table_purge_between_steps,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in the purge of table {} after it became `purging`", table_uuid);
+    });
+
+    /// Multi-step operations come with `P1.20`; until then the purge refuses to remove references it cannot account for.
+    Strings op_ids;
+    if (zk.tryGetChildren(paths.ops(), op_ids) == Coordination::Error::ZOK && !op_ids.empty())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "The purge of table {} found {} multi-step operations, whose abandonment is not implemented yet (P1.20)", table_uuid, op_ids.size());
+
+    /// Step 2 without snapshots (they come with `P1.17`): the log is the only description of the parts that are no
+    /// longer in `T/parts` (consumed by a merge, dropped by `DROP PART`), so no entry is removed before every part it
+    /// names was collected. The log is never truncated before `P1.17`, so its remaining entries, together with the
+    /// records under `T/parts`, name every part that can still hold a reference. Every part is collected without the
+    /// horizon condition: the table is dropped (protocol section 11.4, step 4). Then the entries are removed and
+    /// `T/log` itself; `ZNOTEMPTY` means a lagging node committed meanwhile, and its parts are collected next.
+    for (size_t pass = 0;; ++pass)
+    {
+        zk.sync(paths.log());
+        Strings entries;
+        const auto log_code = zk.tryGetChildren(paths.log(), entries);
+        if (log_code == Coordination::Error::ZNONODE)
+            break;
+        if (log_code != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(log_code, paths.log());
+
+        std::vector<std::pair<UInt64, String>> sequences;
+        for (const auto & name : entries)
+        {
+            const auto sequence = CatalogPaths::tryParseLogEntrySequence(name);
+            if (!sequence)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.log());
+            sequences.emplace_back(*sequence, paths.logEntry(*sequence));
+        }
+        std::sort(sequences.begin(), sequences.end());
+
+        MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> parts;
+        auto add_part = [&](const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets)
+        {
+            auto & known = parts[part_uuid];
+            for (const auto & blobset_uuid : blobsets)
+                if (std::find(known.begin(), known.end(), blobset_uuid) == known.end())
+                    known.push_back(blobset_uuid);
+        };
+
+        std::vector<String> entry_paths;
+        for (const auto & [_, entry_path] : sequences)
+            entry_paths.push_back(entry_path);
+        for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
+        {
+            const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
+            auto responses = zk.tryGet(std::vector<String>(entry_paths.begin() + begin, entry_paths.begin() + end));
+            for (size_t i = 0; i < responses.size(); ++i)
+            {
+                if (responses[i].error != Coordination::Error::ZOK)
+                    throw zkutil::KeeperException::fromPath(responses[i].error, entry_paths[begin + i]);
+                if (catalogLogEntryKind(responses[i].data) == CatalogLogEntryKind::PartNode)
+                {
+                    const auto part = CatalogPartRecord::parse(responses[i].data);
+                    add_part(part.part_uuid, part.blobsets);
+                }
+            }
+        }
+
+        Strings records;
+        if (zk.tryGetChildren(paths.parts(), records) == Coordination::Error::ZOK)
+        {
+            for (const auto & name : records)
+            {
+                UUID part_uuid;
+                if (!tryParse(part_uuid, name))
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.parts());
+                String data;
+                if (zk.tryGet(paths.part(part_uuid), data))
+                    add_part(part_uuid, CatalogPartStateRecord::parse(data).blobsets);
+            }
+        }
+
+        for (const auto & [part_uuid, blobsets] : parts)
+        {
+            collectPart(round, paths, part_uuid, blobsets, /*purge=*/ true);
+            ++round.stats.parts_collected;
+            for (const auto & blobset_uuid : blobsets)
+                deleteUnreferencedBlobset(round, blobset_uuid);
+        }
+
+        /// `M-LOG-DELETE` of every listed entry: each group was created by one `multi`, so the listing has whole groups.
+        for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
+        {
+            const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
+            std::vector<String> batch(entry_paths.begin() + begin, entry_paths.begin() + end);
+            retryUnknown(round, "M-LOG-DELETE", [&]
+            {
+                while (!batch.empty())
+                {
+                    Coordination::Requests ops;
+                    for (const auto & entry_path : batch)
+                        ops.emplace_back(zkutil::makeRemoveRequest(entry_path, -1));
+                    size_t failed = 0;
+                    const auto code = fencedMulti(round, CatalogWriteId::MLogDelete, ops, failed);
+                    if (code == Coordination::Error::ZOK)
+                        return;
+                    if (code != Coordination::Error::ZNONODE)
+                        throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+                    batch.erase(batch.begin() + failed);
+                }
+            });
+        }
+
+        const bool log_removed = retryUnknown(round, "M-TABLE-PURGE", [&]() -> bool
+        {
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeRemoveRequest(paths.log(), -1));
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MTablePurge, ops, failed);
+            if (code == Coordination::Error::ZOK || code == Coordination::Error::ZNONODE)
+                return true;
+            if (code == Coordination::Error::ZNOTEMPTY)
+                return false;
+            throw zkutil::KeeperException::fromPath(code, paths.log());
+        });
+        if (log_removed)
+            break;
+        LOG_INFO(log, "A node committed into table {} while it was purged (pass {}): collecting its parts", table_uuid, pass + 1);
+    }
+
+    /// From here on no commit can add a part (each commit creates a log entry, which now fails with `ZNONODE`). Records
+    /// that remain under `T/parts` belong to commits that applied before the log was removed.
+    Strings records;
+    if (zk.tryGetChildren(paths.parts(), records) == Coordination::Error::ZOK)
+    {
+        for (const auto & name : records)
+        {
+            UUID part_uuid;
+            String data;
+            if (!tryParse(part_uuid, name) || !zk.tryGet(paths.part(part_uuid), data))
+                continue;
+            const auto blobsets = CatalogPartStateRecord::parse(data).blobsets;
+            collectPart(round, paths, part_uuid, blobsets, /*purge=*/ true);
+            ++round.stats.parts_collected;
+            for (const auto & blobset_uuid : blobsets)
+                deleteUnreferencedBlobset(round, blobset_uuid);
+        }
+    }
+
+    /// Step 6: the rest of the subtree, including the `readers/*` of lagging nodes. There are no snapshots yet (`P1.17`).
+    removeSubtree(round, paths.root);
+    tables.erase(table_uuid);
+    ++round.stats.tables_purged;
+    LOG_INFO(log, "Purged dropped table {}", table_uuid);
+}
+
+void GarbageCollector::removeSubtree(Round & round, const String & path)
+{
+    auto & zk = *round.zk;
+    for (size_t pass = 0;; ++pass)
+    {
+        zk.sync(path);
+        /// Post-order: children before their parent.
+        std::vector<String> order;
+        std::vector<std::pair<String, bool>> stack{{path, false}};
+        while (!stack.empty())
+        {
+            auto [current, expanded] = stack.back();
+            stack.pop_back();
+            if (expanded)
+            {
+                order.push_back(current);
+                continue;
+            }
+            Strings children;
+            const auto code = zk.tryGetChildren(current, children);
+            if (code == Coordination::Error::ZNONODE)
+                continue;
+            if (code != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(code, current);
+            stack.emplace_back(current, true);
+            for (const auto & child : children)
+                stack.emplace_back(current + "/" + child, false);
+        }
+        if (order.empty())
+            return;
+
+        bool retry_listing = false;
+        for (size_t begin = 0; begin < order.size() && !retry_listing; begin += settings.remove_batch)
+        {
+            const size_t end = std::min(order.size(), begin + settings.remove_batch);
+            std::vector<String> batch(order.begin() + begin, order.begin() + end);
+            retryUnknown(round, "M-TABLE-PURGE", [&]
+            {
+                while (!batch.empty())
+                {
+                    Coordination::Requests ops;
+                    for (const auto & node_path : batch)
+                        ops.emplace_back(zkutil::makeRemoveRequest(node_path, -1));
+                    size_t failed = 0;
+                    const auto code = fencedMulti(round, CatalogWriteId::MTablePurge, ops, failed);
+                    if (code == Coordination::Error::ZOK)
+                        return;
+                    if (code == Coordination::Error::ZNONODE)
+                    {
+                        batch.erase(batch.begin() + failed);
+                        continue;
+                    }
+                    /// A node appeared meanwhile (a lagging reader registered): list again.
+                    if (code == Coordination::Error::ZNOTEMPTY && pass < settings.max_retries)
+                    {
+                        retry_listing = true;
+                        return;
+                    }
+                    throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+                }
+            });
+        }
+        if (!retry_listing)
+            return;
+    }
+}
+
+}

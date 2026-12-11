@@ -130,6 +130,12 @@ public:
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
 
     CatalogState stateSnapshot() const;
+    /// The parts removed from the catalog and not yet collected (protocol section 8.6), without copying the rest of
+    /// the state. GC's own applier reads its candidates of step 1 from here (work item `P1.15`).
+    MapWithMemoryTracking<UUID, CatalogRemovedPart> pendingRemovals() const;
+    /// Drops parts from the pending-removal list once GC collected them and finished their blobsets (protocol
+    /// section 8.10). Only GC's own applier does this; it is not part of the shared state (section 5.4).
+    void markPartsCollected(const VectorWithMemoryTracking<UUID> & part_uuids);
     /// The versions and fences at the applied position (protocol section 3.2), without copying the parts. Empty
     /// before the `CREATE_TABLE` group is applied.
     std::optional<CatalogCommitBasis> commitBasis() const;

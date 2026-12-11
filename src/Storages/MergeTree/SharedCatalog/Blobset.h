@@ -19,6 +19,28 @@ enum class BlobsetState : char
     Deleting = 'D',
 };
 
+/// A parsed record of `R/blobsets/{b}` (protocol section 8.2): what GC needs to judge the owner's liveness (section
+/// 8.4) and to find the journal and the objects of the attempt (`storage`, the disk name, and `objects_namespace`).
+struct BlobsetRecord
+{
+    BlobsetState state = BlobsetState::Writing;
+    NodeOwner owner;
+    UUID id;
+    UUID table;
+    String kind;
+    String storage;
+    String objects_namespace;
+    /// Only for `abandoned`.
+    String reason;
+
+    /// Throws `UNKNOWN_FORMAT_VERSION` for an unsupported format version and `CORRUPTED_DATA` for a malformed record.
+    static BlobsetRecord parse(std::string_view data);
+
+    /// The full record `data` with another state, for the versioned `set` of a transition by GC (`M-GC-ABANDON`,
+    /// `M-GC-DELETE`): every other field unchanged, `abandoned` appends the reason (protocol sections 3.3, 8.7, 8.8).
+    static String withState(std::string_view data, BlobsetState state, const String & reason = {});
+};
+
 /// A writer obtains this handle only after Keeper has acknowledged all three creates in `M-INTENT`.
 class Blobset
 {

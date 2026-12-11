@@ -3,7 +3,11 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+
+#include <Core/ServerSettings.h>
+#include <Disks/IDisk.h>
 
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -25,6 +29,13 @@ namespace DB::ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int NOT_A_LEADER;
+    extern const int SUPPORT_IS_DISABLED;
+}
+
+namespace DB::ServerSetting
+{
+    extern const ServerSettingsUInt64 database_atomic_delay_before_drop_table_sec;
 }
 
 namespace DB::SharedCatalog
@@ -120,7 +131,13 @@ void CatalogNode::bootstrap(zkutil::ZooKeeper & zookeeper, const String & root)
     bootstrap([wrapper]() { return wrapper; }, root);
 }
 
-CatalogNode::CatalogNode(ContextPtr global_context_, String root_, String node_id_, UInt64 reader_position_update_interval_ms)
+CatalogNode::CatalogNode(
+    ContextPtr global_context_,
+    String root_,
+    String node_id_,
+    UInt64 reader_position_update_interval_ms,
+    bool gc_leader_eligible,
+    GarbageCollectorSettings gc_settings)
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
     , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), "query")
@@ -141,6 +158,37 @@ CatalogNode::CatalogNode(ContextPtr global_context_, String root_, String node_i
         [this]() { return getZooKeeperWithFaultInjection(nullptr, "ReaderRegistry", log); }, registry_settings);
     reader_registry->start();
 
+    if (gc_leader_eligible)
+    {
+        /// The objects of a blobset are found through the disk named in its record (protocol section 8.2). A disk this
+        /// node does not know, or with another namespace, fails closed: nothing of that blobset is deleted.
+        auto resolve_storage = [context = global_context](const String & storage, const String & objects_namespace) -> BlobsetStorage
+        {
+            const auto disk = context->getDisk(storage);
+            if (disk->getDataSourceDescription().type != DataSourceType::ObjectStorage)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "The disk `{}` of a blobset is not an object storage", storage);
+            auto object_storage = std::make_shared<FaultInjectingObjectStorage>(disk->getObjectStorage());
+            if (object_storage->getObjectsNamespace() != objects_namespace)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "The disk `{}` has the namespace `{}`, a blobset names `{}`: its objects are not deleted",
+                    storage, object_storage->getObjectsNamespace(), objects_namespace);
+            return {object_storage, createPlainCatalogMetaStore(object_storage, "scmt/")};
+        };
+        garbage_collector = std::make_unique<GarbageCollector>(
+            catalog_root,
+            node_registry.owner(),
+            [this]() { return getZooKeeperWithFaultInjection(nullptr, "GarbageCollector", log); },
+            std::move(resolve_storage),
+            gc_settings,
+            getLogger("SharedCatalogGC"));
+        gc_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTGarbageCollector", [this] { runBackgroundGarbageCollection(); });
+        if (gc_settings.interval_ms > 0)
+        {
+            garbage_collector->setWakeCallback([this] { gc_task->schedule(); });
+            gc_task->activateAndSchedule();
+        }
+    }
+
     heartbeat_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTNodeHeartbeat", [this] { heartbeat(); });
     heartbeat_task->activateAndSchedule();
 }
@@ -149,6 +197,14 @@ CatalogNode::~CatalogNode()
 {
     if (heartbeat_task)
         heartbeat_task->deactivate();
+    if (gc_task)
+        gc_task->deactivate();
+    if (garbage_collector)
+    {
+        garbage_collector->setWakeCallback({});
+        /// Another candidate takes over at once instead of after the session expires.
+        garbage_collector->resign();
+    }
     if (reader_registry)
         reader_registry->stop();
 }
@@ -171,7 +227,20 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     if (reader_position_update_interval_ms == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.reader_position_update_interval_ms` must be positive");
 
-    std::shared_ptr<CatalogNode> created(new CatalogNode(global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms));
+    const bool gc_leader_eligible = config.getBool(
+        "shared_catalog.gc_leader_eligible", global_context->getApplicationType() == Context::ApplicationType::SERVER);
+    GarbageCollectorSettings gc_settings;
+    gc_settings.interval_ms = config.getUInt64("shared_catalog.gc.interval_ms", gc_settings.interval_ms);
+    gc_settings.blobset_owner_timeout_ms = config.getInt64("shared_catalog.gc.blobset_owner_timeout_ms", gc_settings.blobset_owner_timeout_ms);
+    gc_settings.old_parts_lifetime_ms = config.getInt64("shared_catalog.gc.old_parts_lifetime_ms", gc_settings.old_parts_lifetime_ms);
+    gc_settings.drop_delay_ms = 1000 * config.getInt64("shared_catalog.gc.drop_delay_sec",
+        static_cast<Int64>(global_context->getServerSettings()[ServerSetting::database_atomic_delay_before_drop_table_sec]));
+    if (gc_settings.blobset_owner_timeout_ms <= static_cast<Int64>(HEARTBEAT_INTERVAL_MS))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`shared_catalog.gc.blobset_owner_timeout_ms` must exceed the heartbeat interval of {} ms", HEARTBEAT_INTERVAL_MS);
+
+    std::shared_ptr<CatalogNode> created(new CatalogNode(
+        global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, gc_settings));
     instance = created;
     return created;
 }
@@ -185,6 +254,34 @@ ZooKeeperWithFaultInjectionPtr CatalogNode::getZooKeeperWithFaultInjection(
     const ContextPtr & query_context, const String & name, LoggerPtr logger, bool is_insert) const
 {
     return makeCatalogZooKeeper(query_context ? query_context : global_context, getZooKeeper(), name, std::move(logger), is_insert);
+}
+
+GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
+{
+    if (!garbage_collector)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The catalog node `{}` is not eligible as the GC leader (`shared_catalog.gc_leader_eligible`)", node_registry.nodeId());
+    /// A zombie stops all catalog work (protocol section 11.1).
+    checkNotZombie();
+    auto stats = garbage_collector->runRound();
+    if (!stats.leader)
+        throw Exception(ErrorCodes::NOT_A_LEADER, "The catalog node `{}` is not the GC leader", node_registry.nodeId());
+    return stats;
+}
+
+void CatalogNode::runBackgroundGarbageCollection()
+{
+    try
+    {
+        if (!zombie.load())
+            garbage_collector->runRound();
+    }
+    catch (...)
+    {
+        /// The next round starts over: every step reads the state before it writes.
+        tryLogCurrentException(log, "GC round failed");
+    }
+    gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
 }
 
 void CatalogNode::checkNotZombie() const

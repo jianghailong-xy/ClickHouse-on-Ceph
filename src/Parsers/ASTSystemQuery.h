@@ -158,6 +158,7 @@ public:
         UNLOCK_SNAPSHOT,
         RECONNECT_ZOOKEEPER,
         WAIT_BLOBS_CLEANUP,
+        SCMT_GC,
         INSTRUMENT_ADD,
         INSTRUMENT_REMOVE,
         RESET_DDL_WORKER,

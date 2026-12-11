@@ -7,6 +7,8 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 
@@ -29,6 +31,63 @@ void writeCatalogUUID(const UUID & value, WriteBuffer & out)
     writeBinaryLittleEndian(UUIDHelpers::getLowBytes(value), out);
 }
 
+UUID readCatalogUUID(ReadBuffer & in)
+{
+    UInt64 high = 0;
+    UInt64 low = 0;
+    readBinaryLittleEndian(high, in);
+    readBinaryLittleEndian(low, in);
+    UUID value;
+    UUIDHelpers::getHighBytes(value) = high;
+    UUIDHelpers::getLowBytes(value) = low;
+    return value;
+}
+
+}
+
+BlobsetRecord BlobsetRecord::parse(std::string_view data)
+{
+    BlobsetRecord result;
+    result.state = Blobset::parseState(data);
+    try
+    {
+        ReadBufferFromMemory in(data.data() + 2, data.size() - 2);
+        readStringBinary(result.owner.node, in);
+        readVarUInt(result.owner.incarnation, in);
+        readStringBinary(result.owner.process, in);
+        result.id = readCatalogUUID(in);
+        result.table = readCatalogUUID(in);
+        readStringBinary(result.kind, in);
+        readStringBinary(result.storage, in);
+        readStringBinary(result.objects_namespace, in);
+        if (result.state == BlobsetState::Abandoned && !in.eof())
+            readStringBinary(result.reason, in);
+        if (!in.eof())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Blobset record has {} trailing bytes", in.available());
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() == ErrorCodes::CORRUPTED_DATA)
+            throw;
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Malformed blobset record of {} bytes: {}", data.size(), e.message());
+    }
+    return result;
+}
+
+String BlobsetRecord::withState(std::string_view data, BlobsetState state, const String & reason)
+{
+    const auto current = parse(data);
+    if (current.state == BlobsetState::Abandoned)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "An abandoned blobset {} never changes its state", current.id);
+    String result(data);
+    result[1] = static_cast<char>(state);
+    if (state == BlobsetState::Abandoned)
+    {
+        WriteBufferFromString out(result, AppendModeTag{});
+        writeStringBinary(reason, out);
+        out.finalize();
+    }
+    return result;
 }
 
 Blobset Blobset::create(

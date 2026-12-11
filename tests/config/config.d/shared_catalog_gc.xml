@@ -1,0 +1,16 @@
+<clickhouse>
+    <!-- `SharedCatalogMergeTree` garbage collection for the stateless tests (work item `P1.15`): no background rounds,
+         so that a test that checks records GC removes later still sees them; the GC tests run `SYSTEM SCMT GC`
+         themselves. Removed parts are collected in the first round after `gc_horizon` passes them, an owner whose
+         heartbeat is 10 s old is dead, and a dropped catalog is purged 3 s after `DROP TABLE`. Readers publish their
+         positions every second, so that `gc_horizon` follows the readers quickly. -->
+    <shared_catalog>
+        <reader_position_update_interval_ms>1000</reader_position_update_interval_ms>
+        <gc>
+            <interval_ms>0</interval_ms>
+            <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+            <blobset_owner_timeout_ms>10000</blobset_owner_timeout_ms>
+            <drop_delay_sec>3</drop_delay_sec>
+        </gc>
+    </shared_catalog>
+</clickhouse>

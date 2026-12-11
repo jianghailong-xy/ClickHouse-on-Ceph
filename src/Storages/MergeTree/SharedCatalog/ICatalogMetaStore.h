@@ -15,6 +15,9 @@ public:
     virtual bool mapCreate(const String & key, const CatalogMap & entries, const String & payload) = 0;
     virtual void mapAppend(const String & key, const CatalogMap & entries) = 0;
     virtual CatalogMap mapRead(const String & key, const std::optional<VectorWithMemoryTracking<String>> & keys) = 0;
+    /// Removes a keyed map with all its entries (GC removes the journal of a blobset, design section 5.6). Removing a
+    /// map that does not exist is not an error. Returns the number of chunks or objects removed.
+    virtual size_t mapRemove(const String & key) = 0;
     virtual void raiseMonotonic(const String & key, UInt64 value) = 0;
     virtual std::optional<UInt64> readMonotonic(const String & key) = 0;
 };

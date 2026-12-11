@@ -39,6 +39,7 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 #include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
 #include <Parsers/ASTPartition.h>
 #include <Storages/PartitionCommands.h>
@@ -485,8 +486,19 @@ void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
     }
 }
 
-void StorageSharedCatalogMergeTree::shutdown(bool)
+void StorageSharedCatalogMergeTree::shutdown(bool is_drop)
 {
+    /// `DROP TABLE` marks the catalog `dropped` (`M-TABLE-DROP`, work item `P1.15`) before anything stops, so that a
+    /// failure leaves the table attached and running; GC purges the catalog after `drop_delay` unless `UNDROP` comes
+    /// first. Other nodes keep serving the table until then: it is dropped where the query ran.
+    if (is_drop && catalog_paths)
+    {
+        const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+        SharedCatalog::TableLifecycle::markDropped(
+            makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::shutdown"), *catalog_paths, /*entry=*/ "",
+            max_retries, log.load());
+    }
+
     stopReaderRegistration();
     if (tailer)
         tailer->stop();
@@ -944,6 +956,29 @@ void StorageSharedCatalogMergeTree::syncWorkingSetToCatalogTip()
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): the table does not serve",
             getStorageID().getNameForLogs(), static_cast<int>(status));
     syncWorkingSetForQuery();
+}
+
+std::function<ZooKeeperWithFaultInjectionPtr()>
+StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(const ContextPtr & query_context, const char * name) const
+{
+    auto faulty_zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+        query_context ? query_context : getContext(), name, log.load(), /*is_insert=*/ false);
+    return [faulty_zookeeper, node = catalog_node]
+    {
+        /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
+        if (faulty_zookeeper->expired())
+            faulty_zookeeper->setKeeper(node->getZooKeeper());
+        return faulty_zookeeper;
+    };
+}
+
+void StorageSharedCatalogMergeTree::undropInCatalog()
+{
+    catalog_node->checkNotZombie();
+    const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+    SharedCatalog::TableLifecycle::markUndropped(
+        makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::undropInCatalog"), *catalog_paths, /*entry=*/ "",
+        max_retries, log.load());
 }
 
 void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context)

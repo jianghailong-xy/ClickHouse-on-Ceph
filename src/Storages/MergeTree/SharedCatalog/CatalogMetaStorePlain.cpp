@@ -143,6 +143,17 @@ public:
         return result;
     }
 
+    size_t mapRemove(const String & key) override
+    {
+        size_t removed = 0;
+        for (const auto & entry : list(key))
+        {
+            storage->removeObjectIfExists(StoredObject(entry->getPath()));
+            ++removed;
+        }
+        return removed;
+    }
+
     void raiseMonotonic(const String & key, UInt64 value) override
     {
         putIfAbsent(fmt::format("{}/{:020}", key, value), "");
