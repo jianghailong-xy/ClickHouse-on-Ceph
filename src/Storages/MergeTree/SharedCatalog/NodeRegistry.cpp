@@ -1,6 +1,8 @@
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 
@@ -15,10 +17,27 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int CORRUPTED_DATA;
 }
+
+namespace FailPoints
+{
+    extern const char scmt_node_zombie[];
+}
 }
 
 namespace DB::SharedCatalog
 {
+
+namespace
+{
+
+NodeRegistry::ZooKeeperGetter makeNonOwningGetter(zkutil::ZooKeeper & zookeeper)
+{
+    zkutil::ZooKeeperPtr non_owning(&zookeeper, [](zkutil::ZooKeeper *) {});
+    auto wrapper = std::make_shared<ZooKeeperWithFaultInjection>(non_owning);
+    return [wrapper]() { return wrapper; };
+}
+
+}
 
 String NodeRecord::serialize() const
 {
@@ -69,7 +88,7 @@ NodeRegistry::NodeRegistry(String root_, String node_id_, String process_, Strin
     record.role = role;
 }
 
-std::optional<NodeRecord> NodeRegistry::readAfterSync(zkutil::ZooKeeper & zookeeper, Coordination::Stat & stat) const
+std::optional<NodeRecord> NodeRegistry::readAfterSync(ZooKeeperWithFaultInjection & zookeeper, Coordination::Stat & stat) const
 {
     zookeeper.sync(nodePath());
     String data;
@@ -78,10 +97,11 @@ std::optional<NodeRecord> NodeRegistry::readAfterSync(zkutil::ZooKeeper & zookee
     return NodeRecord::parse(data);
 }
 
-void NodeRegistry::start(zkutil::ZooKeeper & zookeeper)
+void NodeRegistry::start(const ZooKeeperGetter & get_zookeeper, size_t max_retries)
 {
     const String path = nodePath();
     String process = record.process;
+    size_t hw_errors = 0;
 
     for (;;)
     {
@@ -89,47 +109,73 @@ void NodeRegistry::start(zkutil::ZooKeeper & zookeeper)
         String data;
         NodeRecord candidate = record;
 
-        if (!zookeeper.tryGet(path, data, &stat))
+        try
         {
-            candidate.incarnation = 1;
-            Coordination::Requests ops;
-            /// `nodes` is created by the bootstrap; the attempts container is created with the node.
-            ops.emplace_back(zkutil::makeCreateRequest(path, candidate.serialize(), zkutil::CreateMode::Persistent));
-            ops.emplace_back(zkutil::makeCreateRequest(path + "/attempts", "", zkutil::CreateMode::Persistent));
-            Coordination::Responses responses;
-            auto code = zookeeper.tryMulti(ops, responses);
-            if (code == Coordination::Error::ZOK)
+            auto zookeeper = get_zookeeper();
+            if (!zookeeper->tryGet(path, data, &stat))
             {
-                record = candidate;
-                version = 0;
-                return;
+                candidate.incarnation = 1;
+                Coordination::Requests ops;
+                /// `nodes` is created by the bootstrap; the attempts container is created with the node.
+                ops.emplace_back(zkutil::makeCreateRequest(path, candidate.serialize(), zkutil::CreateMode::Persistent));
+                ops.emplace_back(zkutil::makeCreateRequest(path + "/attempts", "", zkutil::CreateMode::Persistent));
+                Coordination::Responses responses;
+                auto code = catalogTryMulti(CatalogWriteId::MNodeStart, *zookeeper, ops, responses);
+                if (code == Coordination::Error::ZOK)
+                {
+                    record = candidate;
+                    version = 0;
+                    return;
+                }
+                if (code != Coordination::Error::ZNODEEXISTS && !Coordination::isHardwareError(code))
+                    throw zkutil::KeeperException::fromPath(code, path);
+                /// Unknown outcome or a conflict: read after `sync` and decide below.
             }
-            /// Unknown outcome or a conflict: read after `sync` and decide below.
+            else
+            {
+                auto previous = NodeRecord::parse(data);
+                if (previous.process == process)
+                {
+                    /// A write of this very process already applied (the response of an earlier attempt was lost): adopt it.
+                    record = previous;
+                    version = stat.version;
+                    return;
+                }
+                candidate.incarnation = previous.incarnation + 1;
+                auto code = catalogTrySet(CatalogWriteId::MNodeStart, *zookeeper, path, candidate.serialize(), stat.version, &stat);
+                if (code == Coordination::Error::ZOK)
+                {
+                    record = candidate;
+                    version = stat.version;
+                    return;
+                }
+                if (code != Coordination::Error::ZBADVERSION && !Coordination::isHardwareError(code))
+                    throw zkutil::KeeperException::fromPath(code, path);
+            }
         }
-        else
+        catch (const Coordination::Exception & e)
         {
-            auto previous = NodeRecord::parse(data);
-            if (previous.process == process)
-            {
-                /// A write of this very process already applied (the response of an earlier attempt was lost): adopt it.
-                record = previous;
-                version = stat.version;
-                return;
-            }
-            candidate.incarnation = previous.incarnation + 1;
-            auto code = zookeeper.trySet(path, candidate.serialize(), stat.version, &stat);
-            if (code == Coordination::Error::ZOK)
-            {
-                record = candidate;
-                version = stat.version;
-                return;
-            }
-            if (code != Coordination::Error::ZBADVERSION && !Coordination::isHardwareError(code))
-                throw zkutil::KeeperException::fromPath(code, path);
+            if (!Coordination::isHardwareError(e.code) || hw_errors >= max_retries)
+                throw;
+            ++hw_errors;
+            /// Unknown outcome: resolve below on a fresh session via `sync` + `tryGet` (protocol section 3.7).
         }
 
         Coordination::Stat after_stat;
-        auto current = readAfterSync(zookeeper, after_stat);
+        std::optional<NodeRecord> current;
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            current = readAfterSync(*zookeeper, after_stat);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || hw_errors >= max_retries)
+                throw;
+            ++hw_errors;
+            continue;
+        }
+
         if (!current)
             continue;
         if (current->process == process)
@@ -150,42 +196,113 @@ void NodeRegistry::start(zkutil::ZooKeeper & zookeeper)
     }
 }
 
-void NodeRegistry::heartbeat(zkutil::ZooKeeper & zookeeper)
+void NodeRegistry::start(zkutil::ZooKeeper & zookeeper)
 {
-    const String path = nodePath();
-    Coordination::Stat stat;
-    auto code = zookeeper.trySet(path, record.serialize(), version, &stat);
-    if (code == Coordination::Error::ZOK)
-    {
-        version = stat.version;
-        return;
-    }
-    if (code != Coordination::Error::ZBADVERSION && !Coordination::isHardwareError(code))
-    {
-        if (code == Coordination::Error::ZNONODE)
-            throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
-        throw zkutil::KeeperException::fromPath(code, path);
-    }
-
-    auto current = readAfterSync(zookeeper, stat);
-    if (!current)
-        throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
-    if (current->process != record.process)
-        throw Exception(ErrorCodes::ABORTED, "The node `{}` is owned by process {}: this process is a zombie", path, current->process);
-    /// An earlier heartbeat applied with its response lost: adopt the version.
-    version = stat.version;
+    start(makeNonOwningGetter(zookeeper));
 }
 
-void NodeRegistry::remove(zkutil::ZooKeeper & zookeeper)
+void NodeRegistry::heartbeat(const ZooKeeperGetter & get_zookeeper, size_t max_retries)
+{
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_node_zombie);
+
+    const String path = nodePath();
+    size_t hw_errors = 0;
+
+    for (;;)
+    {
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            Coordination::Stat stat;
+            auto code = catalogTrySet(CatalogWriteId::MNodeHeartbeat, *zookeeper, path, record.serialize(), version, &stat);
+            if (code == Coordination::Error::ZOK)
+            {
+                version = stat.version;
+                return;
+            }
+            if (code != Coordination::Error::ZBADVERSION && !Coordination::isHardwareError(code))
+            {
+                if (code == Coordination::Error::ZNONODE)
+                    throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
+                throw zkutil::KeeperException::fromPath(code, path);
+            }
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || hw_errors >= max_retries)
+                throw;
+            ++hw_errors;
+        }
+
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            Coordination::Stat stat;
+            auto current = readAfterSync(*zookeeper, stat);
+            if (!current)
+                throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
+            if (current->process != record.process)
+                throw Exception(ErrorCodes::ABORTED, "The node `{}` is owned by process {}: this process is a zombie", path, current->process);
+            /// An earlier heartbeat applied with its response lost: adopt the version.
+            version = stat.version;
+            return;
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || hw_errors >= max_retries)
+                throw;
+            ++hw_errors;
+        }
+    }
+}
+
+void NodeRegistry::heartbeat(zkutil::ZooKeeper & zookeeper)
+{
+    heartbeat(makeNonOwningGetter(zookeeper));
+}
+
+void NodeRegistry::remove(const ZooKeeperGetter & get_zookeeper, size_t max_retries)
 {
     const String path = nodePath();
     Coordination::Requests ops;
     ops.emplace_back(zkutil::makeRemoveRequest(path + "/attempts", -1));
     ops.emplace_back(zkutil::makeRemoveRequest(path, version));
-    Coordination::Responses responses;
-    auto code = zookeeper.tryMulti(ops, responses);
-    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
-        throw zkutil::KeeperException::fromPath(code, path);
+
+    for (size_t attempt = 0;; ++attempt)
+    {
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            Coordination::Responses responses;
+            auto code = catalogTryMulti(CatalogWriteId::MNodeRemove, *zookeeper, ops, responses);
+            if (code == Coordination::Error::ZOK || code == Coordination::Error::ZNONODE)
+                return;
+            throw zkutil::KeeperException::fromPath(code, path);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
+                throw;
+            /// Unknown outcome: read after `sync` and re-issue if the node still exists (protocol section 3.7).
+            try
+            {
+                auto zookeeper = get_zookeeper();
+                Coordination::Stat stat;
+                if (!readAfterSync(*zookeeper, stat))
+                    return;
+            }
+            catch (const Coordination::Exception & reread_error)
+            {
+                if (!Coordination::isHardwareError(reread_error.code) || attempt >= max_retries)
+                    throw;
+            }
+        }
+    }
+}
+
+void NodeRegistry::remove(zkutil::ZooKeeper & zookeeper)
+{
+    remove(makeNonOwningGetter(zookeeper));
 }
 
 bool NodeRegistry::isOwnerDead(
@@ -199,7 +316,7 @@ bool NodeRegistry::isOwnerDead(
 }
 
 bool NodeRegistry::isOwnerDead(
-    zkutil::ZooKeeper & zookeeper, const String & root, const NodeOwner & owner, Int64 clock_mtime_ms, Int64 timeout_ms)
+    ZooKeeperWithFaultInjection & zookeeper, const String & root, const NodeOwner & owner, Int64 clock_mtime_ms, Int64 timeout_ms)
 {
     Coordination::Stat stat;
     String data;
@@ -207,6 +324,14 @@ bool NodeRegistry::isOwnerDead(
     if (zookeeper.tryGet(root + "/nodes/" + owner.node, data, &stat))
         current = NodeRecord::parse(data);
     return isOwnerDead(current, stat.mtime, owner, clock_mtime_ms, timeout_ms);
+}
+
+bool NodeRegistry::isOwnerDead(
+    zkutil::ZooKeeper & zookeeper, const String & root, const NodeOwner & owner, Int64 clock_mtime_ms, Int64 timeout_ms)
+{
+    zkutil::ZooKeeperPtr non_owning(&zookeeper, [](zkutil::ZooKeeper *) {});
+    ZooKeeperWithFaultInjection wrapper(non_owning);
+    return isOwnerDead(wrapper, root, owner, clock_mtime_ms, timeout_ms);
 }
 
 }

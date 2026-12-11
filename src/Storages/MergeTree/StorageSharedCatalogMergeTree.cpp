@@ -18,10 +18,12 @@
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
@@ -50,7 +52,10 @@ namespace ErrorCodes
 
 namespace Setting
 {
+    extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsUInt64 max_partitions_per_insert_block;
+    extern const SettingsFloat scmt_keeper_fault_injection_probability;
+    extern const SettingsUInt64 scmt_keeper_fault_injection_seed;
 }
 
 namespace MergeTreeSetting
@@ -129,9 +134,16 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
             "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
             getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
     disk_name = disk->getName();
-    object_storage = disk->getObjectStorage();
+    object_storage = std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(disk->getObjectStorage());
     meta_store = SharedCatalog::createPlainCatalogMetaStore(object_storage, "scmt/");
     manifest_store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta_store);
+
+    if (context_)
+    {
+        const auto & query_settings = context_->getSettingsRef();
+        keeper_fault_injection_probability = static_cast<double>(query_settings[Setting::scmt_keeper_fault_injection_probability]);
+        keeper_fault_injection_seed = query_settings[Setting::scmt_keeper_fault_injection_seed];
+    }
 
     catalog_node = SharedCatalog::CatalogNode::get(getContext());
     catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_id_.uuid));
@@ -142,8 +154,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
             "Invalid `shared_bucket_map` '{}': 1 to 128 letters, digits, `_` or `-`", shared_bucket_map);
 
     if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
-        createCatalogIfNotExists(metadata_);
-    loadBucketMap();
+        createCatalogIfNotExists(metadata_, context_);
+    loadBucketMap(context_);
 }
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
@@ -152,11 +164,20 @@ StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
         tailer->stop();
 }
 
-void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemoryMetadata & metadata)
+void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context)
 {
     using namespace SharedCatalog;
     const auto & paths = *catalog_paths;
-    auto zookeeper = catalog_node->getZooKeeper();
+    const auto effective_context = query_context ? query_context : getContext();
+    const size_t max_retries = effective_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    auto faulty_zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+        effective_context, "StorageSharedCatalogMergeTree::createCatalog", log.load(), /*is_insert=*/ false);
+    auto get_zookeeper = [faulty_zookeeper, node = catalog_node]()
+    {
+        if (faulty_zookeeper->expired())
+            faulty_zookeeper->setKeeper(node->getZooKeeper());
+        return faulty_zookeeper;
+    };
 
     const String table_metadata = ReplicatedMergeTreeTableMetadata(*this, std::make_shared<StorageInMemoryMetadata>(metadata)).toString()
         + "columns:\n" + metadata.getColumns().toString(true);
@@ -209,51 +230,70 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
     const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
     if (!shared_bucket_map.empty())
     {
-        auto fault_injecting = std::make_shared<ZooKeeperWithFaultInjection>(zookeeper);
-        ensureSharedBucketMap(*fault_injecting, catalog_node->root(), shared_bucket_map, bucket_count);
+        auto zk = get_zookeeper();
+        ensureSharedBucketMap(*zk, catalog_node->root(), shared_bucket_map, bucket_count);
     }
     for (auto & request : bucketMapCreateRequests(catalog_node->root(), paths, bucket_count, shared_bucket_map))
         ops.emplace_back(std::move(request));
 
-    Coordination::Responses responses;
-    Coordination::Error code = Coordination::Error::ZOK;
-    try
+    for (size_t attempt = 0;; ++attempt)
     {
-        code = zookeeper->tryMulti(ops, responses);
-    }
-    catch (const Coordination::Exception & e)
-    {
-        if (!Coordination::isHardwareError(e.code))
-            throw;
-        /// The guard of `M-TABLE-CREATE` is the creation of `T` (protocol section 3.7): read it with a new session.
-        zookeeper = catalog_node->getZooKeeper();
-        zookeeper->sync(paths.root);
-        if (zookeeper->exists(paths.root))
-            return;
-        throw;
-    }
+        Coordination::Responses responses;
+        Coordination::Error code = Coordination::Error::ZOK;
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            code = catalogTryMulti(CatalogWriteId::MTableCreate, *zookeeper, ops, responses);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code))
+                throw;
+            /// The guard of `M-TABLE-CREATE` is the creation of `T` (protocol section 3.7): read it after `sync`
+            /// with a fresh session. If it exists, the creation applied; otherwise retry up to `max_retries`.
+            try
+            {
+                auto fresh = get_zookeeper();
+                fresh->sync(paths.root);
+                if (fresh->exists(paths.root))
+                {
+                    LOG_INFO(log, "Resolved unknown outcome of M-TABLE-CREATE for {}: catalog exists", paths.root);
+                    return;
+                }
+            }
+            catch (const Coordination::Exception & reread_error)
+            {
+                if (!Coordination::isHardwareError(reread_error.code) || attempt >= max_retries)
+                    throw;
+            }
+            if (attempt >= max_retries)
+                throw;
+            continue;
+        }
 
-    if (code == Coordination::Error::ZOK)
-    {
-        LOG_INFO(log, "Created the catalog of the table under {}", paths.root);
-        return;
+        if (code == Coordination::Error::ZOK)
+        {
+            LOG_INFO(log, "Created the catalog of the table under {}", paths.root);
+            return;
+        }
+        if (code == Coordination::Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == 0)
+        {
+            /// Another node, or an earlier attempt, initialized the catalog: attach to it, never initialize it again.
+            LOG_INFO(log, "Attaching to the existing catalog of the table under {}", paths.root);
+            return;
+        }
+        throw zkutil::KeeperException::fromPath(code, ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
     }
-    if (code == Coordination::Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == 0)
-    {
-        /// Another node, or an earlier attempt, initialized the catalog: attach to it, never initialize it again.
-        LOG_INFO(log, "Attaching to the existing catalog of the table under {}", paths.root);
-        return;
-    }
-    throw zkutil::KeeperException::fromPath(code, ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
 }
 
-void StorageSharedCatalogMergeTree::loadBucketMap()
+void StorageSharedCatalogMergeTree::loadBucketMap(const ContextPtr & query_context)
 {
     using namespace SharedCatalog;
     const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
     const String shared_name = (*getSettings())[MergeTreeSetting::shared_bucket_map];
-
-    auto zookeeper = std::make_shared<ZooKeeperWithFaultInjection>(catalog_node->getZooKeeper());
+    const auto effective_context = query_context ? query_context : getContext();
+    auto zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+        effective_context, "StorageSharedCatalogMergeTree::loadBucketMap", log.load(), /*is_insert=*/ false);
     LoadedBucketMap loaded = SharedCatalog::loadBucketMap(*zookeeper, catalog_node->root(), *catalog_paths);
     /// The catalog and the table's settings come from the same `CREATE`; a difference is corruption (fail closed).
     if (loaded.shared_name != shared_name || loaded.map->bucketCount() != bucket_count)
@@ -276,9 +316,16 @@ void StorageSharedCatalogMergeTree::loadBucketMap()
 void StorageSharedCatalogMergeTree::startup()
 {
     using namespace SharedCatalog;
+    const double prob = keeper_fault_injection_probability;
+    const UInt64 seed = keeper_fault_injection_seed;
     tailer = std::make_unique<CatalogLogTailer>(
         *catalog_paths,
-        CatalogLogTailer::RawZooKeeperGetter([node = catalog_node] { return node->getZooKeeper(); }));
+        CatalogLogTailer::FaultInjectingZooKeeperGetter(
+            [node = catalog_node, prob, seed, logger = log.load()]()
+            {
+                return ZooKeeperWithFaultInjection::createInstance(
+                    prob, seed, node->getZooKeeper(), "CatalogLogTailer", logger);
+            }));
     tailer->start();
 }
 

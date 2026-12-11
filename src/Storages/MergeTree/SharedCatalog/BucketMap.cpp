@@ -1,4 +1,5 @@
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
@@ -452,7 +453,8 @@ LoadedBucketMap ensureSharedBucketMap(
         const auto parent_code = zk.tryCreate(sharedBucketMapsPath(catalog_root), "", zkutil::CreateMode::Persistent);
         if (parent_code != Coordination::Error::ZOK && parent_code != Coordination::Error::ZNODEEXISTS)
             throw zkutil::KeeperException::fromPath(parent_code, sharedBucketMapsPath(catalog_root));
-        const auto code = zk.tryCreate(path, initial.serialize(), zkutil::CreateMode::Persistent);
+        const auto code = catalogTryCreate(
+            CatalogWriteId::MBucketMapSharedCreate, zk, path, initial.serialize(), zkutil::CreateMode::Persistent);
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
             throw zkutil::KeeperException::fromPath(code, path);
     }
@@ -518,7 +520,7 @@ BucketMapCommitResult commitBucketMap(
     Coordination::Error code = Coordination::Error::ZOK;
     try
     {
-        code = zk.trySet(current.path, data, current.version, &stat);
+        code = catalogTrySet(CatalogWriteId::MBucketMap, zk, current.path, data, current.version, &stat);
     }
     catch (const zkutil::KeeperException & e)
     {

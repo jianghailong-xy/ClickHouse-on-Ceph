@@ -9735,6 +9735,15 @@ Approximate probability of failure for a keeper request during insert. Valid val
     DECLARE(UInt64, insert_keeper_fault_injection_seed, 0, R"(
 0 - random seed, otherwise the setting value
 )", 0) \
+    DECLARE(Float, scmt_keeper_fault_injection_probability, 0.0f, R"(
+Approximate probability of failure for non-insert Keeper requests on `SharedCatalogMergeTree` catalog paths. Valid value is in interval [0.0f, 1.0f].
+)", 0) \
+    DECLARE(UInt64, scmt_keeper_fault_injection_seed, 0, R"(
+0 - random seed, otherwise the setting value for `scmt_keeper_fault_injection_probability`.
+)", 0) \
+    DECLARE(UInt64, scmt_insert_blob_write_fail_after_n, 1, R"(
+1-based blob write index at which the `scmt_insert_blob_write_fail_after_n` failpoint fires during a `SharedCatalogMergeTree` insert.
+)", 0) \
     DECLARE(Bool, force_aggregation_in_order, false, R"(
 The setting is used by the server itself to support distributed queries. Do not change it manually, because it will break normal operations. (Forces use of aggregation in order on remote nodes during distributed aggregation).
 )", IMPORTANT) \

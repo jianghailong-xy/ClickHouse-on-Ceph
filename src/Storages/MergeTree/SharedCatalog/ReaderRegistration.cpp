@@ -1,4 +1,5 @@
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -26,13 +27,9 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char scmt_node_start_before_snapshot_read[];
-    extern const char scmt_m_reader_register_before[];
-    extern const char scmt_m_reader_register_after[];
-    extern const char scmt_m_reader_update_after[];
     extern const char scmt_reader_node_vanished[];
     extern const char scmt_gc_after_listing_readers[];
     extern const char scmt_gc_before_horizon_advance[];
-    extern const char scmt_m_horizon_advance_after[];
 }
 }
 
@@ -532,18 +529,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
         Coordination::Error code = Coordination::Error::ZOK;
         try
         {
-            fiu_do_on(FailPoints::scmt_m_reader_register_before,
-            {
-                throwInjected(Coordination::Error::ZCONNECTIONLOSS, FailPoints::scmt_m_reader_register_before);
-            });
-            code = zk->tryMulti(ops, responses);
-            if (code == Coordination::Error::ZOK)
-            {
-                fiu_do_on(FailPoints::scmt_m_reader_register_after,
-                {
-                    throwInjected(Coordination::Error::ZOPERATIONTIMEOUT, FailPoints::scmt_m_reader_register_after);
-                });
-            }
+            code = catalogTryMulti(CatalogWriteId::MReaderRegister, *zk, ops, responses);
         }
         catch (const zkutil::KeeperException & e)
         {
@@ -966,7 +952,8 @@ void ReaderRegistration::unregister()
     {
         try
         {
-            keeper->tryRemove(paths.reader(id));
+            ZooKeeperWithFaultInjection wrapper(keeper);
+            catalogTryRemove(CatalogWriteId::MReaderUnregister, wrapper, paths.reader(id));
         }
         catch (const zkutil::KeeperException & e)
         {
@@ -1209,14 +1196,7 @@ ReaderRegistry::FlushStats ReaderRegistry::flush()
         Coordination::Error code = Coordination::Error::ZOK;
         try
         {
-            code = zk->tryMulti(ops, responses);
-            if (code == Coordination::Error::ZOK)
-            {
-                fiu_do_on(FailPoints::scmt_m_reader_update_after,
-                {
-                    throwInjected(Coordination::Error::ZOPERATIONTIMEOUT, FailPoints::scmt_m_reader_update_after);
-                });
-            }
+            code = catalogTryMulti(CatalogWriteId::MReaderUpdate, *zk, ops, responses);
         }
         catch (const zkutil::KeeperException & e)
         {
@@ -1271,7 +1251,7 @@ bool ReaderRegistry::flushUrgent(ReaderRegistration & registration)
     Coordination::Requests ops;
     ops.emplace_back(zkutil::makeSetRequest(update->path, update->record.serialize(), -1));
     Coordination::Responses responses;
-    const auto code = zk->tryMulti(ops, responses);
+    const auto code = catalogTryMulti(CatalogWriteId::MReaderUpdate, *zk, ops, responses);
     if (code == Coordination::Error::ZNONODE)
     {
         registration.onReaderNodeVanished(update->reader_id);
@@ -1468,14 +1448,7 @@ HorizonAdvanceResult advanceGcHorizon(
         {
             throwInjected(Coordination::Error::ZCONNECTIONLOSS, FailPoints::scmt_gc_before_horizon_advance);
         });
-        code = zk.tryMulti(ops, responses);
-        if (code == Coordination::Error::ZOK)
-        {
-            fiu_do_on(FailPoints::scmt_m_horizon_advance_after,
-            {
-                throwInjected(Coordination::Error::ZOPERATIONTIMEOUT, FailPoints::scmt_m_horizon_advance_after);
-            });
-        }
+        code = catalogTryMulti(CatalogWriteId::MHorizonAdvance, zk, ops, responses);
     }
     catch (const zkutil::KeeperException & e)
     {

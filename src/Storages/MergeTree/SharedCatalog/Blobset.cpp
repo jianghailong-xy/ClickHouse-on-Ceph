@@ -1,19 +1,14 @@
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 
 #include <Common/Exception.h>
-#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
-
-namespace DB::FailPoints
-{
-    extern const char scmt_m_intent_after[];
-}
 
 namespace DB::ErrorCodes
 {
@@ -37,7 +32,7 @@ void writeCatalogUUID(const UUID & value, WriteBuffer & out)
 }
 
 Blobset Blobset::create(
-    zkutil::ZooKeeper & keeper,
+    ZooKeeperWithFaultInjection & keeper,
     const String & root,
     const NodeRegistry & registry,
     const UUID & table,
@@ -70,9 +65,22 @@ Blobset Blobset::create(
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetPath(root, id), record.str(), zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefsPath(root, id), "", zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
-    keeper.multi(ops);
-    fiu_do_on(FailPoints::scmt_m_intent_after, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
+    catalogMulti(CatalogWriteId::MIntent, keeper, ops);
     return Blobset(id, record.str());
+}
+
+Blobset Blobset::create(
+    zkutil::ZooKeeper & keeper,
+    const String & root,
+    const NodeRegistry & registry,
+    const UUID & table,
+    const String & kind,
+    const String & storage,
+    const String & blob_namespace)
+{
+    zkutil::ZooKeeperPtr non_owning(&keeper, [](zkutil::ZooKeeper *) {});
+    ZooKeeperWithFaultInjection wrapper(non_owning);
+    return create(wrapper, root, registry, table, kind, storage, blob_namespace);
 }
 
 String Blobset::newBlobKey() const

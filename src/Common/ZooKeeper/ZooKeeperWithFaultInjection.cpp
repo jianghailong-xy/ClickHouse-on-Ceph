@@ -9,9 +9,10 @@ ZooKeeperWithFaultInjection::ZooKeeperWithFaultInjection(
     double fault_injection_probability,
     UInt64 fault_injection_seed,
     std::string name_,
-    LoggerPtr logger_)
+    LoggerPtr logger_,
+    RandomFaultInjection::Mode mode_)
     : keeper(keeper_)
-    , fault_policy(std::make_unique<RandomFaultInjection>(fault_injection_probability, fault_injection_seed))
+    , fault_policy(std::make_unique<RandomFaultInjection>(fault_injection_probability, fault_injection_seed, mode_))
     , name(std::move(name_))
     , logger(logger_)
     , seed(fault_injection_seed)
@@ -258,6 +259,12 @@ void ZooKeeperWithFaultInjection::remove(const String & path, int32_t version)
 bool ZooKeeperWithFaultInjection::exists(const std::string & path, Coordination::Stat * stat, const Coordination::EventPtr & watch)
 {
     return executeWithFaultSync(__func__, path, [&]() { return keeper->exists(path, stat, watch); });
+}
+
+bool ZooKeeperWithFaultInjection::existsWatch(
+    const std::string & path, Coordination::Stat * stat, Coordination::WatchCallbackPtrOrEventPtr watch_callback)
+{
+    return executeWithFaultSync(__func__, path, [&]() { return keeper->existsWatch(path, stat, watch_callback); });
 }
 
 bool ZooKeeperWithFaultInjection::anyExists(const std::vector<std::string> & paths)

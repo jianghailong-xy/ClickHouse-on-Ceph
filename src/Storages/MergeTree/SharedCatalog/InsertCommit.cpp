@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 
@@ -19,6 +20,7 @@ namespace DB::FailPoints
 {
     extern const char scmt_insert_commit_before_multi[];
     extern const char scmt_insert_commit_lose_response[];
+    extern const char scmt_insert_dedup_conflict[];
 }
 
 namespace DB::ErrorCodes
@@ -268,7 +270,7 @@ bool InsertCommit::abandonOwn(
         {
             auto zookeeper = get_zookeeper();
             Coordination::Responses responses;
-            const auto code = zookeeper->tryMulti(abandon_ops, responses);
+            const auto code = catalogTryMulti(CatalogWriteId::MAbandonOwn, *zookeeper, abandon_ops, responses);
             if (code == Coordination::Error::ZOK)
             {
                 LOG_INFO(log, "Abandoned blobset {}: {}", blobset.id(), reason);
@@ -367,8 +369,29 @@ InsertCommitResult InsertCommit::run()
             }
 
             ++attempts;
+            fiu_do_on(FailPoints::scmt_insert_dedup_conflict,
+            {
+                /// Pre-create a conflicting dedup node so `M-INSERT` hits `ZNODEEXISTS` on op 2 (P0.8 section 3.1).
+                for (size_t index : remaining)
+                {
+                    const auto & part = request.parts[index];
+                    if (!part.dedup_hashes.empty())
+                    {
+                        auto raw = zookeeper->getKeeper();
+                        if (raw)
+                        {
+                            raw->createIfNotExists(request.paths.dedupPartition(part.record.partition_id), "");
+                            raw->tryCreate(
+                                request.paths.dedupEntry(part.record.partition_id, part.dedup_hashes.front()),
+                                serializeDedupNode(UUIDHelpers::generateV4(), UUIDHelpers::generateV4()),
+                                zkutil::CreateMode::Persistent);
+                        }
+                        break;
+                    }
+                }
+            });
             fiu_do_on(FailPoints::scmt_insert_commit_before_multi, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
-            code = zookeeper->tryMulti(ops, responses);
+            code = catalogTryMulti(CatalogWriteId::MInsert, *zookeeper, ops, responses);
             fiu_do_on(FailPoints::scmt_insert_commit_lose_response,
             {
                 /// The `multi` applied, but its response is lost (K12).

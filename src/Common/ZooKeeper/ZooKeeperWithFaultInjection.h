@@ -15,8 +15,16 @@ namespace DB
 class RandomFaultInjection
 {
 public:
+    enum class Mode : uint8_t
+    {
+        BeforeAndAfter = 0,
+        BeforeOnly = 1,
+        AfterOnly = 2,
+    };
+
     bool must_fail_after_op = false;
     bool must_fail_before_op = false;
+    Mode mode = Mode::BeforeAndAfter;
 
     static constexpr auto msg_session_expired = "Called after fault injection";
     static constexpr auto error_before_op = Coordination::Error::ZSESSIONEXPIRED;
@@ -24,12 +32,13 @@ public:
     static constexpr auto error_after_op = Coordination::Error::ZOPERATIONTIMEOUT;
     static constexpr auto msg_after_op = "Fault injection after operation";
 
-    RandomFaultInjection(double probability, UInt64 seed_) : rndgen(seed_), distribution(probability) { }
+    RandomFaultInjection(double probability, UInt64 seed_, Mode mode_ = Mode::BeforeAndAfter)
+        : mode(mode_), rndgen(seed_), distribution(probability) { }
 
 
     bool beforeOperation()
     {
-        if (must_fail_before_op || distribution(rndgen))
+        if (must_fail_before_op || (mode != Mode::AfterOnly && distribution(rndgen)))
         {
             must_fail_before_op = false;
             return true;
@@ -39,7 +48,7 @@ public:
 
     bool afterOperation()
     {
-        if (must_fail_after_op || distribution(rndgen))
+        if (must_fail_after_op || (mode != Mode::BeforeOnly && distribution(rndgen)))
         {
             must_fail_after_op = false;
             return true;
@@ -86,7 +95,8 @@ public:
         double fault_injection_probability,
         UInt64 fault_injection_seed,
         std::string name_,
-        LoggerPtr logger_);
+        LoggerPtr logger_,
+        RandomFaultInjection::Mode mode_ = RandomFaultInjection::Mode::BeforeAndAfter);
 
     explicit ZooKeeperWithFaultInjection(zkutil::ZooKeeper::Ptr const & keeper_) : keeper(keeper_) { }
     static ZooKeeperWithFaultInjection::Ptr createInstance(
@@ -94,7 +104,8 @@ public:
         UInt64 fault_injection_seed,
         zkutil::ZooKeeper::Ptr const & zookeeper,
         std::string name,
-        LoggerPtr logger)
+        LoggerPtr logger,
+        RandomFaultInjection::Mode mode = RandomFaultInjection::Mode::BeforeAndAfter)
     {
         /// validate all parameters here, constructor just accept everything
         if (fault_injection_probability < 0.0)
@@ -107,10 +118,18 @@ public:
 
         if (fault_injection_probability > 0.0)
             return std::make_shared<ZooKeeperWithFaultInjection>(
-                zookeeper, fault_injection_probability, fault_injection_seed, std::move(name), logger);
+                zookeeper, fault_injection_probability, fault_injection_seed, std::move(name), logger, mode);
 
         /// if no fault injection provided, create instance which will not log anything
         return std::make_shared<ZooKeeperWithFaultInjection>(zookeeper);
+    }
+
+    void setFaultMode(RandomFaultInjection::Mode mode)
+    {
+        if (!fault_policy)
+            fault_policy = std::make_unique<RandomFaultInjection>(0, 0, mode);
+        else
+            fault_policy->mode = mode;
     }
 
     void setKeeper(zkutil::ZooKeeper::Ptr const & keeper_) { keeper = keeper_; }
@@ -180,6 +199,8 @@ public:
     void remove(const String & path, int32_t version = -1);
 
     bool exists(const std::string & path, Coordination::Stat * stat = nullptr, const Coordination::EventPtr & watch = nullptr);
+
+    bool existsWatch(const std::string & path, Coordination::Stat * stat, Coordination::WatchCallbackPtrOrEventPtr watch_callback);
 
     zkutil::ZooKeeper::MultiExistsResponse exists(const std::vector<std::string> & paths);
 

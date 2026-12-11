@@ -31,7 +31,8 @@ public:
 
     DataPartStorageFromManifest(
         String root_path_, String part_dir_, SharedCatalog::PartManifestStorePtr manifest_store_,
-        SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_);
+        SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_,
+        UInt64 fail_blob_write_after_n_ = 1);
 
     MergeTreeDataPartStorageType getType() const override { return MergeTreeDataPartStorageType::FromManifest; }
 
