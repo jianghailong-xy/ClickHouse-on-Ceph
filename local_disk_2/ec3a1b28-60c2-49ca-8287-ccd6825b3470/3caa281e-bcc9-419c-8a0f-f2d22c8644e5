@@ -1,0 +1,7 @@
+columns substreams version: 1
+2 columns:
+2 substreams for column `v`:
+	v.size
+	v
+1 substreams for column `count()`:
+	count%28%29

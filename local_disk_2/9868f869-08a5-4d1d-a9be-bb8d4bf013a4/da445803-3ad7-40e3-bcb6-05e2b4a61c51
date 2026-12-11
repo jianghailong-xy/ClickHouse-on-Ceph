@@ -1,0 +1,8 @@
+columns substreams version: 1
+3 columns:
+1 substreams for column `k`:
+	k
+1 substreams for column `p`:
+	p
+1 substreams for column `token`:
+	token
