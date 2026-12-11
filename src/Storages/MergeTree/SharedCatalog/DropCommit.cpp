@@ -464,7 +464,8 @@ size_t DropCommit::clearDeduplication(
     bool table_wide,
     const VectorWithMemoryTracking<String> & partitions,
     size_t max_retries,
-    LoggerPtr log)
+    LoggerPtr log,
+    const Coordination::Requests & fence_ops)
 {
     size_t removed = 0;
     for (size_t attempt = 0;; ++attempt)
@@ -511,7 +512,7 @@ size_t DropCommit::clearDeduplication(
                     std::vector<std::string> batch(to_remove.begin() + begin, to_remove.begin() + end);
                     while (!batch.empty())
                     {
-                        Coordination::Requests ops;
+                        Coordination::Requests ops = fence_ops;
                         for (const auto & path : batch)
                             ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
                         Coordination::Responses responses;
@@ -521,10 +522,12 @@ size_t DropCommit::clearDeduplication(
                             removed += batch.size();
                             break;
                         }
-                        if (code != Coordination::Error::ZNONODE)
-                            throw zkutil::KeeperException::fromPath(code, ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
+                        const size_t failed = zkutil::getFailedOpIndex(code, responses);
+                        /// A failed `GC-FENCE`, or an unexpected error.
+                        if (failed < fence_ops.size() || code != Coordination::Error::ZNONODE)
+                            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
                         /// Removed meanwhile by the window cleanup: retry without it.
-                        batch.erase(batch.begin() + zkutil::getFailedOpIndex(code, responses));
+                        batch.erase(batch.begin() + (failed - fence_ops.size()));
                     }
                     begin = end;
                 }

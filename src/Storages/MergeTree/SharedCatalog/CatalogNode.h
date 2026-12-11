@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/MergeTree/SharedCatalog/GarbageCollector.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
@@ -29,6 +30,19 @@ namespace DB::SharedCatalog
 ///
 /// `reader_position_update_interval_ms` is the interval of the batched `M-READER-UPDATE` of protocol section 10.4.1
 /// (the decision of `P0.7`), for all tables of the node.
+///
+/// The GC leader (work item `P1.15`, design section 5.16): a node with `gc_leader_eligible` (default: true in a server,
+/// false in `clickhouse-local`) is a candidate under `R/leaders/gc`, and the leader runs a GC round every
+/// `gc.interval_ms`, or when `SYSTEM SCMT GC` asks for one:
+///     <shared_catalog>
+///         <gc_leader_eligible>true</gc_leader_eligible>
+///         <gc>
+///             <interval_ms>30000</interval_ms>                   <!-- 0: only `SYSTEM SCMT GC` -->
+///             <blobset_owner_timeout_ms>600000</blobset_owner_timeout_ms>
+///             <old_parts_lifetime_ms>480000</old_parts_lifetime_ms>
+///             <drop_delay_sec>...</drop_delay_sec>               <!-- default: `database_atomic_delay_before_drop_table_sec` -->
+///         </gc>
+///     </shared_catalog>
 class ReaderRegistry;
 
 class CatalogNode
@@ -58,14 +72,25 @@ public:
     /// the node and runs the upkeep of their registrations. Tables add their registration at startup.
     ReaderRegistry & readerRegistry() const { return *reader_registry; }
 
+    /// Runs one GC round now (`SYSTEM SCMT GC`). Throws `SUPPORT_IS_DISABLED` if this node is not eligible as the GC
+    /// leader and `NOT_A_LEADER` if another node is the leader.
+    GarbageCollectorRoundStats runGarbageCollection();
+
     /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent).
     static void bootstrap(const ZooKeeperGetter & get_zookeeper, const String & root, size_t max_retries = 10);
     static void bootstrap(zkutil::ZooKeeper & zookeeper, const String & root);
 
 private:
-    CatalogNode(ContextPtr global_context_, String root_, String node_id_, UInt64 reader_position_update_interval_ms);
+    CatalogNode(
+        ContextPtr global_context_,
+        String root_,
+        String node_id_,
+        UInt64 reader_position_update_interval_ms,
+        bool gc_leader_eligible,
+        GarbageCollectorSettings gc_settings);
 
     void heartbeat();
+    void runBackgroundGarbageCollection();
 
     const ContextPtr global_context;
     const String catalog_root;
@@ -73,6 +98,10 @@ private:
     LoggerPtr log;
     std::atomic<bool> zombie{false};
     std::unique_ptr<ReaderRegistry> reader_registry;
+    /// The GC of this node if it is eligible as the GC leader; empty otherwise.
+    std::unique_ptr<GarbageCollector> garbage_collector;
+    /// Declared after the members it uses: it is deactivated first in the destructor.
+    BackgroundSchedulePoolTaskHolder gc_task;
     /// Declared last: it is deactivated first in the destructor, before the members it uses.
     BackgroundSchedulePoolTaskHolder heartbeat_task;
 };

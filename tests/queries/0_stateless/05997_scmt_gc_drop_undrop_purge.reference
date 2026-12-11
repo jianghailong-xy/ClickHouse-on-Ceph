@@ -1,0 +1,24 @@
+blobsets: 2, files: yes
+state: []
+-- DROP TABLE marks the catalog dropped; GC keeps it for drop_delay
+01
+01
+1
+-- UNDROP TABLE sets it live again, and the table serves
+00
+20	190
+20	190
+-- dropped again: after drop_delay GC purges the catalog, the blobsets and their objects
+01
+0
+0
+0
+-- UNDROP fails after the purge
+UNKNOWN_TABLE
+1
+-- a purge that fails after the point of no return is resumed by the next round; UNDROP fails meanwhile
+02
+1
+UNKNOWN_TABLE
+02
+0

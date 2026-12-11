@@ -1476,6 +1476,61 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.15` (GC leader, steps 1-3, `DROP TABLE` and `UNDROP`, 2026-12-12)
+
+- `SharedCatalog/LeaderElection.*` implements section 5.16 for the GC election under `R/leaders/gc`
+  (`M-LEADER-CANDIDATE`): the lowest sequence number wins, the others watch their predecessor, and the fence of the
+  leader is a `check` of its own candidate by path. An unknown outcome of the `create` is resolved by listing the
+  candidates for our node, incarnation and process ID and removing the extras; a new session creates a new candidate.
+  The existing `src/Storages/MergeTree/LeaderElection.h` is unrelated (it only cleans up legacy nodes).
+- `SharedCatalog/GarbageCollector.*` runs a round on the leader: `M-GC-GENERATION` (sets `w_gen`), `M-GC-CLOCK` (its
+  `mtime` is the round's Keeper time), then per table `M-HORIZON-ADVANCE` (the `advanceGcHorizon` primitive of `P1.12`,
+  with `GC-FENCE`; GC applies the log itself to the tip after `sync`), step 1 (`M-GC-COLLECT-PART` for each pending
+  removal whose removing group ends at or below the horizon, then the part leaves the pending-removal list), step 2
+  (`M-GC-DELETE`, the objects named in the journal, the manifests, the journal, `M-GC-REMOVE-BLOBSET`; `ZNOTEMPTY` on
+  `refs` means still referenced), and step 3 (`M-GC-ABANDON` when `NodeRegistry::isOwnerDead` judges the owner dead in
+  Keeper time; an `abandoned` blobset is deleted as in step 2 together with its attempt entry). Every `multi` leads with
+  `GC-FENCE`; a failed fence ends the round (`ABORTED`). A journal key that does not name the blobset fails closed
+  (`CORRUPTED_DATA`), and so does a blobset whose `storage` is not an object storage disk of this node or whose
+  namespace differs. `old_parts_lifetime` is measured from the `ctime` of the removing group's log entry against the
+  round's clock.
+- `M-DEDUP-CLEAR` by GC (section 11.6): when GC collects parts covered by a `DROP_RANGE`, it clears the deduplication
+  hashes of their partitions created before that group (with `GC-FENCE`), so a range drop whose issuer failed to clear
+  them is completed. A drop of a partition without parts leaves no trace for GC: its issuer's clear is the only one.
+- The deletion worker is not `BlobKillerThread` (`src/Disks/DiskObjectStorage/Replication/`): it consumes the dead-blob
+  queue of an `IMetadataStorage` through `ObjectStorageRouter`, while GC must delete per blobset in a fixed order
+  (journal-listed objects, manifests, journal, then the fenced Keeper removal). GC deletes in batches with
+  `removeObjectsIfExist` on the table disk's object storage and the plain meta store (`ICatalogMetaStore::mapRemove`
+  removes a journal).
+- `DROP TABLE` writes `M-TABLE-DROP` in `shutdown(is_drop = true)` before anything stops, so a failure leaves the
+  table attached; `UNDROP TABLE` writes `M-TABLE-UNDROP` in `DatabaseCatalog::undropTable` under its lock and before
+  the metadata file moves back, and fails with `UNKNOWN_TABLE` once `T/dropped` is `purging` or gone
+  (`SharedCatalog/TableLifecycle.*`). Other nodes keep serving the table until the purge. The `entry` of `T/dropped` is
+  empty for now: the `Replicated` database integration (`P1.19`) passes the DDL entry. After a restart the server
+  loads the storage of a table that is still in the dropped queue from its metadata, so `UNDROP` writes
+  `M-TABLE-UNDROP` as before; when that load fails, the server removes the table's metadata at once and `UNDROP`
+  fails with `UNKNOWN_TABLE`, while GC purges the catalog that stays `dropped`.
+- The purge (`M-TABLE-PURGE`): step 1 sets `purging` (versioned on the `dropped` state GC read, after `drop_delay` in
+  Keeper time); then the parts named by the log and by `T/parts` are collected with their blobsets, the log entries are
+  removed (`M-LOG-DELETE`) and then `T/log` (`ZNOTEMPTY` restarts the loop), and the rest of the subtree bottom-up in
+  fenced batches; a later round resumes a purge that stopped. Without snapshots (`P1.17`) no final snapshot is written,
+  and a log entry is removed only after every part it names is collected. The purge refuses (`NOT_IMPLEMENTED`) while
+  `T/ops` has children, until `P1.20` defines their abandonment. A blobset whose disk the leader does not know (a
+  table-level `disk(...)` definition is gone after a restart) fails closed: nothing of it is deleted, and the purge of
+  its table stops at that blobset in every round until an operator acts. The failpoint
+  `scmt_table_purge_between_steps` is `REGULAR`, not `ONCE`, so that a test holds its own table in `purging` whatever
+  other catalogs, purgeable or not, the round meets first.
+- Configuration: `shared_catalog.gc_leader_eligible` (default true on a server, false in `clickhouse-local`),
+  `shared_catalog.gc.interval_ms` (30 s; 0 runs GC only on `SYSTEM SCMT GC`), `blobset_owner_timeout_ms` (10 minutes,
+  the default of the engine setting `blobset_owner_timeout` of `P1.1`, which GC does not read: a round judges the
+  owners of all tables of a root alike; it must exceed the heartbeat interval), `old_parts_lifetime_ms` (8 minutes),
+  `drop_delay_sec` (default `database_atomic_delay_before_drop_table_sec`). `SYSTEM SCMT GC` runs one round on the leader
+  (`NOT_A_LEADER` elsewhere, `SUPPORT_IS_DISABLED` on a node that is not eligible) and needs the grant of
+  `SYSTEM WAIT BLOBS CLEANUP`. The stateless test configuration disables background rounds.
+- Deferred: `gc/released/*` (its producers come with `P1.20`), the `gc_state` mirror in the meta pool and the regression
+  checks before a round (`P1.16`), pruning the pending-removal lists in snapshots (`P1.17`).
+- No commit check, fence, rule R1 or horizon rule changed.
+
 ### Changes in `P4.5` (lazy state per served bucket, 2026-12-11)
 
 - A node serves a bucket when the bucket's shard in the current map names the node (its `shared_catalog.node_id`) as a

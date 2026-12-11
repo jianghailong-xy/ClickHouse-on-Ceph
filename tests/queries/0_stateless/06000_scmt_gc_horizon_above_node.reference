@@ -1,0 +1,13 @@
+-- the table is served
+10
+-- the reader node vanishes and the registration waits; the applier of the server is paused
+-- another node commits; the server does not apply it
+-- GC applies the log itself and advances gc_horizon past the insert: no reader pins the table
+gc_horizon advanced
+0
+-- the node registers again at the horizon, above its applied position: it serves no query
+1
+SCMT_TABLE_NOT_SERVED
+SCMT_TABLE_NOT_SERVED
+-- once the applier reaches the horizon, the node serves the state at it
+15

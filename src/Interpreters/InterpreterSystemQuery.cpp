@@ -74,6 +74,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageQueryRunner.h>
 #include <Storages/StorageProxy.h>
@@ -1190,6 +1191,16 @@ BlockIO InterpreterSystemQuery::execute()
         case Type::SYNC_MERGES:
             syncMerges();
             break;
+        case Type::SCMT_GC:
+        {
+            /// One round of the garbage collector of the shared catalog on this node, which must be the GC leader
+            /// (work item `P1.15`). It deletes data, like `SYSTEM WAIT BLOBS CLEANUP` waits for deletions: the same grant.
+            getContext()->checkAccess(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
+            auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::scmtGc");
+            const auto stats = SharedCatalog::CatalogNode::get(getContext())->runGarbageCollection();
+            LOG_INFO(log, "SYSTEM SCMT GC: {}", stats.toString());
+            break;
+        }
         case Type::WAIT_BLOBS_CLEANUP:
         {
             getContext()->checkAccess(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
@@ -3483,6 +3494,7 @@ AccessRightsElements InterpreterSystemQuery::getRequiredAccessForDDLOnCluster() 
             break;
         }
         case Type::WAIT_BLOBS_CLEANUP:
+        case Type::SCMT_GC:
         {
             required_access.emplace_back(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
             break;

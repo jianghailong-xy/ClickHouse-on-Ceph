@@ -1,0 +1,32 @@
+blobsets of the table: 5
+-- every blobset is committed and has objects; a GC round with nothing removed collects nothing
+C+ C+ C+ C+ C+ 
+5
+-- a running query pins the catalog: GC keeps what was removed after its pin
+4
+C+ C+ C+ C+ C+ 
+gc_horizon held below the drops
+-- the query ends: GC collects the records, then deletes the blobsets with their objects
+2
+C+ -0 -0 C+ -0 
+0	10	45
+2	10	345
+0
+2
+-- fences stay: the partition fence and table_fence keep their versions
+1	1
+0
+-- the clear of the deduplication hashes after a range drop fails: GC clears them
+1
+deduplication hashes were not cleared
+1
+0
+1
+0	10	45
+2	10	345
+-- TRUNCATE: GC collects every part and deletes every blobset of the table
+blobsets left: 2 C+ C+ 
+0
+0
+-0 -0 
+0

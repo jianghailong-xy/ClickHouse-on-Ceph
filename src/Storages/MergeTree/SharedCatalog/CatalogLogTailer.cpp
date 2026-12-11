@@ -24,6 +24,7 @@ namespace FailPoints
     extern const char scmt_catalog_tailer_drop_watch[];
     extern const char scmt_catalog_tailer_expire_mid_group[];
     extern const char scmt_catalog_tailer_fail_mid_group[];
+    extern const char scmt_catalog_tailer_pause_background_apply[];
 }
 }
 
@@ -431,6 +432,12 @@ void CatalogLogTailer::workerLoop()
         CatalogTailerStatus cur_status = CatalogTailerStatus::Running;
         bool had_transient_error = false;
 
+        /// A node that lags behind the catalog (work item `P1.15`): GC may then move `gc_horizon` above the applied
+        /// position of a node without a reader node. Outside of `io_mutex`, so that `pollOnce` and the readers still work.
+        FailPointInjection::pauseFailPoint(FailPoints::scmt_catalog_tailer_pause_background_apply);
+        if (stop_requested.load(std::memory_order_relaxed))
+            break;
+
         {
             std::lock_guard io_lock(io_mutex);
             try
@@ -581,6 +588,19 @@ std::optional<CatalogCommitBasis> CatalogLogTailer::commitBasis() const
     if (!state.hasPosition())
         return std::nullopt;
     return state.commitBasis();
+}
+
+MapWithMemoryTracking<UUID, CatalogRemovedPart> CatalogLogTailer::pendingRemovals() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.pendingRemovals();
+}
+
+void CatalogLogTailer::markPartsCollected(const VectorWithMemoryTracking<UUID> & part_uuids)
+{
+    std::lock_guard lock(state_mutex);
+    for (const auto & uuid : part_uuids)
+        state.markPartCollected(uuid);
 }
 
 CatalogState CatalogLogTailer::stateSnapshot() const

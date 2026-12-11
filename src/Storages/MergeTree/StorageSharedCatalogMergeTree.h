@@ -158,6 +158,11 @@ public:
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// `M-TABLE-UNDROP` (work item `P1.15`; protocol section 11.4): sets `T/dropped` back to `live` before the server
+    /// attaches the table again. Throws `UNKNOWN_TABLE` once GC started to purge the table: `UNDROP` then fails and the
+    /// table stays dropped. Called by `DatabaseCatalog::undropTable` before it moves the metadata file back.
+    void undropInCatalog();
+
     /// The node's copy of the table's bucket map (design section 7.3): the table's own, or the holder shared by every
     /// table on the node that uses the same `shared_bucket_map`. It is read from the catalog when the table is created
     /// or attached; `SYSTEM REBALANCE` (`P4.6`) installs new epochs.
@@ -244,6 +249,10 @@ private:
     /// Applies the catalog log to its tip after `sync` and brings the working set to it: a drop acts on every part
     /// committed before it, on any node, and `DROP PART` must find a part another node committed.
     void syncWorkingSetToCatalogTip();
+
+    /// A Keeper connection for a catalog write outside of a query: with fault injection of the table, and replaced by
+    /// the current session of the server when a fault drops it.
+    std::function<ZooKeeperWithFaultInjectionPtr()> makeCatalogZooKeeperGetter(const ContextPtr & query_context, const char * name) const;
 
     /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
     [[noreturn]] void throwNotImplemented(const char * operation) const;

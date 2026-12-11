@@ -1,0 +1,181 @@
+#pragma once
+
+#include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
+#include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
+#include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
+#include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+
+#include <Common/Logger.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
+
+#include <functional>
+#include <memory>
+#include <mutex>
+
+namespace DB::SharedCatalog
+{
+
+class CatalogLogTailer;
+
+/// Settings of the GC leader (server configuration `shared_catalog.gc.*`, design sections 5.6, 5.12, 5.16).
+struct GarbageCollectorSettings
+{
+    /// The interval of background rounds. 0: no background rounds, only `SYSTEM SCMT GC`.
+    UInt64 interval_ms = 30'000;
+    /// `blobset_owner_timeout`: an owner whose heartbeat is older than this in Keeper time is dead (protocol section
+    /// 8.4). Must exceed the clock offset between Keeper servers and the heartbeat interval by a wide margin. The default
+    /// is that of the engine setting of the same name (design section 13, `P1.1`): GC acts on all tables of a root.
+    Int64 blobset_owner_timeout_ms = 600'000;
+    /// `old_parts_lifetime` in Keeper time (protocol section 8.6): a removed part is collected only when the group that
+    /// removed it is older than this. Hygiene, not safety.
+    Int64 old_parts_lifetime_ms = 480'000;
+    /// The delay between `DROP TABLE` and the purge in Keeper time (`database_atomic_delay_before_drop_table_sec`,
+    /// design section 5.12). `UNDROP` works until the purge starts.
+    Int64 drop_delay_ms = 480'000;
+    /// Attempts per write whose outcome is unknown (protocol section 3.7).
+    size_t max_retries = 10;
+    /// Keeper operations per `multi` of the removals in batches (`M-LOG-DELETE`, the subtree of a purged table).
+    size_t remove_batch = 100;
+    /// Objects per delete request.
+    size_t object_delete_batch = 100;
+};
+
+/// What one round did, for `SYSTEM SCMT GC` and the log.
+struct GarbageCollectorRoundStats
+{
+    bool leader = false;
+    bool latched = false;
+    UInt64 generation = 0;
+    UInt64 tables = 0;
+    UInt64 horizons_advanced = 0;
+    UInt64 parts_collected = 0;
+    UInt64 blobsets_deleted = 0;
+    UInt64 blobsets_still_referenced = 0;
+    UInt64 attempts_abandoned = 0;
+    UInt64 objects_deleted = 0;
+    UInt64 dedup_hashes_cleared = 0;
+    UInt64 tables_purged = 0;
+    UInt64 errors = 0;
+
+    String toString() const;
+};
+
+/// Where the objects of a blobset are: the object storage of the disk named in the blobset record, and the meta store
+/// with its journal and manifests (design sections 5.3, 5.15).
+struct BlobsetStorage
+{
+    ObjectStoragePtr object_storage;
+    std::shared_ptr<ICatalogMetaStore> meta_store;
+};
+
+/// Resolves the `storage` (disk name) and `namespace` of a blobset record. Throws if the disk is not known on this
+/// node or its namespace differs: GC then deletes nothing of that blobset (fail closed).
+using BlobsetStorageResolver = std::function<BlobsetStorage(const String & storage, const String & objects_namespace)>;
+
+/// The GC leader of one Keeper cluster (work item `P1.15`; design sections 5.6, 5.9, 5.12, 5.16; protocol sections
+/// 8.5–8.8, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6; the orphan scan, the regression checks against
+/// the meta store and snapshots are `P1.16` and `P1.17`.
+///
+/// A round (`runRound`), on the leader only (`CatalogLeaderElection` under `R/leaders/gc`):
+///  1. `sync`, then no round while `R/gc/latch` exists.
+///  2. `M-GC-GENERATION`: the round's `gc_generation` version `w_gen`. From here every `multi` starts with `GC-FENCE`:
+///     `check R/leaders/gc/<c>`, `check R/gc_generation v<w_gen>`, `check-absent R/gc/latch`. A failed fence ends the
+///     round: the leader lost its candidate (a session loss), another round bumped the generation, or the latch is set.
+///  3. `M-GC-CLOCK`: the round's Keeper time, the `mtime` of `R/gc/clock`, against which owner heartbeats, the age of
+///     removing groups (`old_parts_lifetime`) and of `T/dropped` are measured. The local clock is never used.
+///  4. Per table: `M-HORIZON-ADVANCE` through GC's own applier of the table's log, then step 1 for every part removed
+///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`), `M-DEDUP-CLEAR` for the partitions of
+///     parts covered by a range drop, and step 2 (`M-GC-DELETE`, the objects of the journal, the journal,
+///     `M-GC-REMOVE-BLOBSET`) for their blobsets. A table whose `T/dropped` is `purging`, or `dropped` for longer than
+///     the drop delay, is purged instead (`M-TABLE-PURGE`).
+///  5. Step 3: the attempts of every node (`R/nodes/*/attempts/*`): `M-GC-ABANDON` for a `writing` blobset whose
+///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
+///
+/// Objects are deleted only of a blobset read as `deleting` or `abandoned`, which by R1 has no reference and can never
+/// get one, and only keys that name that blobset. Every write's unknown outcome is resolved by reading the state after
+/// `sync` and issuing what is still missing (protocol section 3.7); every step reads before it writes, so a new round
+/// or a new leader resumes any step where it stopped.
+class GarbageCollector
+{
+public:
+    using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
+
+    GarbageCollector(
+        String root_,
+        NodeOwner owner_,
+        ZooKeeperGetter get_zookeeper_,
+        BlobsetStorageResolver resolve_storage_,
+        GarbageCollectorSettings settings_,
+        LoggerPtr log_);
+    ~GarbageCollector();
+
+    /// One round. Rounds are serialized. Returns `leader = false` if this process is not the GC leader.
+    GarbageCollectorRoundStats runRound();
+
+    /// The callback of the leader election's predecessor watch (a new election may make this process the leader).
+    void setWakeCallback(std::function<void()> callback);
+
+    /// Removes the own candidate.
+    void resign() noexcept;
+
+    const GarbageCollectorSettings & getSettings() const { return settings; }
+
+private:
+    struct Round;
+    struct TableState;
+
+    /// Leads every `multi` of the round.
+    Coordination::Requests fence(const Round & round) const;
+    /// Issues `ops` after `GC-FENCE`. Returns the error and, on failure, the index in `ops` of the failing operation.
+    /// Throws `ABORTED` if the fence failed, and the Keeper exception of a hardware error.
+    Coordination::Error fencedMulti(Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
+    /// Throws `ABORTED` unless the round's fence still holds (read after `sync`).
+    void checkFence(Round & round);
+    /// Runs `step` again after a Keeper hardware error while the session is alive (the step reads the state again,
+    /// which resolves the unknown outcome of its last write); rethrows when the session is gone or attempts run out.
+    template <typename F>
+    auto retryUnknown(Round & round, const char * what, F && step);
+
+    void bumpGeneration(Round & round);
+    void readClock(Round & round);
+
+    void collectTable(Round & round, const UUID & table_uuid);
+    void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
+
+    /// `M-GC-COLLECT-PART`. `purge`: the table is purged; the record may be detached (version 1).
+    void collectPart(Round & round, const CatalogTablePaths & paths, const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets, bool purge);
+    /// Step 2 for a candidate blobset: returns true if it is gone (deleted now or before), false if still referenced.
+    bool deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid);
+    /// Deletes the objects of the journal, the journal, then `M-GC-REMOVE-BLOBSET`. `data` is the record read with
+    /// `version` (2 for `deleting`, 1 for `abandoned`).
+    void deleteBlobsetObjectsAndNode(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version);
+
+    void collectAttempts(Round & round);
+    void collectAttempt(Round & round, const String & node_id, const String & attempt);
+
+    /// `M-TABLE-PURGE` (protocol section 11.4).
+    void purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging);
+    void removeSubtree(Round & round, const String & path);
+
+    BlobsetStorage resolveStorage(Round & round, const String & storage, const String & objects_namespace);
+
+    const String root;
+    const NodeOwner owner;
+    const ZooKeeperGetter get_zookeeper;
+    const BlobsetStorageResolver resolve_storage;
+    const GarbageCollectorSettings settings;
+    const LoggerPtr log;
+
+    CatalogLeaderElection election;
+
+    std::mutex round_mutex;
+    /// GC's own appliers of the tables' logs, kept across rounds. Guarded by `round_mutex`.
+    MapWithMemoryTracking<UUID, std::unique_ptr<TableState>> tables;
+};
+
+}

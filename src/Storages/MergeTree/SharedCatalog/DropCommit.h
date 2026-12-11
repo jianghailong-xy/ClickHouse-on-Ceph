@@ -129,7 +129,9 @@ public:
     /// `M-DEDUP-CLEAR` (protocol section 11.6), by the issuer of `M-DROP-RANGE` right after its commit: removes, in
     /// batches, every deduplication hash of the dropped partitions (every partition, for a table-wide drop) whose
     /// `czxid` is below the `czxid` of the drop's header at `header_sequence`, so that the same data can be inserted
-    /// again. Returns the number of hashes removed.
+    /// again. Returns the number of hashes removed. GC issues the same write when it collects the covered parts, in
+    /// case the issuer died first (work item `P1.15`): then `fence_ops` is its `GC-FENCE`, which leads every `multi`,
+    /// and a failure of the fence throws.
     static size_t clearDeduplication(
         const ZooKeeperGetter & get_zookeeper,
         const CatalogTablePaths & paths,
@@ -137,7 +139,8 @@ public:
         bool table_wide,
         const VectorWithMemoryTracking<String> & partitions,
         size_t max_retries,
-        LoggerPtr log);
+        LoggerPtr log,
+        const Coordination::Requests & fence_ops = {});
 
 private:
     enum class OpKind : UInt8
