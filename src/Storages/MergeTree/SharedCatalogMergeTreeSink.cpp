@@ -96,6 +96,10 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 {
     using namespace SharedCatalog;
 
+    /// Before any part is written: the first build of the working set checks the table definition against the catalog,
+    /// so a node whose definition differs never commits parts written by it.
+    storage.syncWorkingSetForQuery();
+
     auto block = getHeader().cloneWithColumns(chunk.getColumns());
     auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
 

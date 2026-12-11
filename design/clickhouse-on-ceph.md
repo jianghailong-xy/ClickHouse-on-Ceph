@@ -1506,7 +1506,13 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   (`Truncated`) until the start from a snapshot of `P1.17` loads the snapshot and calls `resetFromState`; the working
   set then follows like for any other change of the applied state.
 - The format version is checked against the `data format version` of the catalog's table metadata at the first build
-  of the working set (fail closed with `CORRUPTED_DATA`); there is no `format_version.txt`. The deprecated syntax with a
+  of the working set (fail closed with `CORRUPTED_DATA`); there is no `format_version.txt`. The same check compares the
+  whole local definition with the catalog's metadata and columns, like `ReplicatedMergeTree` does with Keeper
+  (`checkEquals`: sorting key and its directions, partition key, granularity, indices, projections, TTL, merging mode;
+  `METADATA_MISMATCH` or `INCOMPATIBLE_COLUMNS`): a node with another definition would commit parts that the other
+  nodes read wrong. An insert builds the working set before it writes a part, so such a node commits nothing. While
+  `ALTER` is not implemented the definitions must be equal; the work item adding `ALTER` must take the metadata from
+  the catalog instead (section 9.2). The deprecated syntax with a
   date column (format version 0) is refused with `SUPPORT_IS_DISABLED`, its part names need dates that are not in the
   catalog. Patch parts (`P2.8`) and omap manifests (`P1R.13`) are refused with `NOT_IMPLEMENTED` when loaded.
 - No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.

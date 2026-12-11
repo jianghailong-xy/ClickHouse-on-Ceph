@@ -14,6 +14,10 @@ server	10	45
 -- a commit of the server becomes visible on a new start of the second node
 node2	12	1931
 server	13	948
+-- a node whose definition of the table differs from the catalog's neither reads nor commits
+METADATA_MISMATCH
+METADATA_MISMATCH
+25
 -- DETACH / ATTACH of the server rebuilds the same parts
 same parts after ATTACH
 same parts on both nodes

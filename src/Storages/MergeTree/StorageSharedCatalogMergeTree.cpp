@@ -51,7 +51,9 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
+    extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
+    extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
@@ -383,12 +385,38 @@ void StorageSharedCatalogMergeTree::shutdown(bool)
 
 void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const
 {
-    /// The table metadata of the `CREATE_TABLE` group, or of the last `ALTER_METADATA` group (protocol section 5.1).
-    const auto from_catalog = ReplicatedMergeTreeTableMetadata::parseRaw(state.metadata());
+    /// The table metadata of the `CREATE_TABLE` group, or of the last `ALTER_METADATA` group (protocol section 5.1),
+    /// followed by the columns, as `createCatalogIfNotExists` writes it. Every node writes parts by its own definition
+    /// of the table, so a node whose sorting key, granularity, indices or columns differ from the catalog's would commit
+    /// parts that the other nodes read wrong: it must not use the table. `ALTER` is not implemented yet, so the local
+    /// definition must equal the catalog's.
+    static constexpr std::string_view columns_marker = "columns:\n";
+    const String & raw = state.metadata();
+    const auto columns_pos = raw.find(columns_marker);
+    if (columns_pos == String::npos)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The table metadata of table {} in its catalog has no columns", getStorageID().getNameForLogs());
+
+    const auto metadata_snapshot = getInMemoryMetadataPtr(/*context=*/ nullptr, /*bypass_metadata_cache=*/ false);
+    const auto from_catalog = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
+        raw.substr(0, columns_pos),
+        metadata_snapshot->getColumns(),
+        metadata_snapshot->add_minmax_index_for_numeric_columns,
+        metadata_snapshot->add_minmax_index_for_string_columns,
+        getContext());
     if (from_catalog.data_format_version != format_version)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The data format version of table {} in its catalog is {}, the table has {}",
             getStorageID().getNameForLogs(), from_catalog.data_format_version.toUnderType(), format_version.toUnderType());
+
+    /// Throws `METADATA_MISMATCH` on the first difference (strict check).
+    if (!ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).checkEquals(
+            from_catalog, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext()))
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The table metadata of table {} differs from its catalog", getStorageID().getNameForLogs());
+
+    const auto catalog_columns = ColumnsDescription::parse(raw.substr(columns_pos + columns_marker.size()));
+    if (catalog_columns != metadata_snapshot->getColumns())
+        throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "The columns of table {} differ from its catalog: {} in the catalog, {} in the table",
+            getStorageID().getNameForLogs(), catalog_columns.toString(true), metadata_snapshot->getColumns().toString(true));
 }
 
 MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const
@@ -445,7 +473,12 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
     const CatalogState state = catalog_tailer.stateSnapshot();
     if (!working_set_position)
+    {
+        /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
+        if (state.metadata().empty())
+            return;
         checkCatalogTableMetadata(state);
+    }
 
     const auto & active_records = state.activeParts();
 

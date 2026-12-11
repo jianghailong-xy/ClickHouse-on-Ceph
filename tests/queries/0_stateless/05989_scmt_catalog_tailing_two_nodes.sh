@@ -16,9 +16,8 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # server, which the test cannot know, so the table uses a custom disk with an absolute path, the same on both nodes.
 disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt"
 disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_blobs/"
-table_definition="(k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER BY k
-    SETTINGS disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage',
-        metadata_type = 'local', path = '${disk_path}')"
+disk_definition="disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${disk_path}')"
+table_definition="(k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS ${disk_definition}"
 
 node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_node2"
 rm -rf "$node_dir" "$disk_path"
@@ -30,6 +29,10 @@ $CLICKHOUSE_CLIENT -q "
 "
 
 uuid=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_two'")
+# The second node must define the table as the catalog does (the server's definition can carry randomized settings and
+# key directions), so it attaches the server's definition, with the disk, whose parameters `SHOW CREATE` hides.
+node2_definition=$($CLICKHOUSE_CLIENT -q "SHOW CREATE TABLE scmt_two FORMAT TSVRaw" \
+    | sed -e 's/^CREATE TABLE [^ (]*//' -e "s|disk = disk([^)]*)|${disk_definition}|")
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
 
@@ -49,16 +52,21 @@ cat > "$node_dir/config.xml" <<EOF
 </clickhouse>
 EOF
 
-# One start of the second node, with no local state: attaches the table to the existing catalog by its UUID, which
-# builds its parts from the catalog, then runs the queries.
-function node2()
+# One start of the second node, with no local state: attaches the table to the existing catalog by its UUID with the
+# given definition, which builds its parts from the catalog, then runs the queries.
+function node2_with_definition()
 {
     rm -rf "$node_dir/data"
     ${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_dir/data" -q "
         CREATE DATABASE d ENGINE = Atomic;
-        ATTACH TABLE d.scmt_two UUID '${uuid}' ${table_definition};
+        ATTACH TABLE d.scmt_two UUID '${uuid}' $1;
         SET async_insert = 0, insert_keeper_fault_injection_probability = 0;
-        $1"
+        $2"
+}
+
+function node2()
+{
+    node2_with_definition "$node2_definition" "$1"
 }
 
 # Waits until the server shows the expected result: the server applies the other node's commits in the background.
@@ -104,6 +112,12 @@ $CLICKHOUSE_CLIENT -q "SELECT src, count(), sum(k) FROM scmt_two GROUP BY src OR
 echo "-- a commit of the server becomes visible on a new start of the second node"
 $CLICKHOUSE_CLIENT -q "INSERT INTO scmt_two SELECT 300 + number, 'server' FROM numbers(3)"
 node2 "SELECT src, count(), sum(k) FROM d.scmt_two GROUP BY src ORDER BY src;"
+
+echo "-- a node whose definition of the table differs from the catalog's neither reads nor commits"
+other_definition="(k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER BY (src, k) SETTINGS ${disk_definition}"
+node2_with_definition "$other_definition" "SELECT count() FROM d.scmt_two;" 2>&1 | grep -o -m1 "METADATA_MISMATCH"
+node2_with_definition "$other_definition" "INSERT INTO d.scmt_two VALUES (400, 'other');" 2>&1 | grep -o -m1 "METADATA_MISMATCH"
+$CLICKHOUSE_CLIENT -q "SELECT count() FROM scmt_two"
 
 echo "-- DETACH / ATTACH of the server rebuilds the same parts"
 server_parts=$($CLICKHOUSE_CLIENT -q "$server_parts_query")
