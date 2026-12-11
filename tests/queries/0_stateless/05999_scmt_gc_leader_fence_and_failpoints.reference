@@ -1,0 +1,36 @@
+-- the server is the GC leader; another eligible node is not, a node that is not eligible runs no GC
+1
+NOT_A_LEADER
+SUPPORT_IS_DISABLED
+-- R/gc/latch stops GC until an operator removes it
+4
+C+
+3
+-0
+-- a leader that lost its candidate while paused writes nothing; the next round collects
+ABORTED
+4
+C+
+3
+-0
+1	1
+-- GC pauses between deleting and the object deletes: the blobset is deleting and has no references
+D+
+0
+-0
+-- a failure at each step of a round, or an unknown outcome of each GC write: the next rounds complete
+scmt_m_gc_generation_after: fired 1, records and blobset: 3 -0
+scmt_m_gc_clock_after: fired 1, records and blobset: 3 -0
+scmt_gc_before_horizon_advance: fired 1, records and blobset: 3 -0
+scmt_m_horizon_advance_after: fired 1, records and blobset: 3 -0
+scmt_m_gc_collect_part_before: fired 1, records and blobset: 3 -0
+scmt_m_gc_collect_part_after: fired 1, records and blobset: 3 -0
+scmt_m_gc_delete_after: fired 1, records and blobset: 3 -0
+scmt_gc_after_n_object_deletes: fired 1, records and blobset: 3 -0
+scmt_gc_between_object_delete_and_remove_blobset: fired 1, records and blobset: 3 -0
+scmt_m_gc_remove_blobset_after: fired 1, records and blobset: 3 -0
+R1 violations	0
+IBS1 violations	0
+0	10	45
+1	10	1045
+2	10	2045

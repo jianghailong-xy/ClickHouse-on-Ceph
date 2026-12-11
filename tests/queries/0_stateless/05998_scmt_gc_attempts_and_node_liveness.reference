@@ -1,0 +1,25 @@
+-- every start of a node increments its incarnation
+1
+-- a running node heartbeats its record; its attempt stays writing
+advanced
+W entry 1
+-- a killed node: its attempt stays while its heartbeat is fresh
+W entry 1
+-- a restarted node: its attempt of the previous incarnation is abandoned at once and deleted
+- entry 0
+W entry 1
+-- the heartbeat of the killed node becomes older than blobset_owner_timeout in Keeper time: abandoned and deleted
+- entry 0
+-- the live node keeps its attempt, older than the timeout
+W entry 1
+- entry 0
+-- an insert that fails after writing its objects abandons its blobset; GC deletes the objects
+Injected failure after manifest write
+A
+objects
+0
+0
+10	45
+-- R1 and IBS1 hold for every blobset
+0
+0
