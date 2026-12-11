@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tags: no-ordinary-database, no-fasttest
-# no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+# no-fasttest: needs Keeper.
 #
 # P1.8 (with the end-to-end coverage of the catalog log applier of P1.4): two catalog nodes share the catalog of one
 # `SharedCatalogMergeTree` table. The server is one node; `clickhouse-local`, with the same Keeper and the same object
@@ -12,19 +12,27 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CURDIR"/../shell_config.sh
 
+# Both nodes must address the same objects. The path of `local_disk_2` is relative to the working directory of the
+# server, which the test cannot know, so the table uses a custom disk with an absolute path, the same on both nodes.
+disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt"
+disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_blobs/"
+table_definition="(k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER BY k
+    SETTINGS disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage',
+        metadata_type = 'local', path = '${disk_path}')"
+
+node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_node2"
+rm -rf "$node_dir" "$disk_path"
+
 $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_two;
-    CREATE TABLE scmt_two (k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'local_disk_2';
+    CREATE TABLE scmt_two ${table_definition};
     INSERT INTO scmt_two SELECT number, 'server' FROM numbers(10);
 "
 
 uuid=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_two'")
-disk_path=$($CLICKHOUSE_CLIENT -q "SELECT path FROM system.disks WHERE name = 'local_disk_2'")
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
 
-node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_scmt_node2"
-rm -rf "$node_dir"
 mkdir -p "$node_dir"
 cat > "$node_dir/config.xml" <<EOF
 <clickhouse>
@@ -35,27 +43,20 @@ cat > "$node_dir/config.xml" <<EOF
         </node>
     </zookeeper>
     <shared_catalog>
-        <node_id>${CLICKHOUSE_DATABASE}-node2</node_id>
+        <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2</node_id>
     </shared_catalog>
-    <storage_configuration>
-        <disks>
-            <local_disk_2>
-                <type>object_storage</type>
-                <object_storage_type>local_blob_storage</object_storage_type>
-                <path>${disk_path}</path>
-            </local_disk_2>
-        </disks>
-    </storage_configuration>
+    <custom_local_disks_base_directory>${CLICKHOUSE_DISKS_FILES}</custom_local_disks_base_directory>
 </clickhouse>
 EOF
 
-# One start of the second node: attaches the table to the existing catalog by its UUID, then runs the queries.
+# One start of the second node, with no local state: attaches the table to the existing catalog by its UUID, which
+# builds its parts from the catalog, then runs the queries.
 function node2()
 {
+    rm -rf "$node_dir/data"
     ${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_dir/data" -q "
-        CREATE DATABASE IF NOT EXISTS d ENGINE = Atomic;
-        ATTACH TABLE IF NOT EXISTS d.scmt_two UUID '${uuid}' (k UInt64, src String)
-            ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'local_disk_2';
+        CREATE DATABASE d ENGINE = Atomic;
+        ATTACH TABLE d.scmt_two UUID '${uuid}' ${table_definition};
         SET async_insert = 0, insert_keeper_fault_injection_probability = 0;
         $1"
 }
@@ -95,6 +96,8 @@ echo "-- a Keeper fault in the middle of a group: the server applies the whole g
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT scmt_catalog_tailer_fail_mid_group"
 node2 "INSERT INTO d.scmt_two SELECT 200 + number, 'node2' FROM numbers(7);"
 wait_server "SELECT count() FROM scmt_two" "22"
+# The failpoint fires once and then disables itself: 0 shows that the applier did hit the fault.
+$CLICKHOUSE_CLIENT -q "SELECT enabled FROM system.fail_points WHERE name = 'scmt_catalog_tailer_fail_mid_group'"
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_catalog_tailer_fail_mid_group"
 $CLICKHOUSE_CLIENT -q "SELECT src, count(), sum(k) FROM scmt_two GROUP BY src ORDER BY src"
 
@@ -113,4 +116,4 @@ node2_parts=$(node2 "$node2_parts_query")
 $CLICKHOUSE_CLIENT -q "SELECT src, count(), sum(k) FROM scmt_two GROUP BY src ORDER BY src"
 
 $CLICKHOUSE_CLIENT -q "DROP TABLE scmt_two"
-rm -rf "$node_dir"
+rm -rf "$node_dir" "$disk_path"
