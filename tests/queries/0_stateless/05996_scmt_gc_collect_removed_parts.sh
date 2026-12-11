@@ -15,6 +15,13 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CURDIR"/../shell_config.sh
 
+# A server that restarted moments ago is not the GC leader until the Keeper session of its previous process expires and
+# that process's candidate goes away.
+for _ in $(seq 1 1200); do
+    $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC" > /dev/null 2>&1 && break
+    sleep 0.1
+done
+
 # The objects are on a custom disk with an absolute path, so that the test can see which files GC deletes.
 disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_gc"
 disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_gc_blobs/"

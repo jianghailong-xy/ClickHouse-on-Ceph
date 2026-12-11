@@ -14,6 +14,13 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CURDIR"/../shell_config.sh
 
+# A server that restarted moments ago is not the GC leader until the Keeper session of its previous process expires and
+# that process's candidate goes away.
+for _ in $(seq 1 1200); do
+    $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC" > /dev/null 2>&1 && break
+    sleep 0.1
+done
+
 registration_failpoint=scmt_node_start_before_snapshot_read
 applier_failpoint=scmt_catalog_tailer_pause_background_apply
 
