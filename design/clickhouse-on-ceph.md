@@ -1476,6 +1476,51 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.20` (multi-step operation framework, 2026-12-12)
+
+- `SharedCatalog/MultiStepOperation.*` is the owner's side of section 5.7 (protocol sections 9.2, 9.3, 9.5):
+  `MultiStepOperation::pin` (`M-OP-PIN`: the record `T/ops/<o>` with `P = max(A, H)`, its `batches` container, the
+  versioned same-value `set`s of `gc_horizon` and `snapshot` and `check T/log` in one `multi`, retried with random
+  jitter after a conflict on either, as section 5.9 says; `SCMT_TABLE_NOT_SERVED` if `A + 1 < truncated_below`),
+  `reference` (`M-OP-REF`: each blobset once, in batches of `max_blobsets_per_batch`, each `multi` with the
+  operation-version `check`, the batch record and the `op-<o>` references; after an unknown outcome the creates are
+  re-issued with `CREATE_IF_NOT_EXISTS`, and a Keeper without the feature fails with `NOT_IMPLEMENTED` rather than
+  guess), `commitGuard` / `commitApplied` / `resolveCommitGuard` (operation 1 of every `M-OP-COMMIT-*`, for `P5.4`),
+  `markDone` (`M-OP-DONE`), `releaseAndFinish` (`M-OP-RELEASE` per batch, then `M-OP-FINISH`) and `abandon`
+  (`M-OP-ABANDON-OWN`; the destructor abandons an unfinished operation). A failed operation-version check throws the
+  new error `SCMT_OPERATION_ABANDONED` (1514); a `ZNONODE` on a reference (R3 broken) or a foreign record under our
+  operation ID is a `LOGICAL_ERROR` exception. Unknown outcomes are resolved by reading the record (protocol section
+  3.7), in any session, since the record is persistent.
+- GC (`GarbageCollector`): every round, before `M-HORIZON-ADVANCE` of a table, `M-GC-OP-ABANDON` for each operation
+  whose owner is dead in Keeper time (`NodeRegistry::isOwnerDead`, as for attempts), then `M-GC-OP-CLEANUP` of every
+  `abandoned` record: per batch one `multi` with `check` of the abandoned version, removal of the `op-<o>` references
+  still present, removal of the batch record and `create R/gc/released/<o>-<k>`; then the record. A committed
+  operation of a dead owner is abandoned and cleaned up the same way, so its references reach GC.
+  `advanceGcHorizon` gets `parseOperationPin`, which counts the pin of every pinning operation (`attach`, `replace`,
+  `backup`) that is not `abandoned`; a record that does not parse stops the advance (fail closed).
+- `M-GC-RELEASED` (protocol section 8.7), deferred by `P1.15`: after step 3 of a round, every `R/gc/released/<id>`
+  runs step 2 for its blobsets, and the record is removed only after each blobset is still referenced or deleted
+  completely. An error keeps the record for a later round.
+- `M-TABLE-PURGE` step 3: the purge no longer refuses (`NOT_IMPLEMENTED`) while `T/ops` has children. After the log is
+  removed, it abandons every operation of the table, whatever the liveness of its owner (reason `table purged`), and
+  cleans them up as above; an error stops the purge for this round.
+- Record encodings in protocol Appendix A: `T/ops/<o>`, and the blobset lists of `T/ops/<o>/batches/<k>`,
+  `R/gc/released/<id>` and (later) `R/backups/<id>/batches/<k>`.
+- Failpoints used (fault-injection test plan section 3.4): `scmt_op_after_pin`, `scmt_op_after_ref_batch_k` (the batch
+  is the setting `pause_after_ref_batch`), `scmt_op_between_release_steps`, and the automatic `scmt_m_op_*` and
+  `scmt_m_gc_op_*` of `catalogTryMulti`. `scmt_op_before_final_commit` and `scmt_op_after_final_commit` belong to the
+  final commits of `P5.4`.
+- Verification: the owner's side has no SQL user before `P5.4`, so it is covered by
+  `src/Storages/MergeTree/tests/gtest_multi_step_operation.cpp` against `TestKeeper` (unknown outcomes, kill at every
+  pause point, zombie owners, the destructor, a missing `refs` container), as the plan allows for code that SQL does not
+  reach. The GC side is covered by the stateless test `06001_scmt_gc_multi_step_operations`, which writes the records
+  of `M-OP-PIN` and `M-OP-REF` through `system.zookeeper`.
+- Deferred: `M-OP-START` (`restore`, `copy`) and the final commits (`P5.4`), backup records and `M-BACKUP-*` (`P5.5`),
+  `M-TRUNCATE` with operation pins (`P1.17`; the same `parseOperationPin`), and the self-cleanup of untracked operations
+  of a live process (protocol section 8.3, the `P1.9` follow-up task): an operation whose `M-OP-PIN` outcome the owner
+  gave up on stays pinned until its process ends.
+- No commit check, fence, rule R1 or horizon rule changed.
+
 ### Changes in `P1.15` (GC leader, steps 1-3, `DROP TABLE` and `UNDROP`, 2026-12-12)
 
 - `SharedCatalog/LeaderElection.*` implements section 5.16 for the GC election under `R/leaders/gc`
