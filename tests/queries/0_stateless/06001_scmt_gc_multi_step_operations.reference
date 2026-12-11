@@ -1,0 +1,26 @@
+blobsets of the table: 2
+live owner found
+-- an operation of a live owner holds gc_horizon at its pin, so a part removed after the pin is not collected
+gc_horizon held at the pin
+1
+2
+C+ C+ 
+-- the owner abandons it: GC removes its references and record; the part is collected and its blobset deleted
+0
+0
+gc_horizon advanced past the pin
+-0 C+ 
+0
+10	145
+-- an operation of a dead owner is abandoned and cleaned up by GC; the blobset its part references stays
+1
+0
+0
+0
+-0 C+ 
+10	145
+-- the purge of the dropped table abandons its operations, even of a live owner, and deletes what they referenced
+0
+0
+-0 -0 
+0
