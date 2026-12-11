@@ -107,6 +107,11 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char keeper_shutdown_throw_after_flag[];
+    extern const char keeper_dispatcher_pause_multi_request[];
+    extern const char keeper_dispatcher_pause_ephemeral_create[];
+    extern const char scmt_m_insert_late[];
+    extern const char scmt_m_merge_late[];
+    extern const char scmt_m_drop_range_late[];
 }
 
 KeeperDispatcher::KeeperDispatcher()
@@ -502,6 +507,76 @@ void KeeperDispatcher::waitForFourLetterCommands()
 
 bool KeeperDispatcher::putRequest(const Coordination::ZooKeeperRequestPtr & request, int64_t session_id, bool use_xid_64)
 {
+    /// Class L (`_late`) server-side fault injection (`design/fault-injection-test-plan.md`, work item `P1.21`).
+    /// Pausing here blocks only this session's handler thread before the request enters the dispatcher queue, so
+    /// other sessions (including a re-issuing new session of the same client) proceed normally and commit first.
+    if (unlikely(FailPointInjection::hasAnyFailPointBeenRegistered()) && request)
+    {
+        const auto op = request->getOpNum();
+        if (op == Coordination::OpNum::Multi)
+        {
+            FailPointInjection::pauseFailPoint(FailPoints::keeper_dispatcher_pause_multi_request);
+
+            if (const auto * multi = dynamic_cast<const Coordination::ZooKeeperMultiRequest *>(request.get()))
+            {
+                bool has_ephemeral_create = false;
+                bool has_blobset_set = false;
+                bool has_log_entry_create = false;
+                bool has_part_remove = false;
+                bool has_fence_write = false;
+
+                for (size_t i = 0; i < multi->requests.size(); ++i)
+                {
+                    const auto & sub = multi->requests[i];
+                    const auto sub_op = sub->getOpNum();
+                    const String sub_path = sub->getPath();
+
+                    if (sub_op == Coordination::OpNum::Create || sub_op == Coordination::OpNum::Create2)
+                    {
+                        if (const auto * create_req = dynamic_cast<const Coordination::ZooKeeperCreateRequest *>(sub.get()))
+                        {
+                            if (create_req->is_ephemeral)
+                                has_ephemeral_create = true;
+                        }
+                        if (sub_path.contains("/log/entry-"))
+                            has_log_entry_create = true;
+                        if (sub_path.contains("/fences/"))
+                            has_fence_write = true;
+                    }
+                    else if (sub_op == Coordination::OpNum::Set)
+                    {
+                        if (i == 0 && sub_path.contains("/blobsets/"))
+                            has_blobset_set = true;
+                        if (sub_path.contains("/fences/") || sub_path.ends_with("/table_fence"))
+                            has_fence_write = true;
+                    }
+                    else if (sub_op == Coordination::OpNum::Remove)
+                    {
+                        if (sub_path.contains("/parts/"))
+                            has_part_remove = true;
+                    }
+                }
+
+                if (has_ephemeral_create)
+                    FailPointInjection::pauseFailPoint(FailPoints::keeper_dispatcher_pause_ephemeral_create);
+                if (has_blobset_set && has_log_entry_create && !has_part_remove)
+                    FailPointInjection::pauseFailPoint(FailPoints::scmt_m_insert_late);
+                if (has_blobset_set && has_log_entry_create && has_part_remove)
+                    FailPointInjection::pauseFailPoint(FailPoints::scmt_m_merge_late);
+                if (has_fence_write && has_log_entry_create)
+                    FailPointInjection::pauseFailPoint(FailPoints::scmt_m_drop_range_late);
+            }
+        }
+        else if (op == Coordination::OpNum::Create || op == Coordination::OpNum::Create2)
+        {
+            if (const auto * create_req = dynamic_cast<const Coordination::ZooKeeperCreateRequest *>(request.get()))
+            {
+                if (create_req->is_ephemeral)
+                    FailPointInjection::pauseFailPoint(FailPoints::keeper_dispatcher_pause_ephemeral_create);
+            }
+        }
+    }
+
     if (dispatcher_old)
         return dispatcher_old->putRequest(request, session_id, use_xid_64);
     else

@@ -1,0 +1,6 @@
+scmt_object_storage_write_error failed as expected
+scmt_object_storage_write_lost_reply failed as expected
+scmt_object_storage_read_error failed SELECT as expected
+exact_after_faults	20	190	90	0	19
+parts_match_keeper	1
+r1_violations	0

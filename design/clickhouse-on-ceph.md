@@ -1507,6 +1507,75 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   catalog. Patch parts (`P2.8`) and omap manifests (`P1R.13`) are refused with `NOT_IMPLEMENTED` when loaded.
 - No protocol write changed. No commit check, fence, rule R1 or horizon rule changed.
 
+### Changes in `P1.21` (fault injection, 2026-12-11)
+
+- Single catalog write wrapper `SharedCatalog/CatalogWriteId.h` and `SharedCatalog/CatalogKeeper.{h,cpp}` (`catalogTryMulti`,
+  `catalogMulti`, `catalogTryCreate`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES`
+  enumerates all 65 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 130 `ONCE` failpoints
+  (`scmt_m_<name>_before` throwing `ZCONNECTIONLOSS` before the Keeper call, Class B, and `scmt_m_<name>_after` throwing
+  `ZOPERATIONTIMEOUT` after `ZOK`, Class A) in `src/Common/FailPoint.cpp`. Every existing catalog write site routes through
+  `CatalogKeeper`: `M-BOOTSTRAP` (`CatalogNode::bootstrap`), `M-TABLE-CREATE` (`StorageSharedCatalogMergeTree::createCatalogIfNotExists`),
+  `M-NODE-START`/`M-NODE-HEARTBEAT`/`M-NODE-REMOVE` (`NodeRegistry`), `M-INTENT` (`Blobset::create`), `M-INSERT`/`M-ABANDON-OWN`
+  (`InsertCommit`), `M-READER-REGISTER`/`M-READER-UPDATE`/`M-READER-UNREGISTER`/`M-HORIZON-ADVANCE` (`ReaderRegistration`), and
+  `M-BUCKET-MAP`/`M-BUCKET-MAP-SHARED-CREATE` (`BucketMap`). No commit check, fence, `refs` container rule (R1), or GC horizon rule changed.
+- `ci/jobs/check_style.py` adds `check_scmt_catalog_writes`: verifies that `CatalogWriteId.h`, `design/clickhouse-on-ceph-protocol.md`,
+  and `src/Common/FailPoint.cpp` define the same set of `M-*` writes and that no `SharedCatalog` or `StorageSharedCatalogMergeTree`
+  source file bypasses `CatalogKeeper` with a raw `multi` or `tryMulti` call.
+- `ZooKeeperWithFaultInjection` (`src/Common/ZooKeeper/ZooKeeperWithFaultInjection.{h,cpp}`) extended with
+  `RandomFaultInjection::Mode` (`BeforeAndAfter`, `BeforeOnly`, `AfterOnly`), `setFaultMode`, and `existsWatch`. New query
+  settings `scmt_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_seed`, and `scmt_insert_blob_write_fail_after_n`
+  in `src/Core/Settings.cpp`. `ZooKeeperWithFaultInjection` now wraps every catalog Keeper path: `CatalogNode::bootstrap`,
+  `NodeRegistry` (`start`, `heartbeat`, `remove`, `isOwnerDead`), `StorageSharedCatalogMergeTree::createCatalogIfNotExists`,
+  `StorageSharedCatalogMergeTree::loadBucketMap`, `BucketMap`, `CatalogLogTailer`, `Blobset::create` (`M-INTENT`),
+  `InsertCommit`, and `ReaderRegistration`/`ReaderRegistry`.
+- All named failpoints of `design/fault-injection-test-plan.md` (`P0.8`) sections 3.1–3.5, 5, and 7 are registered in
+  `src/Common/FailPoint.cpp`. Failpoints for currently implemented paths are wired in `SharedCatalogMergeTreeSink.cpp`
+  (`scmt_insert_before_intent`, `scmt_insert_after_intent`, `scmt_insert_before_ack`), `DataPartStorageFromManifest.cpp`
+  (`scmt_insert_before_blob_write`, `scmt_insert_after_blob_write`, `scmt_insert_blob_write_fail_after_n`,
+  `scmt_insert_between_blobs_and_manifest`, `scmt_insert_after_manifest_write`), `InsertCommit.cpp` (`scmt_insert_dedup_conflict`),
+  and `NodeRegistry.cpp` (`scmt_node_zombie`). Failpoints for downstream work items not yet implemented (`P1.14`–`P1.20`,
+  `P2.*`, `P5.*`) are registered in `FailPoint.cpp` ready for those items to wire.
+- Keeper server-side Class L (`_late`) pause failpoints added in `src/Coordination/KeeperDispatcher.cpp` (`KeeperDispatcher::putRequest`):
+  `keeper_dispatcher_pause_multi_request`, `keeper_dispatcher_pause_ephemeral_create`, `scmt_m_insert_late`, `scmt_m_merge_late`,
+  and `scmt_m_drop_range_late`. Pausing inside `putRequest` blocks only the issuing session's handler thread while other sessions
+  continue to commit; releasing the failpoint delivers the stale request late, including K11 late ephemeral create after close
+  (`P0.8` section 4.2).
+- Object-store fault paths (`P0.8` section 5): new `SharedCatalog/FaultInjectingObjectStorage.{h,cpp}` wrapping `StorageSharedCatalogMergeTree`'s
+  `IObjectStorage` with `scmt_object_storage_write_error`, `scmt_object_storage_write_lost_reply` (persists blob then throws),
+  `scmt_object_storage_read_error`, `scmt_object_storage_delete_error`, and `scmt_object_storage_list_omit_recent` (eventual listing).
+- Defects found and fixed during fault-injection wiring:
+  1. `CatalogNode::bootstrap` previously checked `Coordination::isHardwareError` on the return value of `tryMulti`, but `tryMulti`
+     throws `Coordination::Exception` on hardware errors, bypassing the `sync` + `exists(cluster_id)` resolution. Fixed with
+     `try`/`catch` and a fresh session.
+  2. `NodeRegistry::start` and `NodeRegistry::heartbeat` similarly did not catch thrown `Coordination::Exception` hardware errors
+     on `tryMulti`/`trySet` to resolve via `readAfterSync`. Fixed via `ZooKeeperGetter` overloads.
+  3. `SharedCatalogMergeTreeSink::consume` previously called `Blobset::create` (`M-INTENT`) on the raw Keeper session before
+     constructing `ZooKeeperWithFaultInjection`. Now `M-INTENT` runs through `ZooKeeperWithFaultInjection` and retries hardware
+     errors with a fresh blobset UUID per protocol section 3.7.
+- Verification: `gtest_scmt_fault_injection` (`ScmtFaultInjection.*`), `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`
+  (plus the full `src/Coordination` gtest suite), stateless tests `05962`–`05987` including
+  `05985_scmt_fault_injection_keeper_probabilistic` (exercising `insert_keeper_fault_injection_probability` and
+  `scmt_keeper_fault_injection_probability` with the section 2 resolution oracle), `05986_scmt_fault_injection_object_storage`,
+  and `05987_scmt_fault_injection_failpoints`, plus negative controls proving each new gtest, stateless test, and style check
+  fails on its own assertion when its target fault mechanism is broken.
+- Coverage map against `design/fault-injection-test-plan.md` (`P0.8`):
+
+  | `P0.8` section / row | Status in `P1.21` | Test or owning follow-up |
+  |---|---|---|
+  | §1 Wrapper (`scmt_m_*_before`/`_after` for all 65 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
+  | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests (`SYSTEM CHECK SCMT CATALOG` is `P1.19`) | `05985`, `05986`, `05987`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle`; `P1.19` |
+  | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
+  | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
+  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | Failpoints registered; writers not yet implemented | `P1.18`, `P2.8`, `P2.9`, `P5.4`, `P5.5` |
+  | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | Failpoints registered; commits not yet implemented | `P1.14`, `P1.18`, `P2.6`, `P2.7`, `P2.9`, `P5.3`, `P5.4` |
+  | §3.3 Garbage collection (`M-HORIZON-ADVANCE` covered; `M-GC-*`, orphan scan/latch, GC leader fence, `M-LOG-DELETE`/`M-TRUNCATE` not yet implemented) | `M-HORIZON-ADVANCE` covered (`ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`); remaining GC failpoints registered | `P1.15`, `P1.16`, `P1.17` |
+  | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Failpoints registered; framework not yet implemented | `P1.20`, `P5.4`, `P5.5` |
+  | §3.5 Supporting — implemented paths (`M-READER-*`, `M-NODE-*`, `scmt_node_zombie`, `M-BOOTSTRAP`, `M-TABLE-CREATE`, `M-BUCKET-MAP`, `M-BUCKET-MAP-SHARED-CREATE`) | Covered | `ScmtFaultInjection.NodeRegistryAndBootstrapFaultResolution`, `ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`, `BucketMap.*`, `05985`, `05987` |
+  | §3.5 Supporting — not yet implemented (`M-SNAPSHOT-PUBLISH`, leaders `M-LEADER-CANDIDATE`/`M-ASSIGN`/`M-CLAIM`/`M-CANCEL`/`M-REASSIGN`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered; features not yet implemented | `P1.17`, `P1.15`, `P1.19`, `P2.2`, `P2.4` |
+  | §4.1 `ZooKeeperWithFaultInjection` on all catalog paths (`insert_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_probability`) | Covered for all existing paths (merge/drop workloads added with `P1.18`/`P1.14`) | `05983`, `05985`, `ScmtFaultInjection.ZooKeeperWithFaultInjectionBeforeAndAfterModes` |
+  | §4.2–4.6 Keeper-level integration scenarios (K11 live session close for leader/node registration, Keeper restart/leader change, stale follower reads, Keeper snapshot restore + GC latch, slow Keeper timeout) | Dispatcher K11 primitive verified in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; multi-Keeper integration scenarios deferred | `P1.24`, `P1.16`, `P6.5` |
+  | §5 Object-store fault paths (write error, lost write reply, read error, delete error, eventual listing; RADOS striped partial write) | Covered on `local_blob_storage`; RADOS/MinIO integration deferred | `05986`, `ScmtFaultInjection.ObjectStorageFaultPaths`; RADOS/MinIO in `P3.4` |
+
 ### Changes in `P4.3` (bucket map, 2026-12-10)
 
 - New `src/Storages/MergeTree/SharedCatalog/BucketMap.{h,cpp}`. Writes, by the identifiers of the protocol

@@ -113,13 +113,13 @@ private:
 
     /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
     /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
-    void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata);
+    void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context);
 
     /// The catalog log applier, or an exception if the table is not started or is shut down.
     SharedCatalog::CatalogLogTailer & getTailer() const;
 
     /// Reads `T/bucket_map` (following a shared map) and installs it in the node's holder (`P4.3`).
-    void loadBucketMap();
+    void loadBucketMap(const ContextPtr & query_context);
 
     /// Makes the working set of parts equal to the active parts of the applied catalog state (work item `P1.8`):
     /// loads the parts that are active in the state and not in the working set, and moves the parts that are no longer
@@ -175,6 +175,8 @@ private:
     /// The applied position the working set was built at; empty before the first build.
     std::optional<UInt64> working_set_position;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
+    double keeper_fault_injection_probability = 0.0;
+    UInt64 keeper_fault_injection_seed = 0;
 };
 
 }

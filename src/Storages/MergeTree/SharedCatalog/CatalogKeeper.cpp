@@ -1,0 +1,203 @@
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
+
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Core/Settings.h>
+#include <Interpreters/Context.h>
+
+#include <fmt/format.h>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int LOGICAL_ERROR;
+}
+
+namespace Setting
+{
+    extern const SettingsFloat insert_keeper_fault_injection_probability;
+    extern const SettingsUInt64 insert_keeper_fault_injection_seed;
+    extern const SettingsFloat scmt_keeper_fault_injection_probability;
+    extern const SettingsUInt64 scmt_keeper_fault_injection_seed;
+}
+
+namespace FailPoints
+{
+#define DECLARE_SCMT_WRITE_FP(ENUM_NAME, PROTO_NAME, FP_PREFIX) \
+    extern const char FP_PREFIX##_before[]; \
+    extern const char FP_PREFIX##_after[];
+    APPLY_FOR_SCMT_PROTOCOL_WRITES(DECLARE_SCMT_WRITE_FP)
+#undef DECLARE_SCMT_WRITE_FP
+}
+
+}
+
+namespace DB::SharedCatalog
+{
+
+std::string_view catalogWriteName(CatalogWriteId write_id)
+{
+    switch (write_id)
+    {
+#define CASE_SCMT_WRITE_NAME(ENUM_NAME, PROTO_NAME, FP_PREFIX) \
+        case CatalogWriteId::ENUM_NAME: \
+            return PROTO_NAME;
+        APPLY_FOR_SCMT_PROTOCOL_WRITES(CASE_SCMT_WRITE_NAME)
+#undef CASE_SCMT_WRITE_NAME
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown SharedCatalog write identifier {}", static_cast<UInt32>(write_id));
+}
+
+const char * catalogWriteBeforeFailPoint(CatalogWriteId write_id)
+{
+    switch (write_id)
+    {
+#define CASE_SCMT_BEFORE_FP(ENUM_NAME, PROTO_NAME, FP_PREFIX) \
+        case CatalogWriteId::ENUM_NAME: \
+            return FailPoints::FP_PREFIX##_before;
+        APPLY_FOR_SCMT_PROTOCOL_WRITES(CASE_SCMT_BEFORE_FP)
+#undef CASE_SCMT_BEFORE_FP
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown SharedCatalog write identifier {}", static_cast<UInt32>(write_id));
+}
+
+const char * catalogWriteAfterFailPoint(CatalogWriteId write_id)
+{
+    switch (write_id)
+    {
+#define CASE_SCMT_AFTER_FP(ENUM_NAME, PROTO_NAME, FP_PREFIX) \
+        case CatalogWriteId::ENUM_NAME: \
+            return FailPoints::FP_PREFIX##_after;
+        APPLY_FOR_SCMT_PROTOCOL_WRITES(CASE_SCMT_AFTER_FP)
+#undef CASE_SCMT_AFTER_FP
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown SharedCatalog write identifier {}", static_cast<UInt32>(write_id));
+}
+
+namespace
+{
+
+void injectBeforeWrite(CatalogWriteId write_id)
+{
+    const char * fp = catalogWriteBeforeFailPoint(write_id);
+    fiu_do_on(fp,
+    {
+        throw zkutil::KeeperException::fromMessage(
+            Coordination::Error::ZCONNECTIONLOSS,
+            fmt::format("Injected before {} by failpoint `{}`", catalogWriteName(write_id), fp));
+    });
+}
+
+void injectAfterWrite(CatalogWriteId write_id)
+{
+    const char * fp = catalogWriteAfterFailPoint(write_id);
+    fiu_do_on(fp,
+    {
+        throw zkutil::KeeperException::fromMessage(
+            Coordination::Error::ZOPERATIONTIMEOUT,
+            fmt::format("Injected after {} by failpoint `{}`", catalogWriteName(write_id), fp));
+    });
+}
+
+}
+
+Coordination::Error catalogTryMulti(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const Coordination::Requests & ops,
+    Coordination::Responses & responses,
+    bool check_session_valid)
+{
+    injectBeforeWrite(write_id);
+    const auto code = zk.tryMulti(ops, responses, check_session_valid);
+    if (code == Coordination::Error::ZOK)
+        injectAfterWrite(write_id);
+    return code;
+}
+
+Coordination::Responses catalogMulti(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const Coordination::Requests & ops,
+    bool check_session_valid)
+{
+    injectBeforeWrite(write_id);
+    auto responses = zk.multi(ops, check_session_valid);
+    injectAfterWrite(write_id);
+    return responses;
+}
+
+Coordination::Error catalogTryCreate(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const String & path,
+    const String & data,
+    int32_t mode)
+{
+    injectBeforeWrite(write_id);
+    const auto code = zk.tryCreate(path, data, mode);
+    if (code == Coordination::Error::ZOK)
+        injectAfterWrite(write_id);
+    return code;
+}
+
+Coordination::Error catalogTrySet(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const String & path,
+    const String & data,
+    int32_t version,
+    Coordination::Stat * stat)
+{
+    injectBeforeWrite(write_id);
+    const auto code = zk.trySet(path, data, version, stat);
+    if (code == Coordination::Error::ZOK)
+        injectAfterWrite(write_id);
+    return code;
+}
+
+Coordination::Error catalogTryRemove(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const String & path,
+    int32_t version)
+{
+    injectBeforeWrite(write_id);
+    const auto code = zk.tryRemove(path, version);
+    if (code == Coordination::Error::ZOK)
+        injectAfterWrite(write_id);
+    return code;
+}
+
+ZooKeeperWithFaultInjectionPtr makeCatalogZooKeeper(
+    const ContextPtr & context,
+    const zkutil::ZooKeeperPtr & raw_zk,
+    const String & name,
+    LoggerPtr logger,
+    bool is_insert)
+{
+    if (!context)
+        return std::make_shared<ZooKeeperWithFaultInjection>(raw_zk);
+
+    const auto & settings = context->getSettingsRef();
+    double probability = 0.0;
+    UInt64 seed = 0;
+
+    if (is_insert)
+    {
+        probability = static_cast<double>(settings[Setting::insert_keeper_fault_injection_probability]);
+        seed = settings[Setting::insert_keeper_fault_injection_seed];
+    }
+    if (probability <= 0.0)
+    {
+        probability = static_cast<double>(settings[Setting::scmt_keeper_fault_injection_probability]);
+        seed = settings[Setting::scmt_keeper_fault_injection_seed];
+    }
+
+    return ZooKeeperWithFaultInjection::createInstance(probability, seed, raw_zk, name, std::move(logger));
+}
+
+}

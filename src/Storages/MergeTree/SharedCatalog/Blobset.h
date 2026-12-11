@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <base/UUID.h>
 
 #include <string_view>
@@ -22,6 +23,15 @@ enum class BlobsetState : char
 class Blobset
 {
 public:
+    static Blobset create(
+        ZooKeeperWithFaultInjection & keeper,
+        const String & root,
+        const NodeRegistry & registry,
+        const UUID & table,
+        const String & kind,
+        const String & storage,
+        const String & blob_namespace);
+
     static Blobset create(
         zkutil::ZooKeeper & keeper,
         const String & root,

@@ -11,12 +11,15 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/VectorWithMemoryTracking.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
 #include <Common/typeid_cast.h>
@@ -28,9 +31,15 @@ namespace DB
 
 namespace Setting
 {
-    extern const SettingsFloat insert_keeper_fault_injection_probability;
-    extern const SettingsUInt64 insert_keeper_fault_injection_seed;
     extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsUInt64 scmt_insert_blob_write_fail_after_n;
+}
+
+namespace FailPoints
+{
+    extern const char scmt_insert_before_intent[];
+    extern const char scmt_insert_after_intent[];
+    extern const char scmt_insert_before_ack[];
 }
 
 namespace MergeTreeSetting
@@ -40,6 +49,7 @@ namespace MergeTreeSetting
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
@@ -135,20 +145,8 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot insert",
                 storage.getStorageID().getNameForLogs(), static_cast<int>(tailer.status()));
 
-        /// `M-INTENT`. An unknown outcome is not retried with the same UUID (protocol section 3.7): the exception
-        /// propagates, and the self-cleanup of the process abandons a lost intent that applies later.
-        const auto blobset = Blobset::create(
-            *node.getZooKeeper(), node.root(), node.registry(), storage.getStorageID().uuid, "insert", storage.disk_name,
-            storage.object_storage->getObjectsNamespace());
-        const BlobsetJournal journal(blobset, storage.meta_store);
-
         const auto & settings = context->getSettingsRef();
-        auto faulty_zookeeper = ZooKeeperWithFaultInjection::createInstance(
-            static_cast<double>(settings[Setting::insert_keeper_fault_injection_probability]),
-            settings[Setting::insert_keeper_fault_injection_seed],
-            node.getZooKeeper(),
-            "SharedCatalogMergeTreeSink",
-            log);
+        auto faulty_zookeeper = node.getZooKeeperWithFaultInjection(context, "SharedCatalogMergeTreeSink", log, /*is_insert=*/ true);
         InsertCommit::ZooKeeperGetter get_zookeeper = [faulty_zookeeper, catalog_node = storage.catalog_node]
         {
             /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
@@ -157,6 +155,40 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             return faulty_zookeeper;
         };
         const size_t max_retries = settings[Setting::insert_keeper_max_retries];
+        const UInt64 fail_blob_write_after_n = settings[Setting::scmt_insert_blob_write_fail_after_n];
+
+        fiu_do_on(FailPoints::scmt_insert_before_intent,
+        {
+            throw Exception(ErrorCodes::ABORTED, "Injected failure before M-INTENT");
+        });
+
+        /// `M-INTENT`. On an unknown outcome, never retry with the same UUID (protocol section 3.7): each call to
+        /// `Blobset::create` chooses a fresh blobset UUID; any lost intent that applied is left with zero blobs and an
+        /// `attempts/{b}` node for self-cleanup or GC (`M-GC-ABANDON`).
+        std::optional<Blobset> created_blobset;
+        for (size_t intent_attempt = 0;; ++intent_attempt)
+        {
+            try
+            {
+                auto zk = get_zookeeper();
+                created_blobset.emplace(Blobset::create(
+                    *zk, node.root(), node.registry(), storage.getStorageID().uuid, "insert", storage.disk_name,
+                    storage.object_storage->getObjectsNamespace()));
+                break;
+            }
+            catch (const Coordination::Exception & e)
+            {
+                if (!Coordination::isHardwareError(e.code) || intent_attempt >= max_retries)
+                    throw;
+                LOG_INFO(log, "M-INTENT failed with hardware error (attempt {}), retrying with a new blobset UUID: {}",
+                    intent_attempt + 1, e.message());
+            }
+        }
+        const auto & blobset = *created_blobset;
+        const BlobsetJournal journal(blobset, storage.meta_store);
+
+        /// Pauseable point right after `M-INTENT` (P0.8 section 3.1: zombie writer abandoned by GC before commit).
+        FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_after_intent);
 
         VectorWithMemoryTracking<WrittenPart> written;
         bool committed = false;
@@ -172,7 +204,8 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                     [&](const String & part_dir) -> MutableDataPartStoragePtr
                     {
                         return std::make_shared<DataPartStorageFromManifest>(
-                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage);
+                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage,
+                            fail_blob_write_after_n);
                     });
                 /// An insert-time merge can leave nothing to write.
                 if (!temp_part->part)
@@ -256,6 +289,9 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 LOG_INFO(log, "Every part of blobset {} is a duplicate, the block is deduplicated", blobset.id());
                 continue;
             }
+
+            /// Pauseable point after commit applied and before this node applies its own group / acknowledges (P0.8 section 3.1).
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_before_ack);
 
             /// Acknowledge only after this node applied its own group (design section 5.10, protocol section 3.6).
             const auto wait = tailer.waitForPosition(*result.position, APPLY_OWN_COMMIT_TIMEOUT_MS);

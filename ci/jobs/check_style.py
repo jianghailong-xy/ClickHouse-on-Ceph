@@ -697,6 +697,94 @@ TEST_TAGS_LINE_RE = re.compile(r"^(?:--|#)\s*Tags:(.*)$", re.MULTILINE)
 FAILPOINT_TEST_REQUIRED_TAGS = ("no-parallel", "no-fasttest")
 
 
+def check_scmt_catalog_writes() -> str:
+    """
+    Verify P0.8 / P1.21 invariants for `SharedCatalogMergeTree` Keeper writes:
+    1. Every `M-*` protocol write in `design/clickhouse-on-ceph-protocol.md` is registered in
+       `APPLY_FOR_SCMT_PROTOCOL_WRITES` in `src/Storages/MergeTree/SharedCatalog/CatalogWriteId.h`.
+    2. Every write in `CatalogWriteId.h` has matching `ONCE(<prefix>_before)` and `ONCE(<prefix>_after)`
+       failpoints in `src/Common/FailPoint.cpp`.
+    3. Every catalog `multi` call site under `src/Storages/MergeTree/SharedCatalog/` (except
+       `CatalogKeeper.cpp`), `StorageSharedCatalogMergeTree.cpp`, and `SharedCatalogMergeTreeSink.cpp`
+       routes through `catalogTryMulti` / `catalogMulti` with a valid `CatalogWriteId`.
+    """
+    errors = []
+
+    protocol_path = "design/clickhouse-on-ceph-protocol.md"
+    write_id_path = "src/Storages/MergeTree/SharedCatalog/CatalogWriteId.h"
+    failpoint_path = "src/Common/FailPoint.cpp"
+
+    if not (os.path.exists(protocol_path) and os.path.exists(write_id_path) and os.path.exists(failpoint_path)):
+        return ""
+
+    with open(protocol_path, "r", encoding="utf-8") as f:
+        protocol_text = f.read()
+    # Ignore `M-OP-COMMIT-*` wildcard shorthand (`M-OP-COMMIT-ATTACH` and `M-OP-COMMIT-REPLACE` are listed explicitly).
+    protocol_writes = {
+        m for m in re.findall(r"\bM-[A-Z0-9-]+\b", protocol_text) if m != "M-OP-COMMIT"
+    }
+
+    with open(write_id_path, "r", encoding="utf-8") as f:
+        write_id_text = "\n".join(
+            line for line in f if not line.lstrip().startswith("//")
+        )
+    entries = re.findall(
+        r'M\(\s*([A-Za-z0-9_]+)\s*,\s*"(M-[A-Z0-9-]+)"\s*,\s*(scmt_m_[a-z0-9_]+)\s*\)',
+        write_id_text,
+    )
+    defined_enums = {e[0] for e in entries}
+    defined_proto_names = {e[1] for e in entries}
+
+    missing_in_header = sorted(protocol_writes - defined_proto_names)
+    if missing_in_header:
+        errors.append(
+            f"{write_id_path}: missing protocol writes from {protocol_path}: {', '.join(missing_in_header)}"
+        )
+
+    with open(failpoint_path, "r", encoding="utf-8") as f:
+        failpoint_text = f.read()
+    for enum_name, proto_name, fp_prefix in entries:
+        for suffix in ("_before", "_after"):
+            needle = f"ONCE({fp_prefix}{suffix})"
+            if needle not in failpoint_text:
+                errors.append(
+                    f"{failpoint_path}: missing `{needle}` for {proto_name} (`CatalogWriteId::{enum_name}`)"
+                )
+
+    scmt_sources = [
+        "src/Storages/MergeTree/StorageSharedCatalogMergeTree.cpp",
+        "src/Storages/MergeTree/SharedCatalogMergeTreeSink.cpp",
+    ]
+    scmt_dir = "src/Storages/MergeTree/SharedCatalog"
+    if os.path.isdir(scmt_dir):
+        for name in sorted(os.listdir(scmt_dir)):
+            if name.endswith(".cpp") and name != "CatalogKeeper.cpp":
+                scmt_sources.append(os.path.join(scmt_dir, name))
+
+    raw_multi_re = re.compile(r"(?:->|\.)\s*(?:tryMulti|tryMultiNoThrow|multi)\s*\(")
+    catalog_write_id_re = re.compile(r"CatalogWriteId::([A-Za-z0-9_]+)")
+
+    for src in scmt_sources:
+        if not os.path.exists(src):
+            continue
+        with open(src, "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                stripped = line.strip()
+                if stripped.startswith("//") or stripped.startswith("*"):
+                    continue
+                if raw_multi_re.search(line):
+                    errors.append(
+                        f"{src}:{lineno}: direct Keeper `multi`/`tryMulti` call bypasses `CatalogKeeper` wrapper (`catalogTryMulti`/`catalogMulti`)"
+                    )
+                for match in catalog_write_id_re.finditer(line):
+                    if match.group(1) not in defined_enums:
+                        errors.append(
+                            f"{src}:{lineno}: unknown `CatalogWriteId::{match.group(1)}` not in {write_id_path}"
+                        )
+
+    return "\n".join(errors)
+
+
 def check_failpoint_tests_are_isolated(files):
     """
     A test that arms a fail point on the server must be tagged `no-parallel` and `no-fasttest`.
@@ -1793,6 +1881,14 @@ if __name__ == "__main__":
                 check_name=testname,
                 check_function=check_failpoint_tests_are_isolated,
                 files=functional_test_files,
+            )
+        )
+    testname = "scmt_catalog_writes"
+    if testpattern.lower() in testname.lower():
+        results.append(
+            Result.from_commands_run(
+                name=testname,
+                command=check_scmt_catalog_writes,
             )
         )
     testname = "test_numbers_check"

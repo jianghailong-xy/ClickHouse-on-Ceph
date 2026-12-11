@@ -6,8 +6,10 @@
 #include <Interpreters/Context_fwd.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace DB::SharedCatalog
@@ -26,6 +28,8 @@ namespace DB::SharedCatalog
 class CatalogNode
 {
 public:
+    using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
+
     static std::shared_ptr<CatalogNode> get(const ContextPtr & context);
 
     ~CatalogNode();
@@ -36,11 +40,16 @@ public:
     /// The current Keeper session of the server.
     zkutil::ZooKeeperPtr getZooKeeper() const;
 
+    /// A `ZooKeeperWithFaultInjection` wrapper configured from `query_context` (or the global context).
+    ZooKeeperWithFaultInjectionPtr getZooKeeperWithFaultInjection(
+        const ContextPtr & query_context, const String & name, LoggerPtr logger, bool is_insert = false) const;
+
     /// Throws `ABORTED` once a heartbeat found that this process is a zombie (protocol section 11.1): another
     /// process took over the node ID, or the node record was removed. A zombie stops all catalog work.
     void checkNotZombie() const;
 
     /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent).
+    static void bootstrap(const ZooKeeperGetter & get_zookeeper, const String & root, size_t max_retries = 10);
     static void bootstrap(zkutil::ZooKeeper & zookeeper, const String & root);
 
 private:
