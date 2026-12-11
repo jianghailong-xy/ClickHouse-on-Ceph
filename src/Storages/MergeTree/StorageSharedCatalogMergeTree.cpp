@@ -293,6 +293,9 @@ void StorageSharedCatalogMergeTree::startup()
     using namespace SharedCatalog;
     working_set_task = getContext()->getSchedulePool()->createTask(
         getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog working set)", [this] { runWorkingSetTask(); });
+    /// A new task is active: the applied callback would run it once per group of the replay below, concurrently with
+    /// the startup that builds the working set at the tip anyway. It starts after that build.
+    working_set_task->deactivate();
 
     /// The applier starts from an empty state at entry 0 of the log. A table whose log is truncated
     /// (`truncated_below > 0`) needs its snapshot (design section 5.8): the applier reports `Truncated`, the table
