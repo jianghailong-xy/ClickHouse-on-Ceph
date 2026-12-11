@@ -24,7 +24,13 @@ namespace DB::SharedCatalog
 ///     <shared_catalog>
 ///         <root>/clickhouse/scmt</root>       <!-- the catalog root `R` -->
 ///         <node_id>host-9000</node_id>        <!-- unique per server; default: FQDN and TCP port -->
+///         <reader_position_update_interval_ms>30000</reader_position_update_interval_ms>
 ///     </shared_catalog>
+///
+/// `reader_position_update_interval_ms` is the interval of the batched `M-READER-UPDATE` of protocol section 10.4.1
+/// (the decision of `P0.7`), for all tables of the node.
+class ReaderRegistry;
+
 class CatalogNode
 {
 public:
@@ -48,12 +54,16 @@ public:
     /// process took over the node ID, or the node record was removed. A zombie stops all catalog work.
     void checkNotZombie() const;
 
+    /// The node's reader registry (work item `P1.12`): one thread that writes the reader positions of every table on
+    /// the node and runs the upkeep of their registrations. Tables add their registration at startup.
+    ReaderRegistry & readerRegistry() const { return *reader_registry; }
+
     /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent).
     static void bootstrap(const ZooKeeperGetter & get_zookeeper, const String & root, size_t max_retries = 10);
     static void bootstrap(zkutil::ZooKeeper & zookeeper, const String & root);
 
 private:
-    CatalogNode(ContextPtr global_context_, String root_, String node_id_);
+    CatalogNode(ContextPtr global_context_, String root_, String node_id_, UInt64 reader_position_update_interval_ms);
 
     void heartbeat();
 
@@ -62,6 +72,7 @@ private:
     NodeRegistry node_registry;
     LoggerPtr log;
     std::atomic<bool> zombie{false};
+    std::unique_ptr<ReaderRegistry> reader_registry;
     /// Declared last: it is deactivated first in the destructor, before the members it uses.
     BackgroundSchedulePoolTaskHolder heartbeat_task;
 };

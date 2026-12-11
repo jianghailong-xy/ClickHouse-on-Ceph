@@ -1,6 +1,8 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <Common/Exception.h>
+#include <Common/assert_cast.h>
+#include <Common/typeid_cast.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -15,6 +17,9 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
+#include <Interpreters/QueryMetadataCache.h>
+#include <QueryPipeline/QueryPlanResourceHolder.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <QueryPipeline/Pipe.h>
 #include <Storages/AlterCommands.h>
@@ -55,12 +60,17 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
+    extern const int SCMT_TABLE_NOT_SERVED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace Setting
 {
+    extern const SettingsBool enable_shared_storage_snapshot_in_query;
+    extern const SettingsUInt64 scmt_min_catalog_version;
+    extern const SettingsUInt64 scmt_min_catalog_version_timeout_ms;
     extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsUInt64 max_partitions_per_insert_block;
     extern const SettingsFloat scmt_keeper_fault_injection_probability;
@@ -70,13 +80,34 @@ namespace Setting
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+    extern const MergeTreeSettingsSeconds session_loss_query_grace;
 }
 
 namespace
 {
 
+/// Attempts of `M-READER-REGISTER` at startup; the registry thread retries after that.
+constexpr size_t STARTUP_REGISTER_ATTEMPTS = 10;
+
 /// The parts are not read by the catalog's mutations yet: there are none before `P2.6`, and no patch parts before
 /// `P2.8`.
+/// The data of a storage snapshot of the engine (work item `P1.13`): the parts of the working set, captured at a catalog
+/// position at least the query's pin, and what the query holds while it reads them.
+struct SharedCatalogSnapshotData final : public MergeTreeData::SnapshotData
+{
+    /// Keeps the node's published `pinned` position at or below the position of `parts`, so that GC collects none of them.
+    SharedCatalog::ReaderQueryPinPtr pin;
+    /// Keeps the node's published `bucket_map_epoch` at or below the epoch of the map the query uses (design section 7.3).
+    SharedCatalog::BucketMapLeasePtr bucket_map_lease;
+};
+
+/// Holds a storage snapshot until the query pipeline is destroyed.
+struct StorageSnapshotHolder final : public ICustomResourceHolder
+{
+    explicit StorageSnapshotHolder(StorageSnapshotPtr snapshot_) : snapshot(std::move(snapshot_)) {}
+    StorageSnapshotPtr snapshot;
+};
+
 struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
 {
     SharedCatalogMutationsSnapshot() = default;
@@ -174,6 +205,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
 {
+    /// The registration refers to the applier: the registry must not use it any more when the applier is destroyed.
+    stopReaderRegistration();
     /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
     if (tailer)
         tailer->stop();
@@ -352,8 +385,48 @@ void StorageSharedCatalogMergeTree::startup()
             {
                 return ZooKeeperWithFaultInjection::createInstance(
                     prob, seed, node->getZooKeeper(), "CatalogLogTailer", logger);
-            }));
+            }),
+        CatalogState{},
+        /*retry_backoff_ms=*/ 50,
+        /// Truncation, purge and fail-closed stops reach the registration (protocol section 10.6). It is set below,
+        /// before the applier runs, and lives as long as the applier.
+        [this](CatalogTailerStatus status)
+        {
+            if (reader_registration)
+                reader_registration->onTailerStatus(status);
+        });
     tailer->setAppliedCallback([this] { working_set_task->schedule(); });
+
+    /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
+    /// registry thread, which also writes the positions; the start from a snapshot (`P1.17`) provides the loader.
+    ReaderRegistrationSettings registration_settings;
+    registration_settings.session_loss_query_grace_ms = (*getSettings())[MergeTreeSetting::session_loss_query_grace].totalMilliseconds();
+    reader_registration = std::make_shared<ReaderRegistration>(
+        *catalog_paths,
+        catalog_node->registry().nodeId(),
+        catalog_node->registry().incarnation(),
+        [node = catalog_node, logger = log.load()]() { return node->getZooKeeperWithFaultInjection(nullptr, "ReaderRegistration", logger); },
+        *tailer,
+        ReaderRegistration::SnapshotLoader{},
+        registration_settings,
+        [holder = bucket_map]() { return holder->oldestEpochInUse(); });
+    /// A new epoch of the bucket map is published at once (rule 4 of protocol section 10.4.1).
+    bucket_map_listener_id = bucket_map->addEpochListener(
+        [weak_registration = std::weak_ptr<ReaderRegistration>(reader_registration), node = catalog_node, logger = log.load()](UInt64)
+        {
+            auto registration = weak_registration.lock();
+            if (!registration)
+                return;
+            try
+            {
+                node->readerRegistry().flushUrgent(*registration);
+            }
+            catch (...)
+            {
+                /// The next tick of the registry writes the epoch.
+                tryLogCurrentException(logger, "Cannot write the new bucket map epoch of the reader at once");
+            }
+        });
 
     /// `loadDataParts`: catch up with the log and build the working set before the table is used. Keeper may be
     /// unavailable while the server starts; the table must still start, it then serves once the background task has
@@ -373,10 +446,41 @@ void StorageSharedCatalogMergeTree::startup()
 
     tailer->start();
     working_set_task->activateAndSchedule();
+
+    /// Register before the table is used, so that the first query is served. If Keeper is not available, the
+    /// registry thread keeps trying, and queries get the retryable `SCMT_TABLE_NOT_SERVED` until it succeeds.
+    catalog_node->readerRegistry().add(reader_registration);
+    if (!reader_registration->registerWithRetries(STARTUP_REGISTER_ATTEMPTS))
+        LOG_WARNING(log, "The node is not registered as a reader of the table yet (phase {}), retrying in the background",
+            static_cast<int>(reader_registration->phase()));
+}
+
+void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
+{
+    if (!reader_registration)
+        return;
+    if (bucket_map_listener_id)
+    {
+        bucket_map->removeEpochListener(bucket_map_listener_id);
+        bucket_map_listener_id = 0;
+    }
+    /// Waits until the registry thread no longer uses the registration.
+    catalog_node->readerRegistry().remove(reader_registration);
+    try
+    {
+        /// `M-READER-UNREGISTER`: the node stops holding `gc_horizon` back at once, not when its session ends.
+        reader_registration->unregister();
+    }
+    catch (...)
+    {
+        /// The reader node is ephemeral: it is removed with the session at the latest.
+        tryLogCurrentException(log, "Cannot remove the reader node of the table");
+    }
 }
 
 void StorageSharedCatalogMergeTree::shutdown(bool)
 {
+    stopReaderRegistration();
     if (tailer)
         tailer->stop();
     if (working_set_task)
@@ -566,11 +670,16 @@ void StorageSharedCatalogMergeTree::runWorkingSetTask()
         working_set_task->scheduleAfter(1000);
 }
 
-std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr) const
+std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr query_context) const
 {
+    /// Below `scmt_min_catalog_version` the trivial count would miss the rows the client waits for: the query reads
+    /// instead, which waits for the position (`getStorageSnapshot`).
+    const UInt64 min_version = query_context ? query_context->getSettingsRef()[Setting::scmt_min_catalog_version].value : 0;
     {
         std::lock_guard sync_lock(working_set_mutex);
         if (!tailer || !working_set_position || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
+            return std::nullopt;
+        if (*working_set_position < min_version)
             return std::nullopt;
     }
 
@@ -599,6 +708,122 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytesUncompressed(cons
     return res;
 }
 
+std::optional<UInt64> StorageSharedCatalogMergeTree::appliedCatalogPosition() const
+{
+    if (!tailer || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
+        return std::nullopt;
+    return tailer->appliedPosition();
+}
+
+void StorageSharedCatalogMergeTree::reportBrokenPart(DataPartPtr data_part) const
+{
+    if (data_part)
+        LOG_WARNING(log, "A read of part {} failed; the part is not marked broken, its data is in the object storage once (design section 5.6)",
+            data_part->name);
+}
+
+StorageSnapshotPtr StorageSharedCatalogMergeTree::getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const
+{
+    /// As `MergeTreeData::getStorageSnapshot`, with a pinned snapshot instead of an unpinned one.
+    if (auto pinned = query_context->getPinnedStorageSnapshot(getStorageID().uuid))
+        return pinned;
+
+    auto * self = const_cast<StorageSharedCatalogMergeTree *>(this);
+    if (!query_context->getSettingsRef()[Setting::enable_shared_storage_snapshot_in_query] || !query_context->hasQueryContext())
+        return self->createPinnedStorageSnapshot(metadata_snapshot, query_context);
+
+    auto query_metadata_cache = query_context->getQueryMetadataCache();
+    if (!query_metadata_cache)
+        return self->createPinnedStorageSnapshot(metadata_snapshot, query_context);
+
+    {
+        auto [cache, lock] = query_metadata_cache->getStorageSnapshotCache();
+        auto it = cache->find(this);
+        if (it != cache->end())
+            return it->second;
+    }
+    /// Not under the lock of the cache: taking the pin may wait for `scmt_min_catalog_version`. If another thread of the
+    /// query cached a snapshot meanwhile, the query uses that one, and this one releases its pin.
+    auto snapshot = self->createPinnedStorageSnapshot(metadata_snapshot, query_context);
+    auto [cache, lock] = query_metadata_cache->getStorageSnapshotCache();
+    return cache->emplace(this, std::move(snapshot)).first->second;
+}
+
+StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
+{
+    using namespace SharedCatalog;
+    auto & catalog_tailer = getTailer();
+    if (!reader_registration)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
+
+    /// Read-your-writes across connections and nodes (design section 5.10): the node first applies the position the
+    /// client passes.
+    const auto & settings = query_context->getSettingsRef();
+    const UInt64 min_version = settings[Setting::scmt_min_catalog_version];
+    if (min_version > 0)
+    {
+        const UInt64 timeout_ms = settings[Setting::scmt_min_catalog_version_timeout_ms];
+        const auto wait = catalog_tailer.waitForPosition(min_version, timeout_ms);
+        if (wait == CatalogWaitResult::Timeout)
+        {
+            const auto applied = catalog_tailer.appliedPosition();
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "Table {} has applied its catalog up to position {} on this node, below `scmt_min_catalog_version` = {}, "
+                "after waiting {} ms (`scmt_min_catalog_version_timeout_ms`); retry the query",
+                getStorageID().getNameForLogs(), applied ? std::to_string(*applied) : "none", min_version, timeout_ms);
+        }
+        if (wait != CatalogWaitResult::Reached)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "The catalog of table {} is not applied (wait result {}): the table does not serve",
+                getStorageID().getNameForLogs(), static_cast<int>(wait));
+    }
+
+    /// The pin first, then the parts: the parts are captured at a position at least the pinned one, so the published
+    /// `pinned`, and with it `gc_horizon`, never passes the position of a part the query reads (design section 5.9).
+    /// Refused with the retryable `SCMT_TABLE_NOT_SERVED` while the table is not served.
+    auto pin = reader_registration->acquireQueryPin();
+    if (pin->position() < min_version)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} pinned position {} below `scmt_min_catalog_version` = {} it applied",
+            getStorageID().getNameForLogs(), pin->position(), min_version);
+
+    /// A query that outlives a session loss by `session_loss_query_grace` reads a state GC may collect: cancel it.
+    if (auto process_list_element = query_context->getProcessListElementSafe())
+    {
+        std::weak_ptr<QueryStatus> weak_element = process_list_element;
+        pin->setCancelCallback([weak_element, table = getStorageID().getNameForLogs()]
+        {
+            auto element = weak_element.lock();
+            if (!element)
+                return;
+            auto reason = std::make_exception_ptr(Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+                "The query on table {} was cancelled: the Keeper session of the node's reader registration was lost and "
+                "`session_loss_query_grace` expired; retry the query", table));
+            element->cancelQuery(CancelReason::CANCELLED_BY_ERROR, reason);
+        });
+    }
+
+    auto bucket_map_lease = bucket_map->acquire();
+
+    syncWorkingSetForQuery();
+    {
+        std::lock_guard sync_lock(working_set_mutex);
+        if (!working_set_position || *working_set_position < pin->position())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is at position {}, below the query's pin {}",
+                getStorageID().getNameForLogs(), working_set_position ? std::to_string(*working_set_position) : "none", pin->position());
+    }
+
+    auto snapshot = createStorageSnapshot(metadata_snapshot, query_context, /*without_data=*/ false);
+    const auto & base = assert_cast<const SnapshotData &>(*snapshot->data);
+    auto data = std::make_shared<SharedCatalogSnapshotData>();
+    data->storage = base.storage;
+    data->parts = base.parts;
+    data->mutations_snapshot = base.mutations_snapshot;
+    data->uk_read_snapshot = base.uk_read_snapshot;
+    data->pin = std::move(pin);
+    data->bucket_map_lease = std::move(bucket_map_lease);
+    return snapshot->clone(std::move(data));
+}
+
 SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
 {
     if (!tailer)
@@ -616,13 +841,21 @@ void StorageSharedCatalogMergeTree::read(
     size_t max_block_size,
     size_t num_streams)
 {
-    /// The parts of the working set, at least at the position the applier has applied when the query starts. The
-    /// per-query pin of the catalog position and `scmt_min_catalog_version` are the read path of `P1.13`.
-    syncWorkingSetForQuery();
+    /// Per-bucket snapshot (design section 5.10): the bucket is read by this node alone, never split between parallel
+    /// replicas, which could read at different catalog positions a merge's sources and its result.
+    if (local_context->canUseParallelReplicasOnFollower())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "{} does not support parallel replicas: a bucket is read by one node at one catalog position", getName());
+
+    /// The parts of the snapshot are pinned (`getStorageSnapshot`). A snapshot taken otherwise, such as one without data,
+    /// is replaced by a pinned one.
+    StorageSnapshotPtr pinned_snapshot = storage_snapshot;
+    if (!typeid_cast<const SharedCatalogSnapshotData *>(storage_snapshot->data.get()))
+        pinned_snapshot = createPinnedStorageSnapshot(storage_snapshot->metadata, local_context);
 
     QueryPlanPtr plan = MergeTreeDataSelectExecutor(*this).read(
         column_names,
-        storage_snapshot,
+        pinned_snapshot,
         query_info,
         local_context,
         max_block_size,
@@ -631,7 +864,13 @@ void StorageSharedCatalogMergeTree::read(
         /*enable_parallel_reading=*/ false);
 
     if (plan)
+    {
         query_plan = std::move(*plan);
+        /// The pin lives until the pipeline is destroyed, whatever step of the plan holds the snapshot.
+        QueryPlanResourceHolder resources;
+        resources.custom_resources.push_back(std::make_shared<StorageSnapshotHolder>(pinned_snapshot));
+        query_plan.addResources(std::move(resources));
+    }
 }
 
 SinkToStoragePtr StorageSharedCatalogMergeTree::write(

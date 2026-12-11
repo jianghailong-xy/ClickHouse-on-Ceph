@@ -9744,6 +9744,19 @@ Approximate probability of failure for non-insert Keeper requests on `SharedCata
     DECLARE(UInt64, scmt_insert_blob_write_fail_after_n, 1, R"(
 1-based blob write index at which the `scmt_insert_blob_write_fail_after_n` failpoint fires during a `SharedCatalogMergeTree` insert.
 )", 0) \
+    DECLARE(UInt64, scmt_min_catalog_version, 0, R"(
+The lowest catalog position a query on a `SharedCatalogMergeTree` table reads at (read-your-writes across connections and nodes). Pass the position of an insert, which `scmtCatalogPosition` returns on the node that ran it, and every node first waits until it has applied the table's catalog log up to that position. The setting is forwarded to the shards of a distributed query.
+
+Possible values:
+
+- 0 — No lower bound: the query reads at the position the node has applied when the query starts.
+- Positive integer — A catalog position of the table.
+)", 0, \
+        {"26.12", 0, 0, "New setting for read-your-writes on `SharedCatalogMergeTree` tables."}) \
+    DECLARE(UInt64, scmt_min_catalog_version_timeout_ms, 60000, R"(
+How long a query on a `SharedCatalogMergeTree` table waits until the node has applied `scmt_min_catalog_version`, in milliseconds. When it expires, the query fails with the retryable `TIMEOUT_EXCEEDED` error.
+)", 0, \
+        {"26.12", 60000, 60000, "New setting for read-your-writes on `SharedCatalogMergeTree` tables."}) \
     DECLARE(Bool, force_aggregation_in_order, false, R"(
 The setting is used by the server itself to support distributed queries. Do not change it manually, because it will break normal operations. (Forces use of aggregation in order on remote nodes during distributed aggregation).
 )", IMPORTANT) \

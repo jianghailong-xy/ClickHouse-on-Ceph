@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -23,6 +24,7 @@
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
+    extern const int BAD_ARGUMENTS;
 }
 
 namespace DB::SharedCatalog
@@ -118,7 +120,7 @@ void CatalogNode::bootstrap(zkutil::ZooKeeper & zookeeper, const String & root)
     bootstrap([wrapper]() { return wrapper; }, root);
 }
 
-CatalogNode::CatalogNode(ContextPtr global_context_, String root_, String node_id_)
+CatalogNode::CatalogNode(ContextPtr global_context_, String root_, String node_id_, UInt64 reader_position_update_interval_ms)
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
     , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), "query")
@@ -133,6 +135,12 @@ CatalogNode::CatalogNode(ContextPtr global_context_, String root_, String node_i
     LOG_INFO(log, "Started catalog node `{}` with incarnation {} and process {} under {}",
         node_registry.nodeId(), node_registry.incarnation(), node_registry.processId(), catalog_root);
 
+    ReaderRegistrySettings registry_settings;
+    registry_settings.position_update_interval_ms = reader_position_update_interval_ms;
+    reader_registry = std::make_unique<ReaderRegistry>(
+        [this]() { return getZooKeeperWithFaultInjection(nullptr, "ReaderRegistry", log); }, registry_settings);
+    reader_registry->start();
+
     heartbeat_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTNodeHeartbeat", [this] { heartbeat(); });
     heartbeat_task->activateAndSchedule();
 }
@@ -141,6 +149,8 @@ CatalogNode::~CatalogNode()
 {
     if (heartbeat_task)
         heartbeat_task->deactivate();
+    if (reader_registry)
+        reader_registry->stop();
 }
 
 std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
@@ -157,7 +167,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     String root = config.getString("shared_catalog.root", "/clickhouse/scmt");
     String node_id = config.getString("shared_catalog.node_id", getFQDNOrHostName() + "-" + toString(global_context->getTCPPort()));
 
-    std::shared_ptr<CatalogNode> created(new CatalogNode(global_context, std::move(root), std::move(node_id)));
+    const UInt64 reader_position_update_interval_ms = config.getUInt64("shared_catalog.reader_position_update_interval_ms", 30'000);
+    if (reader_position_update_interval_ms == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.reader_position_update_interval_ms` must be positive");
+
+    std::shared_ptr<CatalogNode> created(new CatalogNode(global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms));
     instance = created;
     return created;
 }

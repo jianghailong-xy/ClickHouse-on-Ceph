@@ -1107,8 +1107,13 @@ void ReaderRegistry::add(const ReaderRegistrationPtr & registration)
 void ReaderRegistry::remove(const ReaderRegistrationPtr & registration)
 {
     registration->setWakeCallback({});
-    std::lock_guard lock(mutex);
-    std::erase(registrations, registration);
+    {
+        std::lock_guard lock(mutex);
+        std::erase(registrations, registration);
+    }
+    /// Wait for the round of the worker that may still use the registration: the registration refers to the table's
+    /// applier, which the table destroys after `remove` returns.
+    std::lock_guard round_lock(round_mutex);
 }
 
 void ReaderRegistry::WakeState::wake()
@@ -1312,6 +1317,7 @@ void ReaderRegistry::workerLoop()
         std::optional<std::chrono::milliseconds> upkeep_due;
         try
         {
+            std::lock_guard round_lock(round_mutex);
             upkeep_due = runUpkeep();
             if (std::chrono::steady_clock::now() >= next_tick)
             {
