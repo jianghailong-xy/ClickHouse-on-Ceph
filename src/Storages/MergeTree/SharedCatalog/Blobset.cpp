@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
@@ -17,6 +18,11 @@ namespace DB::ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
+}
+
+namespace DB::FailPoints
+{
+    extern const char scmt_intent_after_multi[];
 }
 
 namespace DB::SharedCatalog
@@ -124,8 +130,28 @@ Blobset Blobset::create(
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetPath(root, id), record.str(), zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefsPath(root, id), "", zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
-    catalogMulti(CatalogWriteId::MIntent, keeper, ops);
-    return Blobset(id, record.str());
+
+    /// Tracked from before the intent is sent (protocol section 8.3), so the self-cleanup of this process never
+    /// abandons the attempt while it is being created.
+    auto tracking = registry.ownRecords()->trackAttempt(id);
+    try
+    {
+        catalogMulti(CatalogWriteId::MIntent, keeper, ops);
+    }
+    catch (...)
+    {
+        /// The writer gives up on this UUID. A Keeper error with a definite outcome (`ZNONODE`, `ZNODEEXISTS`) means
+        /// not applied; anything else may apply later with nobody tracking it, and only the self-cleanup ends it
+        /// while this process is alive.
+        tracking.reset();
+        if (!currentExceptionIsDefinitiveKeeperError())
+            registry.ownRecords()->notifyUnknownOutcome();
+        throw;
+    }
+
+    /// The intent applied and the attempt is not handed to the writer yet: the window that the tracking protects.
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_intent_after_multi);
+    return Blobset(id, record.str(), std::move(tracking));
 }
 
 Blobset Blobset::create(

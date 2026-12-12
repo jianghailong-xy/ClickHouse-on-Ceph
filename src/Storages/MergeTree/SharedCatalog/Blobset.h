@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <base/UUID.h>
 
@@ -42,6 +43,12 @@ struct BlobsetRecord
 };
 
 /// A writer obtains this handle only after Keeper has acknowledged all three creates in `M-INTENT`.
+///
+/// The attempt is tracked in `registry.ownRecords()` from before `M-INTENT` is sent until the last copy of the handle
+/// is destroyed, so the owner's self-cleanup never abandons it meanwhile (protocol section 8.3). A writer keeps a copy
+/// until it committed or abandoned the blobset, or gave up on an unknown outcome; the self-cleanup then abandons a
+/// blobset that is still `writing`. After an unknown outcome of `M-INTENT` itself, `create` untracks the attempt and
+/// asks for a self-cleanup (`OwnRecordTracker::notifyUnknownOutcome`): the lost intent may apply later.
 class Blobset
 {
 public:
@@ -80,10 +87,15 @@ public:
     static BlobsetState parseState(std::string_view data);
 
 private:
-    Blobset(UUID id_, String record_) : blobset_id(id_), record(std::move(record_)) {}
+    Blobset(UUID id_, String record_, OwnRecordTracker::HandlePtr tracking_)
+        : blobset_id(id_), record(std::move(record_)), tracking(std::move(tracking_))
+    {
+    }
     UUID blobset_id;
     /// The record written by `M-INTENT`, state `writing`.
     String record;
+    /// Shared by the copies of the handle: the attempt is tracked while one of them exists.
+    OwnRecordTracker::HandlePtr tracking;
 };
 
 }
