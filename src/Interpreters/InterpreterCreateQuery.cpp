@@ -59,6 +59,8 @@
 #include <Storages/MaterializedView/RefreshTask.h>
 #include <Storages/IndicesDescription.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageAlias.h>
 #include <Storages/StorageDictionary.h>
 #include <Storages/StorageFactory.h>
@@ -4598,6 +4600,15 @@ void InterpreterCreateQuery::addColumnsDescriptionToCreateQueryIfNecessary(ASTCr
         || storage->getName() == "Alias"
         || (create.columns_list && create.columns_list->columns && !create.columns_list->columns->children.empty()))
         return;
+
+    /// A `SharedCatalog*MergeTree` table created from a stub has the definition of its catalog (work item `P1.19`): the
+    /// statement becomes the full one, with the keys, the settings and the comment, which the columns alone would lack.
+    /// A `Replicated` database stores the stub of it again.
+    if (const auto * shared_catalog_table = dynamic_cast<const StorageSharedCatalogMergeTree *>(storage.get()))
+    {
+        SharedCatalog::TableDefinition::expandStub(create, shared_catalog_table->getCatalogDefinition());
+        return;
+    }
 
     auto ast_storage = make_intrusive<ASTStorage>();
     unsigned max_parser_depth_v = static_cast<unsigned>(getContext()->getSettingsRef()[Setting::max_parser_depth]);

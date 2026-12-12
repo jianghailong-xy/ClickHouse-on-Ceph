@@ -60,7 +60,10 @@ void StorageSystemBucketMap::fillData(MutableColumns & res_columns, ContextPtr c
             if (check_access_for_tables && !access->isGranted(AccessType::SHOW_TABLES, database_name, iterator->name()))
                 continue;
 
-            const auto & holder = table->getBucketMap();
+            const auto holder = table->getBucketMap();
+            /// A table that is not activated has not loaded its map from the catalog yet (work item `P1.19`).
+            if (!holder)
+                continue;
             /// One consistent snapshot per table: the map and the oldest epoch are read under one lease.
             const auto lease = holder->acquire();
             const UInt64 oldest = holder->oldestEpochInUse();
