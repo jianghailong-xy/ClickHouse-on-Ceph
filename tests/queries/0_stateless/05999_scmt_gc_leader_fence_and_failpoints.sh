@@ -26,9 +26,11 @@ settings="--insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_inje
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
 # The test configuration enables Keeper authentication at random (`zookeeper_auth.xml`), and the catalog is then not
-# readable without it: the Keeper clients of the test use the same identity whenever the server does.
+# readable without it: the Keeper clients of the test use the same identity whenever the server does. The probe runs
+# without `CLICKHOUSE_KEEPER_IDENTITY`, which `clickhouse-test` exports from the server config and `keeper-client`
+# uses: with it, the probe never fails, and the `clickhouse-local` nodes of the test would connect without identity.
 keeper_identity=""
-${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
 keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
 [ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 identity_xml=""
