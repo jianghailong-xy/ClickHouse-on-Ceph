@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
 
 #include <Common/Logger.h>
 #include <Common/MapWithMemoryTracking.h>
@@ -128,6 +129,10 @@ struct MultiStepOperationSettings
 ///  - `abandon` (`M-OP-ABANDON-OWN`): ends a failed or cancelled operation; GC cleans it up. The destructor abandons an
 ///    operation that was not finished.
 ///
+/// The operation is tracked in the owner's `OwnRecordTracker` from before `M-OP-PIN` is sent until the object is
+/// destroyed. A record that the owner no longer tracks (a pin whose outcome stayed unknown and that applied later, or an
+/// abandonment by the destructor that failed) is abandoned by the owner's self-cleanup (protocol section 8.3).
+///
 /// A failed operation-version check throws `SCMT_OPERATION_ABANDONED`. Unknown outcomes are resolved as protocol
 /// section 3.7 says; the record is persistent, so a new Keeper session continues the operation.
 class MultiStepOperation
@@ -139,6 +144,10 @@ public:
     {
         OperationKind kind = OperationKind::Attach;
         NodeOwner owner;
+        /// The tracker of the owner's process (`NodeRegistry::ownRecords` of `owner`). The operation is tracked in it
+        /// from before `M-OP-PIN` is sent until the `MultiStepOperation` is destroyed, so the owner's self-cleanup
+        /// (protocol section 8.3) never abandons it meanwhile. Required.
+        OwnRecordTrackerPtr own_records;
         /// `A`: the issuer's applied position of the source table. It must satisfy `A + 1 >= truncated_below`;
         /// otherwise the issuer loads the snapshot first, and `pin` throws the retryable `SCMT_TABLE_NOT_SERVED`.
         UInt64 applied_position = 0;
@@ -235,6 +244,8 @@ private:
     const MultiStepOperationSettings settings;
     const LoggerPtr log;
 
+    /// Declared before the state it protects: released only after the destructor's own abandonment.
+    OwnRecordTracker::HandlePtr tracking;
     OperationRecord record;
     int32_t record_version = -1;
     bool is_finished = false;

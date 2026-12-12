@@ -2,6 +2,7 @@
 
 #include <Storages/MergeTree/SharedCatalog/GarbageCollector.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Interpreters/Context_fwd.h>
@@ -30,6 +31,13 @@ namespace DB::SharedCatalog
 ///
 /// `reader_position_update_interval_ms` is the interval of the batched `M-READER-UPDATE` of protocol section 10.4.1
 /// (the decision of `P0.7`), for all tables of the node.
+///
+/// The owner's self-cleanup (protocol section 8.3, the follow-up of `P1.9`; `OwnerSelfCleanup`) runs every
+/// `self_cleanup_interval_ms` (default 60000; 0: only after an unknown outcome and on `SYSTEM SCMT SELF CLEANUP`), and
+/// at once after every unknown outcome of `M-INTENT` or `M-OP-PIN` of this process:
+///     <shared_catalog>
+///         <self_cleanup_interval_ms>60000</self_cleanup_interval_ms>
+///     </shared_catalog>
 ///
 /// The GC leader (work item `P1.15`, design section 5.16): a node with `gc_leader_eligible` (default: true in a server,
 /// false in `clickhouse-local`) is a candidate under `R/leaders/gc`, and the leader runs a GC round every
@@ -80,6 +88,9 @@ public:
     /// leader and `NOT_A_LEADER` if another node is the leader.
     GarbageCollectorRoundStats runGarbageCollection();
 
+    /// Runs one pass of the owner's self-cleanup now (`SYSTEM SCMT SELF CLEANUP`). Throws `ABORTED` for a zombie.
+    OwnerSelfCleanupStats runSelfCleanup();
+
     /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent).
     static void bootstrap(const ZooKeeperGetter & get_zookeeper, const String & root, size_t max_retries = 10);
     static void bootstrap(zkutil::ZooKeeper & zookeeper, const String & root);
@@ -91,10 +102,12 @@ private:
         String node_id_,
         UInt64 reader_position_update_interval_ms,
         bool gc_leader_eligible,
-        GarbageCollectorSettings gc_settings);
+        GarbageCollectorSettings gc_settings,
+        UInt64 self_cleanup_interval_ms_);
 
     void heartbeat();
     void runBackgroundGarbageCollection();
+    void runBackgroundSelfCleanup();
 
     const ContextPtr global_context;
     const String catalog_root;
@@ -106,6 +119,10 @@ private:
     std::unique_ptr<GarbageCollector> garbage_collector;
     /// Declared after the members it uses: it is deactivated first in the destructor.
     BackgroundSchedulePoolTaskHolder gc_task;
+    const UInt64 self_cleanup_interval_ms;
+    std::unique_ptr<OwnerSelfCleanup> self_cleanup;
+    /// Declared after the members it uses; the destructor removes the trigger of the tracker before it deactivates it.
+    BackgroundSchedulePoolTaskHolder self_cleanup_task;
     /// Declared last: it is deactivated first in the destructor, before the members it uses.
     BackgroundSchedulePoolTaskHolder heartbeat_task;
 };

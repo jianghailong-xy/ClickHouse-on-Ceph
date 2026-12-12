@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
+
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <base/types.h>
@@ -63,6 +65,11 @@ public:
     NodeOwner owner() const { return {node_id, record.incarnation, record.process}; }
     String nodePath() const { return root + "/nodes/" + node_id; }
 
+    /// The records of this process identity that are in use (protocol section 8.3, "Self-cleanup"): every writer that
+    /// creates an attempt or an operation of this owner tracks it here before it sends the creating write. Copies of
+    /// the registry share it.
+    const OwnRecordTrackerPtr & ownRecords() const { return own_records; }
+
     /// The owner is dead if the node does not exist, its incarnation or process ID differs, or its heartbeat is older
     /// than `timeout_ms` relative to the Keeper time `clock_mtime_ms` (the `mtime` of `gc/clock`, set by GC).
     /// Never uses the local clock.
@@ -82,6 +89,7 @@ private:
     const String role;
     NodeRecord record;
     int32_t version = -1;
+    OwnRecordTrackerPtr own_records = OwnRecordTracker::create();
 };
 
 }

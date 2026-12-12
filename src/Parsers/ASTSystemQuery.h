@@ -159,6 +159,7 @@ public:
         RECONNECT_ZOOKEEPER,
         WAIT_BLOBS_CLEANUP,
         SCMT_GC,
+        SCMT_SELF_CLEANUP,
         INSTRUMENT_ADD,
         INSTRUMENT_REMOVE,
         RESET_DDL_WORKER,

@@ -1,0 +1,20 @@
+-- a lost M-INTENT: the insert retries with a new blobset; the self-cleanup that the unknown outcome triggers abandons the lost one
+2
+A entry 1
+C entry 0
+1
+10	45
+-- an attempt whose M-INTENT applied but whose handle is not returned yet is never abandoned
+W entry 1
+W entry 1
+C entry 0
+-- an attempt used by a running insert (paused after M-INTENT) is never abandoned
+W entry 1
+W entry 1
+C entry 0
+30	3135
+-- GC deletes the abandoned blobset and its attempt entry while the owner is alive
+- entry 0
+-- R1 and IBS1 hold for every blobset
+0
+0

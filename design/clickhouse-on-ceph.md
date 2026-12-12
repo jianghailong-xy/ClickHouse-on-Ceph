@@ -1554,6 +1554,40 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   dependencies (`P2.7`); the replication of `DELETE`, `UPDATE`, and `ALTER` of these tables (`P2.6`, `P2.7`);
   `RESTORE` of these tables.
 
+### Changes in the `P1.9` follow-up (owner self-cleanup of untracked attempts and operations, 2026-12-12)
+
+- Protocol section 8.3, "Self-cleanup", is implemented for blobset attempts and operation records. New
+  `SharedCatalog/OwnRecordTracker.*`: the records of one process identity that are in use, held by its `NodeRegistry`
+  (`ownRecords`). A record is tracked from before the write that creates it is sent until the last copy of its handle
+  is destroyed: `Blobset::create` (the hook of `P1.7`) tracks the attempt before `M-INTENT`, and the `Blobset` handle
+  and its copies (the sink, `InsertCommit`) keep it tracked; `MultiStepOperation::pin` tracks the operation before
+  `M-OP-PIN` (the new required `PinRequest::own_records`) until the `MultiStepOperation` is destroyed.
+- New `SharedCatalog/OwnerSelfCleanup.*`: a pass lists `R/nodes/<n>/attempts/` of its node and issues `M-ABANDON-OWN`
+  (reason `self-cleanup: untracked by its owner`) for every `writing` blobset whose owner is this process (node ID,
+  incarnation and process ID all equal) and that it does not track; then it lists `T/ops/` of every table in which the
+  process created an operation and issues `M-OP-ABANDON-OWN` for every `running` or `committed` record of this process
+  that it does not track. A record of another incarnation or process, even of the same node, is never touched: GC
+  decides on those by liveness. Every abandonment is a versioned `set` from the version read (`v0`, `w`), so it fails
+  if a lost commit or GC changed the record first, and a lost commit that comes later fails on it (I-BS1, I-OP). A
+  listed record was created by a write sent after it was tracked, so an untracked one is one its writer is done with.
+- `CatalogNode` runs a pass every `shared_catalog.self_cleanup_interval_ms` (default 60000; 0: no periodic pass) on a
+  background task, and at once after every unknown outcome of `M-INTENT` and of `M-OP-PIN` of the process
+  (`OwnRecordTracker::notifyUnknownOutcome`; the protocol asks it after `M-INTENT` only, the pin is the same case). A
+  zombie runs none. New `SYSTEM SCMT SELF CLEANUP` (grant `SYSTEM WAIT BLOBS CLEANUP`, as `SYSTEM SCMT GC`) runs a pass
+  at once and fails if a record could not be processed.
+- Extension point for `P2.2`: the claimed assignments `T/merges/queue/*` (`M-CLAIM`, ended by `M-RELEASE`, which also
+  abandons the claim's blobset) do not exist yet; `P2.2` introduces the assignments and `P2.3` the worker's claims. `P2.2` adds `OwnRecordTracker::trackClaim` (tracked before `M-CLAIM`
+  is sent) and step 3 of `OwnerSelfCleanup::run`, which releases untracked claims of this process in every table where
+  it claimed one; both places are marked in the code, and the plan row of `P2.2` names it.
+- New pauseable failpoint `scmt_intent_after_multi`: `M-INTENT` applied, the handle not returned to the writer yet.
+- Verification: the stateless test `06007_scmt_owner_self_cleanup` (a lost `M-INTENT` through `scmt_m_intent_after`
+  ends `abandoned` by the triggered pass while the server lives, and GC then deletes it; attempts paused at
+  `scmt_intent_after_multi` and `scmt_insert_after_intent` survive `SYSTEM SCMT SELF CLEANUP`), and the gtests
+  `OwnerSelfCleanup.*` in `gtest_multi_step_operation.cpp` for operations, which SQL does not reach before `P5.4` (a lost
+  `M-OP-PIN`, a pass during a concurrent `M-INTENT`, another incarnation and another process of the same node).
+- No commit check, fence, rule R1 or horizon rule changed: the abandonment is `M-ABANDON-OWN` and `M-OP-ABANDON-OWN` as
+  specified, with `refs` removed in the same `multi`.
+
 ### Changes in `P1.20` (multi-step operation framework, 2026-12-12)
 
 - `SharedCatalog/MultiStepOperation.*` is the owner's side of section 5.7 (protocol sections 9.2, 9.3, 9.5):
