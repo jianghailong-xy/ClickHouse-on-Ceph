@@ -1,0 +1,14 @@
+<clickhouse>
+    <!-- P2.1: a merge node of the merge service. It serves no client queries: the only native protocol listener is an
+         introspection port, which accepts no DDL and no data-modifying queries. It takes port 9000, which the test
+         harness connects to; `tcp_port` (9000 as well) stays the identity of the node and is not listened on. -->
+    <merge_worker>1</merge_worker>
+    <protocols>
+        <introspection_native>
+            <type>tcp</type>
+            <introspection>true</introspection>
+            <description>introspection native protocol (tcp)</description>
+            <port>9000</port>
+        </introspection_native>
+    </protocols>
+</clickhouse>

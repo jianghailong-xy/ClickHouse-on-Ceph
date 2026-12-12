@@ -80,6 +80,9 @@ private:
     ConfigurationPtr latest_config;
     /// The `application.*` properties that `Poco::Util::Application` sets before any file or command-line layer is added.
     ConfigurationPtr application_properties;
+    /// The server is a merge node of the merge service (the `merge_worker` server setting, read once at startup): it
+    /// creates no client listeners except the introspection ports and a metrics-only `prometheus.port`.
+    bool is_merge_worker = false;
 
     HTTPContextPtr httpContext() const;
 

@@ -503,6 +503,7 @@ namespace ServerSetting
     extern const ServerSettingsUInt64 interserver_http_port;
     extern const ServerSettingsString interserver_https_host;
     extern const ServerSettingsUInt64 interserver_https_port;
+    extern const ServerSettingsBool merge_worker;
     extern const ServerSettingsString include_from;
     extern const ServerSettingsString tmp_path;
     extern const ServerSettingsString format_schema_path;
@@ -1968,6 +1969,19 @@ try
     /// We need to reload server settings because config could be updated via zookeeper.
     server_settings.loadSettingsFromConfig(config());
     validate_insert_deduplication_version(server_settings);
+
+    /// A merge node of the merge service (design section 8.1, work item `P2.1`) serves no client queries. The role is
+    /// read once: a config reload neither opens nor closes the client listeners of a running server.
+    is_merge_worker = server_settings[ServerSetting::merge_worker];
+    if (is_merge_worker)
+    {
+        if (!server_settings[ServerSetting::interserver_http_port].changed && !server_settings[ServerSetting::interserver_https_port].changed)
+            throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG,
+                "A server with `merge_worker` needs `interserver_http_port` or `interserver_https_port`: "
+                "it serves no client queries, and the interserver port is the one that answers the health checks");
+        LOG_INFO(log, "The server runs as a merge worker: it serves no client queries and reads the sources of merges "
+            "without the filesystem cache");
+    }
     global_context->configureServerWideThrottling();
 
     /// Create the dedicated MergeTree metadata arena pool. Placed after the ZooKeeper-include reload
@@ -3965,13 +3979,14 @@ try
         {
             std::lock_guard lock(servers_lock);
             createServers(config(), server_settings, listen_hosts, listen_try, server_pool, *async_metrics, servers);
-            if (servers.empty())
+            /// A merge worker may have no listener here: its interserver port is in `servers_to_start_before_tables`.
+            if (servers.empty() && !is_merge_worker)
                 throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG,
                                 "No servers started (add valid listen_host and 'tcp_port' or 'http_port' "
                                 "to configuration file.)");
         }
 
-        if (servers.empty())
+        if (servers.empty() && !is_merge_worker)
              throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG,
                              "No servers started (add valid listen_host and 'tcp_port' or 'http_port' "
                              "to configuration file.)");
@@ -4681,6 +4696,10 @@ void Server::createServers(
         if (is_introspection != only_introspection_protocols)
             continue;
 
+        /// A merge worker keeps only the introspection endpoints, which accept no DDL and no data-modifying queries.
+        if (is_merge_worker && !is_introspection)
+            continue;
+
         if (!server_type.shouldStart(ServerType::Type::CUSTOM, protocol))
             continue;
 
@@ -4741,11 +4760,22 @@ void Server::createServers(
     if (only_introspection_protocols)
         return;
 
+    /// A merge worker (design section 8.1, work item `P2.1`) serves no client queries. Of the ports below it keeps only
+    /// a `prometheus.port` that exposes metrics: with `prometheus.handlers` that port may serve queries too.
+    const auto should_start = [&](ServerType::Type type)
+    {
+        if (!server_type.shouldStart(type))
+            return false;
+        if (!is_merge_worker)
+            return true;
+        return type == ServerType::Type::PROMETHEUS && !config.has("prometheus.handlers");
+    };
+
     for (const auto & listen_host : listen_hosts)
     {
         const char * port_name = nullptr;
 
-        if (server_type.shouldStart(ServerType::Type::HTTP))
+        if (should_start(ServerType::Type::HTTP))
         {
             /// HTTP
             port_name = "http_port";
@@ -4773,7 +4803,7 @@ void Server::createServers(
             }
         }
 
-        if (server_type.shouldStart(ServerType::Type::HTTPS))
+        if (should_start(ServerType::Type::HTTPS))
         {
             /// HTTPS
             port_name = "https_port";
@@ -4804,7 +4834,7 @@ void Server::createServers(
             }
         }
 
-        if (server_type.shouldStart(ServerType::Type::TCP))
+        if (should_start(ServerType::Type::TCP))
         {
             /// TCP
             port_name = "tcp_port";
@@ -4828,7 +4858,7 @@ void Server::createServers(
             });
         }
 
-        if (server_type.shouldStart(ServerType::Type::TCP_WITH_PROXY))
+        if (should_start(ServerType::Type::TCP_WITH_PROXY))
         {
             /// TCP with PROXY protocol, see https://github.com/wolfeidau/proxyv2/blob/master/docs/proxy-protocol.txt
             port_name = "tcp_with_proxy_port";
@@ -4853,7 +4883,7 @@ void Server::createServers(
         }
 
 #if USE_ARROWFLIGHT
-        if (server_type.shouldStart(ServerType::Type::ARROW_FLIGHT)
+        if (should_start(ServerType::Type::ARROW_FLIGHT)
             && std::ranges::find(grpc_listen_hosts, listen_host) != grpc_listen_hosts.end())
         {
             port_name = "arrowflight_port";
@@ -4875,7 +4905,7 @@ void Server::createServers(
         }
 #endif
 
-        if (server_type.shouldStart(ServerType::Type::TCP_SECURE))
+        if (should_start(ServerType::Type::TCP_SECURE))
         {
             /// TCP with SSL
             port_name = "tcp_port_secure";
@@ -4904,7 +4934,7 @@ void Server::createServers(
             });
         }
 
-        if (server_type.shouldStart(ServerType::Type::TCP_SSH))
+        if (should_start(ServerType::Type::TCP_SSH))
         {
             port_name = "tcp_ssh_port";
             createServer(
@@ -4937,7 +4967,7 @@ void Server::createServers(
                 });
         }
 
-        if (server_type.shouldStart(ServerType::Type::MYSQL))
+        if (should_start(ServerType::Type::MYSQL))
         {
             port_name = "mysql_port";
             createServer(config, listen_host, port_name, listen_try, start_servers, servers, [&](UInt16 port) -> ProtocolServerAdapter
@@ -4961,7 +4991,7 @@ void Server::createServers(
             });
         }
 
-        if (server_type.shouldStart(ServerType::Type::POSTGRESQL))
+        if (should_start(ServerType::Type::POSTGRESQL))
         {
             port_name = "postgresql_port";
             createServer(config, listen_host, port_name, listen_try, start_servers, servers, [&](UInt16 port) -> ProtocolServerAdapter
@@ -4995,7 +5025,7 @@ void Server::createServers(
         }
 
 #if USE_GRPC
-        if (server_type.shouldStart(ServerType::Type::GRPC)
+        if (should_start(ServerType::Type::GRPC)
             && std::ranges::find(grpc_listen_hosts, listen_host) != grpc_listen_hosts.end())
         {
             port_name = "grpc_port";
@@ -5011,7 +5041,7 @@ void Server::createServers(
             });
         }
 #endif
-        if (server_type.shouldStart(ServerType::Type::PROMETHEUS))
+        if (should_start(ServerType::Type::PROMETHEUS))
         {
             /// Prometheus (if defined and not setup yet with http_port)
             port_name = "prometheus.port";
@@ -5043,7 +5073,7 @@ void Server::createServers(
 
         bool has_catalog_port = !config.getString("iceberg_rest_catalog.port", "").empty();
         bool has_catalog_secure_port = !config.getString("iceberg_rest_catalog.secure_port", "").empty();
-        if (server_type.shouldStart(ServerType::Type::ICEBERG_REST_CATALOG)
+        if (should_start(ServerType::Type::ICEBERG_REST_CATALOG)
             && (has_catalog_port || has_catalog_secure_port))
         {
             auto is_listening = [&](const char * name)

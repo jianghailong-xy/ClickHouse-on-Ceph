@@ -1,0 +1,17 @@
+<clickhouse>
+    <!-- `node1` and the merge worker: `ON CLUSTER` DDL makes the worker a replica of a `Replicated` database. -->
+    <remote_servers>
+        <query_and_merge>
+            <shard>
+                <replica>
+                    <host>node1</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>worker</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </query_and_merge>
+    </remote_servers>
+</clickhouse>

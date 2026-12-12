@@ -2204,6 +2204,22 @@ The server will not exit if IPv6 or IPv4 networks are unavailable while trying t
 <listen_try>0</listen_try>
 ```
 )", 0) \
+    DECLARE(Bool, merge_worker, false, R"(
+Runs the server as a merge node of the merge service of `SharedCatalogMergeTree` tables.
+
+A merge node:
+- serves no client queries: it does not listen on `tcp_port`, `http_port`, `https_port`, `tcp_port_secure`, `tcp_with_proxy_port`, `mysql_port`, `postgresql_port`, `grpc_port`, `arrowflight_port`, `tcp_ssh_port`, the Iceberg REST catalog ports, or on the endpoints of the `protocols` section. It keeps the interserver ports (`interserver_http_port`, `interserver_https_port`), which answer the `/ping` and `/replicas_status` health checks, the [introspection ports](/operations/introspection-port), which accept only read-only and `SYSTEM` queries, and a `prometheus.port` that only exposes metrics (no `prometheus.handlers`). The node still uses `tcp_port` as a part of its identity, as in the host ID of a `Replicated` database replica, without listening on it;
+- is a replica of the `Replicated` databases that it joins (with `ON CLUSTER` DDL or `startup_scripts`), so it receives their DDL. Unless `replica_group_name` is set, its replicas are in the replica group `merge_workers`, so that the cluster of the database on the query nodes does not include it;
+- reads the source parts of merges and mutations without the filesystem cache.
+
+Changing this setting requires a restart.
+
+**Example**
+
+```xml
+<merge_worker>1</merge_worker>
+```
+)", 0) \
     DECLARE(Bool, mysql_require_secure_transport, false, R"(If set to true, secure communication is required with clients over [mysql_port](/reference/settings/server-settings/settings/mysql#mysql_port). Connection with option `<--ssl-mode=none>` will be refused. Use it with [OpenSSL](/reference/settings/server-settings/settings/other#openssl) settings.)", 0) \
     DECLARE(Bool, postgresql_require_secure_transport, false, R"(If set to true, secure communication is required with clients over [postgresql_port](/reference/settings/server-settings/settings/postgresql#postgresql_port). Connection with option `<sslmode=disable>` will be refused. Use it with [OpenSSL](/reference/settings/server-settings/settings/other#openssl) settings.)", 0) \
     DECLARE(Bool, skip_check_for_incorrect_settings, false, R"(

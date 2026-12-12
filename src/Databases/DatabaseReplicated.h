@@ -61,6 +61,8 @@ class DatabaseReplicated : public DatabaseAtomic
 {
 public:
     static constexpr auto ALL_GROUPS_CLUSTER_PREFIX = "all_groups.";
+    /// The replica group of a server with `merge_worker` when `replica_group_name` is not set.
+    static constexpr auto MERGE_WORKER_REPLICA_GROUP = "merge_workers";
     static constexpr auto REPLICA_UNSYNCED_MARKER = "\tUNSYNCED";
     static constexpr auto BROKEN_TABLES_SUFFIX = "_broken_tables";
     static constexpr auto BROKEN_REPLICATED_TABLES_SUFFIX = "_broken_replicated_tables";
