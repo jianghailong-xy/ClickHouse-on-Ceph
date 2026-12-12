@@ -214,10 +214,6 @@ TemporaryTableHolder::~TemporaryTableHolder()
         try
         {
             auto table = getTable();
-            /// A temporary `SharedCatalogMergeTree` table is the only user of its catalog (`M-TABLE-DROP`, see
-            /// `InterpreterDropQuery`): GC purges it.
-            if (auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load))
-                shared_catalog_table->markDroppedInCatalog(/*entry=*/ "");
             table->flushAndShutdown(/*is_drop=*/ true);
             getDatabase()->dropTable(getContext(), "_tmp_" + toString(id));
         }
