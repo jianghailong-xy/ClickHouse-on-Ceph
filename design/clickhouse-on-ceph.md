@@ -1041,44 +1041,72 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   `SharedCatalogMergeTree` table does not:** the catalog log is authoritative for table metadata (section 9.2).
 - `DatabaseReplicated` keeps its own copy of every table's `CREATE` statement in Keeper and on disk, updated by
   `commitAlterTable` and verified through the replica digest (`checkDigestValid`). For `SharedCatalogMergeTree`
-  tables this copy is a **stub** that never changes after `CREATE`: `CREATE TABLE <name> UUID '<uuid>' ENGINE =
-  SharedCatalogMergeTree(...)` without the column list, indices, projections, TTL, or settings that the catalog owns.
+  tables this copy is a **stub** that never changes after `CREATE`: `ATTACH TABLE _ UUID '<uuid>' ENGINE =
+  SharedCatalogMergeTree(...)`, the engine with its arguments, without the column list, keys, indices, projections,
+  TTL, settings, or comment that the catalog owns (`DatabaseReplicated::getTableDefinitionToStore`).
+  - **The definition in the catalog.** `T/metadata` holds, after the table metadata and the columns that commits
+    check, the **definition** of the table: its full statement without the database, the name, and the UUID, with
+    every setting that `MergeTreeSettings::loadFromQuery` added, including `disk` and `storage_policy` (protocol
+    appendix A). Any node composes the full statement of a stub from it (`SharedCatalog::TableDefinition`); the engine
+    and its arguments must be the stub's (`METADATA_MISMATCH`). A catalog created before `P1.19` has no definition:
+    its stub fails with `CORRUPTED_DATA` (fail closed), its full statement still attaches.
   - **Attaching a columnless statement.** `DatabaseOnDisk` already accepts a stored statement without a column list
     when the engine declares the `supports_schema_inference` storage feature (`DatabaseOnDisk.cpp`). The engine
-    declares it.
-  - **Local metadata cache.** Each node keeps a non-authoritative copy of the last applied full metadata of the table
-    (a file next to the table's local metadata, rewritten after every applied `ALTER_METADATA`). It is used only
-    until the catalog is loaded; the catalog always wins.
+    declares it, and its factory creates a table without columns from the definition
+    (`createSharedCatalogTableFromStub`); a table without a UUID names no catalog (`SUPPORT_IS_DISABLED`).
+  - **Local metadata cache.** Each node keeps a non-authoritative copy of the definition of every table it has, keyed
+    by the table UUID: `shared_catalog/metadata_cache/<uuid>.sql` on the database disk, replaced atomically whenever
+    the table is constructed (before the database stores the stub) and removed when the table is dropped on the
+    node. `P2.7` rewrites it after every applied `ALTER_METADATA`. The catalog always wins: the table checks its
+    structure against `T/metadata` when it loads its parts.
   - **Loading order and dependencies.** `TablesLoader` and the databases compute loading order and referential
     dependencies from stored statements (`getLoadingDependenciesFromCreateQuery`). A stub has no `DEFAULT`, `TTL`, or
     index expressions, so a table using `dictGet` could load before its dictionary, and `DROP DICTIONARY` dependency
     checks would miss it. Therefore, when the database reads a stub of this engine at startup, it substitutes the full
-    statement composed from the local metadata cache for dependency analysis. After the catalog is loaded, and after
-    every applied `ALTER_METADATA`, the engine re-registers its loading and referential dependencies in
-    `DatabaseCatalog` from the catalog metadata.
-  - **Startup without Keeper.** The table is attached with the structure from the local metadata cache, so dependent
-    views, `Distributed` tables, and `system.columns` work. Queries that read data fail with a retryable exception
-    until the catalog is loaded (there is no part set without it). A node without a cache (a new replica) waits for
-    Keeper.
-  - **`CREATE` replay.** The `Replicated` database DDL entry carries the full statement; the stored copy is the stub.
-    Executing the entry is keyed by the table UUID: if `tables/<uuid>` does not exist, the first executing node
-    initializes the catalog from the statement (`create` fails if a concurrent node did it first); otherwise the node
-    attaches to the existing catalog and never initializes it again. In both cases the database stores the stub
-    (a change in `DatabaseReplicated::commitCreateTable` for this engine).
+    statement composed from the local metadata cache, without Keeper (`DatabaseOrdinary::loadTablesMetadata`). A node
+    without a cached definition keeps the stub: the table reads the definition from the catalog when it loads, and has
+    no dependencies before that. A columnless `CREATE` and `recoverLostReplica` register the dependencies of the
+    composed statement. After every applied `ALTER_METADATA`, the engine re-registers its loading and referential
+    dependencies in `DatabaseCatalog` from the catalog metadata (`P2.7`).
+  - **Startup without Keeper.** A table loaded from the server's metadata (`FORCE_ATTACH` at startup, `FORCE_RESTORE`
+    by `UNDROP`) is constructed with the structure from the local metadata cache, and nothing on that path contacts
+    Keeper, so dependent views, `Distributed` tables, `system.columns`, and `SHOW CREATE TABLE` work. The table is
+    **activated** later (the catalog node, the bucket map, the log applier, the working set, the reader registration):
+    by a background task that retries with a backoff from 0.5 s to 10 s, or by the first query that needs the catalog.
+    Until then, queries that read or write data fail with the retryable `SCMT_TABLE_NOT_SERVED` (there is no part set
+    without the catalog); once an activation failed, a query fails at once instead of waiting for Keeper. A node
+    without a cached definition fails the load of that table alone while Keeper is unreachable. A table that a query
+    creates or attaches needs Keeper in the query, which fails if the catalog does not exist.
+  - **`CREATE` replay.** The `Replicated` database DDL entry carries the statement as the query stated it, the full
+    statement or a stub. Executing the entry is keyed by the table UUID: if `tables/<uuid>` does not exist, the first
+    executing node initializes the catalog from the full statement (`create` fails if a concurrent node did it first);
+    otherwise the node attaches to the existing catalog and never initializes it again. A stub, or a `CREATE TABLE ...
+    UUID '<uuid>' ENGINE = SharedCatalogMergeTree` without columns in any database, attaches to the catalog of the UUID
+    with its definition (`UNKNOWN_TABLE` if there is none). In all cases the database stores the stub (in
+    `DatabaseOnDisk::createTable`, through `getTableDefinitionToStore`).
   - Because the stub never changes, `commitAlterTable` is never called for these tables, digests never diverge, and a
-    new or recovering replica (`recoverLostReplica`) creates the table from the stub and then loads the real metadata
-    from the catalog.
-  - `SHOW CREATE TABLE` and `system.tables.create_table_query` are composed from the storage's current metadata,
-    not from the stored statement (a change in `DatabaseReplicated` / `DatabaseOnDisk` for this engine).
+    new or recovering replica (`recoverLostReplica`) creates the table from the stub and the definition (from the
+    cache, or from the catalog on a new replica). The recovery matches these tables by UUID, as it matches
+    `ReplicatedMergeTree` and `KeeperMap` tables, so a renamed table is renamed; a table that is no longer in the
+    database is dropped on the recovering replica alone, never moved to the broken-tables database, which would discard
+    the UUID that names its catalog.
+  - `SHOW CREATE TABLE` and `system.tables.create_table_query` are composed from the definition the storage was
+    created with, not from the stored statement (`DatabaseOnDisk::getCreateTableQueryImpl`).
   - **`BACKUP` / `RESTORE` of the database.** The backup entry of the table contains the composed full statement, not
-    the stub. `RESTORE` into a `Replicated` database creates the table from the full statement (initializing a new
-    catalog, section 5.14) and stores the stub.
+    the stub (`DatabaseReplicated::getTablesForBackup`). `RESTORE` into a `Replicated` database creates the table from
+    the full statement (initializing a new catalog, section 5.14) and stores the stub.
   - Since the database never stores catalog-owned metadata, it does not matter whether the table's catalog is on the
     database's Keeper cluster or on an auxiliary one (section 6).
 - UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
   dictionaries are created by DDL in `Replicated` databases.
 - `DROP TABLE` marks the table dropped in Keeper (`tables/<uuid>/dropped`, tagged with the database log entry, so
-  that a replica that executes an older `DROP` or `UNDROP` entry late does not undo a newer one). After
+  that a replica that executes an older `DROP` or `UNDROP` entry late does not undo a newer one). Only `DROP TABLE`
+  marks it, from `InterpreterDropQuery` before the table is shut down: executed from a DDL entry of a `Replicated`
+  database, or in a database without a DDL log (with an empty entry, which never replaces a tagged one). A drop local
+  to one replica, `DROP DATABASE` of a `Replicated` database or the recovery of a lost replica, never writes it: other
+  replicas still serve the table. `TRUNCATE` of the table is not replicated through the DDL log: the replica that
+  runs it truncates the shared catalog once, and a replica that executed the entry later would drop the parts
+  inserted after it. After
   `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
   publishes a final snapshot at the log tip, removes the table's log (from then on no lagging node can commit into
   it or pin it for a multi-step operation, which checks the log, section 5.7), abandons its operations, then the
@@ -1475,6 +1503,56 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1.19` (`Replicated` database integration, 2026-12-12)
+
+- **The catalog keeps the definition of the table.** `T/metadata` gets a third section after the table metadata and
+  the columns: `definition:` and the full statement of the table without the database, the name, and the UUID, with
+  every engine setting (`SharedCatalog::TableDefinition::fromCreateQuery`; protocol section 11.4 and appendix A). The
+  first attempt of `P1.19` found that a setting such as `disk`, and so the storage policy, existed only in the
+  statement of the database, so the database could not keep a stub alone. The check of a node's structure against the
+  catalog (`checkCatalogTableMetadata`, `METADATA_MISMATCH` and `INCOMPATIBLE_COLUMNS`) still compares the table
+  metadata and the columns; the definition is the statement they were computed from. The stub of a catalog created
+  before has no definition to compose (`CORRUPTED_DATA`).
+- **Stub.** A `Replicated` database stores `ATTACH TABLE _ UUID '<uuid>' ENGINE = <engine>(<arguments>)` for these
+  tables, in Keeper and on disk, through a new virtual `DatabaseOnDisk::getTableDefinitionToStore` that `createTable`
+  calls, not in `commitCreateTable` as section 5.12 had it: the stub is also the statement on disk and in the digest.
+  The DDL entry carries the query as stated.
+- **Columnless `CREATE`.** The factory composes a columnless table from the definition of the catalog of its UUID
+  (`createSharedCatalogTableFromStub`): from the node's metadata cache, or from `T/metadata` after `sync`. The
+  `NOT_IMPLEMENTED` of `P1.1` is gone. `InterpreterCreateQuery::addColumnsDescriptionToCreateQueryIfNecessary`
+  expands the query, so the dependencies and the stored statement follow the definition.
+- **Local metadata cache** at `shared_catalog/metadata_cache/<uuid>.sql` on the database disk, not next to the table's
+  metadata as section 5.12 had it: the copy is keyed by the UUID that names the catalog, and a stub has no file that
+  could hold it. The constructor of the table writes it, which is before the database stores the stub; `drop` removes
+  it.
+- **Startup without Keeper.** The constructor contacts Keeper only for a table that a query creates or attaches. A
+  table loaded from the server's metadata (`FORCE_ATTACH`, `FORCE_RESTORE`) is activated later, in the background or
+  by the first query (`getTailer`, `activateForQuery`); the startup path that reads stubs uses the cache alone. The
+  first attempt of `P1.19` saw `system.columns` fail with `ASYNC_LOAD_WAIT_FAILED` after a restart without Keeper,
+  because the constructor loaded the bucket map. `system.bucket_map` skips a table that is not activated.
+- **`DROP TABLE` marks the catalog explicitly.** `M-TABLE-DROP` moves from `shutdown(is_drop = true)` (`P1.15`) to
+  `InterpreterDropQuery`, before the table is shut down, tagged with the DDL entry `query-<seq>` in a `Replicated`
+  database and with an empty entry in other databases. A drop local to a replica (`DROP DATABASE` of one replica, the
+  recovery of a lost replica) never writes the catalog. Before, such a drop marked a table that other replicas serve
+  `dropped` with an empty entry, which `entryIsNewer` let win over a recorded entry, so GC could purge a live table.
+  The order is now fail-closed: an empty or unparsable entry never replaces an entry of a DDL log, a `DROP` that is
+  not newer leaves the state alone, and an `UNDROP` that cannot be ordered fails with `UNKNOWN_TABLE` (protocol
+  section 11.4; gtest suite `CatalogTableLifecycle`).
+- **`TRUNCATE` is not replicated** through the DDL log for these tables (`DatabaseReplicated::shouldReplicateQuery`),
+  as for `KeeperMap`: the catalog is shared, and a replica that executed the entry later would also drop the parts
+  inserted after the `TRUNCATE`.
+- **`recoverLostReplica`** matches the tables by UUID and drops a table that left the database on the replica alone
+  (section 5.12).
+- **Tests.** Stateless `06002_scmt_replicated_database`: the stub in Keeper, `SHOW CREATE TABLE`, `system.columns`,
+  the dependencies of a table with `dictGet` loaded from the cache, a columnless `CREATE` by UUID in another database
+  (reads the catalog once), `TRUNCATE`, `DROP TABLE` tagged with its entry, `DROP DATABASE` leaving the catalog live.
+  Integration `test_scmt_replicated_database`: a new replica, lost-replica recovery that keeps the catalog of a table
+  that left the database live through a GC round, and a restart without Keeper.
+- Not done here: the catalog of a table whose `Replicated` database is dropped on its last replica stays live (no
+  node knows it is the last); `ALTER` must rewrite the definition in `T/metadata` and the cache, and re-register the
+  dependencies (`P2.7`); the replication of `DELETE`, `UPDATE`, and `ALTER` of these tables (`P2.6`, `P2.7`);
+  `RESTORE` of these tables.
 
 ### Changes in `P1.20` (multi-step operation framework, 2026-12-12)
 
