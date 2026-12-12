@@ -158,6 +158,13 @@ public:
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): marks `T/dropped` `dropped`, tagged with
+    /// the DDL entry `query-<seq>` of a `Replicated` database, or untagged (`entry` empty) for a database without a DDL
+    /// log. GC purges the catalog after `drop_delay` unless `UNDROP` comes first; other nodes keep serving the table
+    /// until then. Called by `DROP TABLE` (`InterpreterDropQuery`) before the table is shut down, so that a failure
+    /// leaves the table attached and running. Never called for a drop that is local to the node: the catalog is shared.
+    void markDroppedInCatalog(const String & entry);
+
     /// `M-TABLE-UNDROP` (work item `P1.15`; protocol section 11.4): sets `T/dropped` back to `live` before the server
     /// attaches the table again. Throws `UNKNOWN_TABLE` once GC started to purge the table: `UNDROP` then fails and the
     /// table stays dropped. Called by `DatabaseCatalog::undropTable` before it moves the metadata file back.

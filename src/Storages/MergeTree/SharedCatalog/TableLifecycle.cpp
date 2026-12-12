@@ -24,6 +24,12 @@ std::optional<UInt64> parseEntrySequence(std::string_view entry)
     return CatalogPaths::tryParseSequentialName("query-", entry);
 }
 
+/// Whether both are entries of a DDL log, which `entryIsNewer` orders by their sequence numbers.
+bool entriesAreOrdered(std::string_view current, std::string_view entry)
+{
+    return parseEntrySequence(current).has_value() && parseEntrySequence(entry).has_value();
+}
+
 /// Runs `step` again after a Keeper hardware error: it reads `T/dropped` after `sync`, which resolves the outcome.
 template <typename F>
 void retryHardwareErrors(const ZooKeeperGetter & get_zookeeper, size_t max_retries, LoggerPtr log, const char * what, F && step)
@@ -48,13 +54,17 @@ void retryHardwareErrors(const ZooKeeperGetter & get_zookeeper, size_t max_retri
 
 bool entryIsNewer(std::string_view current, std::string_view entry)
 {
-    if (entry.empty() || current.empty())
+    /// Local DDL is unordered: it replaces local DDL, and never an entry of a DDL log (fail closed).
+    if (entry.empty())
+        return current.empty();
+    const auto entry_sequence = parseEntrySequence(entry);
+    if (!entry_sequence)
+        return false;
+    /// An entry of a DDL log replaces local DDL: the table is in a `Replicated` database now.
+    if (current.empty())
         return true;
     const auto current_sequence = parseEntrySequence(current);
-    const auto entry_sequence = parseEntrySequence(entry);
-    if (!current_sequence || !entry_sequence)
-        return true;
-    return *current_sequence < *entry_sequence;
+    return current_sequence && *current_sequence < *entry_sequence;
 }
 
 void markDropped(const ZooKeeperGetter & get_zookeeper, const CatalogTablePaths & paths, const String & entry, size_t max_retries, LoggerPtr log)
@@ -93,7 +103,18 @@ void markDropped(const ZooKeeperGetter & get_zookeeper, const CatalogTablePaths 
             if (current.state == CatalogTableDropState::Dropped && (entry.empty() || !entryIsNewer(current.entry, entry)))
                 return;
             if (current.state == CatalogTableDropState::Live && !entryIsNewer(current.entry, entry))
+            {
+                /// A late `DROP` of the DDL log: the newer `UNDROP` wins. Unordered: a `DROP` that is not known to be
+                /// newer than the entry that made the table `live` leaves it `live` (fail closed), the table is dropped
+                /// only where the query ran.
+                if (entriesAreOrdered(current.entry, entry))
+                    LOG_INFO(log, "Not marking the catalog {} dropped for DDL entry {}: it is live by the newer entry {}",
+                        paths.root, entry, current.entry);
+                else
+                    LOG_WARNING(log, "Not marking the catalog {} dropped for DDL entry '{}': it is live by DDL entry '{}', "
+                        "which it cannot be ordered against", paths.root, entry, current.entry);
                 return;
+            }
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), record.serialize(), stat.version));
@@ -130,8 +151,19 @@ void markUndropped(const ZooKeeperGetter & get_zookeeper, const CatalogTablePath
             if (current.state == CatalogTableDropState::Purging)
                 throw Exception(ErrorCodes::UNKNOWN_TABLE,
                     "Cannot UNDROP: GC is purging the catalog {} of the table", paths.root);
-            if (current.state == CatalogTableDropState::Live || !entryIsNewer(current.entry, entry))
+            if (current.state == CatalogTableDropState::Live)
                 return;
+            if (!entryIsNewer(current.entry, entry))
+            {
+                /// A late `UNDROP` of the DDL log: the newer `DROP` wins.
+                if (entriesAreOrdered(current.entry, entry))
+                    return;
+                /// Unordered: reporting the table restored while its catalog stays `dropped` would let GC purge a table
+                /// in use, so the `UNDROP` fails and the table stays dropped.
+                throw Exception(ErrorCodes::UNKNOWN_TABLE,
+                    "Cannot UNDROP: the catalog {} of the table was dropped by DDL entry '{}', which DDL entry '{}' cannot be ordered against",
+                    paths.root, current.entry, entry);
+            }
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), CatalogDroppedRecord{CatalogTableDropState::Live, entry}.serialize(), stat.version));

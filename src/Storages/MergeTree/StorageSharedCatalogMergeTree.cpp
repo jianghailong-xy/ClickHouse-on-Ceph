@@ -497,21 +497,12 @@ void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
     }
 }
 
-void StorageSharedCatalogMergeTree::shutdown(bool is_drop)
+void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
 {
-    /// `M-TABLE-DROP` and `M-READER-UNREGISTER`.
+    /// `M-READER-UNREGISTER`. A shutdown for a drop does not mark the catalog `dropped`: most drops are local to the
+    /// node (the recovery of a lost replica of a `Replicated` database, the drop of one replica of it), and the
+    /// catalog is shared by every node that has the table. `DROP TABLE` marks it with `markDroppedInCatalog` first.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
-    /// `DROP TABLE` marks the catalog `dropped` (`M-TABLE-DROP`, work item `P1.15`) before anything stops, so that a
-    /// failure leaves the table attached and running; GC purges the catalog after `drop_delay` unless `UNDROP` comes
-    /// first. Other nodes keep serving the table until then: it is dropped where the query ran.
-    if (is_drop && catalog_paths)
-    {
-        const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
-        SharedCatalog::TableLifecycle::markDropped(
-            makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::shutdown"), *catalog_paths, /*entry=*/ "",
-            max_retries, log.load());
-    }
-
     stopReaderRegistration();
     if (tailer)
         tailer->stop();
@@ -1106,6 +1097,16 @@ StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(const ContextPtr & que
             faulty_zookeeper->setKeeper(node->getZooKeeper());
         return faulty_zookeeper;
     };
+}
+
+void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
+{
+    catalog_node->checkNotZombie();
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::markDroppedInCatalog");
+    const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+    SharedCatalog::TableLifecycle::markDropped(
+        makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths, entry,
+        max_retries, log.load());
 }
 
 void StorageSharedCatalogMergeTree::undropInCatalog()
