@@ -1,0 +1,24 @@
+<clickhouse>
+    <!-- The data of `SharedCatalogMergeTree` tables is in object storage that every node reads: MinIO. -->
+    <storage_configuration>
+        <disks>
+            <s3>
+                <type>s3</type>
+                <endpoint>http://minio1:9001/root/data/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+            </s3>
+        </disks>
+    </storage_configuration>
+
+    <!-- No background GC rounds: the test runs `SYSTEM SCMT GC` itself. A dropped catalog is purged by the first round
+         after its `DROP TABLE`, so that a catalog wrongly marked dropped loses its data in the test. -->
+    <shared_catalog>
+        <reader_position_update_interval_ms>1000</reader_position_update_interval_ms>
+        <gc>
+            <interval_ms>0</interval_ms>
+            <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+            <drop_delay_sec>0</drop_delay_sec>
+        </gc>
+    </shared_catalog>
+</clickhouse>

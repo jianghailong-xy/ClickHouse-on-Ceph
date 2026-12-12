@@ -1,6 +1,7 @@
 #include <Databases/IDatabase.h>
 #include <Databases/TablesDependencyGraph.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
@@ -13,12 +14,14 @@
 #include <Parsers/ASTDropQuery.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageTableFunction.h>
 #include <Storages/StorageTableProxy.h>
 #include <Storages/StorageTimeSeries.h>
 #include <Common/NamedCollections/NamedCollectionsFactory.h>
 #include <Common/escapeForFileName.h>
+#include <Common/logger_useful.h>
 #include <Common/quoteString.h>
 #include <Common/typeid_cast.h>
 #include <Common/thread_local_rng.h>
@@ -34,9 +37,13 @@
 
 #include "config.h"
 
+#include <filesystem>
+
 #if USE_LIBPQXX
 #   include <Databases/PostgreSQL/DatabaseMaterializedPostgreSQL.h>
 #endif
+
+namespace fs = std::filesystem;
 
 namespace DB
 {
@@ -80,6 +87,34 @@ namespace FailPoints
 static DatabasePtr tryGetDatabase(const String & database_name, bool if_exists)
 {
     return if_exists ? DatabaseCatalog::instance().tryGetDatabase(database_name) : DatabaseCatalog::instance().getDatabase(database_name);
+}
+
+/// `M-TABLE-DROP` of a `SharedCatalogMergeTree` table (work items `P1.15`, `P1.19`; design section 5.12), before the
+/// table is shut down. The catalog is shared by every node that has the table, so only a drop that removes the table
+/// everywhere marks it `dropped`: a `DROP TABLE` of a `Replicated` database, which every replica executes from its DDL
+/// entry `query-<seq>` and which is tagged with that entry, and a drop in a database without a DDL log, untagged. A drop
+/// in a `Replicated` database outside its DDL log is local to the replica (`DROP DATABASE` drops one replica of the
+/// database) and leaves the catalog alone, as does the recovery of a lost replica, which does not come here.
+static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatabase & database, const ContextPtr & context)
+{
+    const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load);
+    if (!shared_catalog_table)
+        return;
+
+    String entry;
+    if (database.getEngineName() == "Replicated")
+    {
+        const auto txn = context->getZooKeeperMetadataTransaction();
+        if (!txn || txn->getTaskZooKeeperPath().empty())
+        {
+            LOG_INFO(getLogger("InterpreterDropQuery"),
+                "The drop of {} is local to this replica of database {}: its shared catalog is not marked dropped",
+                table->getStorageID().getNameForLogs(), backQuoteIfNeed(database.getDatabaseName()));
+            return;
+        }
+        entry = fs::path(txn->getTaskZooKeeperPath()).filename().string();
+    }
+    shared_catalog_table->markDroppedInCatalog(entry);
 }
 
 
@@ -407,6 +442,7 @@ BlockIO InterpreterDropQuery::executeToTableImpl(const ContextPtr & context_, AS
             StorageMaterializedView::checkTableIsNotIncrementalRefreshSource(table_id, context_, is_drop_or_detach_database);
 
             context_->onQueryExecutionStarted();
+            markSharedCatalogTableDropped(table, *database, context_);
             table->flushAndShutdown(true);
 
             TableExclusiveLockHolder table_lock;

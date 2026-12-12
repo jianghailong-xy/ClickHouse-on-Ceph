@@ -39,6 +39,7 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 #include <Storages/MergeTree/SharedCatalogMergeTreeSink.h>
 #include <Parsers/ASTPartition.h>
@@ -99,6 +100,22 @@ constexpr UInt64 APPLY_OWN_DROP_TIMEOUT_MS = 300'000;
 /// Attempts of `M-READER-REGISTER` at startup; the registry thread retries after that.
 constexpr size_t STARTUP_REGISTER_ATTEMPTS = 10;
 
+/// The delays between the attempts of the background activation of a table attached while Keeper is not available
+/// (work item `P1.19`): doubled after each failure, up to the maximum.
+constexpr UInt64 ACTIVATION_RETRY_MIN_MS = 500;
+constexpr UInt64 ACTIVATION_RETRY_MAX_MS = 10'000;
+
+/// The catalog of a table is named when the table is constructed, by the root of the configuration; the catalog node
+/// of the server must use the same root (the configuration may have been reloaded meanwhile).
+void checkCatalogRoot(const SharedCatalog::CatalogNode & node, const SharedCatalog::CatalogTablePaths & paths, const StorageID & table_id)
+{
+    if (SharedCatalog::CatalogPaths::tablePath(node.root(), table_id.uuid) != paths.root)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The catalog node of the server uses the catalog root {}, but the catalog of table {} is {}: "
+            "`shared_catalog.root` changed after the table was attached",
+            node.root(), table_id.getNameForLogs(), paths.root);
+}
+
 /// The parts are not read by the catalog's mutations yet: there are none before `P2.6`, and no patch parts before
 /// `P2.8`.
 /// The data of a storage snapshot of the engine (work item `P1.13`): the parts of the working set, captured at a catalog
@@ -138,7 +155,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     ContextMutablePtr context_,
     const String & date_column_name,
     const MergingParams & merging_params_,
-    std::unique_ptr<MergeTreeSettings> settings_)
+    std::unique_ptr<MergeTreeSettings> settings_,
+    String catalog_definition_)
     : MergeTreeData(
           table_id_,
           metadata_,
@@ -148,7 +166,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           std::move(settings_),
           false, /// require_part_metadata
           mode)
+    , catalog_definition(std::move(catalog_definition_))
 {
+    if (catalog_definition.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "{} is constructed without the definition of table {}", getName(), table_id_.getNameForLogs());
+
     /// No directory is created there: parts are manifests in the object storage. The path only names the parts, and
     /// it must be unique per table, because the mark, uncompressed and primary key caches key their entries by the
     /// path of a part; with an empty path every table would have a part `all_4_4_0` at the same path.
@@ -200,31 +222,41 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         keeper_fault_injection_seed = query_settings[Setting::scmt_keeper_fault_injection_seed];
     }
 
-    /// The catalog node, the `M-TABLE-CREATE` of the table and its bucket map.
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree");
-    catalog_node = SharedCatalog::CatalogNode::get(getContext());
-    catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_id_.uuid));
+    /// The catalog is named by the root of the configuration and the table UUID, without Keeper.
+    catalog_paths.emplace(SharedCatalog::CatalogPaths::tablePath(SharedCatalog::CatalogNode::rootFromConfig(getContext()), table_id_.uuid));
 
     const String shared_bucket_map = (*getSettings())[MergeTreeSetting::shared_bucket_map];
     if (!shared_bucket_map.empty() && !SharedCatalog::isValidBucketMapName(shared_bucket_map))
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Invalid `shared_bucket_map` '{}': 1 to 128 letters, digits, `_` or `-`", shared_bucket_map);
 
-    if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
-        createCatalogIfNotExists(metadata_, context_);
-    loadBucketMap(context_);
+    /// A table that a query creates or attaches starts the catalog node, creates its catalog (`M-TABLE-CREATE`) or attaches
+    /// to the existing one, and loads its bucket map, which fails if the catalog does not exist: the query needs Keeper.
+    /// A table loaded from the metadata of the server (at startup, by `UNDROP`) does that when it is activated, in the
+    /// background or by the first query that uses it, so that the server starts without Keeper (work item `P1.19`).
+    activate_in_background = mode >= LoadingStrictnessLevel::FORCE_ATTACH;
+    if (!activate_in_background)
+    {
+        auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree");
+        catalog_node = SharedCatalog::CatalogNode::get(getContext());
+        checkCatalogRoot(*catalog_node, *catalog_paths, table_id_);
+        if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
+            createCatalogIfNotExists(metadata_, context_);
+        loadBucketMap(context_);
+    }
+
+    /// The definition of a table on the node is known from here on: a `Replicated` database composes the statement of the
+    /// table's stub from it at the next startup, also without Keeper (design section 5.12).
+    SharedCatalog::MetadataCache::write(table_id_.uuid, catalog_definition);
 }
 
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree");
-    /// The registration refers to the applier: the registry must not use it any more when the applier is destroyed.
-    stopReaderRegistration();
-    /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
-    if (tailer)
-        tailer->stop();
-    if (working_set_task)
-        working_set_task->deactivate();
+    /// No activation runs or starts any more: what it would start is stopped below.
+    if (activation_task)
+        activation_task->deactivate();
+    deactivateUnlocked();
 }
 
 void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context)
@@ -242,8 +274,13 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
         return faulty_zookeeper;
     };
 
-    const String table_metadata = ReplicatedMergeTreeTableMetadata(*this, std::make_shared<StorageInMemoryMetadata>(metadata)).toString()
-        + "columns:\n" + metadata.getColumns().toString(true);
+    /// The table metadata, the columns and the definition of the table (protocol appendix A): a node that has a stub of
+    /// the table composes its statement from the definition (work item `P1.19`).
+    SharedCatalog::CatalogTableMetadataText metadata_text;
+    metadata_text.table_metadata = ReplicatedMergeTreeTableMetadata(*this, std::make_shared<StorageInMemoryMetadata>(metadata)).toString();
+    metadata_text.columns = metadata.getColumns().toString(true);
+    metadata_text.definition = catalog_definition;
+    const String table_metadata = metadata_text.serialize();
 
     WriteBufferFromOwnString table_record;
     writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), table_record);
@@ -378,8 +415,106 @@ void StorageSharedCatalogMergeTree::loadBucketMap(const ContextPtr & query_conte
 
 void StorageSharedCatalogMergeTree::startup()
 {
+    activation_task = getContext()->getSchedulePool()->createTask(
+        getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog activation)", [this] { runActivationTask(); });
+    activation_retry_ms = ACTIVATION_RETRY_MIN_MS;
+    /// A table loaded from the metadata of the server is activated in the background, so that the server starts
+    /// without Keeper; a query that comes first activates the table itself (`getTailer`). A table that a query creates
+    /// or attaches is activated here, and in the background if Keeper is not available.
+    if (activate_in_background)
+    {
+        activation_task->schedule();
+        return;
+    }
+    if (!tryActivate())
+        activation_task->scheduleAfter(activation_retry_ms);
+}
+
+bool StorageSharedCatalogMergeTree::tryActivate()
+{
+    std::lock_guard activation_lock(activation_mutex);
+    return tryActivateUnlocked();
+}
+
+bool StorageSharedCatalogMergeTree::tryActivateUnlocked()
+{
+    try
+    {
+        activateUnlocked();
+        return true;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot activate the table, retrying in the background: it does not serve until it is activated");
+        activation_error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        return false;
+    }
+}
+
+void StorageSharedCatalogMergeTree::runActivationTask()
+{
+    if (tryActivate())
+        return;
+    activation_task->scheduleAfter(activation_retry_ms);
+    activation_retry_ms = std::min(activation_retry_ms * 2, ACTIVATION_RETRY_MAX_MS);
+}
+
+void StorageSharedCatalogMergeTree::activateForQuery() const
+{
+    /// The members that activation sets are not constant, the table is.
+    auto * self = const_cast<StorageSharedCatalogMergeTree *>(this);
+    std::lock_guard activation_lock(activation_mutex);
+    if (activated.load(std::memory_order_relaxed))
+        return;
+    /// As the background task would, unless an activation failed already: Keeper is then not available, the query
+    /// fails at once, and the task retries.
+    if (activation_error.empty() && self->tryActivateUnlocked())
+        return;
+    throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+        "Table {} is not activated: it has not connected to its catalog {} yet ({}); retry the query",
+        getStorageID().getNameForLogs(), catalog_paths->root, activation_error);
+}
+
+void StorageSharedCatalogMergeTree::activateUnlocked()
+{
     using namespace SharedCatalog;
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::startup");
+    if (activated.load(std::memory_order_relaxed))
+        return;
+    if (shutdown_called)
+        throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED, "Table {} is shut down", getStorageID().getNameForLogs());
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::activate");
+    if (!catalog_node)
+    {
+        auto node = CatalogNode::get(getContext());
+        checkCatalogRoot(*node, *catalog_paths, getStorageID());
+        catalog_node = std::move(node);
+    }
+    if (!bucket_map)
+        loadBucketMap(nullptr);
+
+    try
+    {
+        startServing();
+    }
+    catch (...)
+    {
+        /// The next attempt starts again from the bucket map.
+        deactivateUnlocked();
+        reader_registration.reset();
+        tailer.reset();
+        working_set_task = {};
+        throw;
+    }
+
+    activated.store(true, std::memory_order_release);
+    activation_error.clear();
+    LOG_INFO(log, "The table is activated: it serves from its catalog {}", catalog_paths->root);
+}
+
+void StorageSharedCatalogMergeTree::startServing()
+{
+    using namespace SharedCatalog;
     working_set_task = getContext()->getSchedulePool()->createTask(
         getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog working set)", [this] { runWorkingSetTask(); });
     /// A new task is active: the applied callback would run it once per group of the replay below, concurrently with
@@ -497,26 +632,53 @@ void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
     }
 }
 
-void StorageSharedCatalogMergeTree::shutdown(bool is_drop)
+void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
 {
-    /// `M-TABLE-DROP` and `M-READER-UNREGISTER`.
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
-    /// `DROP TABLE` marks the catalog `dropped` (`M-TABLE-DROP`, work item `P1.15`) before anything stops, so that a
-    /// failure leaves the table attached and running; GC purges the catalog after `drop_delay` unless `UNDROP` comes
-    /// first. Other nodes keep serving the table until then: it is dropped where the query ran.
-    if (is_drop && catalog_paths)
-    {
-        const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
-        SharedCatalog::TableLifecycle::markDropped(
-            makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::shutdown"), *catalog_paths, /*entry=*/ "",
-            max_retries, log.load());
-    }
-
+    /// The registration refers to the applier: the registry must not use it any more when the applier stops.
     stopReaderRegistration();
+    /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
     if (tailer)
         tailer->stop();
     if (working_set_task)
         working_set_task->deactivate();
+}
+
+void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
+{
+    /// `M-READER-UNREGISTER`. A shutdown for a drop does not mark the catalog `dropped`: most drops are local to the
+    /// node (the recovery of a lost replica of a `Replicated` database, the drop of one replica of it), and the
+    /// catalog is shared by every node that has the table. `DROP TABLE` marks it with `markDroppedInCatalog` first.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
+    if (activation_task)
+        activation_task->deactivate();
+    std::lock_guard activation_lock(activation_mutex);
+    shutdown_called = true;
+    deactivateUnlocked();
+}
+
+void StorageSharedCatalogMergeTree::drop()
+{
+    /// The data and the catalog are shared, the node keeps nothing of the table but its definition.
+    SharedCatalog::MetadataCache::remove(getStorageID().uuid);
+}
+
+std::shared_ptr<SharedCatalog::BucketMapHolder> StorageSharedCatalogMergeTree::getBucketMap() const
+{
+    if (!activated.load(std::memory_order_acquire))
+        return nullptr;
+    return bucket_map;
+}
+
+std::shared_ptr<SharedCatalog::CatalogNode> StorageSharedCatalogMergeTree::getCatalogNodeForDdl() const
+{
+    {
+        std::lock_guard activation_lock(activation_mutex);
+        if (catalog_node)
+            return catalog_node;
+    }
+    auto node = SharedCatalog::CatalogNode::get(getContext());
+    checkCatalogRoot(*node, *catalog_paths, getStorageID());
+    return node;
 }
 
 void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const
@@ -526,15 +688,22 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
     /// of the table, so a node whose sorting key, granularity, indices or columns differ from the catalog's would commit
     /// parts that the other nodes read wrong: it must not use the table. `ALTER` is not implemented yet, so the local
     /// definition must equal the catalog's.
-    static constexpr std::string_view columns_marker = "columns:\n";
-    const String & raw = state.metadata();
-    const auto columns_pos = raw.find(columns_marker);
-    if (columns_pos == String::npos)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "The table metadata of table {} in its catalog has no columns", getStorageID().getNameForLogs());
+    /// The definition of the table that follows (work item `P1.19`) is not compared: it is the statement the table
+    /// metadata and the columns were computed from.
+    SharedCatalog::CatalogTableMetadataText text;
+    try
+    {
+        text = SharedCatalog::CatalogTableMetadataText::parse(state.metadata());
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The table metadata of table {} in its catalog", getStorageID().getNameForLogs());
+        throw;
+    }
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(/*context=*/ nullptr, /*bypass_metadata_cache=*/ false);
     const auto from_catalog = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
-        raw.substr(0, columns_pos),
+        text.table_metadata,
         metadata_snapshot->getColumns(),
         metadata_snapshot->add_minmax_index_for_numeric_columns,
         metadata_snapshot->add_minmax_index_for_string_columns,
@@ -549,7 +718,7 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
             from_catalog, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext()))
         throw Exception(ErrorCodes::METADATA_MISMATCH, "The table metadata of table {} differs from its catalog", getStorageID().getNameForLogs());
 
-    const auto catalog_columns = ColumnsDescription::parse(raw.substr(columns_pos + columns_marker.size()));
+    const auto catalog_columns = ColumnsDescription::parse(text.columns);
     if (catalog_columns != metadata_snapshot->getColumns())
         throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "The columns of table {} differ from its catalog: {} in the catalog, {} in the table",
             getStorageID().getNameForLogs(), catalog_columns.toString(true), metadata_snapshot->getColumns().toString(true));
@@ -634,9 +803,9 @@ MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOut
 
 MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOfUnservedBuckets(const ContextPtr &) const
 {
+    auto & catalog_tailer = getTailer();
     if (!reader_registration)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
-    auto & catalog_tailer = getTailer();
 
     /// The pin keeps the manifests the state names from garbage collection while they are read (design section 5.9).
     auto pin = reader_registration->acquireQueryPin();
@@ -658,7 +827,11 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
     using namespace SharedCatalog;
     std::lock_guard sync_lock(working_set_mutex);
 
-    auto & catalog_tailer = getTailer();
+    /// Not `getTailer`: the activation builds the working set before the table is activated.
+    if (!tailer)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is synchronized before its applier is created",
+            getStorageID().getNameForLogs());
+    auto & catalog_tailer = *tailer;
     const auto applied = catalog_tailer.appliedPosition();
     /// The buckets the node serves in the current map (work item `P4.5`, design section 5.10).
     const auto map = bucket_map->current();
@@ -782,9 +955,11 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalRows(ContextPtr query_
     /// Below `scmt_min_catalog_version` the trivial count would miss the rows the client waits for: the query reads
     /// instead, which waits for the position (`getStorageSnapshot`).
     const UInt64 min_version = query_context ? query_context->getSettingsRef()[Setting::scmt_min_catalog_version].value : 0;
+    if (!activated.load(std::memory_order_acquire))
+        return std::nullopt;
     {
         std::lock_guard sync_lock(working_set_mutex);
-        if (!tailer || !working_set_position || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
+        if (!working_set_position || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
             return std::nullopt;
         if (*working_set_position < min_version)
             return std::nullopt;
@@ -830,7 +1005,7 @@ std::optional<UInt64> StorageSharedCatalogMergeTree::totalBytesUncompressed(cons
 
 std::optional<UInt64> StorageSharedCatalogMergeTree::appliedCatalogPosition() const
 {
-    if (!tailer || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
+    if (!activated.load(std::memory_order_acquire) || tailer->status() != SharedCatalog::CatalogTailerStatus::Running)
         return std::nullopt;
     return tailer->appliedPosition();
 }
@@ -978,8 +1153,8 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(co
 
 SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
 {
-    if (!tailer)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started: its catalog log applier is not running", getStorageID().getNameForLogs());
+    if (!activated.load(std::memory_order_acquire))
+        activateForQuery();
     return *tailer;
 }
 
@@ -1030,8 +1205,8 @@ SinkToStoragePtr StorageSharedCatalogMergeTree::write(
 {
     /// `async_insert` follows the setting, also for an `INSERT SELECT`. The sink refuses the chunks that come from the
     /// asynchronous insert queue (work item `P1.10`).
-    catalog_node->checkNotZombie();
     getTailer();
+    catalog_node->checkNotZombie();
     return std::make_shared<SharedCatalogMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }
@@ -1094,12 +1269,12 @@ void StorageSharedCatalogMergeTree::syncWorkingSetToCatalogTip()
     syncWorkingSetForQuery();
 }
 
-std::function<ZooKeeperWithFaultInjectionPtr()>
-StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(const ContextPtr & query_context, const char * name) const
+std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(
+    const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const
 {
-    auto faulty_zookeeper = catalog_node->getZooKeeperWithFaultInjection(
+    auto faulty_zookeeper = node->getZooKeeperWithFaultInjection(
         query_context ? query_context : getContext(), name, log.load(), /*is_insert=*/ false);
-    return [faulty_zookeeper, node = catalog_node]
+    return [faulty_zookeeper, node]
     {
         /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
         if (faulty_zookeeper->expired())
@@ -1108,21 +1283,34 @@ StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(const ContextPtr & que
     };
 }
 
+void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
+{
+    /// Also for a table that is not activated: the drop needs Keeper, not the applier.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::markDroppedInCatalog");
+    const auto node = getCatalogNodeForDdl();
+    node->checkNotZombie();
+    const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+    SharedCatalog::TableLifecycle::markDropped(
+        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths, entry,
+        max_retries, log.load());
+}
+
 void StorageSharedCatalogMergeTree::undropInCatalog()
 {
-    catalog_node->checkNotZombie();
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::undropInCatalog");
+    const auto node = getCatalogNodeForDdl();
+    node->checkNotZombie();
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     SharedCatalog::TableLifecycle::markUndropped(
-        makeCatalogZooKeeperGetter(nullptr, "StorageSharedCatalogMergeTree::undropInCatalog"), *catalog_paths, /*entry=*/ "",
+        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::undropInCatalog"), *catalog_paths, /*entry=*/ "",
         max_retries, log.load());
 }
 
 void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context)
 {
     using namespace SharedCatalog;
-    catalog_node->checkNotZombie();
     auto & catalog_tailer = getTailer();
+    catalog_node->checkNotZombie();
     const auto effective_context = query_context ? query_context : getContext();
     const size_t max_retries = effective_context->getSettingsRef()[Setting::insert_keeper_max_retries];
 

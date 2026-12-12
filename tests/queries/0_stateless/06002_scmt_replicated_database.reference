@@ -1,0 +1,52 @@
+-- the database stores a stub of the table; SHOW CREATE TABLE, system.tables and system.columns show its definition
+ATTACH TABLE _ UUID '<uuid>'
+ENGINE = SharedCatalogMergeTree
+CREATE TABLE <db>.t
+(
+    `k` UInt64,
+    `v` String DEFAULT 'x' COMMENT 'a value'
+)
+ENGINE = SharedCatalogMergeTree
+ORDER BY k
+SETTINGS disk = disk(...), index_granularity = 8192
+COMMENT 'a table of the shared catalog'
+1	a table of the shared catalog
+k	UInt64		
+v	String	\'x\'	a value
+10	45	x
+-- the database loads the tables from their stubs and the metadata cache, with the dependencies of their definitions
+ATTACH TABLE _ UUID '<uuid_dict>'
+ENGINE = SharedCatalogMergeTree
+['<db>']	['d']
+k	UInt64	
+v	String	dictGet(\'<db>.d\', \'v\', k)
+10	45	x
+1	10
+2	20
+0
+-- TRUNCATE is not replicated through the DDL log: the replica that runs it truncates the shared catalog once
+DDL entries: 0
+0
+-- DROP TABLE marks the catalog dropped, tagged with its DDL entry
+01	<the entry of the DROP>
+-- DROP DATABASE drops the replica of the database alone: the catalogs of its tables stay live
+dropped: []
+1
+-- a CREATE without columns attaches the table to the catalog of its UUID, with the definition of the catalog
+1
+ATTACH TABLE _ UUID '<uuid>'
+ENGINE = SharedCatalogMergeTree
+CREATE TABLE <db_2>.t_2
+(
+    `k` UInt64,
+    `v` String DEFAULT 'x' COMMENT 'a value'
+)
+ENGINE = SharedCatalogMergeTree
+ORDER BY k
+SETTINGS disk = disk(...), index_granularity = 8192
+COMMENT 'a table of the shared catalog'
+10	45	x
+11	145
+-- without a catalog of the UUID, it fails
+UNKNOWN_TABLE
+01

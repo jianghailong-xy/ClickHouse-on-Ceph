@@ -8,6 +8,7 @@
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/TableZnodeInfo.h>
 
 #include <Compression/CompressionFactory.h>
@@ -44,6 +45,7 @@
 #include <Interpreters/FunctionNameNormalizer.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/DDLTask.h>
+#include <Interpreters/InterpreterCreateQuery.h>
 #include <Databases/IDatabase.h>
 #if CLICKHOUSE_CLOUD
 #include <Interpreters/SharedDatabaseCatalog.h>
@@ -413,8 +415,33 @@ std::optional<String> extractZooKeeperPathFromReplicatedTableDef(const ASTCreate
     }
 }
 
+/// A table of the `SharedCatalogMergeTree` family without columns: the stub of a `Replicated` database, or a `CREATE`
+/// that attaches a table to an existing catalog (work item `P1.19`, design section 5.12). The table UUID names the
+/// catalog, which keeps the definition of the table: the table is created from the stub with that definition, read
+/// from the node's metadata cache, or from the catalog, which needs Keeper.
+static StoragePtr createSharedCatalogTableFromStub(const StorageFactory::Arguments & args)
+{
+    if (args.table_id.uuid == UUIDHelpers::Nil)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "{} without columns takes the definition of the table from the catalog of its UUID: create it in a database with "
+            "the `Atomic` or `Replicated` engine", args.engine_name);
+
+    const auto local_context = args.getLocalContext();
+    const ASTPtr full_ast = SharedCatalog::TableDefinition::compose(
+        args.query, SharedCatalog::resolveDefinition(local_context, args.table_id.uuid));
+    const auto & full = full_ast->as<const ASTCreateQuery &>();
+    /// The statement is the stub's, with its mode and flags: a `CREATE` checks the definition as if the query stated it.
+    const auto columns = InterpreterCreateQuery::getColumnsDescription(*full.columns_list, local_context, args.mode, args.is_restore_from_backup);
+    const auto constraints = InterpreterCreateQuery::getConstraintsDescription(full.columns_list->constraints, columns, local_context);
+    return StorageFactory::instance().get(
+        full, args.relative_data_path, local_context, args.getContext(), columns, constraints, args.mode, args.is_restore_from_backup);
+}
+
 static StoragePtr create(const StorageFactory::Arguments & args)
 {
+    if (args.columns.empty() && isSharedCatalog(args.engine_name))
+        return createSharedCatalogTableFromStub(args);
+
     /** [Replicated][|Summing|VersionedCollapsing|Collapsing|Aggregating|Replacing|Graphite]MergeTree (2 * 7 combinations) engines
         * The argument for the engine should be:
         *  - (for Replicated) The path to the table in ZooKeeper
@@ -713,12 +740,9 @@ static StoragePtr create(const StorageFactory::Arguments & args)
     ColumnsDescription columns;
     if (args.columns.empty() && replicated)
         columns = getColumnsDescriptionFromZookeeper(zookeeper_info, context);
-    else if (args.columns.empty() && shared_catalog)
-        /// The engine declares `supports_schema_inference` for the columnless stub of a `Replicated` database
-        /// (design section 5.12), but the columns come from the catalog, which is not implemented yet.
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "Loading the table structure from the shared part catalog is not implemented yet for {}", args.engine_name);
     else
+        /// A `SharedCatalog*MergeTree` table without columns is created from its definition first
+        /// (`createSharedCatalogTableFromStub`).
         columns = args.columns;
 
     metadata.setColumns(columns);
@@ -1336,6 +1360,10 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
                 "The `bucket_count` setting must be a power of two, got {}", bucket_count);
 
+        /// The definition of the table, which its catalog keeps (work item `P1.19`): the statement with the settings
+        /// `loadFromQuery` added to it, so that it creates the same table on every node.
+        String catalog_definition = SharedCatalog::TableDefinition::fromCreateQuery(args.query);
+
         return std::make_shared<StorageSharedCatalogMergeTree>(
             args.table_id,
             args.relative_data_path,
@@ -1344,7 +1372,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             context,
             date_column_name,
             merging_params,
-            std::move(storage_settings));
+            std::move(storage_settings),
+            std::move(catalog_definition));
     }
 
     return std::make_shared<StorageMergeTree>(

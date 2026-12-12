@@ -6,6 +6,9 @@
 #include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
+#include <atomic>
+#include <mutex>
+
 
 namespace DB
 {
@@ -72,6 +75,15 @@ struct DropCommitRequest;
   * bucket's active parts from their manifests for the query alone, cold, at a position at least its pin. `system.parts`
   * shows the working set with the column `bucket`; `scmt_system_parts_all_buckets` adds the parts of the other buckets.
   * Marks and primary indexes of a loaded part are read on first use, as for any `MergeTree` part.
+  *
+  * Work item `P1.19` integrates the engine with `Replicated` databases (design section 5.12). The catalog keeps the
+  * definition of the table (`SharedCatalog::TableDefinition`), and a `Replicated` database stores a stub of it; a table
+  * created from a stub, without columns, takes its definition from the node's local metadata cache, or from the
+  * catalog. A table loaded from the metadata of the server (at startup, by `UNDROP`) does not contact Keeper until it
+  * is activated: the catalog node, the bucket map, the applier and the reader registration come up in the background as
+  * soon as Keeper is available, or for the first query that uses the table. Until then the table has its structure,
+  * and every query that reads or writes data gets the retryable `SCMT_TABLE_NOT_SERVED`. A table that a query creates or
+  * attaches needs Keeper in the query, and is activated in `startup`.
   */
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
@@ -84,7 +96,8 @@ public:
         ContextMutablePtr context_,
         const String & date_column_name,
         const MergingParams & merging_params_,
-        std::unique_ptr<MergeTreeSettings> settings_);
+        std::unique_ptr<MergeTreeSettings> settings_,
+        String catalog_definition_);
 
     ~StorageSharedCatalogMergeTree() override;
 
@@ -134,8 +147,13 @@ public:
     /// manifests are read under a query pin, so garbage collection keeps them (design section 5.9).
     DataPartsVector loadActivePartsOfUnservedBuckets(const ContextPtr & query_context) const override;
 
-    /// Everything is in the shared catalog: there is no local state to flush or to stop.
-    void drop() override {}
+    /// Everything is in the shared catalog: there is no local state to flush or to stop. The node's local metadata cache
+    /// of the table is removed (work item `P1.19`).
+    void drop() override;
+
+    /// Its data is in the shared catalog and the object storage, shared by every node that has the table, never a
+    /// replica's own: the table may be created in a `Replicated` database with `database_replicated_allow_only_replicated_engine`.
+    bool hasUnreplicatedTableDataOnDisk() const override { return false; }
 
     /// The parts are loaded from the catalog and removed by garbage collection (design sections 5.3, 5.6).
     bool removesPartsFromDisks() const override { return false; }
@@ -158,6 +176,13 @@ public:
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): marks `T/dropped` `dropped`, tagged with
+    /// the DDL entry `query-<seq>` of a `Replicated` database, or untagged (`entry` empty) for a database without a DDL
+    /// log. GC purges the catalog after `drop_delay` unless `UNDROP` comes first; other nodes keep serving the table
+    /// until then. Called by `DROP TABLE` (`InterpreterDropQuery`) before the table is shut down, so that a failure
+    /// leaves the table attached and running. Never called for a drop that is local to the node: the catalog is shared.
+    void markDroppedInCatalog(const String & entry);
+
     /// `M-TABLE-UNDROP` (work item `P1.15`; protocol section 11.4): sets `T/dropped` back to `live` before the server
     /// attaches the table again. Throws `UNKNOWN_TABLE` once GC started to purge the table: `UNDROP` then fails and the
     /// table stays dropped. Called by `DatabaseCatalog::undropTable` before it moves the metadata file back.
@@ -165,8 +190,12 @@ public:
 
     /// The node's copy of the table's bucket map (design section 7.3): the table's own, or the holder shared by every
     /// table on the node that uses the same `shared_bucket_map`. It is read from the catalog when the table is created
-    /// or attached; `SYSTEM REBALANCE` (`P4.6`) installs new epochs.
-    const std::shared_ptr<SharedCatalog::BucketMapHolder> & getBucketMap() const { return bucket_map; }
+    /// or activated; `SYSTEM REBALANCE` (`P4.6`) installs new epochs. Empty while the table is not activated.
+    std::shared_ptr<SharedCatalog::BucketMapHolder> getBucketMap() const;
+
+    /// The definition of the table in its catalog (work item `P1.19`), from which the full statement of a stub is
+    /// composed (`SHOW CREATE TABLE`, the statement a columnless `CREATE` stores in a database without stubs).
+    const String & getCatalogDefinition() const { return catalog_definition; }
 
 private:
     friend class SharedCatalogMergeTreeSink;
@@ -175,11 +204,34 @@ private:
     /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
     void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context);
 
-    /// The catalog log applier, or an exception if the table is not started or is shut down.
+    /// The catalog log applier of an activated table: a table that is not activated yet is activated by the query
+    /// (`activateForQuery`). Every use of the members that activation sets (`catalog_node`, `bucket_map`, `tailer`,
+    /// `reader_registration`) by a query starts here.
     SharedCatalog::CatalogLogTailer & getTailer() const;
 
     /// Reads `T/bucket_map` (following a shared map) and installs it in the node's holder (`P4.3`).
     void loadBucketMap(const ContextPtr & query_context);
+
+    /// Activation (work item `P1.19`): starts the catalog node if the constructor did not, loads the bucket map, and
+    /// starts serving (`startServing`). Idempotent; once it returns, `activated` is set. Throws if Keeper is not
+    /// available: the activation task then retries in the background. Called under `activation_mutex`.
+    void activateUnlocked();
+    /// `activateUnlocked`, reporting failure; the error is kept for the queries that find the table not activated.
+    bool tryActivateUnlocked();
+    bool tryActivate();
+    void runActivationTask();
+    /// Activates the table for a query that finds it not activated, unless an activation failed already; throws the
+    /// retryable `SCMT_TABLE_NOT_SERVED` if the table is not activated then.
+    void activateForQuery() const;
+    /// Starts the applier, builds the working set and registers the node as a reader of the table. Keeper may fail here:
+    /// the applier, the working set task and the registry thread catch up later.
+    void startServing();
+    /// Stops what `startServing` started; called under `activation_mutex`, or by the destructor.
+    void deactivateUnlocked() noexcept;
+
+    /// The catalog node for a write of the table's lifecycle, also when the table is not activated: it starts the node
+    /// if needed, which needs Keeper.
+    std::shared_ptr<SharedCatalog::CatalogNode> getCatalogNodeForDdl() const;
 
     /// Makes the working set of parts equal to the active parts of the applied catalog state in the buckets this node
     /// serves (work items `P1.8`, `P4.5`): loads the parts that are active in the state, in a served bucket, and not in
@@ -252,11 +304,16 @@ private:
 
     /// A Keeper connection for a catalog write outside of a query: with fault injection of the table, and replaced by
     /// the current session of the server when a fault drops it.
-    std::function<ZooKeeperWithFaultInjectionPtr()> makeCatalogZooKeeperGetter(const ContextPtr & query_context, const char * name) const;
+    std::function<ZooKeeperWithFaultInjectionPtr()> makeCatalogZooKeeperGetter(
+        const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const;
 
     /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
     [[noreturn]] void throwNotImplemented(const char * operation) const;
 
+    /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
+    const String catalog_definition;
+
+    /// Set by the constructor when it creates the table, otherwise by `activate`; read by queries only once `activated`.
     std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
     std::optional<SharedCatalog::CatalogTablePaths> catalog_paths;
     ObjectStoragePtr object_storage;
@@ -283,6 +340,23 @@ private:
     UInt64 bucket_map_listener_id = 0;
     double keeper_fault_injection_probability = 0.0;
     UInt64 keeper_fault_injection_seed = 0;
+
+    /// Activation (work item `P1.19`). `activateUnlocked` sets the members above and then `activated` (release); a query
+    /// reads them only after it saw `activated` (acquire, `getTailer`), and they do not change until the table is
+    /// destroyed. `activation_mutex` serializes the activation with `shutdown` and with the writes of the table's
+    /// lifecycle, and guards the members below but `activated`.
+    mutable std::mutex activation_mutex;
+    std::atomic<bool> activated{false};
+    bool shutdown_called = false;
+    /// The error of the last failed activation, for the queries that find the table not activated.
+    String activation_error;
+    /// The delay before the next attempt of the activation task; used by the task alone.
+    UInt64 activation_retry_ms = 0;
+    /// A table loaded from the metadata of the server (`FORCE_ATTACH`, `FORCE_RESTORE`: at startup, by `UNDROP`) is
+    /// activated in the background, never on the path that loads it.
+    bool activate_in_background = false;
+    /// Declared last: destroyed, and so deactivated, first.
+    BackgroundSchedulePoolTaskHolder activation_task;
 };
 
 }

@@ -35,6 +35,7 @@
 #include <Parsers/isDiskFunction.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <Storages/StorageTableProxy.h>
@@ -460,6 +461,21 @@ void DatabaseOrdinary::loadTablesMetadata(ContextPtr local_context, ParsedTables
                 }
 
                 QualifiedTableName qualified_name{TSA_SUPPRESS_WARNING_FOR_READ(database_name), create_query->getTable()};
+
+                /// The stub of a `SharedCatalog*MergeTree` table that a `Replicated` database stores (work item `P1.19`,
+                /// design section 5.12): the table is loaded with the definition in the node's metadata cache, without
+                /// Keeper, and its loading and referential dependencies are those of the definition. A node without the
+                /// definition in its cache leaves the stub: the table reads the definition from its catalog when it loads
+                /// (which fails while Keeper is unreachable, for this table alone), and has no dependencies before that.
+                if (SharedCatalog::TableDefinition::isStub(*create_query))
+                {
+                    if (const auto definition = SharedCatalog::MetadataCache::read(create_query->uuid))
+                        SharedCatalog::TableDefinition::expandStub(*create_query, *definition);
+                    else
+                        LOG_WARNING(log, "The node has no definition of table {} ({}) in its metadata cache: the table reads it "
+                            "from its catalog when it loads, and its dependencies are not known before that",
+                            qualified_name.getFullName(), create_query->uuid);
+                }
 
                 convertMergeTreeToReplicatedIfNeeded(ast, qualified_name, file_name);
 

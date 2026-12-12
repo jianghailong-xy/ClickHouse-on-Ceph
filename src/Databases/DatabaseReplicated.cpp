@@ -48,6 +48,8 @@
 #include <Parsers/parseQuery.h>
 #include <Processors/Sinks/EmptySink.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/StorageKeeperMap.h>
 #include <Storages/StorageProxy.h>
 #include <base/chrono_io.h>
@@ -1763,6 +1765,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
     /// For ReplicatedMergeTree tables we can compare only UUIDs to ensure that it's the same table.
     /// Metadata can be different, it's handled on table replication level.
     /// KeeperMap tables are matched by UUID too: their data is stored in Keeper, so re-creating them would lose it.
+    /// So are `SharedCatalogMergeTree` tables: their parts and metadata are in the shared catalog named by the UUID, and the
+    /// database stores a stub statement of them (design section 5.12).
     /// We need to handle renamed tables only.
     /// TODO maybe we should also update MergeTree SETTINGS if required?
     std::unordered_map<UUID, String> zk_replicated_id_to_name;
@@ -1797,7 +1801,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
 
         UUID local_replicated_id = UUIDHelpers::Nil;
         if (existing_tables_it->table()->supportsReplication()
-            || castStorage<StorageKeeperMap>(existing_tables_it->table(), DeferredTable::Load))
+            || castStorage<StorageKeeperMap>(existing_tables_it->table(), DeferredTable::Load)
+            || castStorage<StorageSharedCatalogMergeTree>(existing_tables_it->table(), DeferredTable::Load))
         {
             /// Check if replicated tables have the same UUID
             local_replicated_id = existing_tables_it->table()->getStorageID().uuid;
@@ -1939,7 +1944,11 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
             ++moved_tables;
         };
 
-        if (drop_broken_tables || !table->storesDataOnDisk())
+        /// A `SharedCatalogMergeTree` table keeps nothing of its own on this replica: its parts are in the shared catalog,
+        /// which a drop here leaves alone (only a `DROP TABLE` entry of the DDL log marks it dropped, `InterpreterDropQuery`).
+        /// Moving it to the `Ordinary` database would discard the UUID that names its catalog.
+        const bool is_shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load) != nullptr;
+        if (drop_broken_tables || !table->storesDataOnDisk() || is_shared_catalog_table)
         {
             LOG_DEBUG(log, "Will DROP TABLE {}, because it does not store data on disk and can be safely dropped", backQuoteIfNeed(table_name));
             dropped_tables.push_back(tryGetTableUUID(table_name));
@@ -2044,6 +2053,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
             /*zookeeper_path_=*/zookeeper_path,
             /*node_name=*/table_name,
             /*query=*/create_table_query);
+        /// The stub of a `SharedCatalog*MergeTree` table has the dependencies of its definition (work item `P1.19`).
+        expandSharedCatalogTableStub(query_ast->as<ASTCreateQuery &>(), /*table=*/ nullptr, getContext());
         tables_dependencies.addDependencies(qualified_name, getDependenciesFromCreateQuery(getContext()->getGlobalContext(), qualified_name, query_ast, getContext()->getCurrentDatabase()).dependencies);
     }
 
@@ -2882,6 +2893,17 @@ void DatabaseReplicated::renameTable(ContextPtr local_context, const String & ta
     assertDigest(local_context);
 }
 
+String DatabaseReplicated::getTableDefinitionToStore(const ASTPtr & query) const
+{
+    /// The catalog owns the definition of a `SharedCatalog*MergeTree` table: the database stores its stub, in Keeper and
+    /// on disk, which never changes, so that the digests of the replicas never diverge (work item `P1.19`, design
+    /// section 5.12). The DDL entry carries the statement of the query.
+    const auto & create = query->as<const ASTCreateQuery &>();
+    if (SharedCatalog::TableDefinition::isSharedCatalogTable(create))
+        return getObjectDefinitionFromCreateQuery(SharedCatalog::TableDefinition::makeStub(create));
+    return DatabaseAtomic::getTableDefinitionToStore(query);
+}
+
 void DatabaseReplicated::commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
                        const String & table_metadata_tmp_path, const String & table_metadata_path,
                        const String & statement, ContextPtr query_context)
@@ -3114,6 +3136,10 @@ DatabaseReplicated::getTablesForBackup(const FilterByNameFunction & filter, cons
         /// Pointer `storage` is allowed to be null here (that means that this storage exists on other replicas
         /// but it has not been created on this replica yet).
 
+        /// The backup has the definition of a `SharedCatalog*MergeTree` table, not the stub the database stores (design
+        /// section 5.12): a restore creates the table from it.
+        expandSharedCatalogTableStub(create, storage, getContext());
+
         /// There is no need to call `storage->applyMetadataChangesToCreateQueryForBackup()` here
         /// because a consistent metadata snapshot contains table definitions with already applied metadata changes.
 
@@ -3184,6 +3210,14 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
         return castStorage<StorageKeeperMap>(table, DeferredTable::Load) != nullptr;
     };
 
+    const auto is_shared_catalog_table = [&](const ASTPtr & ast)
+    {
+        auto table_id = query_context->resolveStorageID(ast, Context::ResolveOrdinary);
+        StoragePtr table = DatabaseCatalog::instance().getTable(table_id, query_context);
+
+        return castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load) != nullptr;
+    };
+
     const auto is_replicated_table = [&](const ASTPtr & ast)
     {
         auto table_id = query_context->resolveStorageID(ast, Context::ResolveOrdinary);
@@ -3237,10 +3271,14 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
     /// DROP DATABASE is not replicated
     if (const auto * drop = query_ptr->as<const ASTDropQuery>())
     {
-        if (drop->table.get())
-            return drop->kind != ASTDropQuery::Truncate || !is_keeper_map_table(query_ptr);
-
-        return false;
+        if (!drop->table.get())
+            return false;
+        if (drop->kind != ASTDropQuery::Truncate)
+            return true;
+        /// A `SharedCatalogMergeTree` table is truncated in its shared catalog, once, by the replica that runs the query
+        /// (`M-DROP-RANGE`, work item `P1.19`): a replica that executed the entry later would drop the parts inserted
+        /// after the `TRUNCATE` too, because a truncate drops every part committed before it runs.
+        return !is_keeper_map_table(query_ptr) && !is_shared_catalog_table(query_ptr);
     }
 
     if (query_ptr->as<const ASTDeleteQuery>() || query_ptr->as<const ASTUpdateQuery>())

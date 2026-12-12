@@ -1,0 +1,6 @@
+<clickhouse>
+    <!-- `node1` is the GC leader, so that `SYSTEM SCMT GC` runs there. -->
+    <shared_catalog>
+        <gc_leader_eligible>false</gc_leader_eligible>
+    </shared_catalog>
+</clickhouse>

@@ -60,6 +60,10 @@ public:
 
     static std::shared_ptr<CatalogNode> get(const ContextPtr & context);
 
+    /// The catalog root `R` of the server configuration (`shared_catalog.root`), without starting the node: the paths of
+    /// a table are known before the node talks to Keeper (work item `P1.19`, startup without Keeper).
+    static String rootFromConfig(const ContextPtr & context);
+
     ~CatalogNode();
 
     const String & root() const { return catalog_root; }

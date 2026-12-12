@@ -31,6 +31,9 @@
 #include <Parsers/parseQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Storages/StorageProxy.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageTimeSeries.h>
@@ -214,6 +217,19 @@ String getObjectDefinitionFromCreateQuery(const ASTPtr & query)
 }
 
 
+void expandSharedCatalogTableStub(ASTCreateQuery & create, const StoragePtr & table, const ContextPtr & context)
+{
+    if (!SharedCatalog::TableDefinition::isStub(create))
+        return;
+    /// A table that is not loaded yet has the definition in the cache: it was written when the table was last loaded.
+    if (const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Skip);
+        shared_catalog_table && shared_catalog_table->getStorageID().uuid == create.uuid)
+        SharedCatalog::TableDefinition::expandStub(create, shared_catalog_table->getCatalogDefinition());
+    else
+        SharedCatalog::TableDefinition::expandStub(create, SharedCatalog::resolveDefinition(context, create.uuid));
+}
+
+
 DatabaseOnDisk::DatabaseOnDisk(
     const String & name, const String & metadata_path_, const String & data_path_, const String & logger, ContextPtr local_context)
     : DatabaseWithOwnTablesBase(name, logger, local_context), metadata_path(metadata_path_), data_path(data_path_)
@@ -305,7 +321,7 @@ void DatabaseOnDisk::createTable(
                     backQuote(getDatabaseName()), backQuote(table_name));
     }
 
-    String statement = getObjectDefinitionFromCreateQuery(query);
+    String statement = getTableDefinitionToStore(query);
     String table_metadata_tmp_path;
 
     if (metadata_exists || !db_disk->supportsAtomicFileCreation())
@@ -340,6 +356,11 @@ void DatabaseOnDisk::removeDetachedPermanentlyFlag(ContextPtr, const String & ta
         e.addMessage("while trying to remove permanently detached flag. Table {}.{} may still be marked as permanently detached, and will not be reattached during server restart.", backQuote(getDatabaseName()), backQuote(table_name));
         throw;
     }
+}
+
+String DatabaseOnDisk::getTableDefinitionToStore(const ASTPtr & query) const
+{
+    return getObjectDefinitionFromCreateQuery(query);
 }
 
 void DatabaseOnDisk::commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
@@ -650,6 +671,9 @@ ASTPtr DatabaseOnDisk::getCreateTableQueryImpl(const String & table_name, Contex
     try
     {
         ast = getCreateQueryFromMetadata(table_name, throw_on_error);
+        /// The stub of a `SharedCatalog*MergeTree` table shows the definition of the table (work item `P1.19`).
+        if (ast)
+            expandSharedCatalogTableStub(ast->as<ASTCreateQuery &>(), storage, getContext());
     }
     catch (const Exception & e)
     {
@@ -657,6 +681,8 @@ ASTPtr DatabaseOnDisk::getCreateTableQueryImpl(const String & table_name, Contex
             throw Exception(ErrorCodes::CANNOT_GET_CREATE_TABLE_QUERY, "Table {} doesn't exist", backQuote(table_name));
         if (!is_system_storage && throw_on_error)
             throw;
+        /// Not the stub of a table whose definition could not be read.
+        ast = nullptr;
     }
     if (!ast && is_system_storage)
         ast = getCreateQueryFromStorage(table_name, storage, throw_on_error);

@@ -1546,7 +1546,8 @@ Once per Keeper cluster, by any node, idempotent:
 `M-TABLE-CREATE`, by the first node that executes the `CREATE` entry of the `Replicated` database for UUID `<t>`:
 
 1. `create T {catalog_format}`.
-2. `create T/metadata {full metadata}` (metadata version 0).
+2. `create T/metadata {full metadata}` (metadata version 0): the table metadata, the columns, and the definition of the
+   table, from which a node composes the stub of a `Replicated` database (design §5.12, `P1.19`; appendix A).
 3. `create T/layout_version {}`, `create T/mutation_fence {}`, `create T/table_fence {}`.
 4. `create T/log {}`, then `create-seq T/log/entry- {CREATE_TABLE ...}`, which gets sequence number 0 (K2: a new
    parent, its first child).
@@ -1565,7 +1566,10 @@ initialize it again.
 `T/dropped` is written by every node that executes a `DROP TABLE` or `UNDROP TABLE` entry of the `Replicated`
 database, and nodes execute those entries at different times. Its `entry` field names the database log entry that set
 the state, so that a node that lags behind does not undo a later entry. Entries are compared by their parsed sequence
-number. With `x` the version read:
+number. A `DROP TABLE` or `UNDROP TABLE` in a database without a DDL log writes an empty `entry`, which an entry of a
+log replaces and which never replaces one (fail closed); an `entry` that does not parse is never newer. A drop local
+to one node (`DROP DATABASE` of one replica of the database, the recovery of a lost replica, a shutdown) never writes
+`T/dropped`: other nodes still serve the table (`P1.19`). With `x` the version read:
 
 `M-TABLE-DROP`, executing `DROP TABLE` entry `e`:
 
@@ -2070,8 +2074,11 @@ Keeper memory per part low (design section 6).
 - **`R/cluster_id`** (`P1.9`): format version, then a random UUID. **`R/gc_generation`**: format version, then the
   generation as a varint; `M-BOOTSTRAP` writes 0. The other nodes of `M-BOOTSTRAP` have no data.
 - **`T`** (`P1.9`): format version, then the catalog format of the table as a varint. **`T/metadata`**: format
-  version, then the table metadata as a string; the text is the one of `ReplicatedMergeTreeTableMetadata` followed by
-  the columns, provisional until `P2.7`.
+  version, then the table metadata as a string; the text is the one of `ReplicatedMergeTreeTableMetadata`, then
+  `columns:` on a line of its own and the columns, then (`P1.19`) `definition:` on a line of its own and the
+  definition of the table: its statement `ATTACH TABLE _ (...) ENGINE = ...` without the UUID, with every setting and
+  with secrets, formatted on several lines and ending with a line feed. A text without `definition:` is a catalog
+  created before `P1.19`. Provisional until `P2.7`.
 - **Sequential node names** (`entry-<seq>`, `assignment-<seq>`, `candidate-<seq>`) are padded to 10 digits by
   ClickHouse Keeper; beyond 10^10 the name is longer and the lexicographic order of names stops matching the
   numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).

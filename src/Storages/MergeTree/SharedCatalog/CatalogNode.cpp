@@ -246,7 +246,7 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 
     const auto global_context = context->getGlobalContext();
     const auto & config = global_context->getConfigRef();
-    String root = config.getString("shared_catalog.root", "/clickhouse/scmt");
+    String root = rootFromConfig(global_context);
     String node_id = config.getString("shared_catalog.node_id", getFQDNOrHostName() + "-" + toString(global_context->getTCPPort()));
 
     const UInt64 reader_position_update_interval_ms = config.getUInt64("shared_catalog.reader_position_update_interval_ms", 30'000);
@@ -272,6 +272,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
         self_cleanup_interval_ms));
     instance = created;
     return created;
+}
+
+String CatalogNode::rootFromConfig(const ContextPtr & context)
+{
+    return context->getGlobalContext()->getConfigRef().getString("shared_catalog.root", "/clickhouse/scmt");
 }
 
 zkutil::ZooKeeperPtr CatalogNode::getZooKeeper() const
