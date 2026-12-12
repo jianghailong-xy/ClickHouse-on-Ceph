@@ -1075,8 +1075,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     by a background task that retries with a backoff from 0.5 s to 10 s, or by the first query that needs the catalog.
     Until then, queries that read or write data fail with the retryable `SCMT_TABLE_NOT_SERVED` (there is no part set
     without the catalog); once an activation failed, a query fails at once instead of waiting for Keeper. A node
-    without a cached definition fails the load of that table alone while Keeper is unreachable. A table that a query
-    creates or attaches needs Keeper in the query, which fails if the catalog does not exist.
+    without a cached definition fails the load of that table alone while Keeper is unreachable; with
+    `async_load_databases = false`, under which the server waits for every table to load, the server does not start.
+    A table that a query creates or attaches needs Keeper in the query, which fails if the catalog does not exist.
   - **`CREATE` replay.** The `Replicated` database DDL entry carries the statement as the query stated it, the full
     statement or a stub. Executing the entry is keyed by the table UUID: if `tables/<uuid>` does not exist, the first
     executing node initializes the catalog from the full statement (`create` fails if a concurrent node did it first);
