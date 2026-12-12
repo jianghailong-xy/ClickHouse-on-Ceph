@@ -181,6 +181,8 @@ public:
     friend class DatabaseReplicatedDDLWorker;
 
 protected:
+    /// The stub of a `SharedCatalog*MergeTree` table, whose catalog owns its definition (design section 5.12).
+    String getTableDefinitionToStore(const ASTPtr & query) const override;
     void commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
                            const String & table_metadata_tmp_path, const String & table_metadata_path,
                            const String & statement, ContextPtr query_context) override;

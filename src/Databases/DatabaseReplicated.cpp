@@ -49,6 +49,7 @@
 #include <Processors/Sinks/EmptySink.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/StorageKeeperMap.h>
 #include <Storages/StorageProxy.h>
 #include <base/chrono_io.h>
@@ -2052,6 +2053,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
             /*zookeeper_path_=*/zookeeper_path,
             /*node_name=*/table_name,
             /*query=*/create_table_query);
+        /// The stub of a `SharedCatalog*MergeTree` table has the dependencies of its definition (work item `P1.19`).
+        expandSharedCatalogTableStub(query_ast->as<ASTCreateQuery &>(), /*table=*/ nullptr, getContext());
         tables_dependencies.addDependencies(qualified_name, getDependenciesFromCreateQuery(getContext()->getGlobalContext(), qualified_name, query_ast, getContext()->getCurrentDatabase()).dependencies);
     }
 
@@ -2890,6 +2893,17 @@ void DatabaseReplicated::renameTable(ContextPtr local_context, const String & ta
     assertDigest(local_context);
 }
 
+String DatabaseReplicated::getTableDefinitionToStore(const ASTPtr & query) const
+{
+    /// The catalog owns the definition of a `SharedCatalog*MergeTree` table: the database stores its stub, in Keeper and
+    /// on disk, which never changes, so that the digests of the replicas never diverge (work item `P1.19`, design
+    /// section 5.12). The DDL entry carries the statement of the query.
+    const auto & create = query->as<const ASTCreateQuery &>();
+    if (SharedCatalog::TableDefinition::isSharedCatalogTable(create))
+        return getObjectDefinitionFromCreateQuery(SharedCatalog::TableDefinition::makeStub(create));
+    return DatabaseAtomic::getTableDefinitionToStore(query);
+}
+
 void DatabaseReplicated::commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
                        const String & table_metadata_tmp_path, const String & table_metadata_path,
                        const String & statement, ContextPtr query_context)
@@ -3121,6 +3135,10 @@ DatabaseReplicated::getTablesForBackup(const FilterByNameFunction & filter, cons
 
         /// Pointer `storage` is allowed to be null here (that means that this storage exists on other replicas
         /// but it has not been created on this replica yet).
+
+        /// The backup has the definition of a `SharedCatalog*MergeTree` table, not the stub the database stores (design
+        /// section 5.12): a restore creates the table from it.
+        expandSharedCatalogTableStub(create, storage, getContext());
 
         /// There is no need to call `storage->applyMetadataChangesToCreateQueryForBackup()` here
         /// because a consistent metadata snapshot contains table definitions with already applied metadata changes.

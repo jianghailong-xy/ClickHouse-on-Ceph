@@ -30,6 +30,12 @@ std::pair<String, StoragePtr> createTableFromAST(
   */
 String getObjectDefinitionFromCreateQuery(const ASTPtr & query);
 
+/// Expands `create` if it is the stub of a `SharedCatalog*MergeTree` table that a `Replicated` database stores (work
+/// item `P1.19`, design section 5.12): with the definition of `table`, the table of the stub if it is attached, otherwise
+/// with the definition in the node's metadata cache or in the catalog (`SharedCatalog::resolveDefinition`, which needs
+/// Keeper). Nothing if `create` is not such a stub.
+void expandSharedCatalogTableStub(ASTCreateQuery & create, const StoragePtr & table, const ContextPtr & context);
+
 
 /* Class to provide basic operations with tables when metadata is stored on disk in .sql files.
  */
@@ -121,6 +127,10 @@ protected:
 
     virtual ASTPtr getCreateQueryFromMetadata(const String & table_name, bool throw_on_error) const;
     ASTPtr getCreateQueryFromStorage(const String & table_name, const StoragePtr & storage, bool throw_on_error) const;
+
+    /// The statement the database stores for the table that `query` creates: in the table's metadata file, and in the
+    /// copy and the digest a `Replicated` database keeps in Keeper.
+    virtual String getTableDefinitionToStore(const ASTPtr & query) const;
 
     /// `table_metadata_tmp_path` is empty when nothing has been written yet: then `statement` is written to `table_metadata_path` at the commit.
     virtual void commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
