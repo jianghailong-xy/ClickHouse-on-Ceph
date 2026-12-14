@@ -371,18 +371,19 @@ def test_merge_worker_database_replica(started_cluster):
     node1.query("DROP TABLE mw.t2 SYNC")
     worker.query("SYSTEM SYNC DATABASE REPLICA mw")
     assert worker.query("SELECT count() FROM system.tables WHERE database = 'mw'") == "0\n"
+    node1.query("DROP DATABASE mw ON CLUSTER query_and_merge SYNC")
 
 
-def merge_read_events(node, table):
-    """The profile events of the merge of `table` about the filesystem cache and the reads from S3."""
+def merge_read_events(node, database, table):
+    """The profile events of the merge of `database`.`table` about the filesystem cache and the reads from S3."""
     node.query("SYSTEM FLUSH LOGS part_log")
     rows = node.query(
         "SELECT arrayJoin(mapFilter((k, v) -> v > 0 AND match(k, 'Cache|S3|Remote'), ProfileEvents)) AS e "
-        f"FROM system.part_log WHERE database = 'mw' AND table = '{table}' AND event_type = 'MergeParts' "
+        f"FROM system.part_log WHERE database = '{database}' AND table = '{table}' AND event_type = 'MergeParts' "
         "FORMAT TSV"
     )
     assert node.query(
-        f"SELECT count() FROM system.part_log WHERE database = 'mw' AND table = '{table}' AND event_type = 'MergeParts'"
+        f"SELECT count() FROM system.part_log WHERE database = '{database}' AND table = '{table}' AND event_type = 'MergeParts'"
     ) == "1\n"
     events = {}
     for row in rows.splitlines():
@@ -403,30 +404,34 @@ def test_merge_worker_reads_sources_without_cache(started_cluster):
     # A `ReplicatedMergeTree` table in the database: both replicas merge, and a query node reads the sources of its
     # merges through the cache (`force_read_through_cache_for_merges`), the worker does not.
     node1.query(
-        "CREATE TABLE mw.r (k UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY k "
+        "CREATE DATABASE mw_cache ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/mw_cache', 's1', '{replica}')"
+    )
+    node1.query(
+        "CREATE TABLE mw_cache.r (k UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY k "
         "SETTINGS disk = 's3_cache', force_read_through_cache_for_merges = 1, min_bytes_for_wide_part = 0"
     )
     for i in range(3):
         node1.query(
-            f"INSERT INTO mw.r SELECT number, repeat('a', 100) FROM numbers({i * 1000}, 1000)"
+            f"INSERT INTO mw_cache.r SELECT number, repeat('a', 100) FROM numbers({i * 1000}, 1000)"
         )
-    worker.query("SYSTEM SYNC DATABASE REPLICA mw")
-    worker.query("SYSTEM SYNC REPLICA mw.r")
-    node1.query("OPTIMIZE TABLE mw.r FINAL")
-    worker.query("SYSTEM SYNC REPLICA mw.r")
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw_cache")
+    worker.query("SYSTEM SYNC REPLICA mw_cache.r")
+    node1.query("OPTIMIZE TABLE mw_cache.r FINAL")
+    worker.query("SYSTEM SYNC REPLICA mw_cache.r")
 
-    active_parts = "SELECT count() FROM system.parts WHERE database = 'mw' AND table = 'r' AND active"
+    active_parts = "SELECT count() FROM system.parts WHERE database = 'mw_cache' AND table = 'r' AND active"
     assert node1.query(active_parts) == "1\n"
     assert worker.query(active_parts) == "1\n"
-    assert worker.query("SELECT count(), sum(k) FROM mw.r") == "3000\t4498500\n"
+    assert worker.query("SELECT count(), sum(k) FROM mw_cache.r") == "3000\t4498500\n"
 
     # The query node read the sources through the cache; the worker read them from S3 and never through the cache.
-    query_node_events = merge_read_events(node1, "r")
-    worker_events = merge_read_events(worker, "r")
+    query_node_events = merge_read_events(node1, "mw_cache", "r")
+    worker_events = merge_read_events(worker, "mw_cache", "r")
     assert cache_read_bytes(query_node_events) > 0, query_node_events
     assert cache_read_bytes(worker_events) == 0, worker_events
     assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
     assert s3_reads(worker_events) > 0, worker_events
 
-    node1.query("DROP TABLE mw.r SYNC")
-    node1.query("DROP DATABASE mw ON CLUSTER query_and_merge SYNC")
+    node1.query("DROP TABLE mw_cache.r SYNC")
+    node1.query("DROP DATABASE mw_cache ON CLUSTER query_and_merge SYNC")
