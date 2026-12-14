@@ -21,6 +21,9 @@ from helpers.network import PartitionManager
 from helpers.test_tools import assert_eq_with_retry
 
 cluster = ClickHouseCluster(__file__)
+# `M-INSERT` creates the deduplication node of a partition with `CreateIfNotExists`. The harness turns Keeper feature
+# flags on and off at random, and a Keeper without this one drops the session on every attempt of the commit.
+KEEPER_FEATURE_FLAGS = ["create_if_not_exists"]
 
 node1 = cluster.add_instance(
     "node1",
@@ -31,6 +34,7 @@ node1 = cluster.add_instance(
     ],
     macros={"replica": "r1"},
     with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
     stay_alive=True,
 )
@@ -38,6 +42,7 @@ node2 = cluster.add_instance(
     "node2",
     main_configs=["configs/config.xml", "configs/not_gc_leader.xml"],
     with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
     stay_alive=True,
 )
@@ -53,6 +58,7 @@ worker = cluster.add_instance(
     ],
     macros={"replica": "worker"},
     with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
 )
 
@@ -367,15 +373,29 @@ def test_merge_worker_database_replica(started_cluster):
 
 
 def merge_read_events(node, table):
-    """The bytes the merge of `table` read through the filesystem cache, and from S3."""
+    """The profile events of the merge of `table` about the filesystem cache and the reads from S3."""
     node.query("SYSTEM FLUSH LOGS part_log")
-    return node.query(
-        "SELECT "
-        "sum(ProfileEvents['CachedReadBufferReadFromSourceBytes'] + ProfileEvents['CachedReadBufferReadFromCacheBytes']), "
-        "sum(ProfileEvents['ReadBufferFromS3Bytes']) > 0 "
+    rows = node.query(
+        "SELECT arrayJoin(mapFilter((k, v) -> v > 0 AND match(k, 'Cache|S3|Remote'), ProfileEvents)) AS e "
         f"FROM system.part_log WHERE database = 'mw' AND table = '{table}' AND event_type = 'MergeParts' "
         "FORMAT TSV"
-    ).strip()
+    )
+    assert node.query(
+        f"SELECT count() FROM system.part_log WHERE database = 'mw' AND table = '{table}' AND event_type = 'MergeParts'"
+    ) == "1\n"
+    events = {}
+    for row in rows.splitlines():
+        name, value = row.strip("()").split(",")
+        events[name.strip("'")] = int(value)
+    return events
+
+
+def cache_read_bytes(events):
+    return events.get("CachedReadBufferReadFromSourceBytes", 0) + events.get("CachedReadBufferReadFromCacheBytes", 0)
+
+
+def s3_reads(events):
+    return events.get("DiskS3GetObject", 0) + events.get("S3GetObject", 0) + events.get("ReadBufferFromS3Bytes", 0)
 
 
 def test_merge_worker_reads_sources_without_cache(started_cluster):
@@ -399,10 +419,13 @@ def test_merge_worker_reads_sources_without_cache(started_cluster):
     assert worker.query(active_parts) == "1\n"
     assert worker.query("SELECT count(), sum(k) FROM mw.r") == "3000\t4498500\n"
 
-    cached_bytes, from_s3 = merge_read_events(node1, "r").split("\t")
-    assert int(cached_bytes) > 0 and from_s3 == "1", (cached_bytes, from_s3)
-    cached_bytes, from_s3 = merge_read_events(worker, "r").split("\t")
-    assert int(cached_bytes) == 0 and from_s3 == "1", (cached_bytes, from_s3)
+    # The query node read the sources through the cache; the worker read them from S3 and never through the cache.
+    query_node_events = merge_read_events(node1, "r")
+    worker_events = merge_read_events(worker, "r")
+    assert cache_read_bytes(query_node_events) > 0, query_node_events
+    assert cache_read_bytes(worker_events) == 0, worker_events
+    assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
+    assert s3_reads(worker_events) > 0, worker_events
 
     node1.query("DROP TABLE mw.r SYNC")
     node1.query("DROP DATABASE mw ON CLUSTER query_and_merge SYNC")

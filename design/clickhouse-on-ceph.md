@@ -1305,7 +1305,8 @@ A merge node is a regular `clickhouse-server` with `<merge_worker>1</merge_worke
   (settings, `MergingParams`, codecs, TTL and skip-index expressions, projections). `P2.1`: it joins a database
   through `ON CLUSTER` DDL (or `startup_scripts`), and its replicas are in the replica group `merge_workers` unless
   `replica_group_name` is set, so the cluster of the database on query nodes, and the DDL waits there, exclude it;
-- reads source parts without the filesystem cache, writes results through the same part storage as inserts.
+- reads source parts without the filesystem cache, writes results through the same part storage as inserts. `P2.1`:
+  the node reads nothing through the filesystem cache.
 
 Query nodes run tables with `merges_executor = 'service'` and never select or execute merges. With
 `merges_executor = 'local'` (single-node and test deployments) the same scheduler and worker code runs inside the
@@ -1524,9 +1525,11 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   worker, and gets the replica group `merge_workers` by default (`DatabaseReplicated::MERGE_WORKER_REPLICA_GROUP`),
   so query nodes neither route queries to it nor wait for it in DDL; it applies the DDL of the database
   asynchronously. `alter_sync = 2` on applied positions remains `P2.7`.
-- **Sources without the filesystem cache.** `MergeTreeSequentialSource`, which reads the source parts of merges and
-  of mutations, sets `enable_filesystem_cache = false` on a merge worker, whatever
-  `force_read_through_cache_for_merges` says.
+- **Sources without the filesystem cache.** On a merge worker `Context::getReadSettings` turns
+  `enable_filesystem_cache` off for every read of the node, whatever the profile or
+  `force_read_through_cache_for_merges` says. A rule in `MergeTreeSequentialSource` alone was not enough: the
+  integration test showed a merge reading the `statistics.packed` files of its source parts through the cache, with
+  the read settings of the part. The node serves no queries, so nothing else loses the cache.
 
 ### Changes in `P1.19` (`Replicated` database integration, 2026-12-12)
 

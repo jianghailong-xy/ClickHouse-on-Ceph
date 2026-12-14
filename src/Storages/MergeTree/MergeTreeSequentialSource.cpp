@@ -15,7 +15,6 @@
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/FilterStep.h>
 #include <Common/logger_useful.h>
-#include <Core/ServerSettings.h>
 #include <Core/Settings.h>
 #include <Storages/MergeTree/MergeTreeReadersChain.h>
 #include <Storages/MergeTree/PatchParts/MergeTreePatchReader.h>
@@ -50,11 +49,6 @@ namespace Setting
     extern const SettingsNonZeroUInt64 apply_patch_parts_join_cache_buckets;
     extern const SettingsNonZeroUInt64 filesystem_prefetch_max_memory_usage;
     extern const SettingsUInt64 filesystem_prefetches_limit;
-}
-
-namespace ServerSetting
-{
-    extern const ServerSettingsBool merge_worker;
 }
 
 namespace MergeTreeSetting
@@ -182,12 +176,6 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
 #if ENABLE_DISTRIBUTED_CACHE
     read_settings.distributed_cache_settings.read_if_exists_otherwise_bypass = read_if_exists_otherwise_bypass;
 #endif
-
-    /// A merge worker reads the source parts of merges and mutations without the filesystem cache (design section 8.1,
-    /// work item `P2.1`), whatever `force_read_through_cache_for_merges` says: it serves no queries, so its cache would
-    /// only hold parts that the result of the merge replaces.
-    if (context->getServerSettings()[ServerSetting::merge_worker])
-        read_settings.enable_filesystem_cache = false;
 
     if (!allow_remote_fs_prefetch)
         read_settings.remote_fs_settings.prefetch = false;
