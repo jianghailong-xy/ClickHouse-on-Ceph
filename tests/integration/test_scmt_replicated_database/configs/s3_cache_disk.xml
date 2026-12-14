@@ -1,5 +1,6 @@
 <clickhouse>
-    <!-- The filesystem cache over the `s3` disk, for the merges whose sources the merge worker reads without it. -->
+    <!-- The filesystem cache over the `s3` disk (the file name sorts after `config.xml`, which declares `s3`: a cache
+         disk must follow the disk it wraps), for the merges whose sources the merge worker reads without it. -->
     <storage_configuration>
         <disks>
             <s3_cache>

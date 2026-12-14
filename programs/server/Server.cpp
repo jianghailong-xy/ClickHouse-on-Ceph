@@ -4257,7 +4257,8 @@ try
                 if (server.bindsOnStart())
                     global_context->registerServerPort(server.getPortName(), static_cast<UInt16>(config().getInt(server.getPortName())));
             }
-            if (servers.empty())
+            /// A merge worker may have no listener here: its interserver port is in `servers_to_start_before_tables`.
+            if (servers.empty() && !is_merge_worker)
                 throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG,
                     "No servers started (add valid listen_host and 'tcp_port' or 'http_port' to configuration file.)");
 

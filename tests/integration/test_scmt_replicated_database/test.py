@@ -26,7 +26,7 @@ node1 = cluster.add_instance(
     "node1",
     main_configs=[
         "configs/config.xml",
-        "configs/cache_disk.xml",
+        "configs/s3_cache_disk.xml",
         "configs/query_and_merge_cluster.xml",
     ],
     macros={"replica": "r1"},
@@ -47,7 +47,7 @@ worker = cluster.add_instance(
     main_configs=[
         "configs/config.xml",
         "configs/not_gc_leader.xml",
-        "configs/cache_disk.xml",
+        "configs/s3_cache_disk.xml",
         "configs/query_and_merge_cluster.xml",
         "configs/merge_worker.xml",
     ],
