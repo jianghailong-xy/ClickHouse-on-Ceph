@@ -524,6 +524,7 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
 
         case Type::RESTART_REPLICA:
         case Type::SYNC_REPLICA:
+        case Type::CHECK_SCMT_CATALOG:
         case Type::WAIT_LOADING_PARTS:
         case Type::WAIT_QUERY_RUNNER:
         case Type::PREWARM_MARK_CACHE:

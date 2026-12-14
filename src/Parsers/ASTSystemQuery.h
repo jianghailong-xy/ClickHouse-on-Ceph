@@ -160,6 +160,7 @@ public:
         WAIT_BLOBS_CLEANUP,
         SCMT_GC,
         SCMT_SELF_CLEANUP,
+        CHECK_SCMT_CATALOG,
         INSTRUMENT_ADD,
         INSTRUMENT_REMOVE,
         RESET_DDL_WORKER,

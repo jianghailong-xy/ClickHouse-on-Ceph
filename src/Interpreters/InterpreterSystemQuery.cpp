@@ -74,7 +74,9 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageQueryRunner.h>
 #include <Storages/StorageProxy.h>
@@ -1211,6 +1213,40 @@ BlockIO InterpreterSystemQuery::execute()
             LOG_INFO(log, "SYSTEM SCMT SELF CLEANUP: {}", stats.toString());
             if (stats.errors)
                 throw Exception(ErrorCodes::ABORTED, "The self-cleanup could not process {} records, see the server log: {}", stats.errors, stats.toString());
+            break;
+        }
+        case Type::CHECK_SCMT_CATALOG:
+        {
+            /// The catalog invariant checker (fault-injection test plan, section 2, item 3; design section 5.13): one row
+            /// per violation of an invariant of protocol section 6 in the table's catalog, none for a consistent catalog.
+            /// It reads the catalog only, like `CHECK TABLE`, and needs the same grant.
+            getContext()->checkAccess(AccessType::SHOW_TABLES, table_id);
+            const StoragePtr table = DatabaseCatalog::instance().getTable(table_id, getContext());
+            if (!SharedCatalog::TableDefinition::isSharedCatalogEngine(table->getName()))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM CHECK SCMT CATALOG needs a table of the SharedCatalog*MergeTree family, "
+                    "the engine of {} is {}", table_id.getNameForLogs(), table->getName());
+            const UUID table_uuid = table->getStorageID().uuid;
+            if (table_uuid == UUIDHelpers::Nil)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The table {} of the SharedCatalog*MergeTree family has no UUID", table_id.getNameForLogs());
+
+            auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::checkScmtCatalog");
+            const auto violations = SharedCatalog::checkCatalog(
+                *getContext()->getZooKeeper(), SharedCatalog::CatalogNode::rootFromConfig(getContext()), table_uuid);
+
+            Block sample_block;
+            sample_block.insert({ColumnString::create(), std::make_shared<DataTypeString>(), "invariant"});
+            sample_block.insert({ColumnString::create(), std::make_shared<DataTypeString>(), "path"});
+            sample_block.insert({ColumnString::create(), std::make_shared<DataTypeString>(), "found"});
+            MutableColumns res_columns = sample_block.cloneEmptyColumns();
+            for (const auto & violation : violations)
+            {
+                res_columns[0]->insert(violation.invariant);
+                res_columns[1]->insert(violation.path);
+                res_columns[2]->insert(violation.found);
+            }
+            const size_t num_rows = violations.size();
+            auto source = std::make_shared<SourceFromSingleChunk>(std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows));
+            result.pipeline = QueryPipeline(std::move(source));
             break;
         }
         case Type::WAIT_BLOBS_CLEANUP:
@@ -3510,6 +3546,11 @@ AccessRightsElements InterpreterSystemQuery::getRequiredAccessForDDLOnCluster() 
         case Type::SCMT_SELF_CLEANUP:
         {
             required_access.emplace_back(AccessType::SYSTEM_WAIT_BLOBS_CLEANUP);
+            break;
+        }
+        case Type::CHECK_SCMT_CATALOG:
+        {
+            required_access.emplace_back(AccessType::SHOW_TABLES, query.getDatabase(), query.getTable());
             break;
         }
         case Type::UNFREEZE:
