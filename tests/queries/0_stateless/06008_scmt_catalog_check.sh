@@ -89,7 +89,9 @@ env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$ke
 keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
 [ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 
-part=$($CLICKHOUSE_CLIENT -q "SELECT name FROM system.zookeeper WHERE path = '${table_root}/parts' ORDER BY name LIMIT 1")
+# An active part: `T/parts` can still hold the records of parts that `TRUNCATE` removed, until a GC round finds the
+# horizon above their removal.
+part=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_check' AND active ORDER BY name LIMIT 1")
 blobset=$(blobset_of "$part")
 
 # R2: the reference of an active part is gone.
