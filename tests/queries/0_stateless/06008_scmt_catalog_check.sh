@@ -117,6 +117,10 @@ check "a part removed above the GC horizon without its reference"
 "${keeper_client[@]}" -q "touch '/clickhouse/scmt/blobsets/${dropped_blobset}/refs/${dropped_part}'"
 check "the reference is back"
 
+echo "-- the statement formats as it parses"
+$CLICKHOUSE_FORMAT --query "system check scmt catalog db.t"
+$CLICKHOUSE_FORMAT --query "SYSTEM CHECK SCMT CATALOG t"
+
 echo "-- not a SharedCatalogMergeTree table"
 $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_check_mt;
