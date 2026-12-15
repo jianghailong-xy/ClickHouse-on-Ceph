@@ -127,7 +127,7 @@ Run the same `CREATE DATABASE` on another server, and it serves the same table f
 ### Known limits
 
 * Parts of `SharedCatalogMergeTree` tables are never merged, and the catalog log in Keeper is never truncated. Both grow with every insert.
-* Concurrent inserts into one partition of a `SharedCatalogMergeTree` table on the same server can fail with `Temporary part ... already added`. Send them one at a time, with `async_insert = 0` (the default is `1`).
+* Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.

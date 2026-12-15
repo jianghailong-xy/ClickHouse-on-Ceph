@@ -1211,6 +1211,12 @@ SinkToStoragePtr StorageSharedCatalogMergeTree::write(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }
 
+std::string StorageSharedCatalogMergeTree::getPostfixForTempInsertName() const
+{
+    /// The catalog assigns block numbers at commit, so concurrent writes to a partition have the same provisional part name.
+    return toString(UUIDHelpers::generateV4());
+}
+
 void StorageSharedCatalogMergeTree::throwNotImplemented(const char * operation) const
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not implemented yet for {}", operation, getName());
