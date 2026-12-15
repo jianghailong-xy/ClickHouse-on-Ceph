@@ -27,6 +27,7 @@ rows [902], new log entries 1
 -- random Keeper faults: every drop applies at most once, and a successful one exactly once
 inconsistent rounds: 0
 failures within bounds
+catalog_check scmt_drop_fi: 0 violations
 -- every node agrees: the server after DETACH / ATTACH, and a fresh start of the second node
 same rows after ATTACH
 same rows on both nodes

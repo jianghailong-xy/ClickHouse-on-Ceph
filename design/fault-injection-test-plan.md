@@ -33,8 +33,9 @@ the caller returned, then checks
    applied, or `UNKNOWN_STATUS_OF_INSERT` / failure reported for a write that is applied and acknowledged.
 2. **At most once:** the one-shot guard of the write has changed exactly once (version `v0 → v1`); the log has at most
    one header per `commit_id`.
-3. **The invariants of section 6** (I-*) hold on the whole tree; a checker `SYSTEM CHECK SCMT CATALOG` (`P1.19`) or the
-   test's own Keeper walker runs them. A violated invariant is a bug: it is reported on the task, never "fixed" by
+3. **The invariants of section 6** (I-*) hold on the whole tree; the checker `SYSTEM CHECK SCMT CATALOG` (the `P1.19`
+   follow-up; design section 5.13 lists the invariants it checks and those it cannot) or the test's own Keeper walker
+   runs them. The stateless tests `05985`, `05986`, `05987` and `05994` run the checker after their faults. A violated invariant is a bug: it is reported on the task, never "fixed" by
    weakening a check, a fence, rule R1, or the GC horizon protocol.
 4. **No leak, no loss:** after GC rounds, every blob written by the attempt is either referenced by a committed
    blobset or deleted; no committed row is missing (`SELECT count()` and `sum(cityHash64(*))` equal the expected).
