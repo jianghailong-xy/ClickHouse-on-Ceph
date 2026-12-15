@@ -21,9 +21,8 @@ from helpers.network import PartitionManager
 from helpers.test_tools import assert_eq_with_retry
 
 cluster = ClickHouseCluster(__file__)
-# `M-INSERT` creates the deduplication node of a partition with `CreateIfNotExists`, and a GC round checks the latch
-# with `CheckNotExists`. The harness turns Keeper feature flags on and off at random, and a Keeper without one of these
-# drops the session on every attempt (to be checked with a clear error in the follow-up task of `P2.1`).
+# The catalog requires these Keeper features, and a catalog node refuses to start without them. The harness turns Keeper
+# feature flags on and off at random.
 KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists"]
 
 node1 = cluster.add_instance(

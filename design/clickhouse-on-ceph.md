@@ -1549,6 +1549,19 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in the check of optional Keeper features (2026-12-15)
+
+- The protocol specification (section 2) requires `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS`, but the engine checked
+  them only in `FENCE-CHECK` and in the re-issued `M-OP-REF`. On a Keeper without them, `M-INSERT` and every GC round lost
+  the session on each attempt: an insert failed after 21 attempts with an unknown outcome, and GC never ran.
+- `CatalogNode::bootstrap` refuses such a Keeper (`SUPPORT_IS_DISABLED`, which names the feature): a table is not created,
+  a table loaded at startup is not activated and gives the reason in `SCMT_TABLE_NOT_SERVED`, and `SYSTEM SCMT GC` fails.
+- `catalogTryMulti` and `catalogMulti` check every request that needs an optional feature (`CREATE_IF_NOT_EXISTS`,
+  `CHECK_NOT_EXISTS`, `CHECK_STAT`, `TRY_REMOVE`, `REMOVE_RECURSIVE`) before they send a `multi`, for a session that moved
+  to another Keeper after the node started. `M-INSERT` then abandons its blobset, which also settles an earlier attempt
+  with an unknown outcome. Reads need no check: the Keeper client uses single reads without `MULTI_READ`.
+- No operation list, commit check or fence changes, so the model does not change.
+
 ### Changes in `P2.1` (`merge_worker` server role, 2026-12-12)
 
 - **Listeners.** The server setting `merge_worker` (read once at startup) makes `Server::createServers` skip every
