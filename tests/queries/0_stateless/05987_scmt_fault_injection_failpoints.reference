@@ -20,3 +20,6 @@ committed_rows	6	81	[11,12,13,14,15,16]
 parts_match_keeper	1
 r1_violations	0
 ibs1_violations	0
+catalog_check scmt_fi_fp: 0 violations
+catalog_check scmt_fi_create_before: 0 violations
+catalog_check scmt_fi_create_after: 0 violations

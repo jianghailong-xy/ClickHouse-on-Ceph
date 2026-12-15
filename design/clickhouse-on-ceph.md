@@ -1121,6 +1121,43 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 - `system.part_log` entries are written by the node that performed the operation (a merge node for merges).
 - New: `system.scmt_catalog` (applied position, snapshot, lag, skipped groups), `system.scmt_blobsets`,
   `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state, last round, orphan candidates).
+- `SYSTEM CHECK SCMT CATALOG [db.]table` is the catalog invariant checker of the fault-injection test plan (section 2,
+  item 3). It returns one row per violation, with the columns `invariant` (the name in protocol section 6, or
+  `RULE-4.3-1`), `path` (the Keeper node), and `found`; no row means that every invariant it checks holds. A violation
+  is a row, never an exception; a catalog it cannot read is an exception (no catalog, a table being purged, a truncated
+  log, a record of an unsupported format version or that does not parse, a Keeper error). It needs the grant of
+  `CHECK TABLE` (`SHOW TABLES` on the table). It is a `SYSTEM` statement rather than a system table because it reads
+  the whole catalog of one table after `sync` and applies the whole log, which is not a scan to run for every table.
+
+  It reads the tree after `sync`, applies the whole log `T/log` to an applied state of its own
+  (`SharedCatalog::checkCatalog`), and compares. The comparisons of the tree with the applied state are bracketed by
+  the child version of `T/log` and repeated when a group was committed meanwhile, so they see one state; the other
+  checks read in an order in which a concurrent writer cannot produce a false row, and re-read before reporting. It
+  checks:
+
+  | Invariant | What a consistent read checks |
+  |-----------|-------------------------------|
+  | `I-LOG` | `T/log` exists while the table is not purged; it has only `entry-<seq>` children; the entries are consecutive from 0; entry 0 and only entry 0 is `CREATE_TABLE`; every header is followed by exactly its `part_count` part nodes and no part node follows no header; no two headers share a `commit_id` (item 2 of the resolution oracle); no group is skipped by the defense-in-depth checks of protocol section 5.3 (a skipped group is reported under the invariant its reason breaks); `T/metadata` holds the applied metadata at the applied metadata version. |
+  | `I-PART` | Every record `T/parts/<u>` is at data version 0 or 1, with the state in its data matching the version; at version 0 the part is active in the applied state, or removed by a range drop and not yet collected; at version 1 it is detached; every active and detached part of the applied state has its record; a record lists the blobsets of the part node. |
+  | `I-FENCE` | `T/table_fence` and every `T/fences/<q>` are at the version the applied state has; no fence exists that no group bumped. |
+  | `I-PATCH` | The same for `T/patch_fences/<q>`. |
+  | `I-MUT` | `T/mutation_fence` is at the applied mutation fence version. |
+  | `I-LAYOUT` | `T/layout_version` is at the applied layout version; no active or detached part has a layout above it. |
+  | `R1` | For every blobset of the table and every blobset a record of the table lists: `refs` exists if and only if the blobset is `writing` or `committed`. |
+  | `R2` | For every record `T/parts/<u>`, `R/blobsets/<b>/refs/<u>` exists for every `b` it lists. |
+  | `I-BS1` | The data version of a blobset matches its state (0 `writing`, 1 `committed` or `abandoned`, 2 `deleting`); a `writing` blobset has its attempt entry `R/nodes/<n>/attempts/<b>`, a `committed` or `deleting` one has none; no attempt entry of the table is without its blobset. |
+  | `I-H1` | Every reader `T/readers/<r>` and every pinning operation `T/ops/<o>` pins at least `H` of `T/gc_horizon`. |
+  | `I-H2` | Every part removed at a position above `H` still has its references, and the record of one covered by a range drop. |
+  | `I-T1` | `truncated_below` is at most the snapshot position, `applied + 1` of every reader, and `pinned + 1` of every pinning operation. |
+  | `RULE-4.3-1` | `T` has no child that the frozen layout does not define (rule 1 of protocol section 4.3). |
+
+  It cannot check, from one read of the tree: `I-BASIS`, `I-OP`, `I-GC`, `R3`, and the parts of `I-FENCE`, `I-LAYOUT`,
+  `I-MUT` and `I-PATCH` that are about what a `multi` checks (these are properties of the writes, which the model of
+  `P0.2`–`P0.4` and the fault-injection tests check); `I-BS2` (it needs the object store); `I-PART`'s "a record never
+  returns to version 0" beyond the version values (the history of a node is not in the tree); the references of other
+  tables' parts to the table's blobsets (another table's log is needed); and `I-BS1`'s "every attempt leaves `writing`
+  eventually" (a liveness property). It does not read snapshots yet, so a log truncated below a position other than 0
+  is an exception (`NOT_IMPLEMENTED`) until `P1.17` publishes and loads snapshots.
 
 ### 5.14 Backup
 
@@ -1531,6 +1568,21 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   integration test showed a merge reading the `statistics.packed` files of its source parts through the cache, with
   the read settings of the part. The node serves no queries, so nothing else loses the cache.
 
+### Changes in the `P1.19` follow-up (`SYSTEM CHECK SCMT CATALOG`, 2026-12-14)
+
+- **New statement** `SYSTEM CHECK SCMT CATALOG [db.]table` (section 5.13): the checker that item 3 of section 2 of
+  `design/fault-injection-test-plan.md` names, and that the `P1.21` entry below assigned to `P1.19`; the plan row of
+  `P1.19` did not have it. The syntax is the one the test plan uses. Section 5.13 lists the invariants of protocol
+  section 6 it checks and those a read of the tree cannot check. The code is `SharedCatalog::checkCatalog`
+  (`src/Storages/MergeTree/SharedCatalog/CatalogChecker.cpp`); it writes nothing.
+- **Owner of the resolution oracle's item 3.** The fault-injection stateless tests `05985`, `05986`, `05987` and
+  `05994` run the statement after their faults, beside their own walkers; `06008_scmt_catalog_check` shows no row for
+  a healthy catalog after inserts, part and range drops, `TRUNCATE`, GC rounds, `DROP TABLE` and `UNDROP TABLE`, and a
+  row of `R2`, `I-FENCE` and `I-H2` for a catalog the test breaks through Keeper. Merges are not covered yet: `P1.18`
+  (in-process merges) adds them, and its tests should run the statement after their merges.
+- **Limit.** The checker applies the log from entry 0. A truncated log is an exception until `P1.17` loads snapshots;
+  `P1.17` then extends the checker to start from the latest validated snapshot.
+
 ### Changes in `P1.19` (`Replicated` database integration, 2026-12-12)
 
 - **The catalog keeps the definition of the table.** `T/metadata` gets a third section after the table metadata and
@@ -1913,7 +1965,7 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   | `P0.8` section / row | Status in `P1.21` | Test or owning follow-up |
   |---|---|---|
   | §1 Wrapper (`scmt_m_*_before`/`_after` for all 65 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
-  | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests (`SYSTEM CHECK SCMT CATALOG` is `P1.19`) | `05985`, `05986`, `05987`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle`; `P1.19` |
+  | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
   | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | Failpoints registered; writers not yet implemented | `P1.18`, `P2.8`, `P2.9`, `P5.4`, `P5.5` |

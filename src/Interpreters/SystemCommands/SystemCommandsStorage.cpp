@@ -1,6 +1,9 @@
 #include <Interpreters/SystemCommands/SystemCommandHelpers.h>
 
+#include <Columns/ColumnString.h>
 #include <Core/Settings.h>
+#include <Core/UUID.h>
+#include <DataTypes/DataTypeString.h>
 #include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/AsynchronousInsertQueue.h>
@@ -11,12 +14,16 @@
 #include <Interpreters/SystemLog.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
+#include <Processors/Sources/SourceFromSingleChunk.h>
+#include <QueryPipeline/QueryPipeline.h>
 #include <Storages/Freeze.h>
 #include <Storages/MergeTree/ActiveDataPartSet.h>
 #include <Storages/MergeTree/Compaction/MergeSelectors/ManualMergeSelector.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/ObjectStorageQueue/StorageObjectStorageQueue.h>
 #include <Storages/StorageDistributed.h>
 #include <Storages/StorageProxy.h>
@@ -53,6 +60,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int LOGICAL_ERROR;
     extern const int QUERY_WAS_CANCELLED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TIMEOUT_EXCEEDED;
@@ -326,6 +334,44 @@ void StorageCommands::resetFileLog([[maybe_unused]] ASTSystemQuery & query)
 #endif
 }
 
+/// The catalog invariant checker (fault-injection test plan, section 2, item 3; design section 5.13): one row per
+/// violation of an invariant of protocol section 6 in the table's catalog, none for a consistent catalog. It reads the
+/// catalog only, like `CHECK TABLE`, and needs the same grant.
+BlockIO checkScmtCatalog(SystemCommandContext & context)
+{
+    const auto query_context = context.getContext();
+    const StorageID & table_id = context.table_id;
+    query_context->checkAccess(AccessType::SHOW_TABLES, table_id);
+    /// A table that is not loaded yet is behind a proxy, which does not have the name of the engine.
+    const StoragePtr table = resolveStorageProxyLoading(DatabaseCatalog::instance().getTable(table_id, query_context));
+    if (!SharedCatalog::TableDefinition::isSharedCatalogEngine(table->getName()))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM CHECK SCMT CATALOG needs a table of the SharedCatalog*MergeTree family, "
+            "the engine of {} is {}", table_id.getNameForLogs(), table->getName());
+    const UUID table_uuid = table->getStorageID().uuid;
+    if (table_uuid == UUIDHelpers::Nil)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The table {} of the SharedCatalog*MergeTree family has no UUID", table_id.getNameForLogs());
+
+    auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::checkScmtCatalog");
+    const auto violations = SharedCatalog::checkCatalog(
+        *query_context->getZooKeeper(), SharedCatalog::CatalogNode::rootFromConfig(query_context), table_uuid);
+
+    Block sample_block;
+    for (const auto * name : {"invariant", "path", "found"})
+        sample_block.insert({ColumnString::create(), make_intrusive<DataTypeString>(), name});
+    MutableColumns res_columns = sample_block.cloneEmptyColumns();
+    for (const auto & violation : violations)
+    {
+        res_columns[0]->insert(violation.invariant);
+        res_columns[1]->insert(violation.path);
+        res_columns[2]->insert(violation.found);
+    }
+    const size_t num_rows = violations.size();
+    BlockIO result;
+    result.pipeline = QueryPipeline(std::make_shared<SourceFromSingleChunk>(
+        std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows)));
+    return result;
+}
+
 }
 
 void registerSystemCommandsStorage(SystemCommandFactory & factory)
@@ -417,6 +463,11 @@ void registerSystemCommandsStorage(SystemCommandFactory & factory)
         LOG_INFO(context.log, "SYSTEM SCMT SELF CLEANUP: {}", stats.toString());
         if (stats.errors)
             throw Exception(ErrorCodes::ABORTED, "The self-cleanup could not process {} records, see the server log: {}", stats.errors, stats.toString());
+    });
+
+    factory.registerCommand(Type::CHECK_SCMT_CATALOG, tableAccessOnCluster(AccessType::SHOW_TABLES), [](ASTSystemQuery &, SystemCommandContext & context)
+    {
+        return checkScmtCatalog(context);
     });
 
     factory.registerSimpleCommand(Type::FLUSH_LOGS, AccessType::SYSTEM_FLUSH_LOGS, [](ASTSystemQuery & query, SystemCommandContext & context)

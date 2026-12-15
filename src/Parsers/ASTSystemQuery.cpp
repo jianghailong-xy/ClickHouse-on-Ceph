@@ -249,6 +249,7 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         case Type::RESTART_REPLICA:
         case Type::RESTORE_REPLICA:
         case Type::SYNC_REPLICA:
+        case Type::CHECK_SCMT_CATALOG:
         case Type::WAIT_LOADING_PARTS:
         case Type::WAIT_QUERY_RUNNER:
         case Type::FLUSH_DISTRIBUTED:
@@ -1096,6 +1097,7 @@ void ASTSystemQuery::readJSON(const Poco::JSON::Object & json)
         case Type::CANCEL:
         case Type::REFRESH:
         case Type::CLEAR_TIME_SERIES_CACHES:
+        case Type::CHECK_SCMT_CATALOG:
             if (!table)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "`SYSTEM {}` requires 'table' during AST JSON deserialization", typeToString(type));
             break;

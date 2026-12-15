@@ -70,3 +70,11 @@ $CLICKHOUSE_CLIENT --optimize_use_implicit_projections=0 -q "
           OR (substring(value, 2, 1) IN ('A', 'D') AND numChildren != 0)
       );
 "
+
+# Section 2, item 3 of the fault-injection test plan: the invariants of protocol section 6 hold on the whole catalog of
+# the table after the faults. `SYSTEM CHECK SCMT CATALOG` returns one row per violation (design section 5.13).
+for table in scmt_obj_fi; do
+    violations=$($CLICKHOUSE_CLIENT -q "SYSTEM CHECK SCMT CATALOG $table")
+    echo "catalog_check $table: $(echo -n "$violations" | grep -c .) violations"
+    if [ -n "$violations" ]; then echo "$violations"; fi
+done

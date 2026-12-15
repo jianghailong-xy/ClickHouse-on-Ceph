@@ -6,3 +6,4 @@ checksum_matches	1
 parts_match_keeper	1
 r1_violations	0
 ibs1_violations	0
+catalog_check scmt_prob_faults: 0 violations

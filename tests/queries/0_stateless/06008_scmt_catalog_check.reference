@@ -1,0 +1,22 @@
+-- empty table
+-- after inserts
+-- after DROP PART and DROP PARTITION
+-- after GC rounds
+-- after TRUNCATE, an insert and a GC round
+-- after DROP TABLE and UNDROP TABLE
+rows	30	30435
+-- an active part without its reference
+R2	/clickhouse/scmt/blobsets/<blobset>/refs/<part>	missing, the record /clickhouse/scmt/tables/<table>/parts/<part> lists the blobset
+-- the reference is back
+-- a fence no group bumped
+I-FENCE	/clickhouse/scmt/tables/<table>/fences/no_such_partition	data version 0, no group of the log bumped the fence
+-- the fence is gone
+-- after DROP PART
+-- a part removed above the GC horizon without its reference
+I-H2	/clickhouse/scmt/blobsets/<dropped_blobset>/refs/<dropped_part>	the reference is collected, the part was removed at position <r> above the GC horizon <H>
+-- the reference is back
+-- the statement formats as it parses
+SYSTEM CHECK SCMT CATALOG db.t
+SYSTEM CHECK SCMT CATALOG t
+-- not a SharedCatalogMergeTree table
+BAD_ARGUMENTS
