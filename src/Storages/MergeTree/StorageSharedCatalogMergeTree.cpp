@@ -234,13 +234,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     /// to the existing one, and loads its bucket map, which fails if the catalog does not exist: the query needs Keeper.
     /// A table loaded from the metadata of the server (at startup, by `UNDROP`) does that when it is activated, in the
     /// background or by the first query that uses it, so that the server starts without Keeper (work item `P1.19`).
-    activate_in_background = mode >= LoadingStrictnessLevel::FORCE_ATTACH;
+    activate_in_background = isLoadingFromExistingMetadata(mode);
     if (!activate_in_background)
     {
         auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree");
         catalog_node = SharedCatalog::CatalogNode::get(getContext());
         checkCatalogRoot(*catalog_node, *catalog_paths, table_id_);
-        if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
+        if (!expectsExistingState(mode))
             createCatalogIfNotExists(metadata_, context_);
         loadBucketMap(context_);
     }
@@ -1390,7 +1390,7 @@ CursorPromotersMap StorageSharedCatalogMergeTree::buildPromoters()
     throwNotImplemented("Streaming reads");
 }
 
-void StorageSharedCatalogMergeTree::dropPartNoWaitNoThrow(const String &)
+void StorageSharedCatalogMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     /// Must not throw. There is no part to drop until the engine can hold parts.
 }

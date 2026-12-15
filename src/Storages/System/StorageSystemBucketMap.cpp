@@ -23,20 +23,20 @@ ColumnsDescription StorageSystemBucketMap::getColumnsDescription()
 {
     return ColumnsDescription
     {
-        {"database", std::make_shared<DataTypeString>(), "Name of the database."},
-        {"table", std::make_shared<DataTypeString>(), "Name of the table."},
-        {"uuid", std::make_shared<DataTypeUUID>(), "UUID of the table."},
-        {"map_path", std::make_shared<DataTypeString>(),
+        {"database", make_intrusive<DataTypeString>(), "Name of the database."},
+        {"table", make_intrusive<DataTypeString>(), "Name of the table."},
+        {"uuid", make_intrusive<DataTypeUUID>(), "UUID of the table."},
+        {"map_path", make_intrusive<DataTypeString>(),
             "Catalog node of the bucket map, relative to the catalog root: `tables/<uuid>/bucket_map` for a table with its own map, "
             "`bucket_maps/<name>` for a shared map."},
-        {"shared_map", std::make_shared<DataTypeString>(), "Name of the shared bucket map (the `shared_bucket_map` setting), or empty."},
-        {"epoch", std::make_shared<DataTypeUInt64>(), "Epoch of the map the node uses now. Every change of the map raises it by one."},
-        {"oldest_epoch_in_use", std::make_shared<DataTypeUInt64>(),
+        {"shared_map", make_intrusive<DataTypeString>(), "Name of the shared bucket map (the `shared_bucket_map` setting), or empty."},
+        {"epoch", make_intrusive<DataTypeUInt64>(), "Epoch of the map the node uses now. Every change of the map raises it by one."},
+        {"oldest_epoch_in_use", make_intrusive<DataTypeUInt64>(),
             "The oldest epoch that a running query on this node still uses, or `epoch` if none: the value the node publishes in `readers/*`."},
-        {"bucket_count", std::make_shared<DataTypeUInt64>(), "Number of buckets of the table."},
-        {"bucket", std::make_shared<DataTypeUInt64>(), "The bucket."},
-        {"shard", std::make_shared<DataTypeString>(), "Name of the shard that serves the bucket."},
-        {"shard_replicas", std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()),
+        {"bucket_count", make_intrusive<DataTypeUInt64>(), "Number of buckets of the table."},
+        {"bucket", make_intrusive<DataTypeUInt64>(), "The bucket."},
+        {"shard", make_intrusive<DataTypeString>(), "Name of the shard that serves the bucket."},
+        {"shard_replicas", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
             "Node IDs of the replicas of the shard. Empty for the shard `all` of the initial map, which every query node serves."},
     };
 }

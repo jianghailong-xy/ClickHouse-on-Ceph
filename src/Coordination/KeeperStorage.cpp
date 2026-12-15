@@ -5,7 +5,6 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <boost/algorithm/string.hpp>
-#include <Poco/SHA1Engine.h>
 
 #include <Common/Base64.h>
 #include <Common/Exception.h>
@@ -16,6 +15,7 @@
 #include <Common/StringUtils.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/Hex.h>
+#include <Common/OpenSSLHelpers.h>
 #include <base/scope_guard.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
@@ -24,6 +24,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/SharedLockGuard.h>
 #include <Common/StringHashForHeterogeneousLookup.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/thread_local_rng.h>
 
 #include <Coordination/CoordinationSettings.h>
@@ -79,14 +80,6 @@ namespace FailPoints
 
 namespace
 {
-String getSHA1(const String & userdata)
-{
-    Poco::SHA1Engine engine;
-    engine.update(userdata);
-    const auto & digest_id = engine.digest();
-    return String{digest_id.begin(), digest_id.end()};
-}
-
 void incrementTriggeredWatchProfileEvent(Coordination::Event event_type, size_t count)
 {
     if (count == 0)
@@ -421,6 +414,22 @@ void KeeperStorage::loadFromSnapshot(KeeperSnapshotReader & reader)
     session_id_counter = reader.session_id_counter;
 
     reader.readSessionsAndClusterConfig(*this);
+
+    /// Any committed ephemeral node whose owner is absent from the snapshot's active sessions
+    /// (for example, created by a late request of an already-closed session just before the
+    /// snapshot) must still expire so `sessionCleanerTask` issues a follow-up `Close` instead of
+    /// leaking the ephemeral node across restarts.
+    VectorWithMemoryTracking<int64_t> orphaned_ephemeral_sessions;
+    {
+        std::lock_guard ephemeral_lock(ephemeral_mutex);
+        for (const auto & [owner_session_id, paths] : committed_ephemerals)
+        {
+            if (owner_session_id >= 0 && !paths.empty() && !session_and_timeout.contains(owner_session_id))
+                orphaned_ephemeral_sessions.push_back(owner_session_id);
+        }
+    }
+    for (int64_t owner_session_id : orphaned_ephemeral_sessions)
+        session_expiry_queue.addNewSessionOrUpdate(owner_session_id, 0);
 
     initializeSystemNodes();
 }
@@ -1050,7 +1059,7 @@ KeeperDigest KeeperStorage::getNodesDigest(bool committed, bool lock_transaction
 int64_t KeeperStorage::getSessionID(int64_t session_timeout_ms)
 {
     auto result = session_id_counter++;
-    session_and_timeout.emplace(result, session_timeout_ms);
+    session_and_timeout.insert_or_assign(result, session_timeout_ms);
     session_expiry_queue.addNewSessionOrUpdate(result, session_timeout_ms);
     return result;
 }
@@ -1058,7 +1067,7 @@ int64_t KeeperStorage::getSessionID(int64_t session_timeout_ms)
 /// Add session id. Used when restoring KeeperStorage from snapshot.
 void KeeperStorage::addSessionID(int64_t session_id, int64_t session_timeout_ms)
 {
-    session_and_timeout.emplace(session_id, session_timeout_ms);
+    session_and_timeout.insert_or_assign(session_id, session_timeout_ms);
     session_expiry_queue.addNewSessionOrUpdate(session_id, session_timeout_ms);
 }
 
@@ -1413,7 +1422,7 @@ String KeeperStorage::generateDigest(const String & userdata)
 {
     std::vector<String> user_password;
     boost::split(user_password, userdata, [](char character) { return character == ':'; });
-    return user_password[0] + ":" + base64Encode(getSHA1(userdata));
+    return user_password[0] + ":" + base64Encode(encodeSHA1(userdata));
 }
 
 bool KeeperStorage::containsWatch(const String & path, Coordination::CheckWatchRequest::CheckWatchType check_type, int64_t session_id) const

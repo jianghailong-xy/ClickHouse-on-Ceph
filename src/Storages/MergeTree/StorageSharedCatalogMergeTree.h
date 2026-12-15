@@ -278,7 +278,7 @@ private:
 
     std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
 
-    void dropPartNoWaitNoThrow(const String & part_name) override;
+    void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
     PartitionCommandsResultInfo attachPartition(
