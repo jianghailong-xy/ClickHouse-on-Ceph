@@ -78,6 +78,9 @@ private:
     ContextMutablePtr global_context;
     /// Updated/recent config, to compare http_handlers
     ConfigurationPtr latest_config;
+    /// The server is a merge node of the merge service (the `merge_worker` server setting, read once at startup): it
+    /// creates no client listeners except the introspection ports and a metrics-only `prometheus.port`.
+    bool is_merge_worker = false;
 
     HTTPContextPtr httpContext() const;
 

@@ -452,6 +452,7 @@ namespace MergeTreeSetting
 
 namespace ServerSetting
 {
+    extern const ServerSettingsBool merge_worker;
     extern const ServerSettingsUInt64 max_remote_read_connections;
     extern const ServerSettingsUInt64 background_buffer_flush_schedule_pool_size;
     extern const ServerSettingsUInt64 background_common_pool_size;
@@ -10555,7 +10556,11 @@ ReadSettings Context::getReadSettings() const
 
     res.remote_fs_settings.max_backoff_ms = settings_ref[Setting::remote_fs_read_max_backoff_ms];
     res.remote_fs_settings.max_retries = settings_ref[Setting::remote_fs_read_backoff_max_tries];
-    res.enable_filesystem_cache = settings_ref[Setting::enable_filesystem_cache];
+    /// A merge worker (design section 8.1, work item `P2.1`) reads without the filesystem cache: it serves no queries, so
+    /// its cache would only hold the source parts of merges, which the merges replace. The rule is node-wide, because a
+    /// merge also reads part files outside its sources (e.g. `statistics.packed` with the read settings of the part).
+    res.enable_filesystem_cache
+        = settings_ref[Setting::enable_filesystem_cache] && !shared->server_settings[ServerSetting::merge_worker];
     const bool bypass_filesystem_cache = settings_ref[Setting::read_from_filesystem_cache_if_exists_otherwise_bypass_cache];
     /// A variant of the bypass: readers without the temporary mode bypass the cache. The plain bypass wins.
     res.filesystem_cache_settings.cache_temporarily
