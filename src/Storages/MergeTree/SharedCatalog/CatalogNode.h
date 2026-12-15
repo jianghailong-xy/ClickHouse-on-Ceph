@@ -91,7 +91,8 @@ public:
     /// Runs one pass of the owner's self-cleanup now (`SYSTEM SCMT SELF CLEANUP`). Throws `ABORTED` for a zombie.
     OwnerSelfCleanupStats runSelfCleanup();
 
-    /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent).
+    /// Creates the root-level nodes of the catalog if they do not exist (`M-BOOTSTRAP`, idempotent). Throws
+    /// `SUPPORT_IS_DISABLED` if Keeper lacks a feature that the protocol requires (`checkRequiredKeeperFeatures`).
     static void bootstrap(const ZooKeeperGetter & get_zookeeper, const String & root, size_t max_retries = 10);
     static void bootstrap(zkutil::ZooKeeper & zookeeper, const String & root);
 

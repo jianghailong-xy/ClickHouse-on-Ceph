@@ -74,6 +74,7 @@ void CatalogNode::bootstrap(const ZooKeeperGetter & get_zookeeper, const String 
         try
         {
             auto zookeeper = get_zookeeper();
+            checkRequiredKeeperFeatures(*zookeeper);
             if (zookeeper->exists(cluster_id_path))
                 return;
 

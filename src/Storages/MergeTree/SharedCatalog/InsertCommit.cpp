@@ -27,6 +27,7 @@ namespace DB::ErrorCodes
 {
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
 
@@ -340,6 +341,7 @@ InsertCommitResult InsertCommit::run()
 
         Coordination::Error code = Coordination::Error::ZOK;
         Coordination::Responses responses;
+        std::optional<KeeperFeatureFlag> missing_feature;
         try
         {
             auto zookeeper = get_zookeeper();
@@ -391,11 +393,13 @@ InsertCommitResult InsertCommit::run()
                 }
             });
             fiu_do_on(FailPoints::scmt_insert_commit_before_multi, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
-            code = catalogTryMulti(CatalogWriteId::MInsert, *zookeeper, ops, responses);
+            missing_feature = findMissingKeeperFeature(*zookeeper, ops);
+            if (!missing_feature)
+                code = catalogTryMulti(CatalogWriteId::MInsert, *zookeeper, ops, responses);
             fiu_do_on(FailPoints::scmt_insert_commit_lose_response,
             {
                 /// The `multi` applied, but its response is lost (K12).
-                if (code == Coordination::Error::ZOK)
+                if (!missing_feature && code == Coordination::Error::ZOK)
                     throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS);
             });
         }
@@ -408,6 +412,12 @@ InsertCommitResult InsertCommit::run()
             ++unknown_outcomes;
             continue;
         }
+
+        /// This attempt was not sent and no retry can succeed, but a lost copy of an earlier attempt, sent in a session
+        /// with a Keeper that has the feature, may have applied: the abandonment decides.
+        if (missing_feature)
+            return failDefinitively(ErrorCodes::SUPPORT_IS_DISABLED,
+                missingKeeperFeatureMessage(catalogWriteName(CatalogWriteId::MInsert), *missing_feature));
 
         if (code == Coordination::Error::ZOK)
             return resultFromResponses(responses);

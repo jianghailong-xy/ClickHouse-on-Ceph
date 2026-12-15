@@ -5,6 +5,7 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
+#include <base/EnumReflection.h>
 
 #include <fmt/format.h>
 
@@ -14,6 +15,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
+    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace Setting
@@ -102,6 +104,65 @@ void injectAfterWrite(CatalogWriteId write_id)
     });
 }
 
+void checkKeeperFeatures(CatalogWriteId write_id, const ZooKeeperWithFaultInjection & zk, const Coordination::Requests & ops)
+{
+    if (const auto feature = findMissingKeeperFeature(zk, ops))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", missingKeeperFeatureMessage(catalogWriteName(write_id), *feature));
+}
+
+/// The optional feature that `request` needs, if any.
+std::optional<KeeperFeatureFlag> requiredKeeperFeature(const Coordination::Request & request)
+{
+    if (const auto * create = dynamic_cast<const Coordination::CreateRequest *>(&request))
+    {
+        if (create->not_exists)
+            return KeeperFeatureFlag::CREATE_IF_NOT_EXISTS;
+    }
+    else if (const auto * check = dynamic_cast<const Coordination::CheckRequest *>(&request))
+    {
+        if (check->not_exists)
+            return KeeperFeatureFlag::CHECK_NOT_EXISTS;
+        if (check->stat_to_check)
+            return KeeperFeatureFlag::CHECK_STAT;
+    }
+    else if (const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(&request))
+    {
+        if (remove->try_remove)
+            return KeeperFeatureFlag::TRY_REMOVE;
+    }
+    else if (dynamic_cast<const Coordination::RemoveRecursiveRequest *>(&request))
+    {
+        return KeeperFeatureFlag::REMOVE_RECURSIVE;
+    }
+    return std::nullopt;
+}
+
+}
+
+void checkRequiredKeeperFeatures(const ZooKeeperWithFaultInjection & zk)
+{
+    for (const auto feature : {KeeperFeatureFlag::CHECK_NOT_EXISTS, KeeperFeatureFlag::CREATE_IF_NOT_EXISTS})
+        if (!zk.isFeatureEnabled(feature))
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", missingKeeperFeatureMessage("SharedCatalog", feature));
+}
+
+std::optional<KeeperFeatureFlag> findMissingKeeperFeature(const ZooKeeperWithFaultInjection & zk, const Coordination::Requests & ops)
+{
+    /// An injected fault dropped the session: the request fails with `ZSESSIONEXPIRED` and is not sent.
+    if (zk.isNull())
+        return std::nullopt;
+    for (const auto & op : ops)
+        if (const auto feature = requiredKeeperFeature(*op); feature && !zk.isFeatureEnabled(*feature))
+            return feature;
+    return std::nullopt;
+}
+
+String missingKeeperFeatureMessage(std::string_view operation, KeeperFeatureFlag feature)
+{
+    return fmt::format(
+        "{} needs the Keeper feature `{}`, which the connected Keeper does not support or has disabled; "
+        "it requires ClickHouse Keeper with this feature flag enabled (`keeper_server.feature_flags`)",
+        operation, magic_enum::enum_name(feature));
 }
 
 Coordination::Error catalogTryMulti(
@@ -111,6 +172,7 @@ Coordination::Error catalogTryMulti(
     Coordination::Responses & responses,
     bool check_session_valid)
 {
+    checkKeeperFeatures(write_id, zk, ops);
     injectBeforeWrite(write_id);
     const auto code = zk.tryMulti(ops, responses, check_session_valid);
     if (code == Coordination::Error::ZOK)
@@ -124,6 +186,7 @@ Coordination::Responses catalogMulti(
     const Coordination::Requests & ops,
     bool check_session_valid)
 {
+    checkKeeperFeatures(write_id, zk, ops);
     injectBeforeWrite(write_id);
     auto responses = zk.multi(ops, check_session_valid);
     injectAfterWrite(write_id);
