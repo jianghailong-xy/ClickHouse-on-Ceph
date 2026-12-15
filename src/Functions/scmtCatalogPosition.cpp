@@ -47,7 +47,7 @@ public:
         for (size_t i = 0; i < arguments.size(); ++i)
             if (!checkColumnConst<ColumnString>(arguments[i].column.get()))
                 throw Exception(ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Argument {} of function {} must be a constant String", i + 1, getName());
-        return std::make_shared<DataTypeUInt64>();
+        return make_intrusive<DataTypeUInt64>();
     }
 
     ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t input_rows_count) const override

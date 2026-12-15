@@ -152,11 +152,11 @@ ColumnsDescription StorageSystemScmtCatalogFormatCheck::getColumnsDescription()
 {
     return ColumnsDescription
     {
-        {"category", std::make_shared<DataTypeString>(), "What the row exercises: `header`, `part_node`, `part_record`, `sequence`, or `path`."},
-        {"name", std::make_shared<DataTypeString>(), "The entry type, the sample, or the path kind."},
-        {"bytes", std::make_shared<DataTypeUInt64>(), "The size of the encoded form in bytes."},
-        {"round_trip_ok", std::make_shared<DataTypeUInt8>(), "Whether parsing the encoded form reproduced the original."},
-        {"detail", std::make_shared<DataTypeString>(), "The parsed sequence number or the built path."},
+        {"category", make_intrusive<DataTypeString>(), "What the row exercises: `header`, `part_node`, `part_record`, `sequence`, or `path`."},
+        {"name", make_intrusive<DataTypeString>(), "The entry type, the sample, or the path kind."},
+        {"bytes", make_intrusive<DataTypeUInt64>(), "The size of the encoded form in bytes."},
+        {"round_trip_ok", make_intrusive<DataTypeUInt8>(), "Whether parsing the encoded form reproduced the original."},
+        {"detail", make_intrusive<DataTypeString>(), "The parsed sequence number or the built path."},
     };
 }
 
