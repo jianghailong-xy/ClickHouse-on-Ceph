@@ -14,11 +14,15 @@ from helpers.network import PartitionManager
 from helpers.test_tools import assert_eq_with_retry
 
 cluster = ClickHouseCluster(__file__)
+# The catalog requires these Keeper features, and a catalog node refuses to start without them. The harness turns Keeper
+# feature flags on and off at random.
+KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists"]
 
 node1 = cluster.add_instance(
     "node1",
     main_configs=["configs/config.xml"],
     with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
     stay_alive=True,
 )
@@ -26,6 +30,7 @@ node2 = cluster.add_instance(
     "node2",
     main_configs=["configs/config.xml", "configs/not_gc_leader.xml"],
     with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
     stay_alive=True,
 )
