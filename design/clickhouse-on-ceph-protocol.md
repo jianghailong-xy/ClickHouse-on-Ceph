@@ -64,7 +64,11 @@ rule R1.
 
 The feature flags `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` are required. The engine refuses to start a table if
 Keeper does not advertise them, and never uses the fallback of `zkutil::addCheckNotExistsRequest` (a `create` +
-`remove` pair, which moves the parent's sequence counter). `TRY_REMOVE` and `REMOVE_RECURSIVE` are used where available
+`remove` pair, which moves the parent's sequence counter). The check is at the start of the catalog node
+(`M-BOOTSTRAP`), which every table and `SYSTEM SCMT GC` need. Since the session can later move to a Keeper with other
+flags, every `multi` is checked again before it is sent: a request that needs a missing feature fails with
+`SUPPORT_IS_DISABLED`, which names the feature. Sent, it would make Keeper drop the session, an unknown outcome that no
+retry resolves. `TRY_REMOVE` and `REMOVE_RECURSIVE` are used where available
 to make cleanup cheaper; nothing depends on them. Because of K8, `TRY_REMOVE` is allowed only for removing a leaf
 with any version where "already gone" is the wanted outcome (a reference `refs/<id>`, a log entry, a deduplication
 hash). It is never used for a `remove` with an expected version, nor for a `refs` container: there it would let a
