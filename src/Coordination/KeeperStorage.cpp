@@ -24,6 +24,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/SharedLockGuard.h>
 #include <Common/StringHashForHeterogeneousLookup.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/thread_local_rng.h>
 
 #include <Coordination/CoordinationSettings.h>
@@ -413,6 +414,22 @@ void KeeperStorage::loadFromSnapshot(KeeperSnapshotReader & reader)
     session_id_counter = reader.session_id_counter;
 
     reader.readSessionsAndClusterConfig(*this);
+
+    /// Any committed ephemeral node whose owner is absent from the snapshot's active sessions
+    /// (for example, created by a late request of an already-closed session just before the
+    /// snapshot) must still expire so `sessionCleanerTask` issues a follow-up `Close` instead of
+    /// leaking the ephemeral node across restarts.
+    VectorWithMemoryTracking<int64_t> orphaned_ephemeral_sessions;
+    {
+        std::lock_guard ephemeral_lock(ephemeral_mutex);
+        for (const auto & [owner_session_id, paths] : committed_ephemerals)
+        {
+            if (owner_session_id >= 0 && !paths.empty() && !session_and_timeout.contains(owner_session_id))
+                orphaned_ephemeral_sessions.push_back(owner_session_id);
+        }
+    }
+    for (int64_t owner_session_id : orphaned_ephemeral_sessions)
+        session_expiry_queue.addNewSessionOrUpdate(owner_session_id, 0);
 
     initializeSystemNodes();
 }

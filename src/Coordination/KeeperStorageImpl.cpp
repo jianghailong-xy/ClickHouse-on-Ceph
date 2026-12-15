@@ -2240,6 +2240,34 @@ KeeperResponsesForSessions KeeperStorageImpl<NS>::processOneRequest(
             /// If this request was processed successfully we need to check watches
             if (response->error == Coordination::Error::ZOK)
             {
+                /// If a late request for an already-closed (or otherwise unknown) session created
+                /// an ephemeral node, schedule that session for immediate expiration so
+                /// `sessionCleanerTask` issues a follow-up `Close` and removes the orphaned
+                /// ephemeral node, without re-adding a ghost entry to `session_and_timeout`.
+                if (session_id >= 0 && !session_and_timeout.contains(session_id))
+                {
+                    const bool created_ephemeral = std::ranges::any_of(
+                        deltas_range,
+                        [](const Delta & delta)
+                        {
+                            if (const auto * create = std::get_if<CreateNodeDelta>(&delta.operation))
+                                return create->stat.isEphemeral();
+                            if (const auto * lsmt = std::get_if<LSMTDelta>(&delta.operation))
+                                return lsmt->new_node.action == Coordination::Storage::NodeAction::Create && lsmt->ephemeral_owner != 0;
+                            return false;
+                        });
+                    if (created_ephemeral)
+                    {
+                        bool has_ephemerals = false;
+                        {
+                            std::lock_guard ephemeral_lock(ephemeral_mutex);
+                            has_ephemerals = committed_ephemerals.contains(session_id);
+                        }
+                        if (has_ephemerals)
+                            session_expiry_queue.addNewSessionOrUpdate(session_id, 0);
+                    }
+                }
+
                 auto [watch_responses, total_removed_watches] = processWatches(concrete_zk_request, deltas_range, *this, session_id);
                 total_watches_count -= total_removed_watches;
                 results.insert(results.end(), watch_responses.begin(), watch_responses.end());
