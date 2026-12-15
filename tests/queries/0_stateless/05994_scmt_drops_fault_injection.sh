@@ -292,6 +292,14 @@ echo "inconsistent rounds: ${inconsistent}"
 # Failed drops are allowed (their outcome was resolved or reported), but most rounds must succeed.
 [ "$failures" -le 10 ] && echo "failures within bounds" || echo "too many failures: ${failures}"
 
+# Section 2, item 3 of the fault-injection test plan: the invariants of protocol section 6 hold on the whole catalog of
+# the table after the faults. `SYSTEM CHECK SCMT CATALOG` returns one row per violation (design section 5.13).
+for table in scmt_drop_fi; do
+    violations=$($CLICKHOUSE_CLIENT -q "SYSTEM CHECK SCMT CATALOG $table")
+    echo "catalog_check $table: $(echo -n "$violations" | grep -c .) violations"
+    if [ -n "$violations" ]; then echo "$violations"; fi
+done
+
 echo "-- every node agrees: the server after DETACH / ATTACH, and a fresh start of the second node"
 server_state=$(q "SELECT count(), sum(k) FROM scmt_drop_fi")
 q "DETACH TABLE scmt_drop_fi"
