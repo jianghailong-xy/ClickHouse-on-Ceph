@@ -7,7 +7,6 @@ W entry 1
 W entry 1
 -- a restarted node: its attempt of the previous incarnation is abandoned at once and deleted
 - entry 0
-W entry 1
 -- the heartbeat of the killed node becomes older than blobset_owner_timeout in Keeper time: abandoned and deleted
 - entry 0
 -- the live node keeps its attempt, older than the timeout

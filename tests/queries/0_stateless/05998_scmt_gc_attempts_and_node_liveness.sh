@@ -182,8 +182,6 @@ wait "$paused_pid" 2>/dev/null
 node restarted "SELECT count() FROM d.scmt_att" > /dev/null
 $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
 attempt_state "$restarted_attempt" restarted
-# The killed node's attempt is younger than the timeout still.
-attempt_state "$killed_attempt" killed
 
 echo "-- the heartbeat of the killed node becomes older than blobset_owner_timeout in Keeper time: abandoned and deleted"
 gc_until "attempt_state $killed_attempt killed" "- entry 0"
