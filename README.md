@@ -13,6 +13,133 @@
 
 </div>
 
+## ClickHouse on Ceph (this fork)
+
+This repository is a fork of ClickHouse that adds native Ceph storage and a shared-data table engine. The rest of this README is the upstream one: its install command and links are for the official ClickHouse and do not include the changes described here. To use them, build this repository.
+
+The fork has three goals:
+
+* **Native Ceph storage**: a `rados` disk that reads and writes Ceph pools through `librados`, without the RADOS Gateway.
+* **Elastic shards**: changing the number of shards without copying data.
+* **Merges on dedicated nodes**: merges and mutations run on merge workers that scale separately from query nodes.
+
+They meet in the `SharedCatalogMergeTree` engine: one copy of the data in object storage, shared by all servers, and the list of parts (the catalog) in ClickHouse Keeper.
+
+**The project is in development and is not ready for production.** Status as of 2026-12-15:
+
+| Area | Works now | Planned |
+|------|-----------|---------|
+| `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | Merges and `OPTIMIZE`, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
+| Merge workers | The `merge_worker` server role | The merge scheduler, and running `SharedCatalogMergeTree` merges on the workers |
+| Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
+
+### Building with the `rados` disk
+
+The default Linux build is a static musl binary, which cannot load `librados`, so the `rados` disk is off by default and needs a glibc build. With the [usual prerequisites](docs/resources/develop-contribute/build/build.mdx) and submodules in place:
+
+```bash
+cmake -S . -B build -G Ninja -DENABLE_RADOS=1 -DUSE_MUSL=OFF
+ninja -C build clickhouse
+```
+
+| Build | `rados` disk |
+|-------|--------------|
+| Linux x86_64, glibc | Supported, tested with Ceph Reef (18.2) |
+| Linux aarch64, glibc | Can be configured, but loading `librados` is not tested yet |
+| MemorySanitizer, ThreadSanitizer | Not supported |
+| musl (the default), macOS, FreeBSD | Not supported; use Ceph through the RADOS Gateway with an `s3` disk |
+
+`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. `SharedCatalogMergeTree` needs none of this and works in the default build.
+
+### Configuring a `rados` disk
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <ceph>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+            </ceph>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+Then create a `MergeTree` table with `SETTINGS disk = 'ceph'`. Of the Ceph options, only `data_pool` is required. `mon_host` can replace `ceph_conf`. `namespace_prefix` and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `meta_pool`, `stripe_size`, `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
+
+### Using `SharedCatalogMergeTree`
+
+Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same endpoint. The disk can point at the RADOS Gateway or at other S3-compatible storage:
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <shared_s3>
+                <type>s3</type>
+                <endpoint>http://rgw.example.com:8080/clickhouse/data/</endpoint>
+                <access_key_id>ACCESS_KEY</access_key_id>
+                <secret_access_key>SECRET_KEY</secret_access_key>
+            </shared_s3>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+```sql
+CREATE DATABASE demo ENGINE = Replicated('/clickhouse/databases/demo', '{shard}', '{replica}');
+
+CREATE TABLE demo.events
+(
+    event_date Date,
+    user_id UInt64,
+    message String
+)
+ENGINE = SharedCatalogMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (user_id, event_date)
+SETTINGS disk = 'shared_s3';
+
+INSERT INTO demo.events SETTINGS async_insert = 0 VALUES ('2026-12-15', 1, 'hello'), ('2026-12-15', 2, 'ceph');
+
+SELECT * FROM demo.events ORDER BY user_id;
+```
+
+Run the same `CREATE DATABASE` on another server, and it serves the same table from the same data, without copying parts. On a single server, an `Atomic` database works too.
+
+### Server setting and `SYSTEM` statements
+
+`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker. It does not listen on client ports, needs `interserver_http_port` or `interserver_https_port`, and reads without the filesystem cache. It joins `Replicated` databases through `ON CLUSTER` DDL, in the replica group `merge_workers` by default. It does not merge `SharedCatalogMergeTree` tables yet.
+
+| Statement | Effect |
+|-----------|--------|
+| `SYSTEM SCMT GC` | Runs one round of garbage collection. Works only on the current garbage collection leader; rounds also run in the background. |
+| `SYSTEM SCMT SELF CLEANUP` | Gives up unfinished writes that this server no longer tracks, so that garbage collection can delete them. |
+| `SYSTEM CHECK SCMT CATALOG [db.]table` | Checks the catalog of a table and returns one row per violation, or no rows if it finds none. |
+
+### Known limits
+
+* Parts of `SharedCatalogMergeTree` tables are never merged, and the catalog log in Keeper is never truncated. Both grow with every insert.
+* Concurrent inserts into one partition of a `SharedCatalogMergeTree` table on the same server can fail with `Temporary part ... already added`. Send them one at a time, with `async_insert = 0` (the default is `1`).
+* `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
+* The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
+* With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
+* The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
+
+### Design documents
+
+* [Design](design/clickhouse-on-ceph.md): architecture, decisions, and what each work item changed
+* [Protocol specification](design/clickhouse-on-ceph-protocol.md): the Keeper layout and every catalog write
+* [Project plan](design/clickhouse-on-ceph-plan.md): phases, work items, and exit criteria
+* [`librados` load tests](design/clickhouse-on-ceph-load-spike.md): why the `rados` disk needs a glibc build
+
 ## How To Install (Linux, macOS, FreeBSD)
 
 ```
