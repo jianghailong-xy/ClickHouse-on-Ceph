@@ -1332,11 +1332,18 @@ out of scope.
 
 A merge node is a regular `clickhouse-server` with `<merge_worker>1</merge_worker>`:
 
-- no client query endpoints (only the interserver port and health checks), not part of any bucket map;
+- no client query endpoints (only the interserver port and health checks), not part of any bucket map. `P2.1`: of
+  the listeners it keeps the interserver ports (which answer `/ping` and `/replicas_status`), the introspection
+  ports (read-only and `SYSTEM` queries only, for operators), and a metrics-only `prometheus.port`. `tcp_port` stays
+  the identity of the node (the host ID of a database replica, the default catalog node ID) without being listened
+  on;
 - a replica of the `Replicated` databases, so it gets DDL, dictionaries, UDFs, named collections, and
   configuration through the normal paths, and has the full table objects needed by `MergeTask` / `MutateTask`
-  (settings, `MergingParams`, codecs, TTL and skip-index expressions, projections);
-- reads source parts without the filesystem cache, writes results through the same part storage as inserts.
+  (settings, `MergingParams`, codecs, TTL and skip-index expressions, projections). `P2.1`: it joins a database
+  through `ON CLUSTER` DDL (or `startup_scripts`), and its replicas are in the replica group `merge_workers` unless
+  `replica_group_name` is set, so the cluster of the database on query nodes, and the DDL waits there, exclude it;
+- reads source parts without the filesystem cache, writes results through the same part storage as inserts. `P2.1`:
+  the node reads nothing through the filesystem cache.
 
 Query nodes run tables with `merges_executor = 'service'` and never select or execute merges. With
 `merges_executor = 'local'` (single-node and test deployments) the same scheduler and worker code runs inside the
@@ -1554,6 +1561,25 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   to another Keeper after the node started. `M-INSERT` then abandons its blobset, which also settles an earlier attempt
   with an unknown outcome. Reads need no check: the Keeper client uses single reads without `MULTI_READ`.
 - No operation list, commit check or fence changes, so the model does not change.
+
+### Changes in `P2.1` (`merge_worker` server role, 2026-12-12)
+
+- **Listeners.** The server setting `merge_worker` (read once at startup) makes `Server::createServers` skip every
+  client listener: the native, HTTP(S), MySQL, PostgreSQL, gRPC, Arrow Flight, SSH and Iceberg REST catalog ports and
+  the non-introspection `protocols` endpoints, also on `SYSTEM START LISTEN` and config reload. Section 8.1 said
+  "only the interserver port and health checks"; the role also keeps the introspection ports, which refuse DDL and
+  data-modifying queries, so that operators and tests can read `system` tables and run `SYSTEM` queries on the node,
+  and a `prometheus.port` without `prometheus.handlers`, which only exposes metrics (the autoscaling signal of
+  `P6.2`). The interserver port is required.
+- **Database replica.** A merge worker joins a `Replicated` database through `ON CLUSTER` DDL, executed by its DDL
+  worker, and gets the replica group `merge_workers` by default (`DatabaseReplicated::MERGE_WORKER_REPLICA_GROUP`),
+  so query nodes neither route queries to it nor wait for it in DDL; it applies the DDL of the database
+  asynchronously. `alter_sync = 2` on applied positions remains `P2.7`.
+- **Sources without the filesystem cache.** On a merge worker `Context::getReadSettings` turns
+  `enable_filesystem_cache` off for every read of the node, whatever the profile or
+  `force_read_through_cache_for_merges` says. A rule in `MergeTreeSequentialSource` alone was not enough: the
+  integration test showed a merge reading the `statistics.packed` files of its source parts through the cache, with
+  the read settings of the part. The node serves no queries, so nothing else loses the cache.
 
 ### Changes in the `P1.19` follow-up (`SYSTEM CHECK SCMT CATALOG`, 2026-12-14)
 

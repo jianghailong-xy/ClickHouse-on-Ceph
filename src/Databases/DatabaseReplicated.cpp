@@ -100,6 +100,7 @@ namespace ServerSetting
     extern const ServerSettingsBool database_replicated_allow_detach_permanently;
     extern const ServerSettingsUInt32 max_database_replicated_create_table_thread_pool_size;
     extern const ServerSettingsBool database_replicated_drop_broken_tables;
+    extern const ServerSettingsBool merge_worker;
 }
 
 namespace DatabaseReplicatedSetting
@@ -244,6 +245,10 @@ DatabaseReplicated::DatabaseReplicated(
         fillClusterAuthInfo(db_settings[DatabaseReplicatedSetting::collection_name].value, context_);
 
     replica_group_name = context_->getConfigRef().getString("replica_group_name", "");
+    /// A merge worker serves no client queries (design section 8.1, work item `P2.1`): it is a replica of the database to
+    /// receive its DDL, and its own replica group keeps it out of the cluster of the database on the query nodes.
+    if (replica_group_name.empty() && context_->getServerSettings()[ServerSetting::merge_worker])
+        replica_group_name = MERGE_WORKER_REPLICA_GROUP;
 
     if (!replica_group_name.empty() && database_name.starts_with(DatabaseReplicated::ALL_GROUPS_CLUSTER_PREFIX))
     {

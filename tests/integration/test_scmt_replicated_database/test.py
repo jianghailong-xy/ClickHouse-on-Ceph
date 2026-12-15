@@ -6,6 +6,13 @@
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
 # - a server that starts while Keeper is unreachable: the table loads from the stub and the node's metadata cache
 #   without a Keeper call, its columns and definition are shown, and reads fail retryably until Keeper is back.
+# P2.1: a merge worker (`<merge_worker>1</merge_worker>`, design section 8.1) is a replica of the databases without
+# serving client queries:
+# - it listens on no client port, answers health checks on the interserver port, and its introspection port refuses DDL
+#   and data-modifying queries;
+# - it joins a database through `ON CLUSTER` DDL and receives the DDL of the database, in a replica group of its own
+#   that keeps it out of the cluster of the database on the query nodes;
+# - it reads the sources of merges without the filesystem cache.
 
 import pytest
 
@@ -20,7 +27,12 @@ KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists"]
 
 node1 = cluster.add_instance(
     "node1",
-    main_configs=["configs/config.xml"],
+    main_configs=[
+        "configs/config.xml",
+        "configs/s3_cache_disk.xml",
+        "configs/query_and_merge_cluster.xml",
+    ],
+    macros={"replica": "r1"},
     with_zookeeper=True,
     keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
@@ -33,6 +45,21 @@ node2 = cluster.add_instance(
     keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
     with_minio=True,
     stay_alive=True,
+)
+
+worker = cluster.add_instance(
+    "worker",
+    main_configs=[
+        "configs/config.xml",
+        "configs/not_gc_leader.xml",
+        "configs/s3_cache_disk.xml",
+        "configs/query_and_merge_cluster.xml",
+        "configs/merge_worker.xml",
+    ],
+    macros={"replica": "worker"},
+    with_zookeeper=True,
+    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
+    with_minio=True,
 )
 
 CATALOG_ROOT = "/clickhouse/scmt"
@@ -254,3 +281,156 @@ def test_start_without_keeper(started_cluster):
     )
     node1.query("DROP TABLE no_keeper.t SYNC")
     node1.query("DROP DATABASE no_keeper SYNC")
+
+
+def port_is_open(node, port):
+    return (
+        node.exec_in_container(
+            ["bash", "-c", f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo open || echo closed"],
+            nothrow=True,
+        ).strip()
+        == "open"
+    )
+
+
+def test_merge_worker_serves_no_clients(started_cluster):
+    assert worker.contains_in_log("The server runs as a merge worker")
+
+    # No client listener: HTTP, MySQL and PostgreSQL ports of the base configuration. The native port 9000 is the
+    # introspection port of the worker. A query node has them all.
+    for port in [8123, 9004, 9005]:
+        assert not port_is_open(worker, port), port
+        assert port_is_open(node1, port), port
+
+    # The interserver port answers the health checks.
+    for path in ["ping", "replicas_status"]:
+        assert (
+            worker.exec_in_container(
+                ["bash", "-c", f"curl -sS -o /dev/null -w '%{{http_code}}' http://127.0.0.1:9009/{path}"]
+            )
+            == "200"
+        ), path
+
+    # The introspection port serves read-only and `SYSTEM` queries, and refuses DDL and data-modifying queries.
+    assert worker.query("SELECT getSetting('max_threads') > 0") == "1\n"
+    assert worker.query("SELECT value FROM system.server_settings WHERE name = 'merge_worker'") == "1\n"
+    for query in [
+        "CREATE TABLE default.t (k UInt64) ENGINE = Memory",
+        "CREATE DATABASE d",
+        "INSERT INTO FUNCTION null('k UInt64') VALUES (1)",
+    ]:
+        assert "QUERY_IS_PROHIBITED" in worker.query_and_get_error(query), query
+
+    # `SYSTEM START LISTEN` opens no client listener either.
+    worker.query("SYSTEM START LISTEN TCP")
+    worker.query("SYSTEM START LISTEN HTTP")
+    assert not port_is_open(worker, 8123)
+
+
+def test_merge_worker_database_replica(started_cluster):
+    # The worker becomes a replica of the database through `ON CLUSTER` DDL, which its DDL worker executes.
+    node1.query(
+        "CREATE DATABASE mw ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/mw', 's1', '{replica}')"
+    )
+    # A query node does not wait for a replica in another group, so the worker applies the DDL asynchronously.
+    node1.query(
+        "CREATE TABLE mw.t (k UInt64, v String DEFAULT 'x') "
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query("INSERT INTO mw.t (k) SELECT number FROM numbers(100)")
+    uuid = table_uuid(node1, "mw", "t")
+
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw")
+    assert table_uuid(worker, "mw", "t") == uuid
+    # The worker has the full table object: the definition from the catalog, and the shared parts.
+    assert worker.query("SHOW CREATE TABLE mw.t") == node1.query("SHOW CREATE TABLE mw.t")
+    assert worker.query("SELECT count(), sum(k), any(v) FROM mw.t") == "100\t4950\tx\n"
+
+    # The worker is in the replica group `merge_workers`: the cluster of the database on the query node does not
+    # include it, and the cluster of all groups does.
+    zk = cluster.get_kazoo_client("zoo1")
+    assert zk.get("/clickhouse/databases/mw/replicas/s1|worker/replica_group")[0] == b"merge_workers"
+    assert zk.get("/clickhouse/databases/mw/replicas/s1|r1/replica_group")[0] == b""
+    assert (
+        node1.query("SELECT host_name FROM system.clusters WHERE cluster = 'mw' ORDER BY host_name")
+        == "node1\n"
+    )
+    assert (
+        worker.query(
+            "SELECT host_name, replica_group FROM system.clusters WHERE cluster = 'mw' ORDER BY host_name"
+        )
+        == "worker\tmerge_workers\n"
+    )
+
+    # Later DDL of the database reaches the worker.
+    node1.query("RENAME TABLE mw.t TO mw.t2")
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw")
+    assert table_uuid(worker, "mw", "t2") == uuid
+    node1.query("DROP TABLE mw.t2 SYNC")
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw")
+    assert worker.query("SELECT count() FROM system.tables WHERE database = 'mw'") == "0\n"
+    node1.query("DROP DATABASE mw ON CLUSTER query_and_merge SYNC")
+
+
+def merge_read_events(node, database, table):
+    """The profile events of the merge of `database`.`table` about the filesystem cache and the reads from S3."""
+    node.query("SYSTEM FLUSH LOGS part_log")
+    rows = node.query(
+        "SELECT arrayJoin(mapFilter((k, v) -> v > 0 AND match(k, 'Cache|S3|Remote'), ProfileEvents)) AS e "
+        f"FROM system.part_log WHERE database = '{database}' AND table = '{table}' AND event_type = 'MergeParts' "
+        "FORMAT TSV"
+    )
+    assert node.query(
+        f"SELECT count() FROM system.part_log WHERE database = '{database}' AND table = '{table}' AND event_type = 'MergeParts'"
+    ) == "1\n"
+    events = {}
+    for row in rows.splitlines():
+        name, value = row.strip("()").split(",")
+        events[name.strip("'")] = int(value)
+    return events
+
+
+def cache_read_bytes(events):
+    return events.get("CachedReadBufferReadFromSourceBytes", 0) + events.get("CachedReadBufferReadFromCacheBytes", 0)
+
+
+def s3_reads(events):
+    return events.get("DiskS3GetObject", 0) + events.get("S3GetObject", 0) + events.get("ReadBufferFromS3Bytes", 0)
+
+
+def test_merge_worker_reads_sources_without_cache(started_cluster):
+    # A `ReplicatedMergeTree` table in the database: both replicas merge, and a query node reads the sources of its
+    # merges through the cache (`force_read_through_cache_for_merges`), the worker does not.
+    node1.query(
+        "CREATE DATABASE mw_cache ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/mw_cache', 's1', '{replica}')"
+    )
+    node1.query(
+        "CREATE TABLE mw_cache.r (k UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY k "
+        "SETTINGS disk = 's3_cache', force_read_through_cache_for_merges = 1, min_bytes_for_wide_part = 0"
+    )
+    for i in range(3):
+        node1.query(
+            f"INSERT INTO mw_cache.r SELECT number, repeat('a', 100) FROM numbers({i * 1000}, 1000)"
+        )
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw_cache")
+    worker.query("SYSTEM SYNC REPLICA mw_cache.r")
+    node1.query("OPTIMIZE TABLE mw_cache.r FINAL")
+    worker.query("SYSTEM SYNC REPLICA mw_cache.r")
+
+    active_parts = "SELECT count() FROM system.parts WHERE database = 'mw_cache' AND table = 'r' AND active"
+    assert node1.query(active_parts) == "1\n"
+    assert worker.query(active_parts) == "1\n"
+    assert worker.query("SELECT count(), sum(k) FROM mw_cache.r") == "3000\t4498500\n"
+
+    # The query node read the sources through the cache; the worker read them from S3 and never through the cache.
+    query_node_events = merge_read_events(node1, "mw_cache", "r")
+    worker_events = merge_read_events(worker, "mw_cache", "r")
+    assert cache_read_bytes(query_node_events) > 0, query_node_events
+    assert cache_read_bytes(worker_events) == 0, worker_events
+    assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
+    assert s3_reads(worker_events) > 0, worker_events
+
+    node1.query("DROP TABLE mw_cache.r SYNC")
+    node1.query("DROP DATABASE mw_cache ON CLUSTER query_and_merge SYNC")
