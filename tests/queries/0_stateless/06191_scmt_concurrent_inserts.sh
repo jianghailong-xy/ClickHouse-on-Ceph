@@ -33,4 +33,3 @@ $CLICKHOUSE_CLIENT -q "
     SELECT count(), uniqExact(k), min(k), max(k) FROM scmt_concurrent_inserts;
     DROP TABLE scmt_concurrent_inserts;
 "
-
