@@ -19,6 +19,9 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <span>
 
@@ -66,9 +69,20 @@ struct SpySessionControl
     /// The next `set` is applied, and the caller gets `ZCONNECTIONLOSS`: a response lost in a live session (`P4.3`).
     bool lose_next_set_response = false;
     VectorWithMemoryTracking<String> exists_watched_paths;
+    std::condition_variable exists_watched;
     VectorWithMemoryTracking<String> get_watched_paths;
     VectorWithMemoryTracking<String> list_paths;
     Coordination::IKeeper::WatchCallbacks registered_watches;
+
+    /// Waits until the session has set an `exists` watch on `path`.
+    bool waitForExistsWatch(const String & path, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(mutex);
+        return exists_watched.wait_for(lock, timeout, [&]
+        {
+            return std::find(exists_watched_paths.begin(), exists_watched_paths.end(), path) != exists_watched_paths.end();
+        });
+    }
 
     bool shouldDropWatches() const
     {
@@ -305,6 +319,7 @@ public:
         {
             std::lock_guard lock(control->mutex);
             control->exists_watched_paths.push_back(path);
+            control->exists_watched.notify_all();
         }
         auto forwarded_watch = control->shouldDropWatches() ? Coordination::WatchCallbackPtrOrEventPtr{} : watch;
         control->recordWatch(forwarded_watch);

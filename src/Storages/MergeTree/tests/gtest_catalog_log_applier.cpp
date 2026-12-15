@@ -489,6 +489,8 @@ TEST(CatalogLogTailer, TailsWithExistsWatchOnNextNodeNeverListOnLog)
     EXPECT_EQ(h3, 7ULL);
     EXPECT_EQ(e3, 7ULL);
     ASSERT_EQ(tailer.waitForPosition(7, 5000), CatalogWaitResult::Reached);
+    /// The applier may find every group above without waiting, so stop it only after it waits for the next one.
+    ASSERT_TRUE(tailer_spy->waitForExistsWatch(harness.table_paths.logEntry(8), std::chrono::seconds(5)));
 
     tailer.stop();
 
