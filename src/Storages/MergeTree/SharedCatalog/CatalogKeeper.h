@@ -3,10 +3,12 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 
 #include <Common/Logger.h>
+#include <Common/ZooKeeper/KeeperFeatureFlags.h>
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Interpreters/Context_fwd.h>
 
+#include <optional>
 #include <string_view>
 
 namespace DB::SharedCatalog
@@ -21,11 +23,24 @@ const char * catalogWriteBeforeFailPoint(CatalogWriteId write_id);
 /// The Class A (`_after`) failpoint name of `write_id` (for example `scmt_m_insert_after`).
 const char * catalogWriteAfterFailPoint(CatalogWriteId write_id);
 
+/// Throws `SUPPORT_IS_DISABLED` naming the missing feature unless Keeper has every feature the protocol requires
+/// (`CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS`, protocol section 2). A catalog node does not start without them.
+void checkRequiredKeeperFeatures(const ZooKeeperWithFaultInjection & zk);
+
+/// The first optional Keeper feature that a request of `ops` needs and the Keeper of `zk` does not have. Keeper answers
+/// such a request by dropping the session, which looks like an unknown outcome and would be retried.
+std::optional<KeeperFeatureFlag> findMissingKeeperFeature(const ZooKeeperWithFaultInjection & zk, const Coordination::Requests & ops);
+
+/// The message of the exception for `feature`, missing for `operation`.
+String missingKeeperFeatureMessage(std::string_view operation, KeeperFeatureFlag feature);
+
 /// Executes a catalog `multi` through `ZooKeeperWithFaultInjection` with automatic Class B (`scmt_{w}_before`)
 /// and Class A (`scmt_{w}_after`) failpoints (design/fault-injection-test-plan.md section 1, work item `P1.21`).
 ///
 /// `_before` throws `ZCONNECTIONLOSS` before the request reaches Keeper; `_after` throws `ZOPERATIONTIMEOUT` after
 /// Keeper returned `ZOK` (applied with lost response).
+///
+/// Throws `SUPPORT_IS_DISABLED`, without sending anything, if `findMissingKeeperFeature` finds a missing feature.
 Coordination::Error catalogTryMulti(
     CatalogWriteId write_id,
     ZooKeeperWithFaultInjection & zk,

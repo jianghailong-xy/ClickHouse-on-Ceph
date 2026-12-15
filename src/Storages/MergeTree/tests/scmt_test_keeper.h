@@ -11,13 +11,16 @@
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 
 #include <Common/Exception.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
+#include <Common/ZooKeeper/KeeperFeatureFlags.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/UUID.h>
 
 #include <mutex>
+#include <span>
 
 namespace scmt_test
 {
@@ -134,11 +137,70 @@ struct SpySessionControl
     }
 };
 
+/// The features that the Keeper of the harness does not have, for all its sessions. As ClickHouse Keeper does
+/// (`KeeperTCPHandler`: `Unsupported operation`), a `multi` with a request that needs one drops the session, and the
+/// client sees `ZCONNECTIONLOSS`.
+struct DisabledKeeperFeatures
+{
+    mutable std::mutex mutex;
+    SetWithMemoryTracking<KeeperFeatureFlag> disabled;
+    size_t unsupported_requests = 0;
+
+    void disable(KeeperFeatureFlag feature)
+    {
+        std::lock_guard lock(mutex);
+        disabled.insert(feature);
+    }
+
+    void enableAll()
+    {
+        std::lock_guard lock(mutex);
+        disabled.clear();
+    }
+
+    bool isDisabled(KeeperFeatureFlag feature) const
+    {
+        std::lock_guard lock(mutex);
+        return disabled.contains(feature);
+    }
+
+    size_t unsupportedRequests() const
+    {
+        std::lock_guard lock(mutex);
+        return unsupported_requests;
+    }
+
+    bool refuses(std::span<const Coordination::RequestPtr> requests)
+    {
+        std::lock_guard lock(mutex);
+        for (const auto & request : requests)
+        {
+            const auto * create = dynamic_cast<const Coordination::CreateRequest *>(request.get());
+            const auto * check = dynamic_cast<const Coordination::CheckRequest *>(request.get());
+            const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(request.get());
+            if ((create && create->not_exists && disabled.contains(KeeperFeatureFlag::CREATE_IF_NOT_EXISTS))
+                || (check && check->not_exists && disabled.contains(KeeperFeatureFlag::CHECK_NOT_EXISTS))
+                || (check && check->stat_to_check && disabled.contains(KeeperFeatureFlag::CHECK_STAT))
+                || (remove && remove->try_remove && disabled.contains(KeeperFeatureFlag::TRY_REMOVE))
+                || (dynamic_cast<const Coordination::RemoveRecursiveRequest *>(request.get())
+                    && disabled.contains(KeeperFeatureFlag::REMOVE_RECURSIVE)))
+            {
+                ++unsupported_requests;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 class SpyKeeper final : public Coordination::IKeeper
 {
 public:
-    SpyKeeper(std::shared_ptr<Coordination::TestKeeper> backend_, std::shared_ptr<SpySessionControl> control_)
-        : backend(std::move(backend_)), control(std::move(control_))
+    SpyKeeper(
+        std::shared_ptr<Coordination::TestKeeper> backend_,
+        std::shared_ptr<SpySessionControl> control_,
+        std::shared_ptr<DisabledKeeperFeatures> features_)
+        : backend(std::move(backend_)), control(std::move(control_)), features(std::move(features_))
     {
     }
 
@@ -154,7 +216,7 @@ public:
     int64_t getConnectionXid() const override { return backend->getConnectionXid(); }
     int64_t getSessionID() const override { return backend->getSessionID(); }
     int64_t getLastZXIDSeen() const override { return backend->getLastZXIDSeen(); }
-    bool isFeatureEnabled(KeeperFeatureFlag flag) const override { return backend->isFeatureEnabled(flag); }
+    bool isFeatureEnabled(KeeperFeatureFlag flag) const override { return !features->isDisabled(flag) && backend->isFeatureEnabled(flag); }
     const KeeperFeatureFlags * getKeeperFeatureFlags() const override { return backend->getKeeperFeatureFlags(); }
 
     void finalize(const String &) override
@@ -367,6 +429,14 @@ public:
             callback(resp);
             return;
         }
+        if (features->refuses(requests))
+        {
+            control->expireSession();
+            Coordination::MultiResponse resp;
+            resp.error = Coordination::Error::ZCONNECTIONLOSS;
+            callback(resp);
+            return;
+        }
         for (const auto & req : requests)
         {
             if (control->shouldExpireAfterMulti(req->getPath()))
@@ -412,6 +482,7 @@ public:
 private:
     std::shared_ptr<Coordination::TestKeeper> backend;
     std::shared_ptr<SpySessionControl> control;
+    std::shared_ptr<DisabledKeeperFeatures> features;
 };
 
 struct SharedKeeperHarness
@@ -420,6 +491,7 @@ struct SharedKeeperHarness
     const UUID table_uuid = makeUUID("table-1");
     const CatalogTablePaths table_paths{CatalogPaths::tablePath(catalog_root, table_uuid)};
     std::shared_ptr<Coordination::TestKeeper> backend;
+    std::shared_ptr<DisabledKeeperFeatures> features = std::make_shared<DisabledKeeperFeatures>();
     std::shared_ptr<SpySessionControl> writer_control;
     zkutil::ZooKeeperPtr writer_zk;
 
@@ -430,14 +502,14 @@ struct SharedKeeperHarness
         backend = std::make_shared<Coordination::TestKeeper>(args);
         writer_control = std::make_shared<SpySessionControl>();
         writer_zk = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
-            std::make_unique<SpyKeeper>(backend, writer_control));
+            std::make_unique<SpyKeeper>(backend, writer_control, features));
     }
 
     std::pair<zkutil::ZooKeeperPtr, std::shared_ptr<SpySessionControl>> newSession() const
     {
         auto ctrl = std::make_shared<SpySessionControl>();
         auto zk = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
-            std::make_unique<SpyKeeper>(backend, ctrl));
+            std::make_unique<SpyKeeper>(backend, ctrl, features));
         return {std::move(zk), std::move(ctrl)};
     }
 
