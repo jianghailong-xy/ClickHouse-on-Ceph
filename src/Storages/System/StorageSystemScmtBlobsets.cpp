@@ -3,6 +3,7 @@
 
 #include <Columns/ColumnString.h>
 #include <Core/UUID.h>
+#include <IO/ReadHelpers.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -38,7 +39,7 @@ ColumnsDescription StorageSystemScmtBlobsets::getColumnsDescription()
     };
 }
 
-void StorageSystemScmtBlobsets::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
+void StorageSystemScmtBlobsets::fillData(MutableColumns & res_columns, ContextPtr, const ActionsDAG::Node *, std::vector<UInt8>) const
 {
     const auto node = SharedCatalog::CatalogNode::getIfStarted();
     if (!node)
@@ -56,8 +57,7 @@ void StorageSystemScmtBlobsets::fillData(MutableColumns & res_columns, ContextPt
     {
         const auto blobset_uuid = parseFromString<UUID>(name);
         String data;
-        if (zookeeper->tryGet(SharedCatalog::CatalogPaths::blobsetPath(node->root(), blobset_uuid), data)
-            == Coordination::Error::ZNONODE)
+        if (!zookeeper->tryGet(SharedCatalog::CatalogPaths::blobsetPath(node->root(), blobset_uuid), data))
             continue; /// GC removed it between the listing and the read.
         const auto record = SharedCatalog::BlobsetRecord::parse(data);
 

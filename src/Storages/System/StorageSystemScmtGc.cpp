@@ -50,7 +50,7 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
     };
 }
 
-void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
+void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, const ActionsDAG::Node *, std::vector<UInt8>) const
 {
     const auto node = SharedCatalog::CatalogNode::getIfStarted();
     if (!node)
