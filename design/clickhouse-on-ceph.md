@@ -13,6 +13,10 @@ changes, the open items left for P0, and the items to be verified.
 Goals:
 
 1. **G1 — Native RADOS storage.** Part files are written to and read from Ceph through librados, without RGW.
+   The delivered system needs no S3 service: every read, write, and delete of part data, manifests, and the
+   catalog's objects in shared storage (journals, snapshots, GC state), by query and insert nodes, merge nodes, and
+   garbage collection, goes directly to the Ceph data and meta pools through librados (section 4.3). The `s3` and
+   `local_blob_storage` backends stay supported, as an option and for tests (plan item `P6.7`).
 2. **G2 — Elastic shards.** The number of shards can be increased or decreased online, without copying table data.
 3. **G3 — Compaction as a service.** Merges and mutations run on dedicated nodes, independently scalable, instead
    of inside the query-serving nodes.
@@ -38,7 +42,8 @@ Implementing the goals independently on top of `ReplicatedMergeTree` leads to th
 All three become tractable if **data and its part catalog live in shared storage, and query nodes are stateless
 compute over that catalog**:
 
-- An object storage (S3/MinIO today, RADOS with G1) is the data plane.
+- Ceph, reached directly through librados (G1), is the data plane of the delivered system, which needs no S3
+  service. The catalog is first built on S3/MinIO and `local_blob_storage`, which stay supported as options.
 - A **shared part catalog** in Keeper is the single source of truth for which parts exist, ordered by a
   **catalog log**. There is no per-replica part set and no zero-copy.
 - Data can be split into **buckets**. A shard is only "the set of nodes that serves a subset of buckets for
@@ -55,17 +60,18 @@ collection protocols) first, and keeps Ceph off the critical path.
                  ┌──────────── query / insert nodes (stateless) ────────────┐
    clients ──►   │  node-1 (buckets 0..7)     node-2 (8..15)     node-3 ...  │
                  └──────┬──────────────────────────┬──────────────────────────┘
-                        │ catalog log / commits    │ part data (object storage, local FS cache)
+                        │ catalog log / commits    │ part data, manifests, journals (librados)
                         ▼                          ▼
                  ┌──────────────┐          ┌─────────────────────────────────┐
-                 │ ClickHouse   │◄────────►│ object storage                  │
-                 │ Keeper       │          │ RADOS: meta pool (replicated) + │
-                 │ - catalog log│          │        data pool (repl. or EC)  │
-                 │ - blobsets   │          │ or S3 / MinIO                   │
-                 │ - bucket map │          └─────────────────────────────────┘
-                 │ - merge queue│                    ▲
-                 └──────▲───────┘                    │
-                        │ assignments / commits      │ read sources, write result
+                 │ ClickHouse   │          │ Ceph, through librados (no S3)  │
+                 │ Keeper       │          │ meta pool (replicated) +        │
+                 │ - catalog log│          │ data pool (repl. or EC)         │
+                 │ - blobsets   │          │ (S3 / MinIO, local_blob_storage:│
+                 │ - bucket map │          │  development and tests)         │
+                 │ - merge queue│          └─────────────────────────────────┘
+                 └──────▲───────┘                    ▲
+                        │                            │
+                        │ assignments / commits      │ librados: read sources, write result
                  ┌──────┴────────────────────────────┴───┐
                  │ merge nodes: `clickhouse-server` with  │
                  │ role `merge_worker` (no query serving) │
@@ -1548,6 +1554,16 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Delivered system without S3 (2026-12-16)
+
+- The owner stated on 2026-12-16 that the delivered system works without S3 and that all its shared-storage I/O goes
+  directly through librados. Goal G1 (section 1) and the overview of section 2 now say so: query and insert nodes,
+  merge nodes, and garbage collection read, write, and delete part data in the data pool, and manifests, journals,
+  snapshots, and GC state in the meta pool (sections 4.3, 5.3, 5.15), with no RADOS Gateway, MinIO, or `s3` disk.
+- The `s3` and `local_blob_storage` backends stay supported, as an option and for tests; the catalog is still built
+  on them first. No protocol, decision, or interface changes.
+- Plan item `P6.7` proves it: the whole engine on a Ceph cluster without any S3 service, with zero S3 requests.
 
 ### Changes in the check of optional Keeper features (2026-12-15)
 
