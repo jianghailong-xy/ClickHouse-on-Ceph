@@ -29,34 +29,33 @@ flowchart TB
         gcl["GC leader<br/>(elected among them)"]
     end
 
-    subgraph workers["Merge workers: server role merge_worker"]
-        mw["Merge worker<br/>(no client ports)"]
-    end
-
     subgraph keeper["ClickHouse Keeper"]
         cat["Shared catalog<br/>catalog log = list of parts,<br/>blobsets and their references,<br/>bucket map"]
         mq["Merge queue and leases<br/>(planned)"]
     end
 
     subgraph storage["Object storage: one copy of the data"]
-        direction LR
         s3["S3 API: RADOS Gateway,<br/>MinIO or another S3-compatible store"]
         pools[("Ceph pools<br/>data pool + meta pool")]
     end
 
+    subgraph workers["Merge workers: server role merge_worker"]
+        mw["Merge worker<br/>(no client ports)"]
+    end
+
     clients -->|"INSERT, SELECT"| qn
-    qn -->|"insert 1: write data objects<br/>(s3 disk)"| s3
+    qn -->|"insert 1: write data objects (s3 disk)"| s3
     qn -->|"insert 2: commit parts"| cat
-    cat -->|"select 1: read the catalog"| qn
-    s3 -->|"select 2: read part data"| qn
+    qn -->|"select 1: read the catalog"| cat
+    qn -->|"select 2: read part data"| s3
     gcl -->|"GC: find unreferenced blobsets"| cat
     gcl -->|"GC: delete unreferenced objects"| s3
     s3 ---|"the RADOS Gateway stores in"| pools
 
     qn -.->|"rados disk: librados<br/>directly to the pools (planned)"| pools
-    mq -.->|"merge assignment (planned)"| mw
-    mw -.->|"read sources, write merged part (planned)"| s3
-    mw -.->|"commit merge (planned)"| cat
+    mq <-.->|"take assignments (planned)"| mw
+    cat <-.->|"commit merges (planned)"| mw
+    s3 <-.->|"read sources, write merged part (planned)"| mw
 
     classDef planned stroke-dasharray: 6 4
     class mq planned
