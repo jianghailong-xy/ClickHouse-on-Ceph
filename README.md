@@ -209,6 +209,7 @@ separate read-only, writer, and garbage collection users per tenant.
                 <client_name>client.clickhouse</client_name>
                 <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
                 <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
             </ceph>
         </disks>
     </storage_configuration>
@@ -223,8 +224,12 @@ INSERT INTO ceph_test SELECT number, toString(number) FROM numbers(1000);
 SELECT disk_name, count() FROM system.parts WHERE table = 'ceph_test' AND active GROUP BY disk_name;
 ```
 
-`meta_pool` is optional for `MergeTree` and `ReplicatedMergeTree`; `SharedCatalogMergeTree` on a `rados` disk will
-need it for its manifests, journals, and snapshots (plan items `P1R.13`, `P1R.14`). Of the Ceph options, only `data_pool` is required. `mon_host` can replace `ceph_conf`. `namespace_prefix` and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `meta_pool`, `stripe_size`, `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
+`data_pool` and `meta_pool` take the names of the pools created in [Preparing Ceph](#preparing-ceph). Of the Ceph
+options, only `data_pool` is required. `meta_pool` is optional for `MergeTree` and `ReplicatedMergeTree`, which do not
+use it; `SharedCatalogMergeTree` on a `rados` disk will need it for its manifests, journals, and snapshots (plan items
+`P1R.13`, `P1R.14`). Both pools use the same RADOS namespace. `mon_host` can replace `ceph_conf`. `namespace_prefix`
+and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `stripe_size`,
+`max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
 
 ## Using `SharedCatalogMergeTree`
 
