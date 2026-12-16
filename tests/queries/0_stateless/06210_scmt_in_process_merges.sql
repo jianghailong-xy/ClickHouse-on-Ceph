@@ -11,6 +11,8 @@ SET max_insert_threads = 1, optimize_on_insert = 0, async_insert = 0;
 SET insert_keeper_fault_injection_probability = 0, scmt_keeper_fault_injection_probability = 0;
 SET optimize_throw_if_noop = 1, optimize_skip_merged_partitions = 0;
 SET parts_to_delay_insert = 0, parts_to_throw_insert = 0;
+-- Pin `log_queries = 1` so `DelayedInserts` assertions find the inserts in `system.query_log` under randomized settings.
+SET log_queries = 1;
 
 DROP TABLE IF EXISTS scmt_opt SYNC;
 DROP TABLE IF EXISTS scmt_repl SYNC;
@@ -168,8 +170,8 @@ CREATE TABLE scmt_bp (k UInt64)
 ENGINE = SharedCatalogMergeTree ORDER BY k
 SETTINGS disk = 'local_disk_2', parts_to_delay_insert = 1, parts_to_throw_insert = 3, max_delay_to_insert = 1, min_delay_to_insert_ms = 50;
 SYSTEM STOP MERGES scmt_bp;
-INSERT INTO scmt_bp VALUES (1) /* scmt_bp_no_delay */;
-INSERT INTO scmt_bp VALUES (2) /* scmt_bp_delay */;
+INSERT /* scmt_bp_no_delay */ INTO scmt_bp VALUES (1);
+INSERT /* scmt_bp_delay */ INTO scmt_bp VALUES (2);
 INSERT INTO scmt_bp VALUES (3);
 INSERT INTO scmt_bp VALUES (4); -- { serverError TOO_MANY_PARTS }
 SYSTEM START MERGES scmt_bp;
