@@ -1341,6 +1341,14 @@ void StorageSharedCatalogMergeTree::throwNotImplemented(const char * operation) 
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not implemented yet for {}", operation, getName());
 }
 
+void StorageSharedCatalogMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+        "Backup of the data of {} is not implemented yet (work item P5.5): it would save only the table definition. "
+        "Use the `structure_only` setting to back up the definition alone",
+        getStorageID().getNameForLogs());
+}
+
 void StorageSharedCatalogMergeTree::alter(const AlterCommands &, ContextPtr, AlterLockHolder &, DDLGuardPtr &)
 {
     /// The catalog log is authoritative for the metadata of the table (design section 9.2).

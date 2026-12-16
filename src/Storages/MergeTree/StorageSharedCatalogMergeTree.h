@@ -304,6 +304,10 @@ private:
 
     std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
 
+    /// The data of the table is not backed up yet (work item `P5.5`): `BACKUP` would save only the table definition and
+    /// report success. A `structure_only` backup does not call this.
+    void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
+
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
