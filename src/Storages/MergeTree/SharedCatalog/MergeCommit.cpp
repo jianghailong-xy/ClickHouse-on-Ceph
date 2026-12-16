@@ -20,6 +20,7 @@
 
 namespace DB::FailPoints
 {
+    extern const char scmt_m_merge_late[];
     extern const char scmt_m_merge_leader_lost[];
 }
 
@@ -255,6 +256,8 @@ MergeCommitResult MergeCommit::run()
     bool outcome_unknown = false;
     bool lost_copy_possible = false;
     bool lost_scheduler_leadership = false;
+    std::optional<Coordination::Requests> late_copy;
+    std::optional<MergeCommitResult> result;
 
     for (size_t iteration = 0;; ++iteration)
     {
@@ -285,7 +288,8 @@ MergeCommitResult MergeCommit::run()
                         LOG_INFO(log, "The merge commit {} of blobset {} did not apply yet, re-issuing it", request.commit_id, request.blobset.id());
                         break;
                     case GuardState::Applied:
-                        return resultFromApplier();
+                        result = resultFromApplier();
+                        break;
                     case GuardState::Abandoned:
                         throw Exception(ErrorCodes::ABORTED,
                             "Blobset {} was abandoned, the merge was not applied", request.blobset.id());
@@ -293,8 +297,11 @@ MergeCommitResult MergeCommit::run()
                         if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running && !tailer.lookupRegisteredCommit(request.commit_id))
                             throw Exception(ErrorCodes::ABORTED,
                                 "Blobset {} was abandoned and removed, the merge was not applied", request.blobset.id());
-                        return resultFromApplier();
+                        result = resultFromApplier();
+                        break;
                 }
+                if (result)
+                    break;
                 outcome_unknown = false;
             }
 
@@ -303,6 +310,15 @@ MergeCommitResult MergeCommit::run()
             if (!missing_feature)
             {
                 sent = true;
+                if (!late_copy && !lost_copy_possible)
+                {
+                    fiu_do_on(FailPoints::scmt_m_merge_late,
+                    {
+                        /// The `multi` is sent, but Keeper applies it only later (K12): to the committer it is lost.
+                        late_copy = ops;
+                        throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of M-MERGE");
+                    });
+                }
                 code = catalogTryMulti(CatalogWriteId::MMerge, *zookeeper, ops, responses);
             }
         }
@@ -331,7 +347,10 @@ MergeCommitResult MergeCommit::run()
         }
 
         if (code == Coordination::Error::ZOK)
-            return resultFromResponses(responses);
+        {
+            result = resultFromResponses(responses);
+            break;
+        }
 
         const size_t failed = zkutil::getFailedOpIndex(code, responses);
         const OpKind kind = op_kinds.at(failed);
@@ -432,6 +451,20 @@ MergeCommitResult MergeCommit::run()
         }
         throw zkutil::KeeperException::fromPath(code, failed_path);
     }
+
+    if (late_copy)
+    {
+        /// The lost copy arrives after the re-issued commit succeeded: its guard (`COMMIT-BLOBSET` v0 -> v1) and
+        /// consumed source parts (`v0`) already moved, so it must fail without committing a second group.
+        Coordination::Responses late_responses;
+        const auto late_code = catalogTryMulti(CatalogWriteId::MMerge, *get_zookeeper(), *late_copy, late_responses);
+        if (late_code == Coordination::Error::ZOK)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The late copy of merge commit {} applied after the merge was resolved", request.commit_id);
+        LOG_INFO(log, "The late copy of merge commit {} failed as expected: {} on {}",
+            request.commit_id, late_code, (*late_copy)[zkutil::getFailedOpIndex(late_code, late_responses)]->getPath());
+    }
+
+    return *result;
 }
 
 }
