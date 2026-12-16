@@ -26,6 +26,8 @@
 #include <Core/UUID.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 #include <Parsers/ExpressionElementParsers.h>
 #include <Parsers/parseQuery.h>
 #include <base/scope_guard.h>
@@ -82,7 +84,14 @@ struct MergeCommitEnv
         registry.emplace(root, "merge-node-1", "proc-1", "host", "query");
         registry->start(raw_getter);
 
-        harness.bootstrapTable();
+        const String table_metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k";
+        harness.bootstrapTable(table_metadata);
+        /// `checkCatalog` expects `T/metadata` serialized as `(format_version, binary_string)` at Keeper version 0.
+        WriteBufferFromOwnString metadata_record;
+        writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), metadata_record);
+        writeStringBinary(table_metadata, metadata_record);
+        harness.writer_zk->remove(paths.metadata(), 0);
+        harness.writer_zk->create(paths.metadata(), metadata_record.str(), zkutil::CreateMode::Persistent);
         harness.writer_zk->createIfNotExists(paths.root + "/merges", "");
         harness.writer_zk->createIfNotExists(paths.mergeQueue(), "");
         harness.writer_zk->createIfNotExists(paths.root + "/leaders", "");
@@ -218,6 +227,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     CatalogState state;
     CatalogLogHeader create = scmt_test::makeHeader(CatalogLogGroupType::CreateTable, "create");
     create.metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k";
+    create.catalog_format = CATALOG_FORMAT_VERSION;
     state.applyGroup(0, create, {});
 
     CatalogLogHeader add = scmt_test::makeHeader(CatalogLogGroupType::AddParts, "add1");
@@ -260,6 +270,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
 
     /// Seq 1 = header, seq 2..9 = parts (`p_part3` at seq 9 -> block/data_version 18).
     VectorWithMemoryTracking<CatalogPartRecord> group1_parts{p1, p2, p3_merging, p4, p5_diff_proj, p6_diff_bucket, p7_blocked, p_part3};
+    add.part_count = group1_parts.size();
     state.applyGroup(1, add, group1_parts);
 
     /// Add a pending mutation at header_seq = 10 (version = 20) scoped to partition "3"
@@ -277,6 +288,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     p8_after_mut_p3.creation_time_sec = 210;
     p8_after_mut_p3.projections = {"pr1"};
     VectorWithMemoryTracking<CatalogPartRecord> group3_parts{p8_after_mut_p3};
+    add2.part_count = group3_parts.size();
     state.applyGroup(11, add2, group3_parts); /// seq 12 -> block/data_version 24 (> 20, < 26)
 
     CatalogLogHeader mut_all = scmt_test::makeHeader(CatalogLogGroupType::Mutation, "mut-all");
@@ -292,6 +304,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     p9_after_all.creation_time_sec = 220;
     p9_after_all.projections = {"pr1"};
     VectorWithMemoryTracking<CatalogPartRecord> group5_parts{p9_after_all};
+    add3.part_count = group5_parts.size();
     state.applyGroup(14, add3, group5_parts); /// seq 15 -> block/data_version 30 (> 26)
 
     ASSERT_EQ(state.pendingMutations().size(), 2u);
@@ -643,13 +656,13 @@ TEST(SharedCatalogMerge, MergeCommitConflictsAndFaultClasses)
             }
             catch (...)
             {
-                /// Terminated in 2 `multi` calls + 1 guard recheck, well below `max_retries = 10`.
+                /// Terminated in 5 `get_zookeeper()` calls (buildOps + 2 multi tries + guard recheck + abandonOwn), well below `max_retries = 10`.
                 observed_attempts = gk_calls.load();
                 throw;
             }
         });
         EXPECT_EQ(err, ErrorCodes::ABORTED);
-        EXPECT_EQ(observed_attempts, 4u);
+        EXPECT_EQ(observed_attempts, 5u);
         EXPECT_EQ(env.logEntriesCount(), entries_before);
         env.assertBlobsetAbandoned(bs);
         env.assertCleanCatalog();
@@ -715,9 +728,12 @@ TEST(SharedCatalogMerge, MergeCommitConflictsAndFaultClasses)
         auto bs = Blobset::create(*zk, env.root, *env.registry, env.harness.table_uuid, "merge", "local", "");
         CatalogState stale_state = env.tailer->stateSnapshot();
 
-        /// Simulate a layout bump in Keeper so `check T/layout_version` fails while sources are untouched.
+        /// Simulate a layout bump in Keeper so `check T/layout_version` fails while sources are untouched, then restore version 0.
         env.harness.writer_zk->set(env.paths.layoutVersion(), "1");
-        auto scope_restore = make_scope_guard([&] { env.harness.writer_zk->set(env.paths.layoutVersion(), ""); });
+        SCOPE_EXIT({
+            env.harness.writer_zk->remove(env.paths.layoutVersion());
+            env.harness.writer_zk->create(env.paths.layoutVersion(), "", zkutil::CreateMode::Persistent);
+        });
 
         MergeCommit commit(
             env.makeMergeRequest(bs, stale_state, {merged_late, u5}, "p", b1, b5, 3, scmt_test::makeUUID("m-layout"), candidate),
