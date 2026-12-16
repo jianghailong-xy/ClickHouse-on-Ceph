@@ -193,7 +193,8 @@ struct MergeCommitEnv
         EXPECT_EQ(Blobset::parseState(data), BlobsetState::Abandoned);
         EXPECT_EQ(stat.version, 1);
         EXPECT_FALSE(zk->exists(CatalogPaths::blobsetRefsPath(root, bs.id())));
-        EXPECT_FALSE(zk->exists(CatalogPaths::nodeAttemptPath(root, registry->nodeId(), bs.id())));
+        /// `M-ABANDON-OWN` leaves the attempt entry so GC step 3 (`M-GC-REMOVE-BLOBSET`) collects the abandoned blobset's objects and clears it.
+        EXPECT_TRUE(zk->exists(CatalogPaths::nodeAttemptPath(root, registry->nodeId(), bs.id())));
     }
 
     void assertCleanCatalog() const
@@ -403,6 +404,7 @@ TEST(SharedCatalogMerge, MergeCommitHappyPathsAndAssignmentCleanup)
         MergeCommit commit(std::move(req), env.getter(), *env.tailer, /*max_retries=*/ 5);
         const auto res = commit.run();
         EXPECT_GT(res.position, 0u);
+        EXPECT_FALSE(zk->exists(CatalogPaths::nodeAttemptPath(env.root, env.registry->nodeId(), bs.id())));
         EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
 
         const auto new_state = env.tailer->stateSnapshot();
@@ -434,6 +436,7 @@ TEST(SharedCatalogMerge, MergeCommitHappyPathsAndAssignmentCleanup)
         MergeCommit commit(std::move(req), env.getter(), *env.tailer, /*max_retries=*/ 5);
         const auto res = commit.run();
         EXPECT_GT(res.position, 0u);
+        EXPECT_FALSE(zk->exists(CatalogPaths::nodeAttemptPath(env.root, env.registry->nodeId(), bs.id())));
         EXPECT_FALSE(env.harness.writer_zk->exists(assignment_path));
         EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
         EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);

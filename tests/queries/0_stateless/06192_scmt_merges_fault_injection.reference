@@ -1,0 +1,33 @@
+-- 1. background merge convergence without OPTIMIZE
+background converged: 1	1
+6	15
+-- 2. scheduler eligibility and leader election
+1
+NOT_A_LEADER
+1
+NOT_A_LEADER
+1
+-- 3. blob, manifest, and commit failpoints (after_blob_write, after_manifest_write, _before, _after, _late)
+after_blob_write: bs A+, log_delta 0, rows 2
+after_manifest_write: bs A+, log_delta 0, rows 2
+m_merge_before: log_delta 2, parts 1	1, sum 2	601
+m_merge_after: log_delta 2, parts 1	1, sum 2	801
+m_merge_late: log_delta 2, parts 1	1, sum 2	1001
+-- 4. GC collects old merged source parts and abandoned merge blobsets while keeping merged result
+abandoned_bs_1 after GC: -0
+abandoned_bs_2 after GC: -0
+src_bs_3 after GC: -0
+merged_res_bs_3 intact: C+
+2	601
+R1 violations	0
+IBS1 violations	0
+-- 5. scmt_m_merge_leader_lost races (candidate removal, DROP PARTITION, DROP PART, concurrent INSERT, TRUNCATE)
+leader_lost: ABORTED, log_delta 0, rows 2
+drop_partition race: ABORTED, log_delta 1, rows 0
+drop_part race: ABORTED, log_delta 1, rows 1, sum 801
+concurrent_insert race: rc=0, rows 3, sum 2703
+truncate race: ABORTED, total_rows 0, table_fence +1
+-- 6. final GC and invariants
+remaining parts after GC: 0
+R1 violations	0
+IBS1 violations	0
