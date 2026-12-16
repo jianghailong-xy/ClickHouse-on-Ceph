@@ -122,6 +122,7 @@ public:
         size_t num_streams) override;
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
+    std::string getPostfixForTempInsertName() const override;
 
     /// A snapshot of the working set at a pinned catalog position (work item `P1.13`): see the class comment. The
     /// snapshot holds the pin until the query ends.
