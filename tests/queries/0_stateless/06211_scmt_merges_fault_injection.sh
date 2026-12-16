@@ -183,8 +183,8 @@ function start_background()
 }
 function wait_background()
 {
-    wait "$bg_pid"
-    grep -o -m1 -E "ABORTED|NOT_A_LEADER|NO_SUCH_DATA_PART|LOGICAL_ERROR|UNKNOWN_STATUS_OF_TRANSACTION" "$out_dir/bg.out" || grep -o "rc=0" "$out_dir/bg.out"
+    wait "$bg_pid" || true
+    bg_result=$(grep -o -m1 -E "ABORTED|NOT_A_LEADER|NO_SUCH_DATA_PART|LOGICAL_ERROR|UNKNOWN_STATUS_OF_TRANSACTION" "$out_dir/bg.out" || grep -o "rc=0" "$out_dir/bg.out" || true)
 }
 
 q "INSERT INTO scmt_merge_fi VALUES (1, 0)"
@@ -207,7 +207,7 @@ q "INSERT INTO scmt_merge_fi VALUES (101, 1)"
 entries=$(log_entries)
 before_bs=$(list_blobsets)
 q "SYSTEM ENABLE FAILPOINT scmt_merge_after_blob_write"
-$CLICKHOUSE_CLIENT $SETTINGS -q "OPTIMIZE TABLE scmt_merge_fi PARTITION 1 FINAL" 2>&1 | grep -o -m1 "ABORTED"
+$CLICKHOUSE_CLIENT $SETTINGS -q "OPTIMIZE TABLE scmt_merge_fi PARTITION 1 FINAL" 2>&1 | grep -q "ABORTED" || echo "FAIL: after_blob_write did not return ABORTED"
 assert_consumed scmt_merge_after_blob_write
 abandoned_bs_1=$(diff_new_blobset "$before_bs" "$(list_blobsets)")
 echo "after_blob_write: bs $(blobset_state "$abandoned_bs_1"), log_delta $(( $(log_entries) - entries )), rows $(rows_in 1)"
@@ -217,7 +217,7 @@ q "INSERT INTO scmt_merge_fi VALUES (201, 2)"
 entries=$(log_entries)
 before_bs=$(list_blobsets)
 q "SYSTEM ENABLE FAILPOINT scmt_merge_after_manifest_write"
-$CLICKHOUSE_CLIENT $SETTINGS -q "OPTIMIZE TABLE scmt_merge_fi PARTITION 2 FINAL" 2>&1 | grep -o -m1 "ABORTED"
+$CLICKHOUSE_CLIENT $SETTINGS -q "OPTIMIZE TABLE scmt_merge_fi PARTITION 2 FINAL" 2>&1 | grep -q "ABORTED" || echo "FAIL: after_manifest_write did not return ABORTED"
 assert_consumed scmt_merge_after_manifest_write
 abandoned_bs_2=$(diff_new_blobset "$before_bs" "$(list_blobsets)")
 echo "after_manifest_write: bs $(blobset_state "$abandoned_bs_2"), log_delta $(( $(log_entries) - entries )), rows $(rows_in 2)"
@@ -273,7 +273,8 @@ q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 cand=$(q "SELECT name FROM system.zookeeper WHERE path = '${table_root}/leaders/scheduler' ORDER BY name LIMIT 1")
 "${keeper_client[@]}" -q "rm '${table_root}/leaders/scheduler/${cand}'" >/dev/null
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
-echo "leader_lost: $(wait_background), log_delta $(( $(log_entries) - entries )), rows $(rows_in 6)"
+wait_background
+echo "leader_lost: ${bg_result}, log_delta $(( $(log_entries) - entries )), rows $(rows_in 6)"
 assert_consumed scmt_m_merge_leader_lost
 # Re-win scheduler leadership synchronously.
 q "OPTIMIZE TABLE scmt_merge_fi PARTITION 0 FINAL"
@@ -286,7 +287,8 @@ start_background "OPTIMIZE TABLE scmt_merge_fi PARTITION 7 FINAL"
 q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 run_node2 0 "ALTER TABLE d.scmt_merge_fi DROP PARTITION 7;"
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
-echo "drop_partition race: $(wait_background), log_delta $(( $(log_entries) - entries )), rows $(rows_in 7)"
+wait_background
+echo "drop_partition race: ${bg_result}, log_delta $(( $(log_entries) - entries )), rows $(rows_in 7)"
 assert_consumed scmt_m_merge_leader_lost
 
 q "INSERT INTO scmt_merge_fi VALUES (800, 8)"
@@ -298,7 +300,8 @@ start_background "OPTIMIZE TABLE scmt_merge_fi PARTITION 8 FINAL"
 q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 run_node2 0 "ALTER TABLE d.scmt_merge_fi DROP PART '${part_to_drop}';"
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
-echo "drop_part race: $(wait_background), log_delta $(( $(log_entries) - entries )), rows $(rows_in 8), sum $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT sum(k) FROM scmt_merge_fi WHERE p = 8")"
+wait_background
+echo "drop_part race: ${bg_result}, log_delta $(( $(log_entries) - entries )), rows $(rows_in 8), sum $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT sum(k) FROM scmt_merge_fi WHERE p = 8")"
 assert_consumed scmt_m_merge_leader_lost
 
 q "INSERT INTO scmt_merge_fi VALUES (900, 9)"
@@ -308,7 +311,8 @@ start_background "OPTIMIZE TABLE scmt_merge_fi PARTITION 9 FINAL"
 q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 run_node2 0 "INSERT INTO d.scmt_merge_fi VALUES (902, 9);"
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
-echo "concurrent_insert race: $(wait_background), rows $(rows_in 9), sum $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT sum(k) FROM scmt_merge_fi WHERE p = 9")"
+wait_background
+echo "concurrent_insert race: ${bg_result}, rows $(rows_in 9), sum $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT sum(k) FROM scmt_merge_fi WHERE p = 9")"
 assert_consumed scmt_m_merge_leader_lost
 
 tf_before=$(table_fence_version)
@@ -317,7 +321,8 @@ start_background "OPTIMIZE TABLE scmt_merge_fi PARTITION 9 FINAL"
 q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 run_node2 0 "TRUNCATE TABLE d.scmt_merge_fi;"
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
-echo "truncate race: $(wait_background), total_rows $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT count() FROM scmt_merge_fi"), table_fence +$(( $(table_fence_version) - tf_before ))"
+wait_background
+echo "truncate race: ${bg_result}, total_rows $($CLICKHOUSE_CLIENT $SETTINGS --scmt_min_catalog_version="$(log_tip)" -q "SELECT count() FROM scmt_merge_fi"), table_fence +$(( $(table_fence_version) - tf_before ))"
 assert_consumed scmt_m_merge_leader_lost
 
 echo "-- 6. final GC and invariants"

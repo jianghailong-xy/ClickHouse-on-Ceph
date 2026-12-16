@@ -63,7 +63,7 @@ SELECT count(), sum(k) FROM scmt_opt WHERE p = 1;
 OPTIMIZE TABLE scmt_opt PARTITION 3 FINAL DEDUPLICATE;
 SELECT count(), sum(k) FROM scmt_opt WHERE p = 3;
 
-OPTIMIZE TABLE scmt_opt PARTITION 4 FINAL DEDUPLICATE BY k;
+OPTIMIZE TABLE scmt_opt PARTITION 4 FINAL DEDUPLICATE BY k, p;
 SELECT count(), sum(k) FROM scmt_opt WHERE p = 4;
 
 OPTIMIZE TABLE scmt_opt FINAL;
