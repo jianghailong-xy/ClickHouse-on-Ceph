@@ -656,7 +656,7 @@ TEST(SharedCatalogMerge, MergeCommitConflictsAndFaultClasses)
         candidate = *election.candidatePath();
     }
 
-    /// 5. Concurrent `DROP PART` removes one source part -> missing `T/parts/<s_i>` -> `ABORTED` + blobset abandoned.
+    /// 5. Concurrent `DROP PART` removes one source part -> missing `T/parts/{s_i}` -> `ABORTED` + blobset abandoned.
     {
         auto zk = env.getter()();
         auto bs = Blobset::create(*zk, env.root, *env.registry, env.harness.table_uuid, "merge", "local", "");

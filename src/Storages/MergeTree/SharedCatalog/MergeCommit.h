@@ -51,13 +51,13 @@ struct MergeCommitResult
 /// with one result part, and resolves an unknown outcome per protocol section 3.6.
 ///
 /// Operations in protocol order:
-///  0. (if `scheduler_candidate_path` is set) `SCHED-FENCE`: `check T/leaders/scheduler/<c>`;
-///  1. `COMMIT-BLOBSET(b)`: `set R/blobsets/<b> v0 {state: committed}`, `remove R/nodes/<n>/attempts/<b>`;
-///  2. `FENCE-CHECK({q})`: `check-absent`/`check` of `T/fences/<q>` and `check T/table_fence v<t>`;
-///  3. `LAYOUT-CHECK`: `check T/layout_version v<l>`;
-///  4. `remove T/parts/<s_i> v0` for each source part;
-///  5. (if `assignment_name` is set) `remove T/merges/queue/<a>`;
-///  6. `ADD-PART(r, {b} ∪ R)`: `create T/parts/<r>` and `create R/blobsets/<bs>/refs/<r>`;
+///  0. (if `scheduler_candidate_path` is set) `SCHED-FENCE`: `check T/leaders/scheduler/{c}`;
+///  1. `COMMIT-BLOBSET(b)`: `set R/blobsets/{b} v0 {state: committed}`, `remove R/nodes/{n}/attempts/{b}`;
+///  2. `FENCE-CHECK({q})`: `check-absent`/`check` of `T/fences/{q}` and `check T/table_fence v{t}`;
+///  3. `LAYOUT-CHECK`: `check T/layout_version v{l}`;
+///  4. `remove T/parts/{s_i} v0` for each source part;
+///  5. (if `assignment_name` is set) `remove T/merges/queue/{a}`;
+///  6. `ADD-PART(r, {b} ∪ R)`: `create T/parts/{r}` and `create R/blobsets/{bs}/refs/{r}`;
 ///  7. `GROUP(REPLACE_PARTS {sources, assignment, blobset: b, kind}; r)`.
 ///
 /// Any definitive failure before commit abandons the attempt's blobset (`M-ABANDON-OWN`). If `M-ABANDON-OWN` finds

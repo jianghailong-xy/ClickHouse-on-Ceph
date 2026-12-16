@@ -130,11 +130,11 @@ void MergeCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     /// 3. `LAYOUT-CHECK`.
     add(zkutil::makeCheckRequest(request.paths.layoutVersion(), static_cast<int32_t>(request.basis.layout_version)), OpKind::LayoutCheck);
 
-    /// 4. For each source part: `remove T/parts/<s_i> v0`.
+    /// 4. For each source part: `remove T/parts/{s_i} v0`.
     for (const auto & src_uuid : request.source_parts)
         add(zkutil::makeRemoveRequest(request.paths.part(src_uuid), 0), OpKind::SourcePartRemove);
 
-    /// 5. With an assignment: `remove T/merges/queue/<a>`.
+    /// 5. With an assignment: `remove T/merges/queue/{a}`.
     if (request.assignment_name)
         add(zkutil::makeRemoveRequest(request.paths.mergeQueue() + "/" + *request.assignment_name, -1), OpKind::AssignmentRemove);
 
