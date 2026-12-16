@@ -39,6 +39,7 @@ public:
     ~SharedCatalogMergeTreeSink() override;
 
     String getName() const override { return "SharedCatalogMergeTreeSink"; }
+    void onStart() override;
     void consume(Chunk & chunk) override;
 
 private:
@@ -48,6 +49,8 @@ private:
     ContextPtr context;
     StorageSnapshotPtr storage_snapshot;
     LoggerPtr log;
+    std::exception_ptr too_many_parts_exception;
+    size_t num_blocks_processed = 0;
 };
 
 }

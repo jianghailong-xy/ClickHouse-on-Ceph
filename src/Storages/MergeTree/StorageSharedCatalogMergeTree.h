@@ -1,12 +1,16 @@
 #pragma once
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Storages/MergeTree/MergeSharedCatalogTask.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 
@@ -16,6 +20,7 @@ namespace DB
 namespace SharedCatalog
 {
 class BucketMapHolder;
+class CatalogLeaderElection;
 class CatalogNode;
 class CatalogLogTailer;
 class ICatalogMetaStore;
@@ -164,6 +169,25 @@ public:
     /// `table_fence` and covers every part committed before it.
     void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder &) override;
 
+    bool optimize(
+        const ASTPtr & query,
+        const StorageMetadataPtr & metadata_snapshot,
+        const ASTPtr & partition,
+        bool final,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        ContextPtr context) override;
+
+    ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
+
+    /// Evaluated on the catalog index (`CatalogState::activeParts()`), never the local working set
+    /// (`P1.18`, design section 8.5), so nodes serving a subset of buckets also enforce backpressure.
+    size_t getActivePartsCount() const override;
+    std::pair<size_t, size_t> getMaxPartsCountAndSizeForPartition() const override;
+    size_t getMaxOutdatedPartsCountForPartition() const override;
+
     /// Refuses `FREEZE` and `UNFREEZE`, delegates the rest to `MergeTreeData`.
     Pipe alterPartition(
         const StorageMetadataPtr & metadata_snapshot,
@@ -199,6 +223,7 @@ public:
 
 private:
     friend class SharedCatalogMergeTreeSink;
+    friend class MergeSharedCatalogTask;
 
     /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
     /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
@@ -286,12 +311,40 @@ private:
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
+    bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee) override;
     void attachRestoredParts(
         MutableDataPartsVector && parts,
         const ContextPtr & query_context,
         const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
     void startBackgroundMovesIfNeeded() override;
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
+
+    /// Ensures this scheduler-eligible node participates in `T/leaders/scheduler/` and returns its
+    /// own candidate path if it is currently the scheduler leader.
+    std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context);
+
+    std::expected<SharedCatalogMergeEntryPtr, SelectMergeFailure> selectPartsToMerge(
+        const StorageMetadataPtr & metadata_snapshot,
+        bool aggressive,
+        const String & partition_id,
+        bool final,
+        const String & scheduler_candidate_path,
+        std::unique_lock<std::mutex> & lock,
+        bool optimize_skip_merged_partitions = false,
+        const std::function<void()> & on_wait_for_running_merges = {});
+
+    bool merge(
+        bool aggressive,
+        const String & partition_id,
+        bool final,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        const ContextPtr & local_context,
+        TableLockHolder & table_lock_holder,
+        const ThreadGroupPtr & query_thread_group,
+        PreformattedMessage & out_disable_reason,
+        bool optimize_skip_merged_partitions);
 
     /// Commits a range drop or a part-level drop (work item `P1.14`; protocol sections 7.3, 7.7), waits until this node
     /// applied it, and brings the working set to it, so that the next query on this node does not see the dropped parts.
@@ -320,6 +373,7 @@ private:
     String disk_name;
     std::shared_ptr<SharedCatalog::ICatalogMetaStore> meta_store;
     std::shared_ptr<SharedCatalog::IPartManifestStore> manifest_store;
+    MergeTreeDataMergerMutator merger_mutator;
     /// Declared before `tailer`: the applier schedules the task until it is stopped.
     BackgroundSchedulePoolTaskHolder working_set_task;
     /// Serializes `syncWorkingSet`; guards `working_set_position`.
@@ -340,6 +394,15 @@ private:
     UInt64 bucket_map_listener_id = 0;
     double keeper_fault_injection_probability = 0.0;
     UInt64 keeper_fault_injection_seed = 0;
+
+    mutable std::mutex scheduler_election_mutex;
+    std::unique_ptr<SharedCatalog::CatalogLeaderElection> scheduler_election;
+
+    mutable std::mutex currently_merging_mutex;
+    mutable std::condition_variable currently_merging_condition;
+    SetWithMemoryTracking<UUID> currently_merging_parts;
+
+    std::atomic<bool> shutting_down{false};
 
     /// Activation (work item `P1.19`). `activateUnlocked` sets the members above and then `activated` (release); a query
     /// reads them only after it saw `activated` (acquire, `getTailer`), and they do not change until the table is
