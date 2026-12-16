@@ -75,6 +75,8 @@ $CLICKHOUSE_CLIENT -q "
     CREATE TABLE scmt_fi_fp (k UInt64, a String, b String)
     ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS disk = 'local_disk_2', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    -- Stop background merges so a merge commit cannot land between the system.parts and system.zookeeper subqueries in parts_match_keeper.
+    SYSTEM STOP MERGES scmt_fi_fp;
 "
 
 # 1. scmt_insert_before_intent: fails before M-INTENT; nothing written.

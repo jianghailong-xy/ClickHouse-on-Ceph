@@ -22,6 +22,9 @@ CREATE TABLE scmt_insert (k UInt64, p UInt8, v String, PROJECTION by_v (SELECT v
 ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k
 SETTINGS disk = 'local_disk_2';
 
+-- Stop background merges so exact part-name and part-count assertions check uncommitted-merge insert results deterministically.
+SYSTEM STOP MERGES scmt_insert;
+
 -- The engine needs an object storage disk.
 CREATE TABLE scmt_local_disk (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k; -- { serverError SUPPORT_IS_DISABLED }
 
