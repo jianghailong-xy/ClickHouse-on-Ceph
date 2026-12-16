@@ -2,6 +2,14 @@
 
 This repository is a fork of [ClickHouse](https://github.com/ClickHouse/ClickHouse) that adds native Ceph storage (a `rados` disk through `librados`), elastic shards, and merges on dedicated nodes, built around a shared-data table engine, `SharedCatalogMergeTree`. **It is in development and is not ready for production.** The official ClickHouse packages and install command do not include these changes; to use them, build this repository.
 
+IDs such as `P3.1` name work items of the [project plan](design/clickhouse-on-ceph-plan.md#3-work-breakdown).
+
+Contents: [Goals](#goals) · [Architecture](#architecture) · [Status](#status) ·
+[Building](#building-with-the-rados-disk) · [Preparing Ceph](#preparing-ceph) ·
+[Configuring a `rados` disk](#configuring-a-rados-disk) · [Using `SharedCatalogMergeTree`](#using-sharedcatalogmergetree) ·
+[`SYSTEM` statements](#server-setting-and-system-statements) · [Operations](#operations-and-status-checks) ·
+[Known limits](#known-limits) · [Testing](#testing) · [Design documents](#design-documents)
+
 ## Goals
 
 The fork has three goals:
@@ -167,6 +175,26 @@ ninja -C build clickhouse
 
 `librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. Today `SharedCatalogMergeTree` runs on `s3` and `local_blob_storage` disks, which need none of this and work in the default build. The delivered system, where the engine runs on a `rados` disk, needs the glibc build on every server.
 
+## Preparing Ceph
+
+A `rados` disk needs a data pool, optionally a meta pool, and a cephx user. As a Ceph administrator:
+
+```bash
+ceph osd pool create clickhouse-data      # replicated; `ceph osd pool create clickhouse-data erasure` also works
+ceph osd pool create clickhouse-meta      # must be replicated: it uses omap
+ceph osd pool application enable clickhouse-data rados
+ceph osd pool application enable clickhouse-meta rados
+
+umask 077
+ceph auth get-or-create client.clickhouse mon 'allow r' \
+  osd 'allow rw pool=clickhouse-data namespace="default", allow rw pool=clickhouse-meta namespace="default"' \
+  -o /etc/ceph/ceph.client.clickhouse.keyring
+```
+
+The namespace `default` is what a disk without `namespace_prefix` and `tenant` uses. Copy `ceph.conf` and the keyring
+to every ClickHouse server. The [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md) describe
+separate read-only, writer, and garbage collection users per tenant.
+
 ## Configuring a `rados` disk
 
 ```xml
@@ -187,7 +215,16 @@ ninja -C build clickhouse
 </clickhouse>
 ```
 
-Then create a `MergeTree` table with `SETTINGS disk = 'ceph'`. Of the Ceph options, only `data_pool` is required. `mon_host` can replace `ceph_conf`. `namespace_prefix` and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `meta_pool`, `stripe_size`, `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
+Then create a `MergeTree` table on the disk, and check that its parts are there:
+
+```sql
+CREATE TABLE ceph_test (id UInt64, s String) ENGINE = MergeTree ORDER BY id SETTINGS disk = 'ceph';
+INSERT INTO ceph_test SELECT number, toString(number) FROM numbers(1000);
+SELECT disk_name, count() FROM system.parts WHERE table = 'ceph_test' AND active GROUP BY disk_name;
+```
+
+`meta_pool` is optional for `MergeTree` and `ReplicatedMergeTree`; `SharedCatalogMergeTree` on a `rados` disk will
+need it for its manifests, journals, and snapshots (plan items `P1R.13`, `P1R.14`). Of the Ceph options, only `data_pool` is required. `mon_host` can replace `ceph_conf`. `namespace_prefix` and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `meta_pool`, `stripe_size`, `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
 
 ## Using `SharedCatalogMergeTree`
 
@@ -298,6 +335,28 @@ The [previous section](#server-setting-and-system-statements) describes these st
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
+
+## Testing
+
+The tests of the `rados` disk need a glibc build with `ENABLE_RADOS` (see [Building](#building-with-the-rados-disk))
+and a Ceph cluster. `setup_ceph.sh` starts a single-host cluster on 127.0.0.1, with Ceph's own daemons if they are
+installed, otherwise in Docker, and writes `ceph.conf` and the keyrings to `/etc/ceph`. As root:
+
+```bash
+ci/jobs/scripts/functional_tests/setup_ceph.sh            # stop it with: setup_ceph.sh --stop
+tests/config/install.sh /etc/clickhouse-server /etc/clickhouse-client --rados
+```
+
+Then start the server and run the tests:
+
+```bash
+tests/clickhouse-test --rados rados        # stateless tests of the `rados` disk (tagged `rados`)
+tests/clickhouse-test scmt                 # stateless tests of `SharedCatalogMergeTree`
+tests/clickhouse-test --replace-merge-tree-engine SharedCatalogMergeTree   # the whole stateless suite on the engine
+python -m ci.praktika run "integration" --test test_rados_disk            # integration tests on Ceph
+```
+
+The `SharedCatalogMergeTree` tests also run without Ceph, on the default build and test configuration.
 
 ## Design documents
 
