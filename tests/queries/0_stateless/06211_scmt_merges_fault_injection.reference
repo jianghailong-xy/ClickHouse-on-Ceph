@@ -2,8 +2,9 @@
 background converged: 1	1
 6	15
 -- 2. scheduler eligibility and leader election
-1
 NOT_A_LEADER
+sole_eligible_0_log_delta 0
+sole_eligible_1_log_delta 2
 1
 NOT_A_LEADER
 1

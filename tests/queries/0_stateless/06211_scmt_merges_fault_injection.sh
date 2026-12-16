@@ -31,6 +31,8 @@ cleanup()
 }
 trap cleanup EXIT
 
+# Pin `async_insert = 0` (until `P1.10`), `insert_deduplicate = 1`, single-part inserts (`max_insert_threads = 1`, `optimize_on_insert = 0`),
+# zero random Keeper fault injection (this test injects explicit failpoints), and strict `OPTIMIZE` no-op checks under randomized settings.
 SETTINGS="--async_insert=0 --insert_deduplicate=1 --max_insert_threads=1 --optimize_on_insert=0 --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 --optimize_throw_if_noop=1 --optimize_skip_merged_partitions=0"
 
 function q()
@@ -189,10 +191,23 @@ function wait_background()
 
 q "INSERT INTO scmt_merge_fi VALUES (1, 0)"
 q "INSERT INTO scmt_merge_fi VALUES (2, 0)"
+entries=$(log_entries)
+q "DETACH TABLE scmt_merge_fi SYNC"
+# Sole node with scheduler_eligible = 0 must NOT elect itself leader even with zero other candidates.
+run_node2 0 "OPTIMIZE TABLE d.scmt_merge_fi PARTITION 0 FINAL;" 2>&1 | grep -o -m1 "NOT_A_LEADER"
+echo "sole_eligible_0_log_delta $(( $(log_entries) - entries ))"
+# Sole node with scheduler_eligible = 1 elects itself leader and commits the merge.
+run_node2 1 "OPTIMIZE TABLE d.scmt_merge_fi PARTITION 0 FINAL;"
+echo "sole_eligible_1_log_delta $(( $(log_entries) - entries ))"
+# Ensure node2's ephemeral scheduler candidate is gone before node1 re-attaches and claims leadership.
+for _ in $(seq 1 100); do
+    [ "$(q "SELECT count() FROM system.zookeeper WHERE path = '${table_root}/leaders/scheduler'")" == "0" ] && break
+    sleep 0.1
+done
+q "ATTACH TABLE scmt_merge_fi"
 q "OPTIMIZE TABLE scmt_merge_fi PARTITION 0 FINAL"
 q "SELECT count() FROM system.zookeeper WHERE path = '${table_root}/leaders/scheduler'"
-run_node2 0 "OPTIMIZE TABLE d.scmt_merge_fi PARTITION 0 FINAL;" 2>&1 | grep -o -m1 "NOT_A_LEADER"
-q "SELECT count() FROM system.zookeeper WHERE path = '${table_root}/leaders/scheduler'"
+# While node1 holds leadership, an eligible node2 loses the election and fails with NOT_A_LEADER.
 run_node2 1 "OPTIMIZE TABLE d.scmt_merge_fi PARTITION 0 FINAL;" 2>&1 | grep -o -m1 "NOT_A_LEADER"
 # Ensure node2's ephemeral scheduler candidate is gone after exit.
 for _ in $(seq 1 100); do

@@ -7,9 +7,14 @@
 -- `ATTACH`, `parts_to_delay_insert` / `parts_to_throw_insert` evaluated on the catalog index (including unserved
 -- buckets), unmutated merged part names without `_<mutation>` suffix, and `SYSTEM CHECK SCMT CATALOG`.
 
+-- Pin `max_insert_threads = 1` and `optimize_on_insert = 0` so each INSERT creates one unmerged part for deterministic merge assertions.
+-- Pin `async_insert = 0` until async insert deduplication (`P1.10`) lands.
 SET max_insert_threads = 1, optimize_on_insert = 0, async_insert = 0;
+-- Pin Keeper fault injection probabilities to 0 so deterministic merge/backpressure tests are not aborted by random faults.
 SET insert_keeper_fault_injection_probability = 0, scmt_keeper_fault_injection_probability = 0;
+-- Pin strict no-op behavior for `OPTIMIZE` tests rather than letting randomized settings silently ignore no-ops.
 SET optimize_throw_if_noop = 1, optimize_skip_merged_partitions = 0;
+-- Pin insert part-count limits to 0 on the session so randomized overrides do not throttle unrelated tables (`scmt_opt`, etc.).
 SET parts_to_delay_insert = 0, parts_to_throw_insert = 0;
 -- Pin `log_queries = 1` so `DelayedInserts` assertions find the inserts in `system.query_log` under randomized settings.
 SET log_queries = 1;
