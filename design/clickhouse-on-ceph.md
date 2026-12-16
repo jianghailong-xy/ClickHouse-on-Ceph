@@ -13,10 +13,11 @@ changes, the open items left for P0, and the items to be verified.
 Goals:
 
 1. **G1 — Native RADOS storage.** Part files are written to and read from Ceph through librados, without RGW.
-   The delivered system needs no S3 service: every read, write, and delete of part data, manifests, and the
-   catalog's objects in shared storage (journals, snapshots, GC state), by query and insert nodes, merge nodes, and
-   garbage collection, goes directly to the Ceph data and meta pools through librados (section 4.3). The `s3` and
-   `local_blob_storage` backends stay supported, as an option and for tests (plan item `P6.7`).
+   The delivered system needs no S3 service: all access to part data, manifests, and the catalog's objects in
+   shared storage (journals, snapshots, GC state) goes directly to the Ceph data and meta pools through librados
+   (section 4.3). Query nodes read, insert and merge nodes also write, and only the GC leader on a merge node
+   deletes (section 4.10). The `s3` and `local_blob_storage` backends stay supported, as an option and for tests
+   (plan item `P6.7`).
 2. **G2 — Elastic shards.** The number of shards can be increased or decreased online, without copying table data.
 3. **G3 — Compaction as a service.** Merges and mutations run on dedicated nodes, independently scalable, instead
    of inside the query-serving nodes.
@@ -1558,9 +1559,10 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 ### Delivered system without S3 (2026-12-16)
 
 - The owner stated on 2026-12-16 that the delivered system works without S3 and that all its shared-storage I/O goes
-  directly through librados. Goal G1 (section 1) and the overview of section 2 now say so: query and insert nodes,
-  merge nodes, and garbage collection read, write, and delete part data in the data pool, and manifests, journals,
-  snapshots, and GC state in the meta pool (sections 4.3, 5.3, 5.15), with no RADOS Gateway, MinIO, or `s3` disk.
+  directly through librados. Goal G1 (section 1) and the overview of section 2 now say so: part data in the data
+  pool, and manifests, journals, snapshots, and GC state in the meta pool (sections 4.3, 5.3, 5.15), with no RADOS
+  Gateway, MinIO, or `s3` disk. Query nodes read, insert and merge nodes also write, and only the GC leader deletes
+  (section 4.10).
 - The `s3` and `local_blob_storage` backends stay supported, as an option and for tests; the catalog is still built
   on them first. No protocol, decision, or interface changes.
 - Plan item `P6.7` proves it: the whole engine on a Ceph cluster without any S3 service, with zero S3 requests.

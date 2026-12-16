@@ -26,13 +26,13 @@ flowchart LR
     clients(["Clients"])
 
     subgraph compute["Query and insert nodes"]
-        direction TB
-        qn["Query / insert nodes<br/>SharedCatalogMergeTree,<br/>no local copy of the data"]
-        gcl["GC leader<br/>(elected among them)"]
+        qn["Query / insert nodes<br/>SharedCatalogMergeTree,<br/>no local copy of the data;<br/>query: read, insert: write"]
     end
 
     subgraph workers["Merge workers"]
-        mw["Merge workers<br/>role merge_worker,<br/>no client ports"]
+        direction TB
+        mw["Merge workers<br/>role merge_worker,<br/>no client ports;<br/>read, write"]
+        gcl["GC leader<br/>(elected among merge workers);<br/>the only role that deletes"]
     end
 
     subgraph ceph["Ceph cluster: librados, no S3"]
@@ -58,12 +58,14 @@ flowchart LR
     gcl -.-> ceph
     mw -.-> ceph
     qn --> cat
-    gcl --> cat
+    gcl -.-> cat
     mw -.-> cat
     mw -.-> mq
+    %% Invisible link: places the GC leader beside the merge workers, so that no arrow crosses a box.
+    mw ~~~ gcl
 
     classDef planned stroke-dasharray: 6 4
-    class mq,later planned
+    class mq,gcl,later planned
 ```
 
 **Nodes and data.** Clients connect to the query and insert nodes. Every node of a table reads and writes the same
@@ -74,9 +76,11 @@ and its commits stay in Keeper, not in Ceph.
 
 **Ceph pools.** The data pool (replicated or erasure-coded) holds the part files. The meta pool (replicated) holds
 what the catalog keeps next to the data: the part manifests, the blobset journals, the catalog snapshots, and the GC
-state. Query and insert nodes, merge workers, and the GC leader all read, write, and delete these objects themselves
-through `librados`, so the delivered system has no gateway between the servers and the pools. The
-[design](clickhouse-on-ceph.md#43-pools) describes the pools in sections 4.3, 5.3 and 5.15.
+state. Every server reaches these objects itself through `librados`, so the delivered system has no gateway between
+the servers and the pools. What a server may do depends on its role, each with its own cephx user: query nodes only
+read; insert nodes and merge workers read and write new objects; only the GC leader deletes. The
+[design](clickhouse-on-ceph.md#43-pools) describes the pools in sections 4.3, 5.3 and 5.15, and the roles in
+[section 4.10](clickhouse-on-ceph.md#410-security).
 
 **What runs today.** `SharedCatalogMergeTree` on a `rados` disk is not implemented yet (plan items `P1R.13`,
 `P1R.14`, `P3.1`, `P3.2`), which is why the arrows to the Ceph cluster are dashed. Today the engine runs on `s3`
@@ -92,7 +96,10 @@ Keeper transaction; until the commit, no reader sees them. A select reads the pa
 catalog, which follows the catalog log, and then reads the part data from shared storage.
 
 **Garbage collection.** One node, elected as the GC leader, finds blobsets that no part references any more and
-blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand.
+blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand. In the
+delivered system the GC leader is elected among the merge workers, which are the only servers with the GC keyring;
+that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
+included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`.
 
 **Merges.** The `merge_worker` server role exists: such a server serves no clients and joins `Replicated` databases.
 The merge queue, the scheduler, and running merges of `SharedCatalogMergeTree` tables on the workers are planned, and
@@ -110,7 +117,7 @@ sequenceDiagram
     participant C as Client
     participant N as Query / insert node
     participant K as ClickHouse Keeper (catalog)
-    participant O as Shared storage (Ceph pools, or s3 / local_blob_storage today)
+    participant O as Shared storage
     participant G as GC leader
 
     C->>N: INSERT
