@@ -11,8 +11,10 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
 #include <atomic>
+#include <ctime>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace DB::SharedCatalog
 {
@@ -60,6 +62,10 @@ public:
 
     static std::shared_ptr<CatalogNode> get(const ContextPtr & context);
 
+    /// The running instance, or nullptr when no table of this process has started the node yet (`system.scmt_gc`,
+    /// `system.scmt_blobsets`, work item `P1.22`): reading a system table must not start the node.
+    static std::shared_ptr<CatalogNode> getIfStarted();
+
     /// The catalog root `R` of the server configuration (`shared_catalog.root`), without starting the node: the paths of
     /// a table are known before the node talks to Keeper (work item `P1.19`, startup without Keeper).
     static String rootFromConfig(const ContextPtr & context);
@@ -91,6 +97,19 @@ public:
     /// leader and `NOT_A_LEADER` if another node is the leader.
     GarbageCollectorRoundStats runGarbageCollection();
 
+    /// What the last GC round of this process did (background or `SYSTEM SCMT GC`) and when it finished
+    /// (`system.scmt_gc`, work item `P1.22`). Empty before the first round.
+    struct LastGcRound
+    {
+        GarbageCollectorRoundStats stats;
+        time_t finished_at = 0;
+    };
+    std::optional<LastGcRound> lastGcRound() const;
+    /// This node is a candidate under `R/leaders/gc` (`shared_catalog.gc_leader_eligible`).
+    bool isGcLeaderEligible() const { return garbage_collector != nullptr; }
+    /// Whether the last refresh of the election found this process the GC leader.
+    bool isGcLeader() const { return garbage_collector && garbage_collector->isLeader(); }
+
     /// Runs one pass of the owner's self-cleanup now (`SYSTEM SCMT SELF CLEANUP`). Throws `ABORTED` for a zombie.
     OwnerSelfCleanupStats runSelfCleanup();
 
@@ -113,9 +132,14 @@ private:
     void heartbeat();
     void runBackgroundGarbageCollection();
     void runBackgroundSelfCleanup();
+    void recordGcRound(const GarbageCollectorRoundStats & stats);
 
     const ContextPtr global_context;
     const String catalog_root;
+    static std::mutex instance_mutex;
+    static std::weak_ptr<CatalogNode> instance;
+    mutable std::mutex last_gc_round_mutex;
+    std::optional<LastGcRound> last_gc_round;
     const bool scheduler_eligible;
     NodeRegistry node_registry;
     LoggerPtr log;

@@ -238,12 +238,18 @@ CatalogNode::~CatalogNode()
         reader_registry->stop();
 }
 
+std::mutex CatalogNode::instance_mutex;
+std::weak_ptr<CatalogNode> CatalogNode::instance;
+
+std::shared_ptr<CatalogNode> CatalogNode::getIfStarted()
+{
+    std::lock_guard lock(instance_mutex);
+    return instance.lock();
+}
+
 std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 {
-    static std::mutex mutex;
-    static std::weak_ptr<CatalogNode> instance;
-
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(instance_mutex);
     if (auto existing = instance.lock())
         return existing;
 
@@ -295,6 +301,18 @@ ZooKeeperWithFaultInjectionPtr CatalogNode::getZooKeeperWithFaultInjection(
     return makeCatalogZooKeeper(query_context ? query_context : global_context, getZooKeeper(), name, std::move(logger), is_insert);
 }
 
+std::optional<CatalogNode::LastGcRound> CatalogNode::lastGcRound() const
+{
+    std::lock_guard lock(last_gc_round_mutex);
+    return last_gc_round;
+}
+
+void CatalogNode::recordGcRound(const GarbageCollectorRoundStats & stats)
+{
+    std::lock_guard lock(last_gc_round_mutex);
+    last_gc_round = LastGcRound{stats, std::time(nullptr)};
+}
+
 GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
 {
     if (!garbage_collector)
@@ -303,6 +321,7 @@ GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
     /// A zombie stops all catalog work (protocol section 11.1).
     checkNotZombie();
     auto stats = garbage_collector->runRound();
+    recordGcRound(stats);
     if (!stats.leader)
         throw Exception(ErrorCodes::NOT_A_LEADER, "The catalog node `{}` is not the GC leader", node_registry.nodeId());
     return stats;
@@ -314,7 +333,7 @@ void CatalogNode::runBackgroundGarbageCollection()
     try
     {
         if (!zombie.load())
-            garbage_collector->runRound();
+            recordGcRound(garbage_collector->runRound());
     }
     catch (...)
     {

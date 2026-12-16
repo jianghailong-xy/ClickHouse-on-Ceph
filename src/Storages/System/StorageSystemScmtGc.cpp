@@ -1,0 +1,97 @@
+#include <Storages/System/StorageSystemScmtGc.h>
+#include <Storages/System/SystemTableSourceRegistry.h>
+
+#include <Columns/ColumnString.h>
+#include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypesNumber.h>
+#include <Interpreters/Context.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+
+
+namespace DB
+{
+
+ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
+{
+    const auto nullable_uint64 = [] { return make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt64>()); };
+    const auto nullable_uint8 = [] { return make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt8>()); };
+    return ColumnsDescription
+    {
+        {"root", make_intrusive<DataTypeString>(), "The catalog root `R` (`shared_catalog.root`)."},
+        {"latched", make_intrusive<DataTypeUInt8>(),
+            "The fail-closed latch `R/gc/latch` exists: all deletion stopped (the orphan-fraction trip or a failed "
+            "regression check, protocol sections 8.9, 8.10)."},
+        {"eligible", make_intrusive<DataTypeUInt8>(),
+            "This node is a candidate for the GC leadership (`shared_catalog.gc_leader_eligible`)."},
+        {"is_leader", make_intrusive<DataTypeUInt8>(), "This process is the current GC leader under `R/leaders/gc`."},
+        {"last_round", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeDateTime>()),
+            "When the last GC round of this process finished. NULL before the first round."},
+        {"last_round_leader", nullable_uint8(), "The last round found this process the leader (0: another node is)."},
+        {"last_round_latched", nullable_uint8(), "The last round stopped at the latch before doing any work."},
+        {"generation", nullable_uint64(), "The `gc_generation` of the last round."},
+        {"tables", nullable_uint64(), "Tables the last round looked at."},
+        {"horizons_advanced", nullable_uint64(), "`gc_horizon` nodes the last round advanced."},
+        {"parts_collected", nullable_uint64(), "Removed parts collected at or below the horizon."},
+        {"blobsets_deleted", nullable_uint64(), "Blobsets whose objects and record were deleted."},
+        {"blobsets_still_referenced", nullable_uint64(), "Candidate blobsets that still had a reference."},
+        {"attempts_abandoned", nullable_uint64(), "`writing` blobsets of dead owners abandoned by the last round."},
+        {"objects_deleted", nullable_uint64(), "Objects deleted from the object storage."},
+        {"dedup_hashes_cleared", nullable_uint64(), "Deduplication hashes cleared for range-dropped partitions."},
+        {"operations_abandoned", nullable_uint64(), "Multi-step operations of dead owners abandoned by the last round."},
+        {"operations_removed", nullable_uint64(), "Abandoned multi-step operations whose cleanup finished."},
+        {"operation_refs_released", nullable_uint64(), "`op-<o>` references removed by operation cleanups."},
+        {"released_records_processed", nullable_uint64(), "`R/gc/released/*` records processed."},
+        {"tables_purged", nullable_uint64(), "Dropped tables purged from the catalog."},
+        {"errors", nullable_uint64(), "Steps of the last round that failed and are retried by the next one."},
+    };
+}
+
+void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
+{
+    const auto node = SharedCatalog::CatalogNode::getIfStarted();
+    if (!node)
+        return;
+
+    auto zookeeper = node->getZooKeeper();
+    const bool latched = zookeeper->exists(SharedCatalog::CatalogPaths::gcLatchPath(node->root()));
+    const auto last = node->lastGcRound();
+
+    size_t i = 0;
+    res_columns[i++]->insert(node->root());
+    res_columns[i++]->insert(static_cast<UInt8>(latched));
+    res_columns[i++]->insert(static_cast<UInt8>(node->isGcLeaderEligible()));
+    res_columns[i++]->insert(static_cast<UInt8>(node->isGcLeader()));
+    if (!last)
+    {
+        for (size_t n = res_columns.size() - i; n > 0; --n)
+            res_columns[i++]->insertDefault();
+        return;
+    }
+    const auto & stats = last->stats;
+    res_columns[i++]->insert(static_cast<UInt64>(last->finished_at));
+    res_columns[i++]->insert(static_cast<UInt64>(stats.leader));
+    res_columns[i++]->insert(static_cast<UInt64>(stats.latched));
+    res_columns[i++]->insert(stats.generation);
+    res_columns[i++]->insert(stats.tables);
+    res_columns[i++]->insert(stats.horizons_advanced);
+    res_columns[i++]->insert(stats.parts_collected);
+    res_columns[i++]->insert(stats.blobsets_deleted);
+    res_columns[i++]->insert(stats.blobsets_still_referenced);
+    res_columns[i++]->insert(stats.attempts_abandoned);
+    res_columns[i++]->insert(stats.objects_deleted);
+    res_columns[i++]->insert(stats.dedup_hashes_cleared);
+    res_columns[i++]->insert(stats.operations_abandoned);
+    res_columns[i++]->insert(stats.operations_removed);
+    res_columns[i++]->insert(stats.operation_refs_released);
+    res_columns[i++]->insert(stats.released_records_processed);
+    res_columns[i++]->insert(stats.tables_purged);
+    res_columns[i++]->insert(stats.errors);
+}
+
+}
+
+namespace DB { REGISTER_SYSTEM_TABLE_SOURCE(StorageSystemScmtGc) }

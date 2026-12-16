@@ -130,6 +130,9 @@ public:
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
 
     CatalogState stateSnapshot() const;
+    /// The log groups skipped by the defense-in-depth checks of protocol section 5.3 (`system.scmt_catalog`,
+    /// work item `P1.22`), without copying the rest of the state.
+    VectorWithMemoryTracking<CatalogSkippedGroup> skippedGroups() const;
     /// The parts removed from the catalog and not yet collected (protocol section 8.6), without copying the rest of
     /// the state. GC's own applier reads its candidates of step 1 from here (work item `P1.15`).
     MapWithMemoryTracking<UUID, CatalogRemovedPart> pendingRemovals() const;

@@ -222,6 +222,14 @@ public:
     /// composed (`SHOW CREATE TABLE`, the statement a columnless `CREATE` stores in a database without stubs).
     const String & getCatalogDefinition() const { return catalog_definition; }
 
+    /// The catalog log applier of an already activated table, or nullptr (`system.scmt_catalog`, work item
+    /// `P1.22`): unlike `getTailer`, it never activates the table. The members activation sets do not change
+    /// until the table is destroyed, so a tailer seen here stays valid for the read.
+    SharedCatalog::CatalogLogTailer * getTailerIfActivated() const
+    {
+        return activated.load(std::memory_order_acquire) ? tailer.get() : nullptr;
+    }
+
 private:
     friend class SharedCatalogMergeTreeSink;
     friend class MergeSharedCatalogTask;

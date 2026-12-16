@@ -654,6 +654,12 @@ std::optional<UInt64> CatalogLogTailer::appliedPosition() const
     return state.position();
 }
 
+VectorWithMemoryTracking<CatalogSkippedGroup> CatalogLogTailer::skippedGroups() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.skippedGroups();
+}
+
 UInt64 CatalogLogTailer::nextExpectedSequence() const
 {
     std::lock_guard lock(state_mutex);
