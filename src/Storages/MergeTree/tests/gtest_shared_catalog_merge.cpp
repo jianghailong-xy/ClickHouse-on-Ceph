@@ -51,16 +51,16 @@ StorageMetadataPtr makeMetadata(bool with_rows_ttl = false)
 {
     auto metadata = std::make_shared<StorageInMemoryMetadata>();
     ColumnsDescription columns;
-    columns.add(ColumnDescription("k", std::make_shared<DataTypeUInt64>()));
-    columns.add(ColumnDescription("ts", std::make_shared<DataTypeDateTime>()));
+    columns.add(ColumnDescription("k", make_intrusive<DataTypeUInt64>()));
+    columns.add(ColumnDescription("ts", make_intrusive<DataTypeDateTime>()));
     metadata->setColumns(columns);
     if (with_rows_ttl)
     {
         ParserTTLExpressionList parser;
         auto ast = parseQuery(parser, "ts + INTERVAL 1 DAY", 0, 100, 100);
-        auto ttl_desc = TTLDescription::getTTLFromAST(ast, columns, {}, {}, false);
         TTLTableDescription table_ttl;
-        table_ttl.rows_ttl = ttl_desc;
+        table_ttl.rows_ttl.expression_ast = ast;
+        table_ttl.rows_ttl.destination_type = DataDestinationType::DELETE;
         metadata->setTableTTLs(table_ttl);
     }
     return metadata;
@@ -259,7 +259,8 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     p_part3.creation_time_sec = 205;
 
     /// Seq 1 = header, seq 2..9 = parts (`p_part3` at seq 9 -> block/data_version 18).
-    state.applyGroup(1, add, {p1, p2, p3_merging, p4, p5_diff_proj, p6_diff_bucket, p7_blocked, p_part3});
+    VectorWithMemoryTracking<CatalogPartRecord> group1_parts{p1, p2, p3_merging, p4, p5_diff_proj, p6_diff_bucket, p7_blocked, p_part3};
+    state.applyGroup(1, add, group1_parts);
 
     /// Add a pending mutation at header_seq = 10 (version = 20) scoped to partition "3"
     /// and a table-wide pending mutation at header_seq = 13 (version = 26), plus parts after each.
@@ -275,7 +276,8 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     auto p8_after_mut_p3 = scmt_test::makePart("p8", "1", 0, 80);
     p8_after_mut_p3.creation_time_sec = 210;
     p8_after_mut_p3.projections = {"pr1"};
-    state.applyGroup(11, add2, {p8_after_mut_p3}); /// seq 12 -> block/data_version 24 (> 20, < 26)
+    VectorWithMemoryTracking<CatalogPartRecord> group3_parts{p8_after_mut_p3};
+    state.applyGroup(11, add2, group3_parts); /// seq 12 -> block/data_version 24 (> 20, < 26)
 
     CatalogLogHeader mut_all = scmt_test::makeHeader(CatalogLogGroupType::Mutation, "mut-all");
     mut_all.mutation_commands = "DELETE WHERE k = 1";
@@ -289,7 +291,8 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     auto p9_after_all = scmt_test::makePart("p9", "1", 0, 90);
     p9_after_all.creation_time_sec = 220;
     p9_after_all.projections = {"pr1"};
-    state.applyGroup(14, add3, {p9_after_all}); /// seq 15 -> block/data_version 30 (> 26)
+    VectorWithMemoryTracking<CatalogPartRecord> group5_parts{p9_after_all};
+    state.applyGroup(14, add3, group5_parts); /// seq 15 -> block/data_version 30 (> 26)
 
     ASSERT_EQ(state.pendingMutations().size(), 2u);
 
@@ -747,13 +750,13 @@ TEST(SharedCatalogMerge, MergeCommitConflictsAndFaultClasses)
         auto bs = Blobset::create(*zk, env.root, *env.registry, env.harness.table_uuid, "merge", "local", "");
         const auto state = env.tailer->stateSnapshot();
         env.harness.features->disable(KeeperFeatureFlag::CHECK_NOT_EXISTS);
-        auto restore_features = make_scope_guard([&] { env.harness.features->enableAll(); });
+        SCOPE_EXIT({ env.harness.features->enableAll(); });
 
         MergeCommit commit(
             env.makeMergeRequest(bs, state, {merged_late, u5}, "p", b1, b5, 3, scmt_test::makeUUID("m-nofeat"), candidate),
             env.getter(), *env.tailer, /*max_retries=*/ 5);
         EXPECT_EQ(scmt_test::errorCodeOf([&] { commit.run(); }), ErrorCodes::SUPPORT_IS_DISABLED);
-        restore_features.reset();
+        env.harness.features->enableAll();
         env.assertBlobsetAbandoned(bs);
         env.assertCleanCatalog();
     }

@@ -3,6 +3,7 @@
 #include <Common/Exception.h>
 #include <Common/ThreadFuzzer.h>
 #include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/typeid_cast.h>
@@ -364,7 +365,7 @@ void MergeSharedCatalogTask::finish()
     if (!std::exchange(part_log_written, true))
         write_part_log({});
 
-    MergeTreeData::incrementMergedPartsProfileEvent(new_part->getType());
+    StorageSharedCatalogMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
 
     /// Destroy the writer/task resources while still under the task's `ThreadGroup` and before `finalize()`.
     merge_task.reset();

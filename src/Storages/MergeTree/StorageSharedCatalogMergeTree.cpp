@@ -7,6 +7,7 @@
 #include <Common/saturatedDuration.h>
 #include <Common/typeid_cast.h>
 #include <Common/CurrentThread.h>
+#include <Common/formatReadable.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -201,8 +202,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           std::move(settings_),
           false, /// require_part_metadata
           mode)
-    , merger_mutator(*this)
     , catalog_definition(std::move(catalog_definition_))
+    , merger_mutator(*this)
 {
     if (catalog_definition.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "{} is constructed without the definition of table {}", getName(), table_id_.getNameForLogs());
@@ -1853,7 +1854,7 @@ std::expected<SharedCatalogMergeEntryPtr, SelectMergeFailure> StorageSharedCatal
 
             auto future_part = std::make_shared<FutureMergedMutatedPart>();
             future_part->merge_type = choice.merge_type;
-            future_part->assign(std::move(source_parts), /*patch_parts_=*/ {});
+            future_part->assign(std::move(source_parts), /*patch_parts_=*/ {}, ProjectionDescriptionRawPtr{nullptr});
             future_part->part_format.storage_type = MergeTreeDataPartStorageType::FromManifest;
             future_part->path = getRelativeDataPath() + "/" + future_part->name;
             future_part->final = (choice.merge_coverage == MergeCoverage::FullPartition);

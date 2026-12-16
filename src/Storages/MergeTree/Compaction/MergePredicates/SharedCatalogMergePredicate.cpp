@@ -1,5 +1,8 @@
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
 
+#include <IO/WriteHelpers.h>
+#include <fmt/ranges.h>
+
 #include <algorithm>
 #include <ranges>
 
@@ -50,7 +53,7 @@ std::expected<void, PreformattedMessage> SharedCatalogMergePredicate::canUsePart
     if (record.kind != SharedCatalog::CatalogPartKind::Regular)
     {
         return std::unexpected(PreformattedMessage::create(
-            "Patch part {} is not supported in P1 merges", record.part_uuid));
+            "Patch part {} is not supported in P1 merges", toString(record.part_uuid)));
     }
 
     if (areMergesBlockedInPartition(record.partition_id))
@@ -63,7 +66,7 @@ std::expected<void, PreformattedMessage> SharedCatalogMergePredicate::canUsePart
     {
         return std::unexpected(PreformattedMessage::create(
             "Part {} ({}) is currently in a merging process",
-            catalogPartInfoFromRecord(record).getPartNameV1(), record.part_uuid));
+            catalogPartInfoFromRecord(record).getPartNameV1(), toString(record.part_uuid)));
     }
 
     return {};
