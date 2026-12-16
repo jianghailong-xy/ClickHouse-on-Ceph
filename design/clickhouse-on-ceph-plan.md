@@ -9,7 +9,8 @@ trackers and PR titles.
 
 Deliver, in a private fork, a ClickHouse deployment whose data lives in Ceph and whose compute is stateless:
 
-- **G1** — `RadosObjectStorage`: an `IObjectStorage` backend over the librados C API, loaded with `dlopen` (§4).
+- **G1** — `RadosObjectStorage`: an `IObjectStorage` backend over the librados C API, loaded with `dlopen` (§4). The
+  delivered system needs no S3 service: all its shared-storage I/O goes through librados (`P6.7`).
 - **Catalog** — a new engine family `SharedCatalogMergeTree` whose part set is a shared catalog log in ClickHouse
   Keeper, with exactly one copy of the data in object storage, blobset-based garbage collection, and validated
   snapshots (§5).
@@ -179,7 +180,7 @@ Exit:
       all.
 - [ ] A multi-step operation survives a Keeper session blip; a zombie owner cannot commit after abandonment.
 
-### P6 — Operations (8 ew)
+### P6 — Operations (9.5 ew)
 
 Purpose: make the system operable.
 
@@ -192,6 +193,8 @@ Exit:
       executed once on a test cluster.
 - [ ] User documentation for the engine and the `rados` disk merged under `docs/`.
 - [ ] Soak test of at least 7 days passed.
+- [ ] The whole engine runs on a Ceph cluster without any S3 service (no RADOS Gateway, MinIO, or `s3` disk), with
+      zero S3 requests (`P6.7`).
 
 ## 3. Work breakdown
 
@@ -328,8 +331,9 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
 | P6.3 | Runbook: GC latch, Keeper restore, full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
 | P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
-| P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit, P6.6 | M, 2 | soak report |
+| P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit, P6.6, P6.7 | M, 2 | soak report |
 | P6.6 | Final performance comparison: every `P0.12` target with baseline, measured value, and pass/fail on the pinned hardware (including rebalance time from `P4.7`); `tests/performance` comparison of the final fork commit against the baseline commit with no unexplained regressions | report | P0.12, P1.26, P1.27, P3.4, P4.7, P5.7 | M, 1.5 | bench |
+| P6.7 | No-S3 proof: a multi-node run on a Ceph cluster without a RADOS Gateway and with no S3 endpoint or `s3` disk in any server configuration, covering insert, select, merges on merge workers, mutations, rebalance, garbage collection, and backup and restore; results are exact, the S3 request profile events of every server are zero, and the `Rados*` ones are not | `tests/integration/test_shared_catalog/` | P3.3, P3.4, P4.7, P5.7 | M, 1.5 | `integration` |
 
 ### Totals
 
@@ -342,10 +346,10 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P3 | 5 | 11 |
 | P4 | 8 | 19 |
 | P5 | 7 | 16 |
-| P6 | 6 | 9.5 |
-| **Sum** | **91** | **198** |
+| P6 | 7 | 11 |
+| **Sum** | **92** | **199.5** |
 | Contingency (about 15%) | | 30 |
-| **Planned** | | **about 228** |
+| **Planned** | | **about 230** |
 
 ## 4. Dependency graph
 
@@ -426,11 +430,11 @@ counted, 15% contingency placed at the end of P1 and before the final soak. **Bo
 | 36–42 | **`P2.6`, `P2.7`**, `P2.8`, `P2.9`, **`P2.10`**, `P2.11` | `P3.5`, `P3.4` (P1 suites) | `P4.4`, `P4.5`, `P4.8` |
 | 42 | **P2 exit** | | |
 | 43–48 | `P5.3`, `P5.4`, `P5.5`, `P6.1`, `P6.2` | **`P3.4`** (P2 suites; P3 exit at Week 46), `P5.1`, `P5.2`, `P6.3` | `P4.6`, `P4.7` (P4 exit at Week 47), `P5.6` |
-| 49–52 | `P5.7`, `P6.4` (P5 exit at Week 50) | **`P6.5`** soak and drills | fixes from the soak |
+| 49–52 | `P5.7`, `P6.4` (P5 exit at Week 50) | **`P6.5`** soak and drills | `P6.7`, fixes from the soak |
 | 52 | **Project exit** | | |
 
 Summary: P0 ends Week 7, P1 Week 28, P1R Week 30, P2 Week 42, P3 Week 46, P4 Week 47, P5 Week 50, P6 Week 52.
-Capacity is 208 ew against 198 ew estimated (190 plus 8 for the performance items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`); the remaining contingency is therefore about 5%, well below plan.
+Capacity is 208 ew against 199.5 ew estimated (190 plus 8 for the performance items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`, plus 1.5 for the no-S3 proof `P6.7`); the remaining contingency is therefore about 4%, well below plan.
 If P1 slips by more than 4 weeks, the first things to move out are `P5.6` (global snapshot reads), in-place backup
 in `P5.5`, and the optional warm-up in `P4.6`.
 
