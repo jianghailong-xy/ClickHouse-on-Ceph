@@ -145,7 +145,7 @@ function rows_in()
 }
 function part_in()
 {
-    q "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_merge_fi' AND active AND partition = '$1' ORDER BY name LIMIT 1"
+    q "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_merge_fi' AND active AND partition = '$1' ORDER BY min_block_number LIMIT 1"
 }
 function table_fence_version()
 {
