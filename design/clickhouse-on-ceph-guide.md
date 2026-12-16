@@ -27,6 +27,7 @@ flowchart TB
         direction LR
         qn["Query / insert nodes<br/>(any number, all serve the same table)"]
         gcl["GC leader<br/>(elected among them)"]
+        ml["Merge scheduler leader<br/>(in-process merges, elected per table)"]
     end
 
     subgraph keeper["ClickHouse Keeper"]
@@ -50,12 +51,14 @@ flowchart TB
     qn -->|"select 2: read part data"| s3
     gcl -->|"GC: find unreferenced blobsets"| cat
     gcl -->|"GC: delete unreferenced objects"| s3
+    ml -->|"merge 1: read sources, write merged part"| s3
+    ml -->|"merge 2: commit merged part"| cat
     s3 ---|"the RADOS Gateway stores in"| pools
 
     qn -.->|"rados disk: librados<br/>directly to the pools (planned)"| pools
     mq <-.->|"take assignments (planned)"| mw
-    cat <-.->|"commit merges (planned)"| mw
-    s3 <-.->|"read sources, write merged part (planned)"| mw
+    cat <-.->|"commit worker merges (planned)"| mw
+    s3 <-.->|"worker reads and writes (planned)"| mw
 
     classDef planned stroke-dasharray: 6 4
     class mq planned
@@ -85,9 +88,11 @@ catalog, which follows the catalog log, and then reads the part data from object
 **Garbage collection.** One node, elected as the GC leader, finds blobsets that no part references any more and
 blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand.
 
-**Merges.** The `merge_worker` server role exists: such a server serves no clients and joins `Replicated` databases.
-The merge queue, the scheduler, and running merges of `SharedCatalogMergeTree` tables on the workers are planned, and
-query nodes do not merge these tables either, so today their parts are never merged.
+**Merges.** An elected per-table scheduler leader among eligible query nodes (`shared_catalog.scheduler_eligible`)
+runs in-process background merges and `OPTIMIZE` (`FINAL`, `PARTITION`, `DEDUPLICATE`, `CLEANUP`), committing merged
+parts through the catalog while source-part cleanup waits for GC. The `merge_worker` server role exists: such a server
+serves no clients and joins `Replicated` databases. The merge queue and scheduler for running merges on dedicated
+`merge_worker` nodes are planned.
 
 **Elastic shards.** The bucket map is stored in the catalog and shown in `system.bucket_map`. Distributing rows over
 buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
@@ -131,8 +136,8 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 | Area | Works now | Planned |
 |------|-----------|---------|
 | `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | Merges and `OPTIMIZE`, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
-| Merge workers | The `merge_worker` server role | The merge scheduler, and running `SharedCatalogMergeTree` merges on the workers |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process background merges and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | Out-of-process worker merges, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
+| Merge workers | The `merge_worker` server role | The merge queue and scheduler for running `SharedCatalogMergeTree` merges on dedicated merge workers |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
 ## Building with the `rados` disk
@@ -229,7 +234,7 @@ Run the same `CREATE DATABASE` on another server, and it serves the same table f
 
 ## Known limits
 
-* Parts of `SharedCatalogMergeTree` tables are never merged, and the catalog log in Keeper is never truncated. Both grow with every insert.
+* Merges currently run in-process on the query node elected as scheduler leader rather than on dedicated `merge_worker` nodes, and the catalog log in Keeper is not yet truncated (`P1.17`), so the log grows with every insert and merge.
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
