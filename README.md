@@ -1,104 +1,414 @@
-<div align=center>
+# ClickHouse on Ceph
 
-[![Website](https://img.shields.io/website?up_message=AVAILABLE&down_message=DOWN&url=https%3A%2F%2Fclickhouse.com&style=for-the-badge)](https://clickhouse.com)
-[![Apache 2.0 License](https://img.shields.io/badge/license-Apache%202.0-blueviolet?style=for-the-badge)](https://www.apache.org/licenses/LICENSE-2.0)
+This repository is a fork of [ClickHouse](https://github.com/ClickHouse/ClickHouse) that adds native Ceph storage (a `rados` disk through `librados`), elastic shards, and merges on dedicated nodes, built around a shared-data table engine, `SharedCatalogMergeTree`. **It is in development and is not ready for production.** The official ClickHouse packages and install command do not include these changes; to use them, build this repository.
 
-<picture align=center>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/ClickHouse/clickhouse-docs/assets/9611008/4ef9c104-2d3f-4646-b186-507358d2fe28">
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ClickHouse/clickhouse-docs/assets/9611008/b001dc7b-5a45-4dcd-9275-e03beb7f9177">
-    <img alt="The ClickHouse company logo." src="https://github.com/ClickHouse/clickhouse-docs/assets/9611008/b001dc7b-5a45-4dcd-9275-e03beb7f9177">
-</picture>
+IDs such as `P3.1` name work items of the [project plan](design/clickhouse-on-ceph-plan.md#3-work-breakdown).
 
-<h4>ClickHouse® is an open-source column-oriented database management system that allows generating analytical data reports in real-time.</h4>
+Contents: [Goals](#goals) · [Architecture](#architecture) · [Status](#status) ·
+[Building](#building-with-the-rados-disk) · [Preparing Ceph](#preparing-ceph) ·
+[Configuring a `rados` disk](#configuring-a-rados-disk) · [Using `SharedCatalogMergeTree`](#using-sharedcatalogmergetree) ·
+[`SYSTEM` statements](#server-setting-and-system-statements) · [Operations](#operations-and-status-checks) ·
+[Known limits](#known-limits) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Design documents](#design-documents)
 
-</div>
+## Goals
 
-## ClickHouse on Ceph (this fork)
+The fork has three goals:
 
-This repository is a fork of ClickHouse that adds native Ceph storage (a `rados` disk through `librados`), elastic shards, and merges on dedicated nodes, built around a shared-data table engine, `SharedCatalogMergeTree`. **It is in development and is not ready for production.** The rest of this README is the upstream one: its install command and links are for the official ClickHouse and do not include these changes.
+* **Native Ceph storage**: a `rados` disk that reads and writes Ceph pools through `librados`, without the RADOS Gateway.
+* **Elastic shards**: changing the number of shards without copying data.
+* **Merges on dedicated nodes**: merges and mutations run on merge workers that scale separately from query nodes.
 
-See the [ClickHouse on Ceph guide](design/clickhouse-on-ceph-guide.md) for the architecture, status, build and configuration, and known limits.
+They meet in the `SharedCatalogMergeTree` engine: one copy of the data in Ceph, shared by all servers and reached through `librados`, and the list of parts (the catalog) in ClickHouse Keeper.
 
-## How To Install (Linux, macOS, FreeBSD)
+## Architecture
 
+The diagram shows the system as it is to be delivered: every server reaches Ceph directly through `librados` (the
+`rados` disk). **The delivered system needs no S3 service**: no RADOS Gateway, no MinIO, and no `s3` disk. Solid
+boxes and arrows work today; dashed ones are designed but not implemented yet. The [status table](#status) has the
+details.
+
+```mermaid
+flowchart LR
+    clients(["Clients"])
+
+    subgraph compute["Query and insert nodes"]
+        qn["Query / insert nodes<br/>SharedCatalogMergeTree,<br/>no local copy of the data;<br/>query: read, insert: write"]
+    end
+
+    subgraph workers["Merge workers"]
+        direction TB
+        mw["Merge workers<br/>role merge_worker,<br/>no client ports;<br/>read, write"]
+        gcl["GC leader<br/>(elected among merge workers);<br/>the only role that deletes"]
+    end
+
+    subgraph ceph["Ceph cluster: librados, no S3"]
+        direction TB
+        meta[("meta pool<br/>manifests, blobset journals,<br/>snapshots, GC state")]
+        data[("data pool<br/>part data")]
+    end
+
+    subgraph keeper["ClickHouse Keeper"]
+        direction TB
+        cat["Shared catalog<br/>catalog log, blobsets,<br/>references, bucket map"]
+        mq["Merge queue, leases<br/>(planned)"]
+    end
+
+    subgraph legend["Legend"]
+        direction TB
+        now["Solid box or arrow:<br/>works today"]
+        later["Dashed box or arrow:<br/>planned"]
+    end
+
+    clients --> qn
+    qn -.-> ceph
+    gcl -.-> ceph
+    mw -.-> ceph
+    qn --> cat
+    gcl -.-> cat
+    mw -.-> cat
+    mw -.-> mq
+    %% Invisible link: places the GC leader beside the merge workers, so that no arrow crosses a box.
+    mw ~~~ gcl
+
+    classDef planned stroke-dasharray: 6 4
+    class mq,gcl,later planned
 ```
-curl https://clickhouse.com/ | sh
+
+**Nodes and data.** Clients connect to the query and insert nodes. Every node of a table reads and writes the same
+single copy of its data in Ceph; there are no replicas of parts and no zero-copy replication. Which parts the table
+has is decided only by the shared catalog in ClickHouse Keeper: an append-only catalog log of the parts that were
+added and removed, the blobsets that own the data objects, and the references from parts to blobsets. The catalog log
+and its commits stay in Keeper, not in Ceph.
+
+**Ceph pools.** The data pool (replicated or erasure-coded) holds the part files. The meta pool (replicated) holds
+what the catalog keeps next to the data: the part manifests, the blobset journals, the catalog snapshots, and the GC
+state. Every server reaches these objects itself through `librados`, so the delivered system has no gateway between
+the servers and the pools. What a server may do depends on its role, each with its own cephx user: query nodes only
+read; insert nodes and merge workers read and write new objects; only the GC leader deletes. The
+[design](design/clickhouse-on-ceph.md#43-pools) describes the pools in sections 4.3, 5.3 and 5.15, and the roles in
+[section 4.10](design/clickhouse-on-ceph.md#410-security).
+
+**What runs today.** `SharedCatalogMergeTree` on a `rados` disk is not implemented yet (plan items `P1R.13`,
+`P1R.14`, `P3.1`, `P3.2`), which is why the arrows to the Ceph cluster are dashed. Today the engine runs on `s3`
+disks (the RADOS Gateway in front of Ceph, MinIO, or another S3-compatible store) and on `local_blob_storage` disks,
+because the catalog was built and tested on them first; they stay available as an option and for tests. The `rados`
+disk itself works today for `MergeTree` and `ReplicatedMergeTree` tables (where each replica keeps its own full
+copy). It needs the [glibc build](#building-with-the-rados-disk): the default musl build cannot load `librados`, so
+the delivered system runs on the glibc build. Plan item `P6.7` proves that the whole engine runs on a Ceph cluster
+without any S3 service.
+
+**Insert and select.** An insert first writes its data objects, then commits the new parts to the catalog in one
+Keeper transaction; until the commit, no reader sees them. A select reads the part list from the node's copy of the
+catalog, which follows the catalog log, and then reads the part data from shared storage.
+
+**Garbage collection.** One node, elected as the GC leader, finds blobsets that no part references any more and
+blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand. In the
+delivered system the GC leader is elected among the merge workers, which are the only servers with the GC keyring;
+that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
+included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`.
+
+**Merges.** Today an elected per-table scheduler leader among eligible query nodes
+(`shared_catalog.scheduler_eligible`) runs in-process background merges and `OPTIMIZE` (`FINAL`, `PARTITION`,
+`DEDUPLICATE`, `CLEANUP`), committing merged parts through the catalog (`REPLACE_PARTS`). The `merge_worker` server
+role exists: such a server serves no clients and joins `Replicated` databases. The merge queue, leases, and running
+merges of `SharedCatalogMergeTree` tables on dedicated `merge_worker` nodes remain planned (`P2.1`–`P2.4`), which is
+why the merge queue and merge-worker arrows stay dashed in the target diagram.
+
+**Elastic shards.** The bucket map is stored in the catalog and shown in `system.bucket_map`. Distributing rows over
+buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
+every bucket.
+
+The steps of an insert, a select, and a garbage collection round. Shared storage is the Ceph pools in the delivered
+system; today, these steps work on an `s3` or `local_blob_storage` disk:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Query / insert node
+    participant K as ClickHouse Keeper (catalog)
+    participant O as Shared storage
+    participant G as GC leader
+
+    C->>N: INSERT
+    N->>K: create the blobset of this write (state "writing")
+    N->>O: write the data objects and the part manifest
+    N->>K: commit in one transaction: add parts to the catalog log, reference the blobset
+    N-->>C: OK (the new parts are now visible to every node)
+
+    C->>N: SELECT
+    K-->>N: catalog log entries (the node keeps its copy up to date)
+    N->>O: read the data of the parts in the catalog
+    N-->>C: result
+
+    G->>K: find blobsets without references, or of abandoned writes
+    G->>K: mark them "deleting" (fails if a reference exists)
+    G->>O: delete their objects
+    G->>K: remove the blobsets
 ```
-Or skip the install: try [ClickHouse Cloud](https://console.clickhouse.cloud/signUp?utm_medium=referral&utm_source=github) for free and start querying in minutes.
 
-## Useful Links
+The [design](design/clickhouse-on-ceph.md) describes the architecture in sections 2 (overview), 4 (RADOS storage), 5 (catalog,
+log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge service).
 
-* [Official website](https://clickhouse.com/) has a quick high-level overview of ClickHouse on the main page.
-* [ClickHouse Cloud](https://clickhouse.com/cloud) ClickHouse as a service, built by the creators and maintainers.
-* [Tutorial](https://clickhouse.com/docs/getting_started/tutorial/) shows how to set up and query a small ClickHouse cluster.
-* [Documentation](https://clickhouse.com/docs/) provides more in-depth information.
-* [YouTube channel](https://www.youtube.com/c/ClickHouseDB) has a lot of content about ClickHouse in video format.
-* [Slack](https://clickhouse.com/slack) and [Telegram](https://telegram.me/clickhouse_en) allow chatting with ClickHouse users in real-time.
-* [Blog](https://clickhouse.com/blog/) contains various ClickHouse-related articles, as well as announcements and reports about events.
-* [X](https://x.com/ClickHouseDB) and [LinkedIn](https://www.linkedin.com/company/clickhouseinc/) for short news.
-* [Code Browser (github.dev)](https://github.dev/ClickHouse/ClickHouse) with syntax highlighting, powered by github.dev.
-* [Contact us](https://clickhouse.com/company/contact) to discuss your use case with a ClickHouse expert.
+## Status
 
-## Monthly Release & Community Call
-The [ClickHouse **26.9** Release Call](https://www.youtube.com/watch?v=wLrTlU5LLWI) took place on September 17, 2026 — watch the recording and the [slides](https://presentations.clickhouse.com/2026-release-26.9/).
+**The project is in development and is not ready for production.** Status as of 2026-12-16:
 
-The [ClickHouse **26.8** Release Call](https://www.youtube.com/watch?v=5A9gRYE0v2M) took place on August 27, 2026 — watch the recording and the [slides](https://presentations.clickhouse.com/2026-release-26.8/).
+| Area | Works now | Planned |
+|------|-----------|---------|
+| `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process background merges and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | out-of-process worker merges, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
+| Merge workers | The `merge_worker` server role | The merge queue and scheduler for running `SharedCatalogMergeTree` merges on dedicated merge workers |
+| Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
-The [ClickHouse **26.7** Release Call](https://www.youtube.com/watch?v=mKBNLaFOVDA) took place on July 23, 2026 — watch the recording and the [slides](https://presentations.clickhouse.com/2026-release-26.7/).
+## Building with the `rados` disk
 
-The [ClickHouse **26.6** special "10 Year Anniversary" Release Call](https://www.youtube.com/watch?v=-NmqMH9y4EY) — recording and [slides](https://presentations.clickhouse.com/2026-release-26.6/).
+The default Linux build is a static musl binary, which cannot load `librados`, so the `rados` disk is off by default and needs a glibc build. With the [usual prerequisites](docs/resources/develop-contribute/build/build.mdx) and submodules in place:
 
-Watch all release presentations and videos at [ClickHouse Theater](https://presentations.clickhouse.com/) and [YouTube Playlist](https://www.youtube.com/playlist?list=PL0Z2YDlm0b3jAlSy1JxyP8zluvXaN3nxU).
+```bash
+cmake -S . -B build -G Ninja -DENABLE_RADOS=1 -DUSE_MUSL=OFF
+ninja -C build clickhouse
+```
 
-## Upcoming Events
+| Build | `rados` disk |
+|-------|--------------|
+| Linux x86_64, glibc | Supported, tested with Ceph Reef (18.2) |
+| Linux aarch64, glibc | Can be configured, but loading `librados` is not tested yet |
+| MemorySanitizer, ThreadSanitizer | Not supported |
+| musl (the default), macOS, FreeBSD | Not supported; such a build can reach Ceph only through the RADOS Gateway with an `s3` disk, which the delivered system does not use |
 
-Keep an eye out for upcoming meetups and events around the world.
-Want to speak? Apply [here](https://forms.gle/3h4XCEENJZ3eaVGy7)
-You can also peruse [ClickHouse Events](https://clickhouse.com/company/news-events) for a list of all upcoming trainings, meetups, speaking engagements, etc.
+`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. Today `SharedCatalogMergeTree` runs on `s3` and `local_blob_storage` disks, which need none of this and work in the default build. The delivered system, where the engine runs on a `rados` disk, needs the glibc build on every server.
 
-Upcoming meetups
-* [Observability with ClickStack Fundamentals (KubeCon Training)](https://luma.com/clickh-migc) – November 9th, 2026
-* [AI Builders Night](https://luma.com/clickh-z8rr) – November 9th, 2026
-* [ClickHouse ClubHouse - Atlanta](https://luma.com/clickh-hv90) – November 10th, 2026
-* [KubeCon NA 2026: Afterparty Social](https://luma.com/vgcotljq) – November 10th, 2026
-* [AprèsKube SLC: Keyboards & Keys](https://luma.com/apreskube-slc) – November 11th, 2026
-* [2026 Super Demo Day](https://luma.com/2a7wm1zs) – November 16th, 2026
-* [AI Infrastructure Night](https://luma.com/1ihtxydc) – November 17th, 2026
-* [San Francisco Data Engineering Meetup with ClickHouse](https://luma.com/clickh-z0ty) – November 17th, 2026
-* [Matinée de l'Observabilité — Paris](https://luma.com/clickh-bvnl) – November 17th, 2026
-* [Build it. Trace it. Ship it. — a Demo Night with Langfuse](https://luma.com/clickh-1tj5) – November 17th, 2026
-* [Hands-on training: Agent Observability with Langfuse](https://luma.com/clickh-1p8m) – November 18th, 2026
-* [Toronto Data Engineering Meetup with ClickHouse](https://luma.com/clickh-4120) – November 18th, 2026
-* [ClickHouse Meetup - Seattle: Real-Time Analytics in Production](https://luma.com/clickh-0alm) – November 19th, 2026
-* [Search Week After Party: Pub Quiz by Qdrant with ClickHouse](https://luma.com/londonsearchweek_2026) – November 24th, 2026
-* [ClickHouse x OliveYoung x NxtCloud 서울 밋업](https://luma.com/clickh-gb3i) – November 25th, 2026
-* [Maxa x ClickHouse: Data Developer Meetup MTL](https://luma.com/4812th4n) – November 26th, 2026
-* [Scaling Data Systems with ClickHouse Cyprus Meetup](https://luma.com/clickh-hs3o) – November 26th, 2026
-* [See What Your Agent Did: Trace it. Debug it. Ship it.](https://luma.com/clickh-k5ti) – November 26th, 2026
-* [House Party Las Vegas](https://luma.com/85fo8u3e) – December 1st, 2026
-* [AI Builders and Databases Munich](https://luma.com/clickh-rsxf) – December 3rd, 2026
-* [kickoff(): hack, demo, play FC27 at Fulham's Craven Cottage](https://luma.com/clickh-gqb5) – December 17th, 2026
+## Preparing Ceph
 
+A `rados` disk needs a data pool, optionally a meta pool, and a cephx user. As a Ceph administrator:
 
+```bash
+ceph osd pool create clickhouse-data      # replicated; `ceph osd pool create clickhouse-data erasure` also works
+ceph osd pool create clickhouse-meta      # must be replicated: it uses omap
+ceph osd pool application enable clickhouse-data rados
+ceph osd pool application enable clickhouse-meta rados
 
-Recent meetups
-* [AI Builders and Databases Tel Aviv](https://luma.com/clickh-satv) - October 12th, 2026
-* [Hands-on training: Agent Observability with Langfuse in New York](https://luma.com/piww2zyw) - October 15th, 2026
-* [Hands-on training: Agent Observability with Langfuse in Menlo Park](https://luma.com/clickh-3qe8) - October 19th, 2026
-* [AI Builders and Databases London](https://luma.com/clickh-ykgp) - October 21st, 2026
-* [AI Builders and Databases Dubai](https://luma.com/clickh-vtzf) - October 22nd, 2026
-* [AI Builders Night New York @ Modal](https://luma.com/clickh-qu9s) - November 3rd, 2026
-* [LibreChat Meetup New York](https://luma.com/clickh-3qx0) - November 5th, 2026
+umask 077
+ceph auth get-or-create client.clickhouse mon 'allow r' \
+  osd 'allow rw pool=clickhouse-data namespace="default", allow rw pool=clickhouse-meta namespace="default"' \
+  -o /etc/ceph/ceph.client.clickhouse.keyring
+```
 
+The namespace `default` is what a disk without `namespace_prefix` and `tenant` uses. Copy `ceph.conf` and the keyring
+to every ClickHouse server. The [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md) describe
+separate read-only, writer, and garbage collection users per tenant.
 
-## Recent Recordings
+## Configuring a `rados` disk
 
-* **Recent Meetup Videos**: [Meetup Playlist](https://www.youtube.com/playlist?list=PL0Z2YDlm0b3iNDUzpY1S3L_iV4nARda_U) Whenever possible recordings of the ClickHouse Community Meetups are edited and presented as individual talks. 
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <ceph>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+            </ceph>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
 
-## Interested in joining ClickHouse and making it your full-time job?
+Then create a `MergeTree` table on the disk, and check that its parts are there:
 
-ClickHouse is a nice DBMS, and it's a good place to work.
+```sql
+CREATE TABLE ceph_test (id UInt64, s String) ENGINE = MergeTree ORDER BY id SETTINGS disk = 'ceph';
+INSERT INTO ceph_test SELECT number, toString(number) FROM numbers(1000);
+SELECT disk_name, count() FROM system.parts WHERE table = 'ceph_test' AND active GROUP BY disk_name;
+```
 
-Check out our **current openings** here: https://clickhouse.com/company/careers
+`data_pool` and `meta_pool` take the names of the pools created in [Preparing Ceph](#preparing-ceph). Of the Ceph
+options, only `data_pool` is required. `meta_pool` is optional for `MergeTree` and `ReplicatedMergeTree`, which do not
+use it; `SharedCatalogMergeTree` on a `rados` disk will need it for its manifests, journals, and snapshots (plan items
+`P1R.13`, `P1R.14`). Both pools use the same RADOS namespace. `mon_host` can replace `ceph_conf`. `namespace_prefix`
+and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `stripe_size`,
+`max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
 
-Email: careers@clickhouse.com!
+## Using `SharedCatalogMergeTree`
+
+Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same endpoint. The engine does not run on a `rados` disk yet (plan item `P3.1`), so today the disk is an `s3` disk, which can point at the RADOS Gateway or at other S3-compatible storage, or a `local_blob_storage` disk, which the tests use:
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <shared_s3>
+                <type>s3</type>
+                <endpoint>http://rgw.example.com:8080/clickhouse/data/</endpoint>
+                <access_key_id>ACCESS_KEY</access_key_id>
+                <secret_access_key>SECRET_KEY</secret_access_key>
+            </shared_s3>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+The catalog uses the Keeper features `check_not_exists` and `create_if_not_exists`, which ClickHouse Keeper enables by default. If `keeper_server.feature_flags` disables one of them, the table is not created or not served, and the error `SUPPORT_IS_DISABLED` names the missing feature.
+
+```sql
+CREATE DATABASE demo ENGINE = Replicated('/clickhouse/databases/demo', '{shard}', '{replica}');
+
+CREATE TABLE demo.events
+(
+    event_date Date,
+    user_id UInt64,
+    message String
+)
+ENGINE = SharedCatalogMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (user_id, event_date)
+SETTINGS disk = 'shared_s3';
+
+INSERT INTO demo.events SETTINGS async_insert = 0 VALUES ('2026-12-15', 1, 'hello'), ('2026-12-15', 2, 'ceph');
+
+SELECT * FROM demo.events ORDER BY user_id;
+```
+
+Run the same `CREATE DATABASE` on another server, and it serves the same table from the same data, without copying parts. On a single server, an `Atomic` database works too.
+
+## Server setting and `SYSTEM` statements
+
+`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker. It does not listen on client ports, needs `interserver_http_port` or `interserver_https_port`, and reads without the filesystem cache. It joins `Replicated` databases through `ON CLUSTER` DDL, in the replica group `merge_workers` by default. It does not merge `SharedCatalogMergeTree` tables yet. Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table in-process merge scheduler leadership.
+
+| Statement | Effect |
+|-----------|--------|
+| `SYSTEM SCMT GC` | Runs one round of garbage collection. Works only on the current garbage collection leader; rounds also run in the background. |
+| `SYSTEM SCMT SELF CLEANUP` | Gives up unfinished writes that this server no longer tracks, so that garbage collection can delete them. |
+| `SYSTEM CHECK SCMT CATALOG [db.]table` | Checks the catalog of a table and returns one row per violation, or no rows if it finds none. |
+
+## Operations and status checks
+
+Check which disks a server has, and that a `rados` disk is configured:
+
+```sql
+SELECT name, type, object_storage_type, path FROM system.disks;
+```
+
+Watch the RADOS requests of `rados` disks (`RadosRequestErrors` and `RadosTimeouts` should stay low) and the S3 requests, which are zero on a server that does not use S3:
+
+```sql
+SELECT event, value FROM system.events WHERE event LIKE 'Rados%' OR event LIKE 'S3%' ORDER BY event;
+SELECT metric, value FROM system.metrics WHERE metric LIKE 'Rados%';
+```
+
+Inspect and maintain `SharedCatalogMergeTree` tables:
+
+```sql
+-- Check the catalog of a table: one row per violation, no rows if it finds none.
+SYSTEM CHECK SCMT CATALOG demo.events;
+
+-- The bucket map: one row per bucket, with the shard that serves it.
+SELECT table, epoch, bucket_count, bucket, shard FROM system.bucket_map WHERE database = 'demo';
+
+-- Run one garbage collection round now. Only on the current GC leader: elsewhere it fails with NOT_A_LEADER,
+-- or with SUPPORT_IS_DISABLED on a server that cannot become the GC leader.
+SYSTEM SCMT GC;
+
+-- Give up unfinished writes that this server no longer tracks, so that garbage collection can delete them.
+SYSTEM SCMT SELF CLEANUP;
+```
+
+List the objects of a `rados` disk from the command line, with the server's configuration:
+
+```bash
+clickhouse disks -C /etc/clickhouse-server/config.xml --disk ceph --query "list-objects"
+clickhouse disks -C /etc/clickhouse-server/config.xml --disk ceph --query "list-objects --raw"   # the RADOS objects (stripes)
+```
+
+On the Ceph side, check the pools' usage (the meta pool's omap usage appears in the `OMAP` column of `ceph osd df`) and list the objects:
+
+```bash
+ceph df detail
+ceph osd df
+rados -p clickhouse-data ls --all | head
+```
+
+The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
+
+## Known limits
+
+* In-process merges run on the per-table elected scheduler leader among query nodes rather than on dedicated `merge_worker` nodes (planned in `P2.1`–`P2.4`), and the catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
+* Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
+* `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
+* The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
+* With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
+* The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
+
+## Testing
+
+The tests of the `rados` disk need a glibc build with `ENABLE_RADOS` (see [Building](#building-with-the-rados-disk))
+and a Ceph cluster. `setup_ceph.sh` starts a single-host cluster on 127.0.0.1, with Ceph's own daemons if they are
+installed, otherwise in Docker, and writes `ceph.conf` and the keyrings to `/etc/ceph`. As root:
+
+```bash
+ci/jobs/scripts/functional_tests/setup_ceph.sh            # stop it with: setup_ceph.sh --stop
+tests/config/install.sh /etc/clickhouse-server /etc/clickhouse-client --rados
+```
+
+Then start the server and run the tests:
+
+```bash
+tests/clickhouse-test --rados rados        # stateless tests of the `rados` disk (tagged `rados`)
+tests/clickhouse-test scmt                 # stateless tests of `SharedCatalogMergeTree`
+tests/clickhouse-test --replace-merge-tree-engine SharedCatalogMergeTree   # the whole stateless suite on the engine
+python -m ci.praktika run "integration" --test test_rados_disk            # integration tests on Ceph
+```
+
+The `SharedCatalogMergeTree` tests also run without Ceph, on the default build and test configuration.
+
+## Benchmarks
+
+All results come from the project's fixed benchmark machine: a GCP `n2-standard-16` VM (16 vCPU, 64 GiB) with local
+NVMe and a single-host Ceph cluster on loopback. Absolute numbers are comparable only with runs on the same machine
+type. `SharedCatalogMergeTree` itself has not been benchmarked yet; that comes with `P4.1` (logical ranges against
+buckets) and `P6.6` (every `P0.12` target, measured on the final fork commit).
+
+**`rados` disk against RGW S3 (`P1R.15`).** Plain `MergeTree` on a `rados` disk against an `s3` disk on the RADOS
+Gateway of the same Ceph cluster, so the comparison isolates the access path. Medians; below 1 in the last column
+means `rados` takes less time:
+
+| Workload | `rados` | `rgw_s3` | `rados` / `rgw_s3` |
+|---|---|---|---|
+| Bulk load, 10 M `hits` rows: rows/s | 990,166 | 870,130 | 1.14 (throughput) |
+| Full scan `SELECT * FROM hits`, cold: s | 2.08 | 3.92 | 0.53 |
+| ClickBench, 43 queries, cold: geometric mean, ms | 50.4 | 62.3 | 0.81 |
+| ClickBench, 43 queries, warm: geometric mean, ms | 35.3 | 40.5 | 0.87 |
+| Small inserts, `sync_10rows`, 4 clients: p50 / p99, ms | 190 / 223 | 180 / 220 | 0.95 (throughput) |
+| Merge of 10 parts, 5.0 M rows, cold: s | 24.7 | 26.0 | 0.95 |
+| `DROP TABLE ... SYNC` of 1000 small parts (13,001 objects): s | 0.82 | 5.64 | 0.15 |
+
+The bulk-load and `DROP` rows are from the `2026-12-09` follow-up, after write completion moved off the pipeline
+thread and removal became asynchronous; the other rows are from the `2026-12-07` run. Method, setup, raw results, and
+the harness (`run_rados_bench.sh`): [design/rados-vs-rgw/README.md](design/rados-vs-rgw/README.md).
+
+**Baseline before the fork (`P0.11`).** ClickBench, TPC-H SF1, inserts, merges, and startup with 10,000 parts on
+local `MergeTree` and on `ReplicatedMergeTree` on MinIO, built from the fork's base commit. The targets of `P0.12` and
+the final comparison of `P6.6` are measured against it. Results and how to reproduce them:
+[design/perf-baseline/README.md](design/perf-baseline/README.md).
+
+**Regression guard (`P1.26`).** The `ceph_performance_guard.yml` workflow builds a revision and compares it with the
+`P0.11` binary on `tests/performance/ceph/shared_merge_tree.xml` and
+`tests/performance/system_clusters_replicated_databases.xml`. It fails when a query is at least 10% slower in median, with Welch's t-test at `p ≤ 0.01`, in two runs.
+It runs on a dedicated runner, on manual dispatch or a push to a `ceph-perf/**` branch, not on pull requests:
+[design/perf-baseline/ci-guard.md](design/perf-baseline/ci-guard.md).
+
+## Design documents
+
+* [Design](design/clickhouse-on-ceph.md): architecture, decisions, and what each work item changed
+* [Protocol specification](design/clickhouse-on-ceph-protocol.md): the Keeper layout and every catalog write
+* [Project plan](design/clickhouse-on-ceph-plan.md): phases, work items, and exit criteria
+* [`librados` load tests](design/clickhouse-on-ceph-load-spike.md): why the `rados` disk needs a glibc build
+
+## License
+
+ClickHouse is licensed under the [Apache License 2.0](LICENSE); so is this fork.

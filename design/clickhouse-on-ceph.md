@@ -13,6 +13,11 @@ changes, the open items left for P0, and the items to be verified.
 Goals:
 
 1. **G1 — Native RADOS storage.** Part files are written to and read from Ceph through librados, without RGW.
+   The delivered system needs no S3 service: all access to part data, manifests, and the catalog's objects in
+   shared storage (journals, snapshots, GC state) goes directly to the Ceph data and meta pools through librados
+   (section 4.3). Query nodes read, insert and merge nodes also write, and only the GC leader on a merge node
+   deletes (section 4.10). The `s3` and `local_blob_storage` backends stay supported, as an option and for tests
+   (plan item `P6.7`).
 2. **G2 — Elastic shards.** The number of shards can be increased or decreased online, without copying table data.
 3. **G3 — Compaction as a service.** Merges and mutations run on dedicated nodes, independently scalable, instead
    of inside the query-serving nodes.
@@ -38,7 +43,8 @@ Implementing the goals independently on top of `ReplicatedMergeTree` leads to th
 All three become tractable if **data and its part catalog live in shared storage, and query nodes are stateless
 compute over that catalog**:
 
-- An object storage (S3/MinIO today, RADOS with G1) is the data plane.
+- Ceph, reached directly through librados (G1), is the data plane of the delivered system, which needs no S3
+  service. The catalog is first built on S3/MinIO and `local_blob_storage`, which stay supported as options.
 - A **shared part catalog** in Keeper is the single source of truth for which parts exist, ordered by a
   **catalog log**. There is no per-replica part set and no zero-copy.
 - Data can be split into **buckets**. A shard is only "the set of nodes that serves a subset of buckets for
@@ -55,17 +61,18 @@ collection protocols) first, and keeps Ceph off the critical path.
                  ┌──────────── query / insert nodes (stateless) ────────────┐
    clients ──►   │  node-1 (buckets 0..7)     node-2 (8..15)     node-3 ...  │
                  └──────┬──────────────────────────┬──────────────────────────┘
-                        │ catalog log / commits    │ part data (object storage, local FS cache)
+                        │ catalog log / commits    │ part data, manifests, journals (librados)
                         ▼                          ▼
                  ┌──────────────┐          ┌─────────────────────────────────┐
-                 │ ClickHouse   │◄────────►│ object storage                  │
-                 │ Keeper       │          │ RADOS: meta pool (replicated) + │
-                 │ - catalog log│          │        data pool (repl. or EC)  │
-                 │ - blobsets   │          │ or S3 / MinIO                   │
-                 │ - bucket map │          └─────────────────────────────────┘
-                 │ - merge queue│                    ▲
-                 └──────▲───────┘                    │
-                        │ assignments / commits      │ read sources, write result
+                 │ ClickHouse   │          │ Ceph, through librados (no S3)  │
+                 │ Keeper       │          │ meta pool (replicated) +        │
+                 │ - catalog log│          │ data pool (repl. or EC)         │
+                 │ - blobsets   │          │ (S3 / MinIO, local_blob_storage:│
+                 │ - bucket map │          │  development and tests)         │
+                 │ - merge queue│          └─────────────────────────────────┘
+                 └──────▲───────┘                    ▲
+                        │                            │
+                        │ assignments / commits      │ librados: read sources, write result
                  ┌──────┴────────────────────────────┴───┐
                  │ merge nodes: `clickhouse-server` with  │
                  │ role `merge_worker` (no query serving) │
@@ -1576,13 +1583,24 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   (`src/Storages/MergeTree/MergeSharedCatalogTask.{h,cpp}`) writing `record.data_version = new_part->info.getDataVersion()`
   and wiring background merges, `OPTIMIZE` (`FINAL`, `PARTITION`, `DEDUPLICATE`, `DEDUPLICATE BY`, `CLEANUP`), `SYSTEM STOP/START [TTL] MERGES`, `T/leaders/scheduler` election, and `shared_catalog.scheduler_eligible` in
   `StorageSharedCatalogMergeTree` and `CatalogNode`. `StorageSharedCatalogMergeTree::{getActivePartsCount,getMaxPartsCountAndSizeForPartition}`
-  now read `CatalogState::activeParts()` (`CatalogLogTailer::{activePartsCount,maxActivePartsCountAndSizeForPartition}`)
+  now read `CatalogState::activeParts` (`CatalogLogTailer::{activePartsCount,maxActivePartsCountAndSizeForPartition}`)
   and `SharedCatalogMergeTreeSink` enforces `parts_to_delay_insert` / `parts_to_throw_insert` on `onStart` / `consume`,
   keeping thresholds active even for unserved buckets.
 - **Verification and safety invariants.** Verified with `gtest_shared_catalog_merge` (`SharedCatalogMerge.*`),
   stateless tests `06210_scmt_in_process_merges` and `06211_scmt_merges_fault_injection` (including
   `SYSTEM CHECK SCMT CATALOG`, R1/IBS1 checks, GC collection of merged source parts and abandoned merge blobsets), and
   negative controls. No commit check, fence, `refs` container rule (`R1`), or GC horizon rule was weakened.
+
+### Delivered system without S3 (2026-12-16)
+
+- The owner stated on 2026-12-16 that the delivered system works without S3 and that all its shared-storage I/O goes
+  directly through librados. Goal G1 (section 1) and the overview of section 2 now say so: part data in the data
+  pool, and manifests, journals, snapshots, and GC state in the meta pool (sections 4.3, 5.3, 5.15), with no RADOS
+  Gateway, MinIO, or `s3` disk. Query nodes read, insert and merge nodes also write, and only the GC leader deletes
+  (section 4.10).
+- The `s3` and `local_blob_storage` backends stay supported, as an option and for tests; the catalog is still built
+  on them first. No protocol, decision, or interface changes.
+- Plan item `P6.7` proves it: the whole engine on a Ceph cluster without any S3 service, with zero S3 requests.
 
 ### Changes in the check of optional Keeper features (2026-12-15)
 
