@@ -29,10 +29,16 @@ public:
         std::string manifest_key_,
         ObjectStoragePtr object_storage_);
 
+    enum class WriteKind : UInt8
+    {
+        Insert,
+        Merge,
+    };
+
     DataPartStorageFromManifest(
         String root_path_, String part_dir_, SharedCatalog::PartManifestStorePtr manifest_store_,
         SharedCatalog::BlobsetJournal journal_, UUID part_uuid_, ObjectStoragePtr object_storage_,
-        UInt64 fail_blob_write_after_n_ = 1);
+        UInt64 fail_blob_write_after_n_ = 1, WriteKind write_kind_ = WriteKind::Insert);
 
     MergeTreeDataPartStorageType getType() const override { return MergeTreeDataPartStorageType::FromManifest; }
 
@@ -189,11 +195,12 @@ public:
 
 private:
     struct State;
-    DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_);
+    DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_, bool is_tmp_projection_ = false);
     void requireWritable() const;
     void renameFile(const String & from, const String & to, bool replace);
 
     static constexpr std::string_view PROJECTION_SUFFIX = ".proj";
+    static constexpr std::string_view TMP_PROJECTION_SUFFIX = ".tmp_proj";
 
     const SharedCatalog::ManifestBlobRef & blobRef(const std::string & file_name) const;
     String fullPath() const;
@@ -206,9 +213,10 @@ private:
 
     std::shared_ptr<State> state;
     String projection;
+    bool is_tmp_projection = false;
     bool directory_created = true;
     using FileMap = MapWithMemoryTracking<String, SharedCatalog::ManifestBlobRef>;
-    FileMap & files;
+    FileMap * files;
     const MapWithMemoryTracking<String, String> & small_files;
     const MapWithMemoryTracking<String, FileMap> & projection_files;
 };

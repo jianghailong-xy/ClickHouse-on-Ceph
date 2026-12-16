@@ -91,6 +91,8 @@ public:
     /// it replaces the part name in the temporary directory name, so it is paid on every dry run.
     static constexpr auto DRY_RUN_TEMP_INFIX = "dr_";
 
+    using PartStorageFactory = std::function<MutableDataPartStoragePtr(const String & part_dir)>;
+
     /// Assembles the temporary directory name of a merge.
     static String buildTempPartBasename(const String & prefix, const String & part_name, const String & suffix);
 
@@ -118,7 +120,8 @@ public:
         MergeTreeData * data_,
         MergeTreeDataMergerMutator * mutator_,
         PartitionActionBlocker * merges_blocker_,
-        ActionBlocker * ttl_merges_blocker_)
+        ActionBlocker * ttl_merges_blocker_,
+        PartStorageFactory part_storage_factory_ = {})
         {
             global_ctx = std::make_shared<GlobalRuntimeContext>();
 
@@ -132,20 +135,23 @@ public:
             global_ctx->context = std::move(context_);
             global_ctx->holder = &holder;
             global_ctx->space_reservation = std::move(space_reservation_);
-            global_ctx->disk = global_ctx->space_reservation->getDisk();
+            global_ctx->data = std::move(data_);
+            global_ctx->disk = global_ctx->space_reservation
+                ? global_ctx->space_reservation->getDisk()
+                : global_ctx->data->getStoragePolicy()->getAnyDisk();
             global_ctx->deduplicate = std::move(deduplicate_);
             global_ctx->deduplicate_by_columns = std::move(deduplicate_by_columns_);
             global_ctx->cleanup = std::move(cleanup_);
             global_ctx->projection = projection_;
             global_ctx->parent_part = std::move(parent_part_);
             global_ctx->merged_part_offsets = std::move(merged_part_offsets_);
-            global_ctx->data = std::move(data_);
             global_ctx->mutator = std::move(mutator_);
             global_ctx->merges_blocker = std::move(merges_blocker_);
             global_ctx->ttl_merges_blocker = std::move(ttl_merges_blocker_);
             global_ctx->txn = std::move(txn);
             global_ctx->suffix = std::move(suffix_);
             global_ctx->merging_params = std::move(merging_params_);
+            global_ctx->part_storage_factory = std::move(part_storage_factory_);
 
             global_ctx->data_settings
                 = global_ctx->data->getSettings(global_ctx->projection ? &global_ctx->projection->settings_changes : nullptr);
@@ -322,6 +328,7 @@ private:
         MergeTreeData::MergingParams merging_params{};
 
         scope_guard temporary_directory_lock;
+        PartStorageFactory part_storage_factory;
 
         UInt64 prev_elapsed_ms{0};
 

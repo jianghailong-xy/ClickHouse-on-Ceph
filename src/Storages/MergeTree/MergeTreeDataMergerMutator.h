@@ -111,7 +111,8 @@ public:
         MergeTreeTransactionPtr txn,
         ProjectionDescriptionRawPtr projection = nullptr,
         IMergeTreeDataPart * parent_part = nullptr,
-        const String & suffix = "");
+        const String & suffix = "",
+        MergeTask::PartStorageFactory part_storage_factory = {});
 
     /** Mutate a single data part with the specified commands. Will create and return a temporary part.
       */
