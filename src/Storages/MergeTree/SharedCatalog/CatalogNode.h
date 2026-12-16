@@ -80,6 +80,9 @@ public:
     /// process took over the node ID, or the node record was removed. A zombie stops all catalog work.
     void checkNotZombie() const;
 
+    /// Whether this node is eligible to compete for per-table scheduler leadership under `T/leaders/scheduler`.
+    bool isSchedulerEligible() const { return scheduler_eligible; }
+
     /// The node's reader registry (work item `P1.12`): one thread that writes the reader positions of every table on
     /// the node and runs the upkeep of their registrations. Tables add their registration at startup.
     ReaderRegistry & readerRegistry() const { return *reader_registry; }
@@ -103,6 +106,7 @@ private:
         String node_id_,
         UInt64 reader_position_update_interval_ms,
         bool gc_leader_eligible,
+        bool scheduler_eligible_,
         GarbageCollectorSettings gc_settings,
         UInt64 self_cleanup_interval_ms_);
 
@@ -112,6 +116,7 @@ private:
 
     const ContextPtr global_context;
     const String catalog_root;
+    const bool scheduler_eligible;
     NodeRegistry node_registry;
     LoggerPtr log;
     std::atomic<bool> zombie{false};

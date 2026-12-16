@@ -591,6 +591,44 @@ std::optional<CatalogCommitBasis> CatalogLogTailer::commitBasis() const
     return state.commitBasis();
 }
 
+size_t CatalogLogTailer::activePartsCount() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.activeParts().size();
+}
+
+std::pair<size_t, size_t> CatalogLogTailer::maxActivePartsCountAndSizeForPartition() const
+{
+    struct PartitionCounts
+    {
+        size_t count = 0;
+        size_t bytes = 0;
+    };
+
+    MapWithMemoryTracking<String, PartitionCounts> by_partition;
+    {
+        std::lock_guard lock(state_mutex);
+        for (const auto & [_, record] : state.activeParts())
+        {
+            auto & entry = by_partition[record.partition_id];
+            ++entry.count;
+            entry.bytes += record.bytes;
+        }
+    }
+
+    size_t max_parts_count = 0;
+    size_t argmax_parts_size = 0;
+    for (const auto & [_, entry] : by_partition)
+    {
+        if (entry.count > max_parts_count)
+        {
+            max_parts_count = entry.count;
+            argmax_parts_size = entry.bytes;
+        }
+    }
+    return {max_parts_count, argmax_parts_size};
+}
+
 MapWithMemoryTracking<UUID, CatalogRemovedPart> CatalogLogTailer::pendingRemovals() const
 {
     std::lock_guard lock(state_mutex);
