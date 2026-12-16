@@ -197,6 +197,7 @@ private:
     struct State;
     DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_, bool is_tmp_projection_ = false);
     void requireWritable() const;
+    void requireNoPendingWrites() const;
     void renameFile(const String & from, const String & to, bool replace);
 
     static constexpr std::string_view PROJECTION_SUFFIX = ".proj";

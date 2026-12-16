@@ -468,11 +468,7 @@ void DataPartStorageFromManifest::rename(
         && new_part_dir.size() > PROJECTION_SUFFIX.size())
     {
         requireWritable();
-        for (const auto & [slot_dir, _] : state->pending)
-        {
-            if (slot_dir == part_dir)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot rename temporary projection {} while files are open", part_dir);
-        }
+        requireNoPendingWrites();
 
         String new_proj = new_part_dir.substr(0, new_part_dir.size() - PROJECTION_SUFFIX.size());
         if (!remove_new_dir_if_exists && state->manifest.projection_files.contains(new_proj))
@@ -499,6 +495,22 @@ void DataPartStorageFromManifest::requireWritable() const
 {
     if (!state->journal || state->sealed || state->aborted)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} is not writable", manifest_key);
+}
+
+void DataPartStorageFromManifest::requireNoPendingWrites() const
+{
+    if (!projection.empty())
+    {
+        for (const auto & [slot_dir, _] : state->pending)
+        {
+            if (slot_dir == part_dir)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Projection {} of manifest {} has unfinished writes", part_dir, manifest_key);
+        }
+        return;
+    }
+
+    if (!state->pending.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} has unfinished writes", manifest_key);
 }
 
 bool DataPartStorageFromManifest::isReadonly() const
@@ -717,16 +729,14 @@ void DataPartStorageFromManifest::precommitTransaction()
 {
     std::lock_guard lock(state->mutex);
     requireWritable();
-    if (!state->pending.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} has unfinished writes", manifest_key);
+    requireNoPendingWrites();
 }
 
 void DataPartStorageFromManifest::commitTransaction()
 {
     std::lock_guard lock(state->mutex);
     requireWritable();
-    if (!state->pending.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} has unfinished writes", manifest_key);
+    requireNoPendingWrites();
     if (!projection.empty())
         return;
 
