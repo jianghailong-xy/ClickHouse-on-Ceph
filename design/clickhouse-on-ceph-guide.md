@@ -243,6 +243,55 @@ Run the same `CREATE DATABASE` on another server, and it serves the same table f
 | `SYSTEM SCMT SELF CLEANUP` | Gives up unfinished writes that this server no longer tracks, so that garbage collection can delete them. |
 | `SYSTEM CHECK SCMT CATALOG [db.]table` | Checks the catalog of a table and returns one row per violation, or no rows if it finds none. |
 
+## Operations and status checks
+
+Check which disks a server has, and that a `rados` disk is configured:
+
+```sql
+SELECT name, type, object_storage_type, path FROM system.disks;
+```
+
+Watch the RADOS requests of `rados` disks (`RadosRequestErrors` and `RadosTimeouts` should stay low) and the S3 requests, which are zero on a server that does not use S3:
+
+```sql
+SELECT event, value FROM system.events WHERE event LIKE 'Rados%' OR event LIKE 'S3%' ORDER BY event;
+SELECT metric, value FROM system.metrics WHERE metric LIKE 'Rados%';
+```
+
+Inspect and maintain `SharedCatalogMergeTree` tables:
+
+```sql
+-- Check the catalog of a table: one row per violation, no rows if it finds none.
+SYSTEM CHECK SCMT CATALOG demo.events;
+
+-- The bucket map: one row per bucket, with the shard that serves it.
+SELECT table, epoch, bucket_count, bucket, shard FROM system.bucket_map WHERE database = 'demo';
+
+-- Run one garbage collection round now. Only on the current GC leader: elsewhere it fails with NOT_A_LEADER,
+-- or with SUPPORT_IS_DISABLED on a server that cannot become the GC leader.
+SYSTEM SCMT GC;
+
+-- Give up unfinished writes that this server no longer tracks, so that garbage collection can delete them.
+SYSTEM SCMT SELF CLEANUP;
+```
+
+List the objects of a `rados` disk from the command line, with the server's configuration:
+
+```bash
+clickhouse disks -C /etc/clickhouse-server/config.xml --disk ceph --query "list-objects"
+clickhouse disks -C /etc/clickhouse-server/config.xml --disk ceph --query "list-objects --raw"   # the RADOS objects (stripes)
+```
+
+On the Ceph side, check the pools' usage (the meta pool's omap usage appears in the `OMAP` column of `ceph osd df`) and list the objects:
+
+```bash
+ceph df detail
+ceph osd df
+rados -p clickhouse-data ls --all | head
+```
+
+The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
+
 ## Known limits
 
 * Parts of `SharedCatalogMergeTree` tables are never merged, and the catalog log in Keeper is never truncated. Both grow with every insert.
