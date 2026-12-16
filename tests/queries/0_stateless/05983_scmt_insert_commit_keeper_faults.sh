@@ -14,6 +14,8 @@ $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_faults;
     CREATE TABLE scmt_faults (k UInt64, token String) ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS disk = 'local_disk_2';
+    -- Keep background merges from combining the 30 inserted blocks before the one-part-per-block assertion.
+    SYSTEM STOP MERGES scmt_faults;
 "
 
 blocks=30
