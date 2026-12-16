@@ -258,7 +258,13 @@ bool InsertCommit::dropDuplicates(ZooKeeperWithFaultInjection & zookeeper)
 }
 
 bool InsertCommit::abandonOwn(
-    const ZooKeeperGetter & get_zookeeper, const String & root, const Blobset & blobset, const String & reason, size_t max_retries, LoggerPtr log)
+    const ZooKeeperGetter & get_zookeeper,
+    const String & root,
+    const Blobset & blobset,
+    const String & reason,
+    size_t max_retries,
+    LoggerPtr log,
+    int unknown_status_error_code)
 {
     const String path = CatalogPaths::blobsetPath(root, blobset.id());
     Coordination::Requests abandon_ops;
@@ -303,7 +309,9 @@ bool InsertCommit::abandonOwn(
             LOG_INFO(log, "Unknown outcome of abandoning blobset {}: {}", blobset.id(), e.message());
         }
         if (attempt >= max_retries)
-            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT, "Cannot abandon blobset {} after {} attempts", blobset.id(), attempt + 1);
+            throw Exception(
+                unknown_status_error_code ? unknown_status_error_code : ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+                "Cannot abandon blobset {} after {} attempts", blobset.id(), attempt + 1);
     }
 }
 
