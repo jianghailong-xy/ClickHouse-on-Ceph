@@ -8,7 +8,7 @@ Contents: [Goals](#goals) · [Architecture](#architecture) · [Status](#status) 
 [Building](#building-with-the-rados-disk) · [Preparing Ceph](#preparing-ceph) ·
 [Configuring a `rados` disk](#configuring-a-rados-disk) · [Using `SharedCatalogMergeTree`](#using-sharedcatalogmergetree) ·
 [`SYSTEM` statements](#server-setting-and-system-statements) · [Operations](#operations-and-status-checks) ·
-[Known limits](#known-limits) · [Testing](#testing) · [Design documents](#design-documents)
+[Known limits](#known-limits) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Design documents](#design-documents)
 
 ## Goals
 
@@ -362,6 +362,42 @@ python -m ci.praktika run "integration" --test test_rados_disk            # inte
 ```
 
 The `SharedCatalogMergeTree` tests also run without Ceph, on the default build and test configuration.
+
+## Benchmarks
+
+All results come from the project's fixed benchmark machine: a GCP `n2-standard-16` VM (16 vCPU, 64 GiB) with local
+NVMe and a single-host Ceph cluster on loopback. Absolute numbers are comparable only with runs on the same machine
+type. `SharedCatalogMergeTree` itself has not been benchmarked yet; that comes with `P4.1` (logical ranges against
+buckets) and `P6.6` (every `P0.12` target, measured on the final fork commit).
+
+**`rados` disk against RGW S3 (`P1R.15`).** Plain `MergeTree` on a `rados` disk against an `s3` disk on the RADOS
+Gateway of the same Ceph cluster, so the comparison isolates the access path. Medians; below 1 in the last column
+means `rados` takes less time:
+
+| Workload | `rados` | `rgw_s3` | `rados` / `rgw_s3` |
+|---|---|---|---|
+| Bulk load, 10 M `hits` rows: rows/s | 990,166 | 870,130 | 1.14 (throughput) |
+| Full scan `SELECT * FROM hits`, cold: s | 2.08 | 3.92 | 0.53 |
+| ClickBench, 43 queries, cold: geometric mean, ms | 50.4 | 62.3 | 0.81 |
+| ClickBench, 43 queries, warm: geometric mean, ms | 35.3 | 40.5 | 0.87 |
+| Small inserts, `sync_10rows`, 4 clients: p50 / p99, ms | 190 / 223 | 180 / 220 | 0.95 (throughput) |
+| Merge of 10 parts, 5.0 M rows, cold: s | 24.7 | 26.0 | 0.95 |
+| `DROP TABLE ... SYNC` of 1000 small parts (13,001 objects): s | 0.82 | 5.64 | 0.15 |
+
+The bulk-load and `DROP` rows are from the `2026-12-09` follow-up, after write completion moved off the pipeline
+thread and removal became asynchronous; the other rows are from the `2026-12-07` run. Method, setup, raw results, and
+the harness (`run_rados_bench.sh`): [design/rados-vs-rgw/README.md](design/rados-vs-rgw/README.md).
+
+**Baseline before the fork (`P0.11`).** ClickBench, TPC-H SF1, inserts, merges, and startup with 10,000 parts on
+local `MergeTree` and on `ReplicatedMergeTree` on MinIO, built from the fork's base commit. The targets of `P0.12` and
+the final comparison of `P6.6` are measured against it. Results and how to reproduce them:
+[design/perf-baseline/README.md](design/perf-baseline/README.md).
+
+**Regression guard (`P1.26`).** The `ceph_performance_guard.yml` workflow builds a revision and compares it with the
+`P0.11` binary on `tests/performance/ceph/shared_merge_tree.xml` and
+`tests/performance/system_clusters_replicated_databases.xml`. It fails when a query is at least 10% slower in median, with Welch's t-test at `p ≤ 0.01`, in two runs.
+It runs on a dedicated runner, on manual dispatch or a push to a `ceph-perf/**` branch, not on pull requests:
+[design/perf-baseline/ci-guard.md](design/perf-baseline/ci-guard.md).
 
 ## Design documents
 
