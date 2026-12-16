@@ -107,9 +107,12 @@ delivered system the GC leader is elected among the merge workers, which are the
 that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
 included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`.
 
-**Merges.** The `merge_worker` server role exists: such a server serves no clients and joins `Replicated` databases.
-The merge queue, the scheduler, and running merges of `SharedCatalogMergeTree` tables on the workers are planned, and
-query nodes do not merge these tables either, so today their parts are never merged.
+**Merges.** Today an elected per-table scheduler leader among eligible query nodes
+(`shared_catalog.scheduler_eligible`) runs in-process background merges and `OPTIMIZE` (`FINAL`, `PARTITION`,
+`DEDUPLICATE`, `CLEANUP`), committing merged parts through the catalog (`REPLACE_PARTS`). The `merge_worker` server
+role exists: such a server serves no clients and joins `Replicated` databases. The merge queue, leases, and running
+merges of `SharedCatalogMergeTree` tables on dedicated `merge_worker` nodes remain planned (`P2.1`–`P2.4`), which is
+why the merge queue and merge-worker arrows stay dashed in the target diagram.
 
 **Elastic shards.** The bucket map is stored in the catalog and shown in `system.bucket_map`. Distributing rows over
 buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
@@ -153,8 +156,8 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 | Area | Works now | Planned |
 |------|-----------|---------|
 | `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | Merges and `OPTIMIZE`, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
-| Merge workers | The `merge_worker` server role | The merge scheduler, and running `SharedCatalogMergeTree` merges on the workers |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process background merges and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | out-of-process worker merges, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
+| Merge workers | The `merge_worker` server role | The merge queue and scheduler for running `SharedCatalogMergeTree` merges on dedicated merge workers |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
 ## Building with the `rados` disk
@@ -275,7 +278,7 @@ Run the same `CREATE DATABASE` on another server, and it serves the same table f
 
 ## Server setting and `SYSTEM` statements
 
-`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker. It does not listen on client ports, needs `interserver_http_port` or `interserver_https_port`, and reads without the filesystem cache. It joins `Replicated` databases through `ON CLUSTER` DDL, in the replica group `merge_workers` by default. It does not merge `SharedCatalogMergeTree` tables yet.
+`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker. It does not listen on client ports, needs `interserver_http_port` or `interserver_https_port`, and reads without the filesystem cache. It joins `Replicated` databases through `ON CLUSTER` DDL, in the replica group `merge_workers` by default. It does not merge `SharedCatalogMergeTree` tables yet. Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table in-process merge scheduler leadership.
 
 | Statement | Effect |
 |-----------|--------|
@@ -334,7 +337,7 @@ The [previous section](#server-setting-and-system-statements) describes these st
 
 ## Known limits
 
-* Parts of `SharedCatalogMergeTree` tables are never merged, and the catalog log in Keeper is never truncated. Both grow with every insert.
+* In-process merges run on the per-table elected scheduler leader among query nodes rather than on dedicated `merge_worker` nodes (planned in `P2.1`–`P2.4`), and the catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.

@@ -1,0 +1,431 @@
+#include <Storages/MergeTree/MergeSharedCatalogTask.h>
+
+#include <Common/Exception.h>
+#include <Common/ThreadFuzzer.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/typeid_cast.h>
+#include <Core/Settings.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/PartLog.h>
+#include <Storages/MergeTree/DataPartStorageFromManifest.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+
+#include <ctime>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+}
+
+namespace Setting
+{
+    extern const SettingsUInt64 insert_keeper_max_retries;
+}
+
+namespace
+{
+
+constexpr UInt64 APPLY_OWN_MERGE_TIMEOUT_MS = 300'000;
+
+}
+
+SharedCatalogMergeEntry::~SharedCatalogMergeEntry()
+{
+    if (!finalized)
+    {
+        LOG_WARNING(
+            getLogger("SharedCatalogMergeEntry"),
+            "SharedCatalogMergeEntry was not finalized, the finalization will happen in the destructor");
+        finalize();
+    }
+}
+
+void SharedCatalogMergeEntry::finalize()
+{
+    if (std::exchange(finalized, true))
+        return;
+
+    if (auto cb = std::exchange(untag_callback, {}))
+        cb();
+
+    reader_pin.reset();
+    ttl_merge_slot = MergeList::TTLMergeSlot{};
+}
+
+MergeSharedCatalogTask::MergeSharedCatalogTask(
+    StorageSharedCatalogMergeTree & storage_,
+    StorageMetadataPtr metadata_snapshot_,
+    bool deduplicate_,
+    Names deduplicate_by_columns_,
+    bool cleanup_,
+    SharedCatalogMergeEntryPtr merge_entry_,
+    TableLockHolder table_lock_holder_,
+    IExecutableTask::TaskResultCallback task_result_callback_,
+    ThreadGroupPtr query_thread_group_,
+    ContextPtr keeper_context_)
+    : storage(storage_)
+    , metadata_snapshot(std::move(metadata_snapshot_))
+    , deduplicate(deduplicate_)
+    , deduplicate_by_columns(std::move(deduplicate_by_columns_))
+    , cleanup(cleanup_)
+    , merge_entry(std::move(merge_entry_))
+    , table_lock_holder(std::move(table_lock_holder_))
+    , future_part(merge_entry->future_part)
+    , keeper_context(std::move(keeper_context_))
+    , task_result_callback(std::move(task_result_callback_))
+    , log(getLogger(storage.getLogName() + " (MergeSharedCatalogTask)"))
+{
+    for (const auto & item : future_part->parts)
+        priority.value += item->getBytesOnDisk();
+
+    task_context = createTaskContext();
+    thread_group = ThreadGroup::createForMergeMutate(task_context, std::move(query_thread_group_));
+
+    merge_list_entry = storage.getContext()->getMergeList().insert(
+        storage.getStorageID(),
+        future_part,
+        task_context,
+        thread_group);
+    (*merge_list_entry)->setAssigned();
+}
+
+MergeSharedCatalogTask::~MergeSharedCatalogTask()
+{
+    if (blobset && !committed.load(std::memory_order_acquire) && !abandoned.load(std::memory_order_acquire))
+        abandonBlobsetIfUncommitted("merge task destroyed");
+
+    if (merge_entry)
+        merge_entry->finalize();
+}
+
+StorageID MergeSharedCatalogTask::getStorageID() const
+{
+    return storage.getStorageID();
+}
+
+String MergeSharedCatalogTask::getQueryId() const
+{
+    return getStorageID().getShortName() + "::" + future_part->name;
+}
+
+void MergeSharedCatalogTask::setWaitingForPoolSlot(bool waiting) noexcept
+{
+    (*merge_list_entry)->setWaitingForPoolSlot(waiting);
+}
+
+void MergeSharedCatalogTask::onCompleted()
+{
+    const bool delay = state != State::SUCCESS;
+    task_result_callback(delay);
+}
+
+bool MergeSharedCatalogTask::executeStep()
+{
+    auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::executeStep");
+
+    ThreadGroupSwitcher switcher(thread_group, ThreadName::MERGE_MUTATE, /*allow_existing_group=*/ true);
+
+    switch (state)
+    {
+        case State::NEED_PREPARE:
+        {
+            prepare();
+            state = State::NEED_EXECUTE;
+            return true;
+        }
+        case State::NEED_EXECUTE:
+        {
+            try
+            {
+                if (merge_task->execute())
+                    return true;
+
+                state = State::NEED_FINISH;
+                return true;
+            }
+            catch (...)
+            {
+                tryLogCurrentException(__PRETTY_FUNCTION__, "Exception in merge_task.");
+                if (write_part_log && !std::exchange(part_log_written, true))
+                    write_part_log(ExecutionStatus::fromCurrentException("", true));
+                throw;
+            }
+        }
+        case State::NEED_FINISH:
+        {
+            try
+            {
+                finish();
+                state = State::SUCCESS;
+                return false;
+            }
+            catch (...)
+            {
+                tryLogCurrentException(__PRETTY_FUNCTION__, "Exception in merge commit.");
+                if (write_part_log && !std::exchange(part_log_written, true))
+                    write_part_log(ExecutionStatus::fromCurrentException("", true));
+                throw;
+            }
+        }
+        case State::SUCCESS:
+        {
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Task with state SUCCESS mustn't be executed again");
+        }
+    }
+}
+
+void MergeSharedCatalogTask::prepare()
+{
+    using namespace SharedCatalog;
+
+    stopwatch_ptr = std::make_unique<Stopwatch>();
+    (*merge_list_entry)->onExecutionStart();
+
+    storage.writePartLog(
+        PartLogElement::MERGE_PARTS_START, {}, 0,
+        future_part->name, new_part, future_part->parts, merge_list_entry.get(), {}, {}, {});
+
+    write_part_log = [this](const ExecutionStatus & execution_status)
+    {
+        auto profile_counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(
+            thread_group->performance_counters.getPartiallyAtomicSnapshot());
+        auto projections_duration_ms = merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{};
+        storage.writePartLog(
+            PartLogElement::MERGE_PARTS,
+            execution_status,
+            stopwatch_ptr->elapsed(),
+            future_part->name,
+            new_part,
+            future_part->parts,
+            merge_list_entry.get(),
+            std::move(profile_counters_snapshot),
+            {},
+            projections_duration_ms);
+    };
+
+    const auto & node = *storage.catalog_node;
+    node.checkNotZombie();
+
+    const ContextPtr effective_keeper_context = keeper_context ? keeper_context : ContextPtr(task_context);
+    max_retries = effective_keeper_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    get_zookeeper = storage.makeCatalogZooKeeperGetter(storage.catalog_node, effective_keeper_context, "MergeSharedCatalogTask");
+
+    result_part_uuid = UUIDHelpers::generateV4();
+
+    for (size_t intent_attempt = 0;; ++intent_attempt)
+    {
+        try
+        {
+            auto zk = get_zookeeper();
+            blobset.emplace(Blobset::create(
+                *zk, node.root(), node.registry(), storage.getStorageID().uuid, "merge", storage.disk_name,
+                storage.object_storage->getObjectsNamespace()));
+            break;
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || intent_attempt >= max_retries)
+                throw;
+            LOG_INFO(log, "M-INTENT (merge) failed with hardware error (attempt {}), retrying with a new blobset UUID: {}",
+                intent_attempt + 1, e.message());
+        }
+    }
+
+    const BlobsetJournal journal(*blobset, storage.meta_store);
+    auto part_storage_factory =
+        [&storage_ref = this->storage, journal, part_uuid = result_part_uuid](const String & part_dir) -> MutableDataPartStoragePtr
+    {
+        return std::make_shared<DataPartStorageFromManifest>(
+            storage_ref.getRelativeDataPath(),
+            part_dir,
+            storage_ref.manifest_store,
+            journal,
+            part_uuid,
+            storage_ref.object_storage,
+            /*fail_blob_write_after_n_=*/ 1,
+            DataPartStorageFromManifest::WriteKind::Merge);
+    };
+
+    merge_task = storage.merger_mutator.mergePartsToTemporaryPart(
+        future_part,
+        metadata_snapshot,
+        merge_list_entry.get(),
+        /*projection_merge_list_element=*/ {},
+        table_lock_holder,
+        ::time(nullptr),
+        task_context,
+        /*space_reservation=*/ nullptr,
+        deduplicate,
+        deduplicate_by_columns,
+        cleanup,
+        storage.merging_params,
+        NO_TRANSACTION_PTR,
+        /*projection=*/ nullptr,
+        /*parent_part=*/ nullptr,
+        /*suffix=*/ "",
+        std::move(part_storage_factory));
+}
+
+void MergeSharedCatalogTask::finish()
+{
+    using namespace SharedCatalog;
+
+    new_part = merge_task->takeResultPart();
+    new_part->is_temp = false;
+    new_part->uuid = result_part_uuid;
+
+    /// Seals the manifest so `getManifestChecksum` and `manifestKey` are final before `M-MERGE`.
+    new_part->getDataPartStorage().commitTransaction();
+
+    const auto & node = *storage.catalog_node;
+    auto & tailer = storage.getTailer();
+
+    CatalogPartRecord record;
+    record.part_uuid = result_part_uuid;
+    record.partition_id = new_part->info.getPartitionId();
+    record.bucket = merge_entry->bucket;
+    record.kind = CatalogPartKind::Regular;
+    record.has_explicit_range = true;
+    record.min_block = static_cast<UInt64>(new_part->info.min_block);
+    record.max_block = static_cast<UInt64>(new_part->info.max_block);
+    record.level = new_part->info.level;
+    /// Unmutated merges carry `data_version == min_block`, matching `loadPartFromCatalog` (`mutation = 0` when
+    /// `data_version == min_block`), whereas `max(source.data_version)` would synthesize a bogus mutation suffix.
+    record.data_version = static_cast<UInt64>(new_part->info.getDataVersion());
+    record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
+    record.layout_version = merge_entry->basis.layout_version;
+    record.rows = new_part->rows_count;
+    record.bytes = new_part->getBytesOnDisk();
+    if (new_part->ttl_infos.table_ttl.min)
+    {
+        record.has_ttl = true;
+        record.ttl_min_sec = static_cast<UInt32>(new_part->ttl_infos.table_ttl.min);
+        record.ttl_max_sec = static_cast<UInt32>(new_part->ttl_infos.table_ttl.max);
+    }
+    for (const auto & [projection_name, _] : new_part->getProjectionParts())
+        record.projections.push_back(projection_name);
+    record.storage_type = CatalogPartStorageType::PlainObject;
+    record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
+    record.manifest_blobset = blobset->id();
+    record.manifest_checksum = typeid_cast<const DataPartStorageFromManifest &>(new_part->getDataPartStorage()).getManifestChecksum();
+    record.blobsets.push_back(blobset->id());
+
+    MergeCommitRequest request{
+        .root = node.root(),
+        .paths = *storage.catalog_paths,
+        .blobset = *blobset,
+        .owner_node = node.registry().nodeId(),
+        .owner_incarnation = node.registry().incarnation(),
+        .basis = merge_entry->basis,
+        .commit_id = UUIDHelpers::generateV4(),
+        .source_parts = merge_entry->source_uuids,
+        .base_partition_id = merge_entry->base_partition_id,
+        .result_part = std::move(record),
+        .replace_kind = isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
+        .scheduler_candidate_path = merge_entry->scheduler_candidate_path,
+        .assignment_name = std::nullopt,
+    };
+
+    MergeCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
+    const auto result = commit.run();
+    committed.store(true, std::memory_order_release);
+
+    LOG_DEBUG(log, "Committed M-MERGE for part {} ({}) of table {} at catalog position {} ({} attempts, {} unknown outcomes)",
+        new_part->name, result_part_uuid, storage.getStorageID().getNameForLogs(), result.position, result.attempts, result.unknown_outcomes);
+
+    tailer.notify();
+    const auto wait = tailer.waitForPosition(result.position, APPLY_OWN_MERGE_TIMEOUT_MS);
+    if (wait != CatalogWaitResult::Reached)
+    {
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The merge was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            storage.getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
+    }
+
+    storage.syncWorkingSet();
+
+    ThreadFuzzer::maybeInjectSleep();
+    ThreadFuzzer::maybeInjectMemoryLimitException();
+
+    if (!std::exchange(part_log_written, true))
+        write_part_log({});
+
+    StorageSharedCatalogMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
+
+    /// Destroy the writer/task resources while still under the task's `ThreadGroup` and before `finalize()`.
+    merge_task.reset();
+    new_part.reset();
+    merge_entry->finalize();
+}
+
+void MergeSharedCatalogTask::abandonBlobsetIfUncommitted(const String & reason) noexcept
+{
+    if (!blobset || committed.load(std::memory_order_acquire) || abandoned.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::abandonBlobset");
+    try
+    {
+        auto zk_getter = get_zookeeper;
+        if (!zk_getter && storage.catalog_node)
+            zk_getter = storage.makeCatalogZooKeeperGetter(storage.catalog_node, task_context, "MergeSharedCatalogTask::abandon");
+
+        if (zk_getter && storage.catalog_node)
+        {
+            if (!SharedCatalog::InsertCommit::abandonOwn(
+                    zk_getter, storage.catalog_node->root(), *blobset, reason, max_retries, log, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION))
+            {
+                LOG_WARNING(log, "Merge blobset {} committed via lost copy while abandoning ({})", blobset->id(), reason);
+            }
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, fmt::format("Cannot abandon merge blobset {}", blobset->id()));
+    }
+}
+
+void MergeSharedCatalogTask::cancel() noexcept
+{
+    auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::cancel");
+
+    if (merge_task)
+    {
+        merge_task->cancel();
+        merge_task.reset();
+    }
+
+    /// Never call `removeIfNeeded()`: part removal in SCMT belongs to GC via blobset abandonment.
+    new_part.reset();
+
+    abandonBlobsetIfUncommitted("merge cancelled");
+
+    if (merge_entry)
+        merge_entry->finalize();
+}
+
+ContextMutablePtr MergeSharedCatalogTask::createTaskContext() const
+{
+    auto context = Context::createCopy(storage.getContext()->getBackgroundContext());
+    context->makeQueryContextForMerge(*storage.getSettings());
+    const auto query_id = MergeSharedCatalogTask::getQueryId();
+    context->setCurrentQueryId(query_id);
+    return context;
+}
+
+}

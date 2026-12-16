@@ -1,9 +1,15 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/MemoryTracker.h>
 #include <Common/assert_cast.h>
+#include <Common/saturatedDuration.h>
 #include <Common/typeid_cast.h>
+#include <Common/CurrentThread.h>
+#include <Common/formatReadable.h>
 #include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -23,12 +29,20 @@
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <QueryPipeline/Pipe.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/Compaction/CompactionStatistics.h>
+#include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
+#include <Storages/MergeTree/Compaction/MergeSelectorApplier.h>
+#include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
+#include <Storages/MergeTree/FutureMergedMutatedPart.h>
+#include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/MergeSharedCatalogTask.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -37,6 +51,7 @@
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
+#include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
@@ -46,25 +61,28 @@
 #include <Storages/PartitionCommands.h>
 
 #include <algorithm>
-#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
+#include <chrono>
+#include <thread>
 
+
+namespace ProfileEvents
+{
+    extern const Event MergesRejectedByMemoryLimit;
+}
 
 namespace DB
 {
 
-namespace MergeTreeSetting
-{
-    extern const MergeTreeSettingsUInt64 bucket_count;
-    extern const MergeTreeSettingsString shared_bucket_map;
-}
-
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_ASSIGN_OPTIMIZE;
     extern const int CORRUPTED_DATA;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
+    extern const int NOT_A_LEADER;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
     extern const int SCMT_TABLE_NOT_SERVED;
@@ -74,21 +92,39 @@ namespace ErrorCodes
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
+namespace ActionLocks
+{
+    extern const StorageActionBlockType PartsMerge;
+    extern const StorageActionBlockType PartsTTLMerge;
+}
+
 namespace Setting
 {
     extern const SettingsBool enable_shared_storage_snapshot_in_query;
+    extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsUInt64 scmt_min_catalog_version;
     extern const SettingsUInt64 scmt_min_catalog_version_timeout_ms;
     extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsUInt64 max_partitions_per_insert_block;
+    extern const SettingsBool optimize_skip_merged_partitions;
+    extern const SettingsBool optimize_throw_if_noop;
     extern const SettingsFloat scmt_keeper_fault_injection_probability;
     extern const SettingsUInt64 scmt_keeper_fault_injection_seed;
 }
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
+    extern const MergeTreeSettingsUInt64 bucket_count;
+    extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
+    extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
+    extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
+    extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+    extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
+    extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
     extern const MergeTreeSettingsSeconds session_loss_query_grace;
+    extern const MergeTreeSettingsString shared_bucket_map;
 }
 
 namespace
@@ -167,6 +203,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           false, /// require_part_metadata
           mode)
     , catalog_definition(std::move(catalog_definition_))
+    , merger_mutator(*this)
 {
     if (catalog_definition.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "{} is constructed without the definition of table {}", getName(), table_id_.getNameForLogs());
@@ -253,9 +290,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::~StorageSharedCatalogMergeTree");
-    /// No activation runs or starts any more: what it would start is stopped below.
+    /// No activation runs or starts any more: stop assignees before tearing down scheduler/tailer/reader state.
     if (activation_task)
         activation_task->deactivate();
+    shutting_down.store(true, std::memory_order_release);
+    merger_mutator.merges_blocker.cancelForever();
+    merger_mutator.ttl_merges_blocker.cancelForever();
+    background_operations_assignee.finish();
     deactivateUnlocked();
 }
 
@@ -500,7 +541,12 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     catch (...)
     {
         /// The next attempt starts again from the bucket map.
+        background_operations_assignee.finish();
         deactivateUnlocked();
+        {
+            std::lock_guard election_lock(scheduler_election_mutex);
+            scheduler_election.reset();
+        }
         reader_registration.reset();
         tailer.reset();
         working_set_task = {};
@@ -544,7 +590,21 @@ void StorageSharedCatalogMergeTree::startServing()
             if (reader_registration)
                 reader_registration->onTailerStatus(status);
         });
-    tailer->setAppliedCallback([this] { working_set_task->schedule(); });
+    tailer->setAppliedCallback([this]
+    {
+        working_set_task->schedule();
+        background_operations_assignee.trigger();
+    });
+
+    if (catalog_node->isSchedulerEligible())
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        scheduler_election = std::make_unique<CatalogLeaderElection>(
+            catalog_paths->root + "/leaders/scheduler",
+            NodeOwner{catalog_node->registry().nodeId(), catalog_node->registry().incarnation(), "scheduler"},
+            log.load());
+        scheduler_election->setWakeCallback([this] { background_operations_assignee.trigger(); });
+    }
 
     /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
     /// registry thread, which also writes the positions; the start from a snapshot (`P1.17`) provides the loader.
@@ -607,6 +667,12 @@ void StorageSharedCatalogMergeTree::startServing()
     if (!reader_registration->registerWithRetries(STARTUP_REGISTER_ATTEMPTS))
         LOG_WARNING(log, "The node is not registered as a reader of the table yet (phase {}), retrying in the background",
             static_cast<int>(reader_registration->phase()));
+
+    if (catalog_node->isSchedulerEligible())
+    {
+        background_operations_assignee.start();
+        background_operations_assignee.trigger();
+    }
 }
 
 void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
@@ -634,6 +700,30 @@ void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
 
 void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
 {
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        if (scheduler_election)
+        {
+            scheduler_election->setWakeCallback({});
+            if (catalog_node)
+            {
+                try
+                {
+                    auto zk = makeCatalogZooKeeperGetter(catalog_node, nullptr, "StorageSharedCatalogMergeTree::resignScheduler")();
+                    scheduler_election->resign(*zk);
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(log, "Cannot resign scheduler leadership of table");
+                    scheduler_election->reset();
+                }
+            }
+            else
+            {
+                scheduler_election->reset();
+            }
+        }
+    }
     /// The registration refers to the applier: the registry must not use it any more when the applier stops.
     stopReaderRegistration();
     /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
@@ -651,8 +741,16 @@ void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
     if (activation_task)
         activation_task->deactivate();
+    shutting_down.store(true, std::memory_order_release);
+    merger_mutator.merges_blocker.cancelForever();
+    merger_mutator.ttl_merges_blocker.cancelForever();
+    {
+        std::lock_guard activation_lock(activation_mutex);
+        shutdown_called = true;
+    }
+    /// Finish background jobs outside `activation_mutex` before tearing down reader/tailer state.
+    background_operations_assignee.finish();
     std::lock_guard activation_lock(activation_mutex);
-    shutdown_called = true;
     deactivateUnlocked();
 }
 
@@ -1205,10 +1303,31 @@ SinkToStoragePtr StorageSharedCatalogMergeTree::write(
 {
     /// `async_insert` follows the setting, also for an `INSERT SELECT`. The sink refuses the chunks that come from the
     /// asynchronous insert queue (work item `P1.10`).
-    getTailer();
+    auto & catalog_tailer = getTailer();
     catalog_node->checkNotZombie();
+    if (!catalog_tailer.appliedPosition())
+        catalog_tailer.syncAndApplyToTip();
     return std::make_shared<SharedCatalogMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
+}
+
+size_t StorageSharedCatalogMergeTree::getActivePartsCount() const
+{
+    if (!activated.load(std::memory_order_acquire) || !tailer)
+        return 0;
+    return tailer->activePartsCount();
+}
+
+std::pair<size_t, size_t> StorageSharedCatalogMergeTree::getMaxPartsCountAndSizeForPartition() const
+{
+    if (!activated.load(std::memory_order_acquire) || !tailer)
+        return {0, 0};
+    return tailer->maxActivePartsCountAndSizeForPartition();
+}
+
+size_t StorageSharedCatalogMergeTree::getMaxOutdatedPartsCountForPartition() const
+{
+    return 0;
 }
 
 std::string StorageSharedCatalogMergeTree::getPostfixForTempInsertName() const
@@ -1462,9 +1581,651 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr &, con
     throwNotImplemented("`MOVE PARTITION TO TABLE`");
 }
 
-bool StorageSharedCatalogMergeTree::partIsAssignedToBackgroundOperation(const DataPartPtr &) const
+bool StorageSharedCatalogMergeTree::partIsAssignedToBackgroundOperation(const DataPartPtr & part) const
 {
-    return false;
+    if (!part || part->uuid == UUIDHelpers::Nil)
+        return false;
+    std::lock_guard lock(currently_merging_mutex);
+    return currently_merging_parts.contains(part->uuid);
+}
+
+ActionLock StorageSharedCatalogMergeTree::getActionLock(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::PartsMerge)
+        return merger_mutator.merges_blocker.cancel();
+    if (action_type == ActionLocks::PartsTTLMerge)
+        return merger_mutator.ttl_merges_blocker.cancel();
+    return {};
+}
+
+void StorageSharedCatalogMergeTree::onActionLockRemove(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::PartsMerge || action_type == ActionLocks::PartsTTLMerge)
+        background_operations_assignee.trigger();
+}
+
+std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(const ContextPtr & query_context)
+{
+    if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire)
+        || !catalog_node || !catalog_node->isSchedulerEligible())
+        return std::nullopt;
+
+    std::lock_guard election_lock(scheduler_election_mutex);
+    if (!scheduler_election || shutting_down.load(std::memory_order_acquire))
+        return std::nullopt;
+
+    auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, query_context, "StorageSharedCatalogMergeTree::schedulerElection")();
+    if (!scheduler_election->refresh(*zookeeper))
+        return std::nullopt;
+
+    return scheduler_election->candidatePath();
+}
+
+std::expected<SharedCatalogMergeEntryPtr, SelectMergeFailure> StorageSharedCatalogMergeTree::selectPartsToMerge(
+    const StorageMetadataPtr & metadata_snapshot,
+    bool aggressive,
+    const String & partition_id,
+    bool final,
+    const String & scheduler_candidate_path,
+    std::unique_lock<std::mutex> & lock,
+    bool optimize_skip_merged_partitions,
+    const std::function<void()> & on_wait_for_running_merges)
+{
+    using namespace SharedCatalog;
+
+    while (true)
+    {
+        if (shutting_down.load(std::memory_order_acquire) || merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
+        {
+            return std::unexpected(SelectMergeFailure{
+                .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                .explanation = PreformattedMessage::create("Merging parts was cancelled"),
+            });
+        }
+
+        if (!tailer || tailer->status() != CatalogTailerStatus::Running || !reader_registration)
+        {
+            return std::unexpected(SelectMergeFailure{
+                .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                .explanation = PreformattedMessage::create("The catalog of table {} does not serve", getStorageID().getNameForLogs()),
+            });
+        }
+
+        /// Acquire the reader query pin BEFORE snapshotting `CatalogState` (invariants `I-H1` and `I-H2`),
+        /// keeping `gc_horizon` at or below every source part's state position while `MergeTask` reads blobs.
+        ReaderQueryPinPtr pin;
+        try
+        {
+            pin = reader_registration->acquireQueryPin();
+        }
+        catch (const Exception & e)
+        {
+            if (e.code() == ErrorCodes::SCMT_TABLE_NOT_SERVED || e.code() == ErrorCodes::TABLE_IS_READ_ONLY)
+            {
+                return std::unexpected(SelectMergeFailure{
+                    .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                    .explanation = PreformattedMessage::create("{}", e.message()),
+                });
+            }
+            throw;
+        }
+
+        CatalogState state = tailer->stateSnapshot();
+        if (!state.hasPosition())
+        {
+            return std::unexpected(SelectMergeFailure{
+                .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                .explanation = PreformattedMessage::create("The catalog state of table {} is not applied yet", getStorageID().getNameForLogs()),
+            });
+        }
+
+        auto merge_predicate = std::make_shared<SharedCatalogMergePredicate>(
+            state, currently_merging_parts, &merger_mutator.merges_blocker);
+        auto parts_collector = std::make_shared<SharedCatalogPartsCollector>(state, merge_predicate);
+
+        const auto check_background_memory = []() -> std::expected<void, PreformattedMessage>
+        {
+            if (canEnqueueBackgroundTask())
+                return {};
+
+            ProfileEvents::increment(ProfileEvents::MergesRejectedByMemoryLimit);
+            return std::unexpected(PreformattedMessage::create(
+                "Current background tasks memory usage ({}) is more than the limit ({})",
+                formatReadableSizeWithBinarySuffix(background_memory_tracker.get()),
+                formatReadableSizeWithBinarySuffix(background_memory_tracker.getSoftLimit())));
+        };
+
+        std::expected<MergeSelectorChoices, SelectMergeFailure> select_result;
+        if (partition_id.empty())
+        {
+            if (auto mem_ok = check_background_memory(); !mem_ok.has_value())
+            {
+                return std::unexpected(SelectMergeFailure{
+                    .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                    .explanation = std::move(mem_ok.error()),
+                });
+            }
+
+            const UInt64 max_source_parts_bytes_for_merge = CompactionStatistics::getMaxSourcePartsBytesForMerge(*this);
+            if (max_source_parts_bytes_for_merge == 0)
+            {
+                return std::unexpected(SelectMergeFailure{
+                    .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                    .explanation = PreformattedMessage::create("Current value of max_source_parts_bytes is zero"),
+                });
+            }
+
+            const UInt64 max_result_part_rows = CompactionStatistics::getMaxResultPartRowsCount(*this);
+            const size_t max_parts_to_merge_for_memory = CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(*this);
+            const bool merge_with_ttl_allowed = getTotalMergesWithTTLInMergeList() < (*getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool];
+
+            select_result = merger_mutator.selectPartsToMerge(
+                parts_collector,
+                merge_predicate,
+                MergeSelectorApplier(
+                    /*merge_constraints=*/{{max_source_parts_bytes_for_merge, max_result_part_rows, max_parts_to_merge_for_memory}},
+                    /*merge_with_ttl_allowed=*/merge_with_ttl_allowed,
+                    /*aggressive=*/aggressive,
+                    /*range_filter_=*/nullptr,
+                    /*storage_id_=*/getStorageID()),
+                /*partitions_hint=*/std::nullopt);
+
+            if (!select_result.has_value())
+                return std::unexpected(std::move(select_result.error()));
+        }
+        else
+        {
+            const auto timeout = saturatedMilliseconds((*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations].totalMilliseconds());
+            if (auto mem_ok = check_background_memory(); !mem_ok.has_value())
+            {
+                constexpr auto poll_interval = std::chrono::seconds(1);
+                const Int64 attempts = timeout / poll_interval;
+                bool ok = false;
+                for (Int64 i = 0; i < attempts && !shutting_down.load(std::memory_order_acquire); ++i)
+                {
+                    lock.unlock();
+                    std::this_thread::sleep_for(poll_interval);
+                    lock.lock();
+                    if (mem_ok = check_background_memory(); mem_ok.has_value())
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok)
+                {
+                    return std::unexpected(SelectMergeFailure{
+                        .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                        .explanation = std::move(mem_ok.error()),
+                    });
+                }
+                continue;
+            }
+
+            select_result = merger_mutator.selectAllPartsToMergeWithinPartition(
+                metadata_snapshot,
+                parts_collector,
+                merge_predicate,
+                partition_id,
+                final,
+                optimize_skip_merged_partitions);
+
+            if (!select_result.has_value())
+            {
+                if (final
+                    && select_result.error().reason != SelectMergeFailure::Reason::NOTHING_TO_MERGE
+                    && !currently_merging_parts.empty())
+                {
+                    LOG_DEBUG(log, "Waiting for currently running merges ({} parts are merging right now) to perform OPTIMIZE FINAL",
+                        currently_merging_parts.size());
+
+                    pin.reset();
+                    if (on_wait_for_running_merges)
+                        on_wait_for_running_merges();
+
+                    if (std::cv_status::timeout == currently_merging_condition.wait_for(lock, timeout))
+                    {
+                        return std::unexpected(SelectMergeFailure{
+                            .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                            .explanation = PreformattedMessage::create(
+                                "Timeout ({} ms) while waiting for already running merges before running OPTIMIZE with FINAL.",
+                                timeout.count()),
+                        });
+                    }
+                    continue;
+                }
+
+                return std::unexpected(std::move(select_result.error()));
+            }
+        }
+
+        chassert(select_result->size() == 1);
+        MergeSelectorChoice choice = std::move(select_result->front());
+        const MergeType selected_merge_type = choice.merge_type;
+        const String selected_partition_id = choice.range.front().info.getPartitionId();
+        const auto rollback_ttl_merge_time = [&]
+        {
+            if (partition_id.empty() && isTTLMergeType(selected_merge_type))
+                merger_mutator.rollbackTTLMergeTime(selected_partition_id, selected_merge_type);
+        };
+
+        try
+        {
+            DataPartsVector source_parts;
+            source_parts.reserve(choice.range.size());
+            VectorWithMemoryTracking<UUID> source_uuids;
+            source_uuids.reserve(choice.range.size());
+
+            std::optional<UInt32> common_bucket;
+            String base_partition_id;
+
+            for (const auto & prop : choice.range)
+            {
+                const CatalogPartRecord * record = parts_collector->findRecord(prop.info);
+                if (!record)
+                {
+                    rollback_ttl_merge_time();
+                    return std::unexpected(SelectMergeFailure{
+                        .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                        .explanation = PreformattedMessage::create("Selected part {} is absent in catalog snapshot", prop.name),
+                    });
+                }
+                if (currently_merging_parts.contains(record->part_uuid))
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Selected already merging part {} ({}). This is a bug.", prop.name, record->part_uuid);
+
+                if (!common_bucket)
+                {
+                    common_bucket = record->bucket;
+                    base_partition_id = basePartitionIdOf(*record);
+                }
+                else if (*common_bucket != record->bucket)
+                {
+                    rollback_ttl_merge_time();
+                    return std::unexpected(SelectMergeFailure{
+                        .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                        .explanation = PreformattedMessage::create("Selected parts span buckets {} and {}", *common_bucket, record->bucket),
+                    });
+                }
+
+                source_uuids.push_back(record->part_uuid);
+                DataPartPtr part = getPartIfExists(prop.info, {DataPartState::Active});
+                if (!part || part->uuid != record->part_uuid)
+                {
+                    auto cold_part = loadPartFromCatalog(*record);
+                    cold_part->setState(DataPartState::Active);
+                    part = std::move(cold_part);
+                }
+                source_parts.push_back(std::move(part));
+            }
+
+            auto future_part = std::make_shared<FutureMergedMutatedPart>();
+            future_part->merge_type = choice.merge_type;
+            future_part->assign(std::move(source_parts), /*patch_parts_=*/ {}, ProjectionDescriptionRawPtr{nullptr});
+            future_part->part_format.storage_type = MergeTreeDataPartStorageType::FromManifest;
+            future_part->path = getRelativeDataPath() + "/" + future_part->name;
+            future_part->final = (choice.merge_coverage == MergeCoverage::FullPartition);
+            future_part->uuid = UUIDHelpers::generateV4();
+
+            MergeList::TTLMergeSlot ttl_merge_slot;
+            if (isTTLMergeType(future_part->merge_type))
+                ttl_merge_slot = MergeList::TTLMergeSlot(getContext()->getMergeList());
+
+            for (const auto & uuid : source_uuids)
+            {
+                if (!currently_merging_parts.insert(uuid).second)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Duplicate source part UUID {} in merge selection", uuid);
+            }
+
+            auto entry = std::make_shared<SharedCatalogMergeEntry>();
+            entry->future_part = std::move(future_part);
+            entry->basis = state.commitBasis();
+            entry->source_uuids = source_uuids;
+            entry->base_partition_id = std::move(base_partition_id);
+            entry->bucket = *common_bucket;
+            entry->scheduler_candidate_path = scheduler_candidate_path;
+            entry->reader_pin = std::move(pin);
+            entry->ttl_merge_slot = std::move(ttl_merge_slot);
+            entry->untag_callback = [this, uuids = std::move(source_uuids)]()
+            {
+                std::lock_guard guard(currently_merging_mutex);
+                for (const auto & uuid : uuids)
+                    currently_merging_parts.erase(uuid);
+                currently_merging_condition.notify_all();
+            };
+
+            return entry;
+        }
+        catch (...)
+        {
+            rollback_ttl_merge_time();
+            throw;
+        }
+    }
+}
+
+bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::scheduleDataProcessingJob");
+
+    if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire))
+        return false;
+
+    if (!tailer || tailer->status() != SharedCatalog::CatalogTailerStatus::Running || merger_mutator.merges_blocker.isCancelled())
+        return false;
+
+    std::optional<String> candidate;
+    try
+    {
+        candidate = ensureSchedulerLeadership(nullptr);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Scheduler election refresh failed");
+        return false;
+    }
+    if (!candidate)
+        return false;
+
+    auto shared_lock = lockForShare(RWLockImpl::NO_QUERY, (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
+
+    StorageMetadataPtr metadata_snapshot;
+    SharedCatalogMergeEntryPtr merge_entry;
+    {
+        std::unique_lock lock(currently_merging_mutex);
+        auto metadata_snapshot_handle = getInMemoryMetadataPtr(getContext(), false);
+        metadata_snapshot = metadata_snapshot_handle;
+
+        if (merger_mutator.merges_blocker.isCancelled())
+            return false;
+
+        if (auto select_result = selectPartsToMerge(
+                metadata_snapshot,
+                /*aggressive=*/false,
+                /*partition_id=*/{},
+                /*final=*/false,
+                *candidate,
+                lock,
+                /*optimize_skip_merged_partitions=*/false))
+        {
+            merge_entry = std::move(select_result.value());
+        }
+        else
+        {
+            LOG_TRACE(LogFrequencyLimiter(log.load(), 300), "Didn't start merge: {}", select_result.error().explanation.text);
+        }
+    }
+
+    if (!merge_entry)
+        return false;
+
+    if (merger_mutator.merges_blocker.isCancelledForPartition(merge_entry->future_part->part_info.getPartitionId()))
+    {
+        merge_entry->finalize();
+        return false;
+    }
+
+    const bool cleanup = merge_entry->future_part->final
+        && (*getSettings())[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup]
+        && (*getSettings())[MergeTreeSetting::enable_replacing_merge_with_cleanup_for_min_age_to_force_merge]
+        && (*getSettings())[MergeTreeSetting::min_age_to_force_merge_seconds]
+        && (*getSettings())[MergeTreeSetting::min_age_to_force_merge_on_partition_only];
+
+    auto task = std::make_shared<MergeSharedCatalogTask>(
+        *this,
+        std::move(metadata_snapshot),
+        /*deduplicate=*/false,
+        Names{},
+        cleanup,
+        std::move(merge_entry),
+        std::move(shared_lock),
+        common_assignee_trigger,
+        /*query_thread_group=*/nullptr);
+
+    return assignee.scheduleMergeMutateTask(std::move(task));
+}
+
+bool StorageSharedCatalogMergeTree::merge(
+    bool aggressive,
+    const String & partition_id,
+    bool final,
+    bool deduplicate,
+    const Names & deduplicate_by_columns,
+    bool cleanup,
+    const ContextPtr & local_context,
+    TableLockHolder & table_lock_holder,
+    const ThreadGroupPtr & query_thread_group,
+    PreformattedMessage & out_disable_reason,
+    bool optimize_skip_merged_partitions)
+{
+    auto merge_mutate_executor = getContext()->getMergeMutateExecutor();
+    size_t reserved_merge_slot = 0;
+    SCOPE_EXIT({
+        if (reserved_merge_slot)
+            merge_mutate_executor->releaseTaskSlots(reserved_merge_slot);
+    });
+
+    const auto release_slot_before_wait = [&]
+    {
+        if (reserved_merge_slot)
+        {
+            merge_mutate_executor->releaseTaskSlots(reserved_merge_slot);
+            reserved_merge_slot = 0;
+        }
+    };
+
+    while (true)
+    {
+        auto candidate = ensureSchedulerLeadership(local_context);
+        if (!candidate)
+        {
+            throw Exception(ErrorCodes::NOT_A_LEADER,
+                "OPTIMIZE cannot be done on this node because it is not the scheduler leader of table {}",
+                getStorageID().getNameForLogs());
+        }
+
+        StorageMetadataPtr metadata_snapshot;
+        auto merge_select_result = [&]()
+        {
+            std::unique_lock lock(currently_merging_mutex);
+            if (shutting_down.load(std::memory_order_acquire) || merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
+                throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
+
+            auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, false);
+            metadata_snapshot = metadata_snapshot_handle;
+
+            return selectPartsToMerge(
+                metadata_snapshot,
+                aggressive,
+                partition_id,
+                final,
+                *candidate,
+                lock,
+                optimize_skip_merged_partitions,
+                release_slot_before_wait);
+        }();
+
+        if (!merge_select_result.has_value())
+        {
+            auto error = std::move(merge_select_result.error());
+            out_disable_reason = std::move(error.explanation);
+            return error.reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE;
+        }
+
+        SharedCatalogMergeEntryPtr merge_entry = std::move(merge_select_result.value());
+
+        if (merge_mutate_executor && reserved_merge_slot == 0)
+        {
+            reserved_merge_slot = merge_mutate_executor->tryReserveTaskSlots(1);
+            if (reserved_merge_slot == 0)
+            {
+                if (isTTLMergeType(merge_entry->future_part->merge_type))
+                {
+                    std::lock_guard lock(currently_merging_mutex);
+                    merger_mutator.rollbackTTLMergeTime(
+                        merge_entry->future_part->part_info.getPartitionId(), merge_entry->future_part->merge_type);
+                }
+
+                auto waiting_merge_context = Context::createCopy(getContext()->getBackgroundContext());
+                waiting_merge_context->makeQueryContextForMerge(*getSettings());
+                auto waiting_merge_list_entry = getContext()->getMergeList().insert(
+                    getStorageID(), merge_entry->future_part, waiting_merge_context);
+                (*waiting_merge_list_entry)->setAssigned();
+                (*waiting_merge_list_entry)->setWaitingForPoolSlot(true);
+
+                merge_entry->finalize();
+                merge_entry.reset();
+
+                reserved_merge_slot = merge_mutate_executor->reserveTaskSlots(1);
+                if (reserved_merge_slot == 0)
+                    throw Exception(ErrorCodes::ABORTED, "Cannot OPTIMIZE because merge executor is shutting down");
+
+                continue;
+            }
+        }
+
+        IExecutableTask::TaskResultCallback empty_callback = [](bool) {};
+        auto task = std::make_shared<MergeSharedCatalogTask>(
+            *this,
+            std::move(metadata_snapshot),
+            deduplicate,
+            deduplicate_by_columns,
+            cleanup,
+            std::move(merge_entry),
+            table_lock_holder,
+            std::move(empty_callback),
+            query_thread_group,
+            local_context);
+
+        executeHere(task);
+        return true;
+    }
+}
+
+bool StorageSharedCatalogMergeTree::optimize(
+    const ASTPtr & /*query*/,
+    const StorageMetadataPtr & /*metadata_snapshot*/,
+    const ASTPtr & partition,
+    bool final,
+    bool deduplicate,
+    const Names & deduplicate_by_columns,
+    bool cleanup,
+    ContextPtr local_context)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::optimize");
+    stopDelayingMergesAfterStartup();
+
+    auto & catalog_tailer = getTailer();
+    catalog_node->checkNotZombie();
+
+    auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+    const auto mode = (*getSettings())[MergeTreeSetting::deduplicate_merge_projection_mode];
+    if (deduplicate && metadata_snapshot->hasProjections()
+        && (mode == DeduplicateMergeProjectionMode::THROW || mode == DeduplicateMergeProjectionMode::IGNORE))
+    {
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "OPTIMIZE DEDUPLICATE query is not supported for table {} as it has projections. "
+            "Please drop all projections manually before running the query, "
+            "or set setting 'deduplicate_merge_projection_mode' to 'drop' or 'rebuild'",
+            getStorageID().getTableName());
+    }
+
+    if (cleanup)
+    {
+        if (merging_params.mode != MergingParams::Mode::Replacing)
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot OPTIMIZE with CLEANUP table: only ReplacingMergeTree can be CLEANUP");
+        if (!(*getSettings())[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup])
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Experimental merges with CLEANUP are not allowed");
+    }
+
+    auto table_lock_holder = lockForShare(
+        local_context->getCurrentQueryId(),
+        local_context->getSettingsRef()[Setting::lock_acquire_timeout]);
+
+    if (!ensureSchedulerLeadership(local_context))
+    {
+        throw Exception(ErrorCodes::NOT_A_LEADER,
+            "OPTIMIZE cannot be done on this node because it is not the scheduler leader of table {}",
+            getStorageID().getNameForLogs());
+    }
+
+    /// Ensure the catalog index contains every commit acknowledged before OPTIMIZE starts.
+    syncWorkingSetToCatalogTip();
+
+    const ThreadGroupPtr query_thread_group = CurrentThread::getGroup();
+    const bool optimize_skip_merged_partitions = local_context->getSettingsRef()[Setting::optimize_skip_merged_partitions];
+    PreformattedMessage disable_reason;
+
+    if (!partition && final)
+    {
+        SetWithMemoryTracking<String> partition_ids_set;
+        {
+            const SharedCatalog::CatalogState state = catalog_tailer.stateSnapshot();
+            for (const auto & [_, record] : state.activeParts())
+            {
+                if (record.kind == SharedCatalog::CatalogPartKind::Regular)
+                    partition_ids_set.insert(record.partition_id);
+            }
+        }
+
+        std::optional<PreformattedMessage> failure_reason;
+        for (const String & partition_id : partition_ids_set)
+        {
+            PreformattedMessage partition_reason;
+            if (!merge(
+                    /*aggressive=*/true,
+                    partition_id,
+                    /*final=*/true,
+                    deduplicate,
+                    deduplicate_by_columns,
+                    cleanup,
+                    local_context,
+                    table_lock_holder,
+                    query_thread_group,
+                    partition_reason,
+                    optimize_skip_merged_partitions))
+            {
+                failure_reason = std::move(partition_reason);
+                break;
+            }
+        }
+
+        if (failure_reason)
+        {
+            constexpr auto message = "Cannot OPTIMIZE table: {}";
+            LOG_INFO(log, message, failure_reason->text);
+            if (local_context->getSettingsRef()[Setting::optimize_throw_if_noop])
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, message, failure_reason->text);
+            return false;
+        }
+    }
+    else
+    {
+        String partition_id;
+        if (partition)
+            partition_id = getPartitionIDFromQuery(partition, local_context);
+
+        if (!merge(
+                /*aggressive=*/true,
+                partition_id,
+                final,
+                deduplicate,
+                deduplicate_by_columns,
+                cleanup,
+                local_context,
+                table_lock_holder,
+                query_thread_group,
+                disable_reason,
+                optimize_skip_merged_partitions))
+        {
+            constexpr auto message = "Cannot OPTIMIZE table: {}";
+            LOG_INFO(log, message, disable_reason.text);
+            if (local_context->getSettingsRef()[Setting::optimize_throw_if_noop])
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, message, disable_reason.text);
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void StorageSharedCatalogMergeTree::attachRestoredParts(

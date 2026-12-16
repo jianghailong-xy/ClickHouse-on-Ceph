@@ -545,7 +545,7 @@ bool KeeperDispatcher::putRequest(const Coordination::ZooKeeperRequestPtr & requ
                     }
                     else if (sub_op == Coordination::OpNum::Set)
                     {
-                        if (i == 0 && sub_path.contains("/blobsets/"))
+                        if ((i == 0 || i == 1) && sub_path.contains("/blobsets/"))
                             has_blobset_set = true;
                         if (sub_path.contains("/fences/") || sub_path.ends_with("/table_fence"))
                             has_fence_write = true;

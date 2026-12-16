@@ -138,10 +138,12 @@ CatalogNode::CatalogNode(
     String node_id_,
     UInt64 reader_position_update_interval_ms,
     bool gc_leader_eligible,
+    bool scheduler_eligible_,
     GarbageCollectorSettings gc_settings,
     UInt64 self_cleanup_interval_ms_)
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
+    , scheduler_eligible(scheduler_eligible_)
     , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), "query")
     , log(getLogger("SharedCatalogNode"))
     , self_cleanup_interval_ms(self_cleanup_interval_ms_)
@@ -256,6 +258,8 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 
     const bool gc_leader_eligible = config.getBool(
         "shared_catalog.gc_leader_eligible", global_context->getApplicationType() == Context::ApplicationType::SERVER);
+    const bool scheduler_eligible = config.getBool(
+        "shared_catalog.scheduler_eligible", global_context->getApplicationType() == Context::ApplicationType::SERVER);
     GarbageCollectorSettings gc_settings;
     gc_settings.interval_ms = config.getUInt64("shared_catalog.gc.interval_ms", gc_settings.interval_ms);
     gc_settings.blobset_owner_timeout_ms = config.getInt64("shared_catalog.gc.blobset_owner_timeout_ms", gc_settings.blobset_owner_timeout_ms);
@@ -269,8 +273,8 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     const UInt64 self_cleanup_interval_ms = config.getUInt64("shared_catalog.self_cleanup_interval_ms", 60'000);
 
     std::shared_ptr<CatalogNode> created(new CatalogNode(
-        global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, gc_settings,
-        self_cleanup_interval_ms));
+        global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, scheduler_eligible,
+        gc_settings, self_cleanup_interval_ms));
     instance = created;
     return created;
 }

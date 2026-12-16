@@ -19,6 +19,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/VectorWithMemoryTracking.h>
+#include <base/scope_guard.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
@@ -88,15 +89,37 @@ SharedCatalogMergeTreeSink::SharedCatalogMergeTreeSink(
     , storage_snapshot(storage.getStorageSnapshotWithoutData(metadata_snapshot, context))
     , log(getLogger(storage.getLogName() + " (SharedCatalogMergeTreeSink)"))
 {
+    /// Evaluate "too many parts" on the catalog index at sink construction so sibling sinks of one
+    /// insert see a consistent count before any part commits, deferring the throw to `onStart()`.
+    try
+    {
+        storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ true, /*allow_delay=*/ false);
+    }
+    catch (...)
+    {
+        too_many_parts_exception = std::current_exception();
+    }
 }
 
 SharedCatalogMergeTreeSink::~SharedCatalogMergeTreeSink() = default;
+
+void SharedCatalogMergeTreeSink::onStart()
+{
+    if (too_many_parts_exception)
+        std::rethrow_exception(too_many_parts_exception);
+
+    storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false, /*allow_delay=*/ true);
+}
 
 void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 {
     using namespace SharedCatalog;
     /// On a thread of the insert pipeline, not on the one that created the sink.
     auto component_guard = Coordination::setCurrentComponent("SharedCatalogMergeTreeSink::consume");
+
+    if (num_blocks_processed > 0)
+        storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false, /*allow_delay=*/ true);
+    SCOPE_EXIT({ ++num_blocks_processed; });
 
     /// Before any part is written: the first build of the working set checks the table definition against the catalog,
     /// so a node whose definition differs never commits parts written by it.

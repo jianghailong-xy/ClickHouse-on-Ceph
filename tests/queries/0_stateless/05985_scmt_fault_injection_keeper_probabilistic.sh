@@ -35,6 +35,8 @@ for attempt in $(seq 1 15); do
     fi
 done
 echo "table_created: $created"
+# Stop background merges so a merge commit cannot land between the system.parts and system.zookeeper subqueries in parts_match_keeper.
+$CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES scmt_prob_faults"
 
 # Insert 20 multi-partition blocks (4 partitions each -> 2 commits per block due to `max_parts_per_commit = 2`)
 # under `insert_keeper_fault_injection_probability = 0.2` (hitting `M-INTENT`, `M-INSERT`, `M-ABANDON-OWN`,

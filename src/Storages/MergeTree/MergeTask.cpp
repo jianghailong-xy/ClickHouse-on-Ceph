@@ -647,7 +647,9 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             LOG_DEBUG(ctx->log, "DEDUPLICATE BY ('{}')", fmt::join(global_ctx->deduplicate_by_columns, "', '"));
     }
 
-    global_ctx->disk = global_ctx->space_reservation->getDisk();
+    global_ctx->disk = global_ctx->space_reservation
+        ? global_ctx->space_reservation->getDisk()
+        : global_ctx->data->getStoragePolicy()->getAnyDisk();
     auto local_tmp_part_basename = buildTempPartBasename(local_tmp_prefix, global_ctx->future_part->name, local_tmp_suffix);
 
     /// The `SingleDiskVolume`, `DataPartStorageOnDiskFull`, and `IMergeTreeDataPart` constructed
@@ -659,7 +661,7 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     /// interrupted merge. Projection merges write nested inside the parent's directory, which has no claim.
     /// A resumed merge continues in the checkpoint directory instead.
     const bool resumes_checkpoint = global_ctx->checkpoint && global_ctx->checkpoint->isSaved();
-    if (!global_ctx->parent_part && !resumes_checkpoint)
+    if (!global_ctx->parent_part && !resumes_checkpoint && !global_ctx->part_storage_factory)
         global_ctx->temporary_directory_lock = global_ctx->data->claimTemporaryPartDirectory(global_ctx->disk, local_tmp_part_basename);
 
     LOG_TRACE(ctx->log, "Reserved temporary directory {} for the merge", local_tmp_part_basename);
@@ -680,6 +682,11 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             auto data_part_storage = global_ctx->parent_part->getDataPartStorage().getProjectionNoInitialize(local_tmp_part_basename,  /* use parent transaction */ false);
             builder.emplace(*global_ctx->data, global_ctx->future_part->name, data_part_storage, getReadSettings(), PartDirIntent::CreateFresh);
             builder->withParentPart(global_ctx->parent_part);
+        }
+        else if (global_ctx->part_storage_factory)
+        {
+            auto data_part_storage = global_ctx->part_storage_factory(global_ctx->future_part->name);
+            builder.emplace(*global_ctx->data, global_ctx->future_part->name, data_part_storage, getReadSettings(), PartDirIntent::CreateFresh);
         }
         else if (resumes_checkpoint)
         {
@@ -4339,7 +4346,8 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::canCheckpointVerticalMerge() c
     /// cannot be resumed, patch parts need the offsets mapping of the horizontal stage, a merge of a single part
     /// may skip writing `rows_sources`, and non-adaptive marks round the row count up until the part is finalized.
     /// A `CLEANUP` merge keeps other rows than an ordinary merge with the same checkpoint identity.
-    return global_ctx->future_part->part_format.storage_type != MergeTreeDataPartStorageType::Packed
+    return !global_ctx->part_storage_factory
+        && global_ctx->future_part->part_format.storage_type != MergeTreeDataPartStorageType::Packed
         && !(global_ctx->cleanup && global_ctx->future_part->final)
         && global_ctx->new_data_part->index_granularity_info.mark_type.adaptive
         && global_ctx->future_part->patch_parts.empty()

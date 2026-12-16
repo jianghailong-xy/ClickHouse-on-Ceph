@@ -107,8 +107,15 @@ public:
 
     /// `M-ABANDON-OWN(b)` (protocol section 8.3) with the resolution of its unknown outcome (section 3.7). Returns
     /// false if the blobset turned out to be `committed`: a lost copy of the commit applied. Throws if the outcome
-    /// cannot be resolved.
-    static bool abandonOwn(const ZooKeeperGetter & get_zookeeper, const String & root, const Blobset & blobset, const String & reason, size_t max_retries, LoggerPtr log);
+    /// cannot be resolved (`unknown_status_error_code` defaults to `UNKNOWN_STATUS_OF_INSERT` when 0).
+    static bool abandonOwn(
+        const ZooKeeperGetter & get_zookeeper,
+        const String & root,
+        const Blobset & blobset,
+        const String & reason,
+        size_t max_retries,
+        LoggerPtr log,
+        int unknown_status_error_code = 0);
 
 private:
     enum class OpKind : UInt8

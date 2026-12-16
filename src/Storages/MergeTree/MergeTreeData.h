@@ -932,7 +932,7 @@ protected:
 public:
 
     size_t getAllPartsCount() const;
-    size_t getActivePartsCount() const;
+    virtual size_t getActivePartsCount() const;
     size_t getOutdatedPartsCount() const;
 
     size_t getNumberOfOutdatedPartsWithExpiredRemovalTime() const;
