@@ -12,75 +12,84 @@ The fork has three goals:
 * **Elastic shards**: changing the number of shards without copying data.
 * **Merges on dedicated nodes**: merges and mutations run on merge workers that scale separately from query nodes.
 
-They meet in the `SharedCatalogMergeTree` engine: one copy of the data in object storage, shared by all servers, and the list of parts (the catalog) in ClickHouse Keeper.
+They meet in the `SharedCatalogMergeTree` engine: one copy of the data in Ceph, shared by all servers and reached through `librados`, and the list of parts (the catalog) in ClickHouse Keeper.
 
 ## Architecture
 
-Solid boxes and arrows work today; dashed boxes and arrows (and the word "planned") are designed but not implemented
-yet. The [status table](#status) has the details.
+The diagram shows the system as it is to be delivered: every server reaches Ceph directly through `librados` (the
+`rados` disk). **The delivered system needs no S3 service**: no RADOS Gateway, no MinIO, and no `s3` disk. Solid
+boxes and arrows work today; dashed ones are designed but not implemented yet. The [status table](#status) has the
+details.
 
 ```mermaid
-flowchart TB
+flowchart LR
     clients(["Clients"])
 
-    subgraph compute["Query and insert nodes: SharedCatalogMergeTree, no local copy of the data"]
-        direction LR
-        qn["Query / insert nodes<br/>(any number, all serve the same table)"]
+    subgraph compute["Query and insert nodes"]
+        direction TB
+        qn["Query / insert nodes<br/>SharedCatalogMergeTree,<br/>no local copy of the data"]
         gcl["GC leader<br/>(elected among them)"]
     end
 
+    subgraph workers["Merge workers"]
+        mw["Merge workers<br/>role merge_worker,<br/>no client ports"]
+    end
+
+    subgraph ceph["Ceph cluster: librados, no S3"]
+        direction TB
+        meta[("meta pool<br/>manifests, blobset journals,<br/>snapshots, GC state")]
+        data[("data pool<br/>part data")]
+    end
+
     subgraph keeper["ClickHouse Keeper"]
-        cat["Shared catalog<br/>catalog log = list of parts,<br/>blobsets and their references,<br/>bucket map"]
-        mq["Merge queue and leases<br/>(planned)"]
+        direction TB
+        cat["Shared catalog<br/>catalog log, blobsets,<br/>references, bucket map"]
+        mq["Merge queue, leases<br/>(planned)"]
     end
-
-    subgraph storage["Object storage: one copy of the data"]
-        s3["S3 API: RADOS Gateway,<br/>MinIO or another S3-compatible store"]
-        pools[("Ceph pools<br/>data pool + meta pool")]
-    end
-
-    subgraph workers["Merge workers: server role merge_worker"]
-        mw["Merge worker<br/>(no client ports)"]
-    end
-
-    clients -->|"INSERT, SELECT"| qn
-    qn -->|"insert 1: write data objects (s3 disk)"| s3
-    qn -->|"insert 2: commit parts"| cat
-    qn -->|"select 1: read the catalog"| cat
-    qn -->|"select 2: read part data"| s3
-    gcl -->|"GC: find unreferenced blobsets"| cat
-    gcl -->|"GC: delete unreferenced objects"| s3
-    s3 ---|"the RADOS Gateway stores in"| pools
-
-    qn -.->|"rados disk: librados<br/>directly to the pools (planned)"| pools
-    mq <-.->|"take assignments (planned)"| mw
-    cat <-.->|"commit merges (planned)"| mw
-    s3 <-.->|"read sources, write merged part (planned)"| mw
-
-    classDef planned stroke-dasharray: 6 4
-    class mq planned
 
     subgraph legend["Legend"]
-        direction LR
-        w1["component"] -->|"works today"| w2["component"]
-        p1["component"] -.->|"planned"| p2["planned component"]
+        direction TB
+        now["Solid box or arrow:<br/>works today"]
+        later["Dashed box or arrow:<br/>planned"]
     end
-    class p2 planned
+
+    clients --> qn
+    qn -.-> ceph
+    gcl -.-> ceph
+    mw -.-> ceph
+    qn --> cat
+    gcl --> cat
+    mw -.-> cat
+    mw -.-> mq
+
+    classDef planned stroke-dasharray: 6 4
+    class mq,later planned
 ```
 
 **Nodes and data.** Clients connect to the query and insert nodes. Every node of a table reads and writes the same
-single copy of its data in object storage; there are no replicas of parts and no zero-copy replication. Which parts
-the table has is decided only by the shared catalog in ClickHouse Keeper: an append-only catalog log of the parts
-that were added and removed, the blobsets that own the data objects, and the references from parts to blobsets.
+single copy of its data in Ceph; there are no replicas of parts and no zero-copy replication. Which parts the table
+has is decided only by the shared catalog in ClickHouse Keeper: an append-only catalog log of the parts that were
+added and removed, the blobsets that own the data objects, and the references from parts to blobsets. The catalog log
+and its commits stay in Keeper, not in Ceph.
 
-**Object storage.** Today a `SharedCatalogMergeTree` table uses an `s3` disk (the RADOS Gateway in front of Ceph,
-MinIO, or another S3-compatible store) or a `local_blob_storage` disk. The `rados` disk, which talks to the Ceph data
-and meta pools through `librados` without the gateway, works today for `MergeTree` and `ReplicatedMergeTree` tables
-(where each replica keeps its own full copy), but not yet for `SharedCatalogMergeTree`; that is the dashed arrow.
+**Ceph pools.** The data pool (replicated or erasure-coded) holds the part files. The meta pool (replicated) holds
+what the catalog keeps next to the data: the part manifests, the blobset journals, the catalog snapshots, and the GC
+state. Query and insert nodes, merge workers, and the GC leader all read, write, and delete these objects themselves
+through `librados`, so the delivered system has no gateway between the servers and the pools. The
+[design](clickhouse-on-ceph.md#43-pools) describes the pools in sections 4.3, 5.3 and 5.15.
+
+**What runs today.** `SharedCatalogMergeTree` on a `rados` disk is not implemented yet (plan items `P1R.13`,
+`P1R.14`, `P3.1`, `P3.2`), which is why the arrows to the Ceph cluster are dashed. Today the engine runs on `s3`
+disks (the RADOS Gateway in front of Ceph, MinIO, or another S3-compatible store) and on `local_blob_storage` disks,
+because the catalog was built and tested on them first; they stay available as an option and for tests. The `rados`
+disk itself works today for `MergeTree` and `ReplicatedMergeTree` tables (where each replica keeps its own full
+copy). It needs the [glibc build](#building-with-the-rados-disk): the default musl build cannot load `librados`, so
+the delivered system runs on the glibc build. Plan item `P6.7` proves that the whole engine runs on a Ceph cluster
+without any S3 service.
 
 **Insert and select.** An insert first writes its data objects, then commits the new parts to the catalog in one
 Keeper transaction; until the commit, no reader sees them. A select reads the part list from the node's copy of the
-catalog, which follows the catalog log, and then reads the part data from object storage.
+catalog, which follows the catalog log, and then reads the part data from shared storage.
 
 **Garbage collection.** One node, elected as the GC leader, finds blobsets that no part references any more and
 blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand.
@@ -93,15 +102,15 @@ query nodes do not merge these tables either, so today their parts are never mer
 buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
 every bucket.
 
-The steps of an insert, a select, and a garbage collection round, all of which work today on an `s3` or
-`local_blob_storage` disk:
+The steps of an insert, a select, and a garbage collection round. Shared storage is the Ceph pools in the delivered
+system; today, these steps work on an `s3` or `local_blob_storage` disk:
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant N as Query / insert node
     participant K as ClickHouse Keeper (catalog)
-    participant O as Object storage
+    participant O as Shared storage (Ceph pools, or s3 / local_blob_storage today)
     participant G as GC leader
 
     C->>N: INSERT
@@ -149,9 +158,9 @@ ninja -C build clickhouse
 | Linux x86_64, glibc | Supported, tested with Ceph Reef (18.2) |
 | Linux aarch64, glibc | Can be configured, but loading `librados` is not tested yet |
 | MemorySanitizer, ThreadSanitizer | Not supported |
-| musl (the default), macOS, FreeBSD | Not supported; use Ceph through the RADOS Gateway with an `s3` disk |
+| musl (the default), macOS, FreeBSD | Not supported; such a build can reach Ceph only through the RADOS Gateway with an `s3` disk, which the delivered system does not use |
 
-`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. `SharedCatalogMergeTree` needs none of this and works in the default build.
+`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. Today `SharedCatalogMergeTree` runs on `s3` and `local_blob_storage` disks, which need none of this and work in the default build. The delivered system, where the engine runs on a `rados` disk, needs the glibc build on every server.
 
 ## Configuring a `rados` disk
 
@@ -177,7 +186,7 @@ Then create a `MergeTree` table with `SETTINGS disk = 'ceph'`. Of the Ceph optio
 
 ## Using `SharedCatalogMergeTree`
 
-Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](../docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same endpoint. The disk can point at the RADOS Gateway or at other S3-compatible storage:
+Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](../docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same endpoint. The engine does not run on a `rados` disk yet (plan item `P3.1`), so today the disk is an `s3` disk, which can point at the RADOS Gateway or at other S3-compatible storage, or a `local_blob_storage` disk, which the tests use:
 
 ```xml
 <clickhouse>
