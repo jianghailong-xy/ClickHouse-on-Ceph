@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 
 
 namespace DB
@@ -52,6 +53,7 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
 
 void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, const ActionsDAG::Node *, std::vector<UInt8>) const
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::SystemScmtGc");
     const auto node = SharedCatalog::CatalogNode::getIfStarted();
     if (!node)
         return;

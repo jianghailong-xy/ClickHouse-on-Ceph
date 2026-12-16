@@ -1,0 +1,10 @@
+-- scmt_catalog
+0
+1	running	1	1	0		0	0	[]	[]	0	1
+-- scmt_blobsets
+committed	insert	local_disk_2		1	1	1
+-- scmt_gc
+0	1	1	1	1	0	1	1
+1
+1	1	0	0	0	0
+0

@@ -18,6 +18,7 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageProxy.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 
 
 namespace DB
@@ -62,6 +63,8 @@ ColumnsDescription StorageSystemScmtCatalog::getColumnsDescription()
 
 void StorageSystemScmtCatalog::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
 {
+    /// Keeper requests of a query thread have no component otherwise (`zookeeper_enforce_component_name`).
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::SystemScmtCatalog");
     const auto access = context->getAccess();
     const bool check_access_for_databases = !access->isGranted(AccessType::SHOW_TABLES);
 
