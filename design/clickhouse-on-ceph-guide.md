@@ -1,8 +1,7 @@
 # ClickHouse on Ceph: user guide
 
-This repository is a fork of ClickHouse that adds native Ceph storage and a shared-data table engine. The upstream
-README's install command and links are for the official ClickHouse and do not include the changes described here. To
-use them, build this repository.
+This repository is a fork of ClickHouse that adds native Ceph storage and a shared-data table engine. The official
+ClickHouse packages and install command do not include the changes described here. To use them, build this repository.
 
 ## Goals
 
