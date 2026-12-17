@@ -59,6 +59,13 @@ public:
         bool use_external_buffer = false,
         bool restrict_seek = false) const override;
 
+    void prepareRead(
+        ObjectStoragePtr storage,
+        const StoredObjects & objects,
+        const ReadSettings & read_settings,
+        std::optional<size_t> read_hint,
+        ReadPipeline & pipeline) const override;
+
     std::unique_ptr<WriteBufferFromFileBase> writeObject(
         const StoredObject & object,
         WriteMode mode,
@@ -94,6 +101,8 @@ public:
 
     ObjectStorageKeyGeneratorPtr createKeyGenerator() const override { return underlying->createKeyGenerator(); }
     ObjectStoragePtr getUnderlying() override { return underlying; }
+    ReadSettings patchSettings(const ReadSettings & read_settings) const override { return underlying->patchSettings(read_settings); }
+    WriteSettings patchSettings(const WriteSettings & write_settings) const override { return underlying->patchSettings(write_settings); }
 
     /// Clears the set of keys tracked as recently written for `scmt_object_storage_list_omit_recent`.
     void clearRecentWrites();

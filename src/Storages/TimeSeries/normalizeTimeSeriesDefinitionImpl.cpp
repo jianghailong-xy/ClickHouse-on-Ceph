@@ -396,6 +396,9 @@ namespace
                 continue;
 
             const String & engine_name = inner_engine->engine->name;
+            if (!engine_name.ends_with("MergeTree"))
+                continue;
+
             DefaultTableEngine family = DefaultTableEngine::MergeTree;
             if (engine_name.starts_with("Replicated"))
                 family = DefaultTableEngine::ReplicatedMergeTree;

@@ -2,8 +2,10 @@
 
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
+#include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFileDecorator.h>
 #include <IO/WriteBufferFromString.h>
+#include <Interpreters/Context.h>
 #include <Common/FailPoint.h>
 #include <Common/SetWithMemoryTracking.h>
 
@@ -358,21 +360,71 @@ void DataPartStorageFromManifest::prepareRead(
     std::optional<size_t> read_hint,
     ReadPipeline & pipeline) const
 {
-    std::lock_guard lock(state->mutex);
-    /// Small files (`columns.txt`, `checksums.txt`, `count.txt`, ...) are served from the manifest itself.
-    if (auto it = small_files.find(name); it != small_files.end())
+    StoredObjects storage_objects;
     {
-        ReadPipeline::BufferCreator creator =
-            [contents = it->second, file_name = name](const StoredObject &, const ReadSettings &, bool, bool) -> std::unique_ptr<ReadBufferFromFileBase>
-            {
-                return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, contents);
-            };
-        pipeline.setSource(std::move(creator), StoredObjects{StoredObject(name, fullPath() + "/" + name, it->second.size())}, settings);
-        return;
+        std::lock_guard lock(state->mutex);
+        /// Small files (`columns.txt`, `checksums.txt`, `count.txt`, ...) are served from the manifest itself.
+        if (auto it = small_files.find(name); it != small_files.end())
+        {
+            ReadPipeline::BufferCreator creator =
+                [contents = it->second, file_name = name](const StoredObject &, const ReadSettings &, bool, bool) -> std::unique_ptr<ReadBufferFromFileBase>
+                {
+                    return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, contents);
+                };
+            pipeline.setSource(std::move(creator), StoredObjects{StoredObject(name, fullPath() + "/" + name, it->second.size())}, settings);
+            return;
+        }
+
+        const auto & ref = blobRef(name);
+        storage_objects.emplace_back(ref.blob_key, fullPath() + "/" + name, ref.size);
     }
 
-    const auto & ref = blobRef(name);
-    pipeline.setSource(object_storage, StoredObjects{StoredObject(ref.blob_key, fullPath() + "/" + name, ref.size)}, settings, read_hint);
+    auto read_settings = settings;
+    const bool file_cache_enabled = object_storage->supportsCache() && read_settings.enable_filesystem_cache;
+
+    /// Avoid cache fragmentation by choosing a bigger buffer size when filesystem cache is active,
+    /// mirroring `DiskObjectStorage::prepareRead`.
+    const bool prefer_bigger_buffer_size = read_settings.filesystem_cache_settings.prefer_bigger_buffer_size
+        && !read_settings.filesystem_cache_settings.read_if_exists_otherwise_bypass
+        && file_cache_enabled;
+    if (prefer_bigger_buffer_size)
+        read_settings.remote_fs_settings.buffer_size = std::max<size_t>(
+            read_settings.remote_fs_settings.buffer_size, read_settings.remote_fs_settings.large_buffer_size);
+
+    pipeline.needGather();
+    object_storage->prepareRead(object_storage, storage_objects, read_settings, read_hint, pipeline);
+
+    auto global_context = Context::getGlobalContextInstance();
+    if (global_context && read_settings.reader_executor.enabled && read_settings.reader_executor.use_long_connections)
+        pipeline.needLongConnectionLimit(global_context->getLongConnectionLimit());
+
+    /// Manifest blobs are immutable UUID-addressed objects, so page cache entries remain valid without invalidation.
+    if (read_settings.page_cache_settings.cache
+        && read_settings.use_page_cache_for_disks_without_file_cache
+        && !file_cache_enabled)
+    {
+        String cache_disk_name = object_storage->getDiskName();
+        if (cache_disk_name.empty())
+            cache_disk_name = object_storage->getName();
+
+        auto cache_path_prefix = fmt::format("{}:{}:",
+            cache_disk_name,
+            magic_enum::enum_name(object_storage->getType()));
+        const auto object_namespace = object_storage->getObjectsNamespace();
+        if (!object_namespace.empty())
+            cache_path_prefix += object_namespace + "/";
+
+        pipeline.needMemoryCache(std::move(cache_path_prefix), read_settings.page_cache_settings);
+    }
+
+    if (global_context && read_settings.remote_fs_settings.method == RemoteFSReadMethod::threadpool)
+    {
+        auto & reader = global_context->getThreadPoolReader(FilesystemReaderType::ASYNCHRONOUS_REMOTE_FS_READER);
+        pipeline.needAsyncPrefetch(
+            reader,
+            global_context->getAsyncReadCounters(),
+            global_context->getFilesystemReadPrefetchesLog());
+    }
 }
 
 void DataPartStorageFromManifest::remove(

@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromFileDecorator.h>
+#include <IO/SwapHelper.h>
 #include <IO/WriteBufferFromFileDecorator.h>
 
 #include <algorithm>
@@ -117,6 +118,40 @@ public:
         try
         {
             return ReadBufferFromFileDecorator::readBigAt(to, n, offset, progress_callback);
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+    size_t getFileOffsetOfBufferEnd() const override { return impl->getFileOffsetOfBufferEnd(); }
+    bool supportsRightBoundedReads() const override { return impl->supportsRightBoundedReads(); }
+    bool checkIfActuallySeekable() override { return impl->checkIfActuallySeekable(); }
+    String getInfoForLog() override { return impl->getInfoForLog(); }
+    bool isSeekCheap() override { return impl->isSeekCheap(); }
+    bool isContentCached(size_t offset, size_t size) override { return impl->isContentCached(offset, size); }
+    bool isRangeCachedLocally(size_t offset, size_t size) const override { return impl->isRangeCachedLocally(offset, size); }
+
+    void setReadUntilPosition(size_t position) override
+    {
+        try
+        {
+            SwapHelper swap(*this, *impl);
+            impl->setReadUntilPosition(position);
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+    void setReadUntilEnd() override
+    {
+        try
+        {
+            SwapHelper swap(*this, *impl);
+            impl->setReadUntilEnd();
         }
         catch (...)
         {
@@ -286,6 +321,16 @@ std::unique_ptr<ReadBufferFromFileBase> FaultInjectingObjectStorage::readObject(
         rethrowReadError(*underlying, object);
     }
     return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object);
+}
+
+void FaultInjectingObjectStorage::prepareRead(
+    ObjectStoragePtr storage,
+    const StoredObjects & objects,
+    const ReadSettings & read_settings,
+    std::optional<size_t> read_hint,
+    ReadPipeline & pipeline) const
+{
+    underlying->prepareRead(std::move(storage), objects, read_settings, read_hint, pipeline);
 }
 
 std::unique_ptr<WriteBufferFromFileBase> FaultInjectingObjectStorage::writeObject(
