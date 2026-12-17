@@ -138,6 +138,10 @@ public:
 
     const GarbageCollectorSettings & getSettings() const { return settings; }
 
+    /// Whether the last refresh of the election found this process the GC leader (`system.scmt_gc`, work item
+    /// `P1.22`).
+    bool isLeader() const { return election.isLeader(); }
+
 private:
     struct Round;
     struct TableState;

@@ -84,7 +84,10 @@
 #include <Storages/System/StorageSystemTimeZones.h>
 #include <Storages/System/StorageSystemDisks.h>
 #include <Storages/System/StorageSystemDiskTypes.h>
+#include <Storages/System/StorageSystemScmtBlobsets.h>
+#include <Storages/System/StorageSystemScmtCatalog.h>
 #include <Storages/System/StorageSystemScmtCatalogFormatCheck.h>
+#include <Storages/System/StorageSystemScmtGc.h>
 #include <Storages/System/StorageSystemBucketMap.h>
 #include <Storages/System/StorageSystemStoragePolicies.h>
 #include <Storages/System/StorageSystemZeros.h>
@@ -4223,6 +4226,25 @@ Debug table of the catalog schema library of `SharedCatalogMergeTree`: it serial
 every catalog log group type, of a part node and a part record, and reports sequence number names and Keeper paths
 of the frozen catalog layout. Each row reports the size of the encoded form and whether the round trip reproduced
 the original.
+)DOCS_MD");
+
+    attach<StorageSystemScmtCatalog>(context, system_database, "scmt_catalog", R"DOCS_MD(
+.description
+The catalog log appliers of the `SharedCatalogMergeTree` tables of this node: one row per activated table, with the
+applied position, the latest snapshot the applier saw, the lag behind the log tip, and the log groups the applier
+skipped because a defense-in-depth check failed. Tables that are not activated have no row.
+)DOCS_MD");
+
+    attach<StorageSystemScmtBlobsets>(context, system_database, "scmt_blobsets", R"DOCS_MD(
+.description
+The blobset records of the shared catalog: one row per blobset, with its state (`writing`, `committed`, `abandoned`
+or `deleting`), its owner, its table, and the number of references of its `refs` container.
+)DOCS_MD");
+
+    attach<StorageSystemScmtGc>(context, system_database, "scmt_gc", R"DOCS_MD(
+.description
+The garbage collection state of the shared catalog: whether the fail-closed latch is set, whether this node is the
+GC leader, and the counters of the last GC round of this process.
 )DOCS_MD");
 
     if (context->hasWasmModuleManager())
