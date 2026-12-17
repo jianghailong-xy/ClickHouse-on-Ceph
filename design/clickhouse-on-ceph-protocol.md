@@ -602,7 +602,8 @@ Inputs: sources `s_1 .. s_k`, active at the basis, all in partition `q` (or all 
 
 Operations:
 
-0. In the P1 interim path only: `SCHED-FENCE` (the commit is issued in the scheduler's leader role, design §5.16).
+0. In the P1 interim path, and for the local executor of `merges_executor = 'local'` (`P2.2`): `SCHED-FENCE` (the
+   commit is issued in the scheduler's leader role, design §5.16).
 1. `COMMIT-BLOBSET(b)`.
 2. `FENCE-CHECK({q})`.
 3. `LAYOUT-CHECK`.
@@ -613,7 +614,8 @@ Operations:
 
 On failure:
 
-- 0: the executor lost the scheduler leadership. Definitive (`M-ABANDON-OWN(b)`); the new leader selects again.
+- 0: the executor lost the scheduler leadership. Definitive (`M-ABANDON-OWN(b)`, or `M-RELEASE` with an assignment);
+  the new leader selects again.
 - 1, `ZBADVERSION`: section 3.6, or GC abandoned the attempt (its owner was declared dead). Definitive.
 - 2: a range drop or `TRUNCATE` after the basis. Definitive; the scheduler cancels the assignment.
 - 3: a layout-changing `ALTER` after the basis. Definitive.
@@ -1653,6 +1655,12 @@ The old attempt's blobset is abandoned by GC; the old owner can still commit (se
 2. `remove T/merges/queue/<a> v<x>`.
 
 A commit removes its own assignment (`M-MERGE`, `M-PART-DROP`).
+
+Implemented by `assignMerges`, `claimMergeAssignment`, `releaseMergeClaim`, `reassignMergeAssignment`, and
+`cancelMergeAssignment` (`src/Storages/MergeTree/SharedCatalog/MergeAssignment.cpp`, `P2.2`). An unknown outcome of
+`M-CLAIM` is resolved by reading the assignment: this owner and blobset in it means applied, an unchanged version means
+not applied. The self-cleanup of section 8.3 releases the claims of its node, incarnation, and process that the process
+does not track (`OwnerSelfCleanup`).
 
 ### 11.6 `M-DEDUP-CLEANUP` (design §5.11)
 

@@ -1361,6 +1361,13 @@ uses a minimal path: the scheduler election winner selects merges with the exist
 executes them itself, committing through the merge commit of section 5.5 (which already makes concurrent or
 duplicate executions safe). P2 replaces this path by the scheduler and workers; the commit protocol does not change. A separate lightweight binary can be considered later if the server role proves too heavy.
 
+`P2.2` replaced the interim path. The election winner runs a scheduler round (section 8.2) and then acts as the local
+executor: it claims an assignment (`M-CLAIM`), merges, and commits `M-MERGE` with `SCHED-FENCE` (it still commits in
+the leader role) and the removal of the assignment; a failed merge releases its claim (`M-RELEASE`). `OPTIMIZE` drains
+the assignments queued for its partition, then assigns its own merge (`M-ASSIGN`), executes it, and cancels it
+(`M-CANCEL`) if it fails. `merges_executor = 'service'` is refused (`NOT_IMPLEMENTED`) until `P2.5`; heartbeat
+leases and the worker of merge nodes arrive in `P2.3`.
+
 ### 8.2 Scheduler
 
 One active scheduler (leader election among merge nodes). For every partition (including bucket) it runs the
@@ -1369,6 +1376,16 @@ state, with a parts collector and merge predicate for the catalog. The predicate
 pending mutation version, as `ReplicatedMergeTree` does. It writes assignments to `merges/queue/<id>`: type
 (`MERGE`, `MUTATE`, `TTL`), source part UUIDs, the scheduler's applied position, the fence versions and layout
 version **from its applied state at that position** (section 5.5), priority, estimated size.
+
+`P2.2`: `SharedCatalog::MergeScheduler` (`src/Storages/MergeTree/SharedCatalog/MergeScheduler.{h,cpp}`) and the record
+of `SharedCatalog::MergeAssignment` (`MergeAssignment.{h,cpp}`, a text record with a format version). A round lists the
+queue and does nothing while an assignment's basis position is beyond the applied position (a lagging leader); it
+cancels the assignments that a commit at the applied state would fail definitively (a source not active, a moved range
+fence, `table_fence`, or layout version) and the unclaimed duplicates left by an unknown outcome of `M-ASSIGN`;
+reassigns claims whose owner is dead by its node record (the node missing, or another incarnation or process); then
+runs the selectors with the sources of the queue excluded and writes the new assignments in one `M-ASSIGN`, up to
+`max_replicated_merges_in_queue` (bounded by the size of the merge pool) assignments in the queue and 4 new ones per
+round. Every write of a round carries `SCHED-FENCE`.
 
 ### 8.3 Leases
 
@@ -1555,6 +1572,24 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.2` (merge scheduler, 2026-12-18)
+
+- **Scheduler and assignments.** `MergeScheduler` writes `T/merges/queue/assignment-<seq>` (`M-ASSIGN`) with the basis
+  (position, range fence, `table_fence`, layout version) of the leader's applied state, cancels stale and duplicate
+  assignments (`M-CANCEL`), and reassigns claims of owners dead by their node record (`M-REASSIGN`); sections 8.1, 8.2.
+  Reassignment on heartbeat timeout stays with `P2.3`.
+- **Local executor.** With `merges_executor = 'local'` (a new MergeTree setting; `'service'` is refused until `P2.5`)
+  the leader claims assignments (`M-CLAIM`, which carries the `M-INTENT` of the result blobset), merges, and commits
+  `M-MERGE` with both operation 0 (`SCHED-FENCE`) and operation 5 (the removal of the assignment); protocol section 7.2
+  now allows operation 0 for this executor. A failed merge issues `M-RELEASE` once; if that fails too, the claim is
+  untracked and the self-cleanup releases it. `MUTATE` assignments are left to `P2.6`.
+- **Self-cleanup of claims.** `OwnRecordTracker` tracks a claim from before its `M-CLAIM`; `OwnerSelfCleanup` releases
+  (`M-RELEASE`, protocol section 8.3) the claims of this node, incarnation, and process that it does not track.
+- **Predicate.** `SharedCatalogMergePredicate` adds the versions of pending mutations to the data versions that a merge
+  of patch parts must not span (protocol section 7.2).
+- **Verification.** Gtests `SharedCatalogMergeScheduler.*` and `OwnerSelfCleanup.ReleasesUntrackedClaims`; the
+  stateless test `06254_scmt_merge_scheduler`.
 
 ### Changes in the `P1.18` follow-up (`SYSTEM CHECK SCMT CATALOG` after merges, 2026-12-17)
 
