@@ -44,7 +44,7 @@ import uuid
 import zlib
 from argparse import ArgumentParser, Namespace
 from ast import literal_eval as make_tuple
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta
 from errno import EPERM, ESRCH
 from functools import cache
@@ -816,6 +816,94 @@ class SharedEngineReplacer:
             return modified_statement
         return line
 
+    @staticmethod
+    def _is_clickhouse_local_only_script(file_path: Optional[str]) -> bool:
+        if not file_path or not file_path.endswith(".sh") or not os.path.exists(file_path):
+            return False
+
+        server_markers = (
+            "CLICKHOUSE_CLIENT",
+            "CLICKHOUSE_CURL",
+            "CLICKHOUSE_URL",
+            "CLICKHOUSE_PORT_",
+            "CLICKHOUSE_HOST",
+            "clickhouse-client",
+            "clickhouse client",
+            "127.0.0.1",
+            "localhost:8123",
+            "localhost:9000",
+            "localhost:9440",
+        )
+        base_dir = os.path.dirname(os.path.abspath(file_path))
+        queue = [os.path.abspath(file_path)]
+        visited = set()
+        has_local = False
+        while queue:
+            cur = queue.pop()
+            if cur in visited or not os.path.exists(cur):
+                continue
+            visited.add(cur)
+            with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
+            if "CLICKHOUSE_LOCAL" in text:
+                has_local = True
+            if any(marker in text for marker in server_markers):
+                return False
+            for m in re.finditer(r"([A-Za-z0-9_.-]+\.lib)\b", text):
+                lib_path = os.path.join(base_dir, m.group(1))
+                if os.path.exists(lib_path):
+                    queue.append(os.path.abspath(lib_path))
+        return has_local
+
+    @staticmethod
+    def _has_unquoted_sql_ddl_text(text: str) -> bool:
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "-" and i + 1 < n and text[i + 1] == "-":
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+                i += 1
+                while i < n:
+                    if text[i] == "\\" and quote != "`" and i + 1 < n:
+                        i += 2
+                    elif text[i] == quote:
+                        i += 1
+                        if i < n and text[i] == quote:
+                            i += 1
+                        else:
+                            break
+                    else:
+                        i += 1
+                continue
+            if ch.isalpha() or ch == "_":
+                j = i + 1
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                if text[i:j].upper() in ("CREATE", "ATTACH"):
+                    return True
+                i = j
+                continue
+            i += 1
+        return False
+
     def _rewrite_libs_recursive(
         self, text: str, base_dir: str, rewritten_map: Dict[str, str], visiting: Set[str]
     ) -> str:
@@ -889,6 +977,7 @@ class SharedEngineReplacer:
         self.cloud = cloud
         self.with_echo = False
         self.temp_lib_paths: List[str] = []
+        self.was_rewritten: bool = False
         use_random_path = not reference_file and not self._has_show_create_table()
 
         if not self._need_to_replace_something():
@@ -914,6 +1003,7 @@ class SharedEngineReplacer:
                 rewritten = self._rewrite_libs_recursive(
                     rewritten, os.path.dirname(os.path.abspath(self.file_name)), {}, set()
                 )
+            self.was_rewritten = (rewritten != content) or bool(self.temp_lib_paths)
             with open(
                 self.temp_file_path, "w", newline="", encoding="utf-8", errors="surrogateescape"
             ) as modified:
@@ -5192,34 +5282,65 @@ class TestCase:
 
                 @contextmanager
                 def switch_to_smt():
-                    with (
-                        SharedEngineReplacer(
-                            args,
-                            self.case_file,
-                            args.replace_replicated_with_shared,
-                            args.replace_non_replicated_with_shared,
-                            False,
-                            args.cloud,
-                        ) as test_replacer,
-                        SharedEngineReplacer(
-                            args,
-                            self.reference_file,
-                            # cloud_mode_engine=2 in cloud, expect all engines to be Shared*
-                            args.replace_replicated_with_shared or args.cloud,
-                            args.replace_non_replicated_with_shared or args.cloud,
-                            True,
-                            args.cloud,
-                        ) as reference_replacer,
+                    if (
+                        args.replace_merge_tree_engine
+                        and SharedEngineReplacer._is_clickhouse_local_only_script(
+                            self.case_file
+                        )
                     ):
-                        old_case_file = self.case_file
-                        old_reference_file = self.reference_file
-                        self.case_file = test_replacer.get_path()
-                        self.reference_file = reference_replacer.get_path()
-                        try:
-                            yield
-                        finally:
-                            self.case_file = old_case_file
-                            self.reference_file = old_reference_file
+                        yield
+                        return
+
+                    with SharedEngineReplacer(
+                        args,
+                        self.case_file,
+                        args.replace_replicated_with_shared,
+                        args.replace_non_replicated_with_shared,
+                        False,
+                        args.cloud,
+                    ) as test_replacer:
+                        skip_ref = False
+                        if (
+                            args.replace_merge_tree_engine
+                            and self.reference_file
+                            and self.case_file.endswith(".sql")
+                            and not test_replacer.was_rewritten
+                        ):
+                            with open(
+                                self.case_file,
+                                "r",
+                                newline="",
+                                encoding="utf-8",
+                                errors="surrogateescape",
+                            ) as cf:
+                                skip_ref = not SharedEngineReplacer._has_unquoted_sql_ddl_text(
+                                    cf.read()
+                                )
+
+                        ref_cm = (
+                            nullcontext(None)
+                            if skip_ref
+                            else SharedEngineReplacer(
+                                args,
+                                self.reference_file,
+                                # cloud_mode_engine=2 in cloud, expect all engines to be Shared*
+                                args.replace_replicated_with_shared or args.cloud,
+                                args.replace_non_replicated_with_shared or args.cloud,
+                                True,
+                                args.cloud,
+                            )
+                        )
+                        with ref_cm as reference_replacer:
+                            old_case_file = self.case_file
+                            old_reference_file = self.reference_file
+                            self.case_file = test_replacer.get_path()
+                            if reference_replacer is not None:
+                                self.reference_file = reference_replacer.get_path()
+                            try:
+                                yield
+                            finally:
+                                self.case_file = old_case_file
+                                self.reference_file = old_reference_file
 
                 with switch_to_smt():
                     (

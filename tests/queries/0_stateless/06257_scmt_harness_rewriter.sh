@@ -137,7 +137,48 @@ with SharedEngineReplacer(args, caller_sh, False, False, False, False) as sh_rep
 for tmp_lp in sh_replacer.temp_lib_paths:
     assert not os.path.exists(tmp_lp)
 
-# 6. Allow-list parser validation
+# 6. CLICKHOUSE_LOCAL-only script detection (including transitive .lib checks) & no-DDL SQL detection
+CH_LOC = "CLICKHOUSE_" + "LOCAL"
+CH_CLI = "CLICKHOUSE_" + "CLIENT"
+
+local_lib = os.path.join(work_dir, "local_only_helper.lib")
+local_sh = os.path.join(work_dir, "local_only_test.sh")
+with open(local_lib, "w", encoding="utf-8") as f:
+    f.write(f'run_loc() {{ ${CH_LOC} -q "CREATE TABLE t (x Int) {ENG} = {MT} ORDER BY x"; }}\n')
+with open(local_sh, "w", encoding="utf-8") as f:
+    f.write('#!/usr/bin/env bash\n. "$CUR_DIR"/local_only_helper.lib\nrun_loc\n')
+assert SharedEngineReplacer._is_clickhouse_local_only_script(local_sh) is True
+
+srv_lib = os.path.join(work_dir, "srv_helper.lib")
+mixed_sh = os.path.join(work_dir, "mixed_test.sh")
+with open(srv_lib, "w", encoding="utf-8") as f:
+    f.write(f'run_srv() {{ ${CH_CLI} -q "CREATE TABLE t (x Int) {ENG} = {MT} ORDER BY x"; }}\n')
+with open(mixed_sh, "w", encoding="utf-8") as f:
+    f.write(f'#!/usr/bin/env bash\n. "$CUR_DIR"/srv_helper.lib\n${CH_LOC} -q "SELECT 1"\nrun_srv\n')
+assert SharedEngineReplacer._is_clickhouse_local_only_script(mixed_sh) is False
+
+direct_mixed_sh = os.path.join(work_dir, "direct_mixed.sh")
+with open(direct_mixed_sh, "w", encoding="utf-8") as f:
+    f.write(f'#!/usr/bin/env bash\n${CH_LOC} -q "SELECT 1"\n${CH_CLI} -q "SELECT 2"\n')
+assert SharedEngineReplacer._is_clickhouse_local_only_script(direct_mixed_sh) is False
+
+no_ddl_sql = os.path.join(work_dir, "no_ddl.sql")
+with open(no_ddl_sql, "w", encoding="utf-8") as f:
+    f.write(
+        f"-- CREATE TABLE c1 (x UInt8) {ENG} = {MT} ORDER BY x\n"
+        f"/* nested /* CREATE TABLE c2 */ comment */\n"
+        f"SELECT formatQueryFromJSON(parseQueryToJSON('CREATE TABLE t (`x` UInt8) {ENG} = {MT} ORDER BY x'));\n"
+        f'SELECT "create" FROM system.one;\n'
+    )
+assert SharedEngineReplacer._has_unquoted_sql_ddl_text(open(no_ddl_sql, encoding="utf-8").read()) is False
+assert SharedEngineReplacer._is_clickhouse_local_only_script(no_ddl_sql) is False
+with SharedEngineReplacer(args, no_ddl_sql, False, False, False, False) as no_ddl_replacer:
+    assert no_ddl_replacer.was_rewritten is False
+
+assert SharedEngineReplacer._has_unquoted_sql_ddl_text("/* CREATE */ CREATE TABLE t (x UInt8);") is True
+assert SharedEngineReplacer._has_unquoted_sql_ddl_text("ATTACH TABLE t;") is True
+
+# 7. Allow-list parser validation
 queries_dir = os.path.join(work_dir, "queries")
 os.makedirs(queries_dir)
 
