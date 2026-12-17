@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
@@ -336,15 +337,42 @@ private:
     /// own candidate path if it is currently the scheduler leader.
     std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context);
 
-    std::expected<SharedCatalogMergeEntryPtr, SelectMergeFailure> selectPartsToMerge(
+    /// The selectors of `src/Storages/MergeTree/Compaction/` over the applied catalog state `state` (work item `P2.2`,
+    /// design section 8.2): chooses one merge among the active parts not in `excluded` (the sources of the assignments in
+    /// the queue and of the merges executing on this node), with `SharedCatalogPartsCollector` and
+    /// `SharedCatalogMergePredicate`, which forbids merging across a pending mutation version. With an empty
+    /// `partition_id`, the background selection; otherwise all parts of the partition (`OPTIMIZE`). The result has no
+    /// basis yet. Called under `currently_merging_mutex`.
+    std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> selectMergeAssignment(
         const StorageMetadataPtr & metadata_snapshot,
+        const SharedCatalog::CatalogState & state,
+        const SetWithMemoryTracking<UUID> & excluded,
         bool aggressive,
         const String & partition_id,
         bool final,
-        const String & scheduler_candidate_path,
-        std::unique_lock<std::mutex> & lock,
-        bool optimize_skip_merged_partitions = false,
-        const std::function<void()> & on_wait_for_running_merges = {});
+        bool optimize_skip_merged_partitions);
+
+    /// One round of the merge scheduler (`SharedCatalog::MergeScheduler`) in the leader role of `candidate_path`.
+    SharedCatalog::MergeSchedulerRoundResult runSchedulerRound(
+        const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
+
+    /// The local executor (`merges_executor = 'local'`): claims the assignment `queued` (`M-CLAIM`) and prepares its
+    /// merge. Returns nullptr, with nothing claimed, if the assignment cannot be executed now (a source executes on this
+    /// node already, the applied state is behind its basis or lost a source, or another worker claimed it first). The
+    /// sources are tagged as merging before the claim and untagged when the entry is finalized.
+    SharedCatalogMergeEntryPtr claimMergeAssignment(
+        const SharedCatalog::QueuedMergeAssignment & queued,
+        const String & candidate_path,
+        const ContextPtr & query_context,
+        bool cancel_on_failure);
+
+    /// The first assignment of `queue` (in order of priority, then sequence) that the local executor can claim now, and
+    /// its merge; nullptr if there is none. `partition_id`, if not empty, restricts to one partition.
+    SharedCatalogMergeEntryPtr claimNextMergeAssignment(
+        const SharedCatalog::QueuedMergeAssignments & queue,
+        const String & candidate_path,
+        const ContextPtr & query_context,
+        const String & partition_id);
 
     bool merge(
         bool aggressive,
@@ -410,6 +438,8 @@ private:
 
     mutable std::mutex scheduler_election_mutex;
     std::unique_ptr<SharedCatalog::CatalogLeaderElection> scheduler_election;
+    /// The merge scheduler of the table (work item `P2.2`); used while this node is the scheduler leader.
+    std::unique_ptr<SharedCatalog::MergeScheduler> merge_scheduler;
 
     mutable std::mutex currently_merging_mutex;
     mutable std::condition_variable currently_merging_condition;

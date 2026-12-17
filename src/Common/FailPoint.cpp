@@ -165,6 +165,8 @@ namespace DB
     REGULAR(scmt_insert_dedup_conflict) \
     ONCE(scmt_merge_after_blob_write) \
     ONCE(scmt_merge_after_manifest_write) \
+    REGULAR(scmt_merge_executor_idle) \
+    PAUSEABLE_ONCE(scmt_merge_after_claim) \
     ONCE(scmt_patch_after_blob_write) \
     ONCE(scmt_patch_after_manifest_write) \
     ONCE(scmt_attach_copy_after_blob_write) \

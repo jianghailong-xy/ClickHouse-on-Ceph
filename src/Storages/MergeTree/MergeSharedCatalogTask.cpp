@@ -1,6 +1,7 @@
 #include <Storages/MergeTree/MergeSharedCatalogTask.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ThreadFuzzer.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/ThreadStatus.h>
@@ -32,6 +33,11 @@ namespace ErrorCodes
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
+namespace FailPoints
+{
+    extern const char scmt_merge_after_claim[];
+}
+
 namespace Setting
 {
     extern const SettingsUInt64 insert_keeper_max_retries;
@@ -59,6 +65,10 @@ void SharedCatalogMergeEntry::finalize()
 {
     if (std::exchange(finalized, true))
         return;
+
+    /// Untracks the claim and the attempt of its blobset (protocol section 8.3): the task released or committed it, or
+    /// gave up on it, and then the self-cleanup releases it.
+    claim.reset();
 
     if (auto cb = std::exchange(untag_callback, {}))
         cb();
@@ -106,8 +116,13 @@ MergeSharedCatalogTask::MergeSharedCatalogTask(
 
 MergeSharedCatalogTask::~MergeSharedCatalogTask()
 {
-    if (blobset && !committed.load(std::memory_order_acquire) && !abandoned.load(std::memory_order_acquire))
-        abandonBlobsetIfUncommitted("merge task destroyed");
+    if (!committed.load(std::memory_order_acquire) && !abandoned.load(std::memory_order_acquire))
+    {
+        /// The writers of the merge hold copies of the blobset handle: they go first.
+        merge_task.reset();
+        new_part.reset();
+        releaseClaimIfUncommitted("merge task destroyed");
+    }
 
     if (merge_entry)
         merge_entry->finalize();
@@ -227,24 +242,13 @@ void MergeSharedCatalogTask::prepare()
 
     result_part_uuid = UUIDHelpers::generateV4();
 
-    for (size_t intent_attempt = 0;; ++intent_attempt)
-    {
-        try
-        {
-            auto zk = get_zookeeper();
-            blobset.emplace(Blobset::create(
-                *zk, node.root(), node.registry(), storage.getStorageID().uuid, "merge", storage.disk_name,
-                storage.object_storage->getObjectsNamespace()));
-            break;
-        }
-        catch (const Coordination::Exception & e)
-        {
-            if (!Coordination::isHardwareError(e.code) || intent_attempt >= max_retries)
-                throw;
-            LOG_INFO(log, "M-INTENT (merge) failed with hardware error (attempt {}), retrying with a new blobset UUID: {}",
-                intent_attempt + 1, e.message());
-        }
-    }
+    /// The blobset of the claim: `M-CLAIM` created it with the operations of `M-INTENT` (protocol section 11.5).
+    if (!merge_entry->claim)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge of {} has no claimed assignment", future_part->name);
+    blobset.emplace(merge_entry->claim->blobset);
+
+    /// The assignment is claimed and nothing is written yet (fault-injection hook of work item `P2.2`).
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_merge_after_claim);
 
     const BlobsetJournal journal(*blobset, storage.meta_store);
     auto part_storage_factory =
@@ -337,8 +341,9 @@ void MergeSharedCatalogTask::finish()
         .base_partition_id = merge_entry->base_partition_id,
         .result_part = std::move(record),
         .replace_kind = isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
+        /// The local executor commits in the scheduler leader's role (design sections 5.16, 8.1): `SCHED-FENCE`.
         .scheduler_candidate_path = merge_entry->scheduler_candidate_path,
-        .assignment_name = std::nullopt,
+        .assignment_name = merge_entry->claim->name,
     };
 
     MergeCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
@@ -373,30 +378,58 @@ void MergeSharedCatalogTask::finish()
     merge_entry->finalize();
 }
 
-void MergeSharedCatalogTask::abandonBlobsetIfUncommitted(const String & reason) noexcept
+void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) noexcept
 {
-    if (!blobset || committed.load(std::memory_order_acquire) || abandoned.exchange(true, std::memory_order_acq_rel))
+    if (!merge_entry || !merge_entry->claim || committed.load(std::memory_order_acquire) || abandoned.exchange(true, std::memory_order_acq_rel))
         return;
 
-    auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::abandonBlobset");
+    auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::releaseClaim");
+    const auto & claim = *merge_entry->claim;
+    String exception = reason;
+    if (std::current_exception())
+        exception = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+
+    bool released = false;
     try
     {
         auto zk_getter = get_zookeeper;
         if (!zk_getter && storage.catalog_node)
-            zk_getter = storage.makeCatalogZooKeeperGetter(storage.catalog_node, task_context, "MergeSharedCatalogTask::abandon");
+            zk_getter = storage.makeCatalogZooKeeperGetter(storage.catalog_node, task_context, "MergeSharedCatalogTask::release");
 
         if (zk_getter && storage.catalog_node)
         {
-            if (!SharedCatalog::InsertCommit::abandonOwn(
-                    zk_getter, storage.catalog_node->root(), *blobset, reason, max_retries, log, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION))
+            /// `M-RELEASE` (protocol section 11.5), once: if it fails, the claim stays with this process untracked, and
+            /// the self-cleanup that the unknown outcome triggers releases it (protocol section 8.3).
+            auto zk = zk_getter();
+            SharedCatalog::releaseMergeClaim(
+                *zk, storage.catalog_node->root(), *storage.catalog_paths, claim.name, *claim.assignment.owner,
+                claim.blobset.id(), exception, /*not_before_ms=*/ 0);
+            released = true;
+            LOG_INFO(log, "Released merge assignment {} (M-RELEASE): {}", claim.name, exception);
+
+            if (merge_entry->cancel_on_failure && !merge_entry->scheduler_candidate_path.empty())
             {
-                LOG_WARNING(log, "Merge blobset {} committed via lost copy while abandoning ({})", blobset->id(), reason);
+                /// `M-CANCEL` (protocol section 11.5) of the assignment `OPTIMIZE` created for itself, in the leader role.
+                if (auto current = SharedCatalog::readMergeAssignment(*zk, *storage.catalog_paths, claim.name); current && !current->assignment.owner)
+                {
+                    auto fence = zkutil::makeCheckRequest(merge_entry->scheduler_candidate_path, -1);
+                    if (SharedCatalog::cancelMergeAssignment(*zk, *storage.catalog_paths, fence, *current))
+                        LOG_INFO(log, "Cancelled merge assignment {} of the failed OPTIMIZE (M-CANCEL)", claim.name);
+                }
             }
         }
     }
     catch (...)
     {
-        tryLogCurrentException(log, fmt::format("Cannot abandon merge blobset {}", blobset->id()));
+        tryLogCurrentException(log, fmt::format("Cannot release merge assignment {} (blobset {})", claim.name, claim.blobset.id()));
+    }
+
+    if (!released && storage.catalog_node)
+    {
+        /// Untrack the claim and its attempt before asking for the self-cleanup, which releases only untracked claims.
+        blobset.reset();
+        merge_entry->claim.reset();
+        storage.catalog_node->registry().ownRecords()->notifyUnknownOutcome();
     }
 }
 
@@ -413,7 +446,7 @@ void MergeSharedCatalogTask::cancel() noexcept
     /// Never call `removeIfNeeded()`: part removal in SCMT belongs to GC via blobset abandonment.
     new_part.reset();
 
-    abandonBlobsetIfUncommitted("merge cancelled");
+    releaseClaimIfUncommitted("merge cancelled");
 
     if (merge_entry)
         merge_entry->finalize();

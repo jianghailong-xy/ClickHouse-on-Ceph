@@ -26,6 +26,11 @@ struct OwnerSelfCleanupStats
     size_t operations_tracked = 0;
     /// `M-OP-ABANDON-OWN` applied by this pass.
     size_t operations_abandoned = 0;
+    /// Merge assignments `T/merges/queue/{a}` listed in the tables where this process claimed assignments.
+    size_t claims_listed = 0;
+    size_t claims_tracked = 0;
+    /// `M-RELEASE` applied by this pass.
+    size_t claims_released = 0;
     /// Records that could not be processed; the next pass tries again.
     size_t errors = 0;
 
@@ -38,7 +43,9 @@ struct OwnerSelfCleanupStats
 ///     track (`OwnRecordTracker`);
 ///  2. lists `T/ops/` of every table in which this process created operation records and issues `M-OP-ABANDON-OWN` for
 ///     every record in state `running` or `committed` that is owned by this process and that it does not track;
-///  3. (extension point for `P2.2`) the claimed assignments `T/merges/queue/*` with `M-RELEASE`, which do not exist yet.
+///  3. lists `T/merges/queue/` of every table in which this process claimed merge assignments (work item `P2.2`) and
+///     issues `M-RELEASE` for every assignment claimed by this process that it does not track; the release also
+///     abandons the claim's blobset while it is `writing` (protocol sections 8.3, 11.5).
 ///
 /// This ends the lost writes that applied after the process gave up on them: nothing else would, because GC abandons
 /// only the records of dead owners (protocol sections 8.8, 9.6). A record of another incarnation or another process
@@ -51,7 +58,7 @@ struct OwnerSelfCleanupStats
 /// `writing`, `w` for an operation), so it fails if the record changed meanwhile (a commit, GC), and it applies at
 /// most once (I-BS1, I-OP). A lost commit that arrives after the abandonment fails on the same version.
 ///
-/// The CatalogNode runs a pass periodically and after every unknown outcome of `M-INTENT` or `M-OP-PIN`;
+/// The CatalogNode runs a pass periodically and after every unknown outcome of `M-INTENT`, `M-OP-PIN` or `M-CLAIM`;
 /// `SYSTEM SCMT SELF CLEANUP` runs one at once. Passes are serialized.
 class OwnerSelfCleanup
 {
@@ -69,6 +76,8 @@ private:
     void cleanupAttempt(ZooKeeperWithFaultInjection & zk, const String & name, OwnerSelfCleanupStats & stats);
     void cleanupOperations(ZooKeeperWithFaultInjection & zk, const String & table_root, OwnerSelfCleanupStats & stats);
     void cleanupOperation(ZooKeeperWithFaultInjection & zk, const String & table_root, const String & op_id, OwnerSelfCleanupStats & stats);
+    void cleanupClaims(ZooKeeperWithFaultInjection & zk, const String & table_root, OwnerSelfCleanupStats & stats);
+    void cleanupClaim(ZooKeeperWithFaultInjection & zk, const String & table_root, const String & name, OwnerSelfCleanupStats & stats);
     bool isOwn(const NodeOwner & owner) const;
 
     const String root;

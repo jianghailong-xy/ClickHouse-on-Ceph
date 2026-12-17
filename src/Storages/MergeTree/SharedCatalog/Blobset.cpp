@@ -96,8 +96,7 @@ String BlobsetRecord::withState(std::string_view data, BlobsetState state, const
     return result;
 }
 
-Blobset Blobset::create(
-    ZooKeeperWithFaultInjection & keeper,
+Blobset::Intent Blobset::prepareIntent(
     const String & root,
     const NodeRegistry & registry,
     const UUID & table,
@@ -125,25 +124,46 @@ Blobset Blobset::create(
     writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), attempt);
     writeCatalogUUID(table, attempt);
 
-    /// Protocol §8.2. On an unknown outcome, propagate the error. A fresh call always chooses a new UUID.
-    Coordination::Requests ops;
-    ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetPath(root, id), record.str(), zkutil::CreateMode::Persistent));
-    ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefsPath(root, id), "", zkutil::CreateMode::Persistent));
-    ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
+    /// Protocol §8.2.
+    Intent intent;
+    intent.id = id;
+    intent.record = record.str();
+    intent.ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetPath(root, id), intent.record, zkutil::CreateMode::Persistent));
+    intent.ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefsPath(root, id), "", zkutil::CreateMode::Persistent));
+    intent.ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::nodeAttemptPath(root, registry.nodeId(), id), attempt.str(), zkutil::CreateMode::Persistent));
 
     /// Tracked from before the intent is sent (protocol section 8.3), so the self-cleanup of this process never
     /// abandons the attempt while it is being created.
-    auto tracking = registry.ownRecords()->trackAttempt(id);
+    intent.tracking = registry.ownRecords()->trackAttempt(id);
+    return intent;
+}
+
+Blobset Blobset::fromAppliedIntent(Intent intent)
+{
+    return Blobset(intent.id, std::move(intent.record), std::move(intent.tracking));
+}
+
+Blobset Blobset::create(
+    ZooKeeperWithFaultInjection & keeper,
+    const String & root,
+    const NodeRegistry & registry,
+    const UUID & table,
+    const String & kind,
+    const String & storage,
+    const String & blob_namespace)
+{
+    /// On an unknown outcome, propagate the error. A fresh call always chooses a new UUID.
+    auto intent = prepareIntent(root, registry, table, kind, storage, blob_namespace);
     try
     {
-        catalogMulti(CatalogWriteId::MIntent, keeper, ops);
+        catalogMulti(CatalogWriteId::MIntent, keeper, intent.ops);
     }
     catch (...)
     {
         /// The writer gives up on this UUID. A Keeper error with a definite outcome (`ZNONODE`, `ZNODEEXISTS`) means
         /// not applied; anything else may apply later with nobody tracking it, and only the self-cleanup ends it
         /// while this process is alive.
-        tracking.reset();
+        intent.tracking.reset();
         if (!currentExceptionIsDefinitiveKeeperError())
             registry.ownRecords()->notifyUnknownOutcome();
         throw;
@@ -151,7 +171,7 @@ Blobset Blobset::create(
 
     /// The intent applied and the attempt is not handed to the writer yet: the window that the tracking protects.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_intent_after_multi);
-    return Blobset(id, record.str(), std::move(tracking));
+    return fromAppliedIntent(std::move(intent));
 }
 
 Blobset Blobset::create(

@@ -14,8 +14,9 @@ namespace DB::SharedCatalog
 {
 
 /// The records of this process that are still in use (protocol section 8.3, "Self-cleanup"; the follow-up of work item
-/// `P1.9`): the running blobset attempts (`R/blobsets/{b}` with `R/nodes/{n}/attempts/{b}`, `M-INTENT`) and the running
-/// multi-step operations (`T/ops/{o}`, `M-OP-PIN`). One tracker belongs to one process identity (node ID, incarnation,
+/// `P1.9`): the running blobset attempts (`R/blobsets/{b}` with `R/nodes/{n}/attempts/{b}`, `M-INTENT`), the running
+/// multi-step operations (`T/ops/{o}`, `M-OP-PIN`), and the claimed merge assignments (`T/merges/queue/{a}`, `M-CLAIM`,
+/// work item `P2.2`). One tracker belongs to one process identity (node ID, incarnation,
 /// process ID): it is held by the `NodeRegistry` of the process.
 ///
 /// A record counts as tracked from before the write that creates it is sent until the owner is done with it: the
@@ -24,8 +25,7 @@ namespace DB::SharedCatalog
 /// process that are not tracked, so it never abandons an attempt or an operation that is being created or used.
 ///
 /// The claimed merge assignments `T/merges/queue/*` (`M-CLAIM`, ended by `M-RELEASE`) are the third kind of record of
-/// protocol section 8.3; they do not exist before work item `P2.2`, which adds `trackClaim` here, next to
-/// `trackOperation`, with the same rule: tracked from before `M-CLAIM` is sent.
+/// protocol section 8.3 (work item `P2.2`): `trackClaim`, with the same rule, tracked from before `M-CLAIM` is sent.
 class OwnRecordTracker : public std::enable_shared_from_this<OwnRecordTracker>
 {
 public:
@@ -43,7 +43,9 @@ public:
         {
             Attempt,
             Operation,
+            Claim,
         };
+        /// `op_id` is the operation ID for `Operation`, and the assignment name for `Claim`.
         Handle(std::shared_ptr<OwnRecordTracker> tracker_, Kind kind_, UUID blobset_, String table_root_, String op_id_);
 
         const std::shared_ptr<OwnRecordTracker> tracker;
@@ -65,11 +67,21 @@ public:
     /// lists the operations of every table in which this process created one.
     HandlePtr trackOperation(const String & table_root, const String & op_id);
 
+    /// Tracks the claim of the merge assignment `assignment` (`T/merges/queue/{assignment}`) of the table root
+    /// `table_root` by this process. Call before `M-CLAIM` is sent; the claim stays tracked until the worker committed,
+    /// released or gave up on it. The table is remembered for the life of the process, as for operations. Throws
+    /// `LOGICAL_ERROR` if the claim is tracked already: a process works on an assignment at most once at a time.
+    HandlePtr trackClaim(const String & table_root, const String & assignment);
+
     bool isAttemptTracked(const UUID & blobset) const;
     bool isOperationTracked(const String & table_root, const String & op_id) const;
+    bool isClaimTracked(const String & table_root, const String & assignment) const;
 
     /// The table roots in which this process created operation records.
     VectorWithMemoryTracking<String> operationTables() const;
+
+    /// The table roots in which this process claimed merge assignments.
+    VectorWithMemoryTracking<String> claimTables() const;
 
     /// Called by a writer after an unknown outcome of the write that creates a record (`M-INTENT`, `M-OP-PIN`): the
     /// write may apply later with nobody tracking it, so the self-cleanup is asked to run (protocol section 8.3). Calls
@@ -89,6 +101,8 @@ private:
     SetWithMemoryTracking<UUID> attempts;
     SetWithMemoryTracking<std::pair<String, String>> operations;
     SetWithMemoryTracking<String> operation_tables;
+    SetWithMemoryTracking<std::pair<String, String>> claims;
+    SetWithMemoryTracking<String> claim_tables;
 
     mutable std::mutex callback_mutex;
     std::function<void()> unknown_outcome_callback;

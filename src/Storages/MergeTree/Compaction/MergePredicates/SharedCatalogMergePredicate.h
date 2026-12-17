@@ -16,9 +16,15 @@ namespace DB
 /// `data_version == min_block` gives `mutation = 0`, so its part name carries no bogus mutation suffix.
 MergeTreePartInfo catalogPartInfoFromRecord(const SharedCatalog::CatalogPartRecord & record);
 
-/// Merge predicate evaluated over an applied `SharedCatalog::CatalogState` snapshot (work item `P1.18`,
-/// design section 8). Enforces partition/bucket locality, projection uniformity, pending mutation
-/// boundaries, blocked partitions, and exclusion of parts already assigned to an in-flight merge.
+/// Merge predicate evaluated over an applied `SharedCatalog::CatalogState` snapshot (work items `P1.18`, `P2.2`,
+/// design section 8.2). Enforces partition/bucket locality, projection uniformity, pending mutation
+/// boundaries, blocked partitions, and exclusion of parts already assigned to a merge (an assignment in
+/// `T/merges/queue` or a merge executing on this node).
+///
+/// Pending mutation versions (as `ReplicatedMergeTree` does): two parts can be merged only if the same pending
+/// mutations apply to both, that is, the highest pending mutation version at or below their data versions is the
+/// same; and a merge of patch parts must not span the data version of a regular part or the version of a pending
+/// mutation of its base partition (protocol section 7.2, notes).
 class SharedCatalogMergePredicate final : public IMergePredicate
 {
 public:

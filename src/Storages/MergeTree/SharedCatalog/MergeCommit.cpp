@@ -76,8 +76,9 @@ MergeCommit::MergeCommit(MergeCommitRequest request_, ZooKeeperGetter get_zookee
         throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit received empty scheduler candidate path");
     if (request.assignment_name.has_value() && request.assignment_name->empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit received empty assignment name");
-    if (request.scheduler_candidate_path.has_value() && request.assignment_name.has_value())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit cannot combine scheduler candidate fence with an assignment");
+    /// Both are allowed together: with `merges_executor = 'local'` (work item `P2.2`) the scheduler leader executes the
+    /// assignments it claimed in its leader role, so its commit removes the assignment (operation 5) and also carries
+    /// `SCHED-FENCE` (operation 0), like every `multi` issued in a leader role (design section 5.16).
 
     const auto & result = request.result_part;
     if (result.part_uuid == UUIDHelpers::Nil || !result.has_explicit_range)
@@ -113,7 +114,7 @@ void MergeCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
 
     const auto & blobset = request.blobset;
 
-    /// 0. P1 interim path: `SCHED-FENCE`.
+    /// 0. P1 interim path, and the local executor of a claimed assignment (`P2.2`): `SCHED-FENCE`.
     if (request.scheduler_candidate_path)
         add(zkutil::makeCheckRequest(*request.scheduler_candidate_path, -1), OpKind::SchedulerFence);
 

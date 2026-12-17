@@ -52,6 +52,28 @@ struct BlobsetRecord
 class Blobset
 {
 public:
+    /// The operations of `M-INTENT` for a new blobset UUID (protocol section 8.2), prepared but not sent, for a write
+    /// that sends them inside its own `multi`: `M-CLAIM` (protocol section 11.5). The attempt is tracked from
+    /// `prepareIntent` on (the rule of protocol section 8.3), by `tracking`; the writer drops the intent to give up on it.
+    struct Intent
+    {
+        UUID id;
+        String record;
+        Coordination::Requests ops;
+        OwnRecordTracker::HandlePtr tracking;
+    };
+
+    static Intent prepareIntent(
+        const String & root,
+        const NodeRegistry & registry,
+        const UUID & table,
+        const String & kind,
+        const String & storage,
+        const String & blob_namespace);
+
+    /// The handle of a blobset whose intent applied (as part of the writer's `multi`).
+    static Blobset fromAppliedIntent(Intent intent);
+
     static Blobset create(
         ZooKeeperWithFaultInjection & keeper,
         const String & root,
