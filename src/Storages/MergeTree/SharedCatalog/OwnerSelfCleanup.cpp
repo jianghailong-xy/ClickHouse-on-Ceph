@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 
 #include <Common/Exception.h>
@@ -34,8 +35,10 @@ constexpr auto ABANDON_REASON = "self-cleanup: untracked by its owner";
 String OwnerSelfCleanupStats::toString() const
 {
     return fmt::format(
-        "attempts listed {}, tracked {}, abandoned {}; operations listed {}, tracked {}, abandoned {}; errors {}",
-        attempts_listed, attempts_tracked, attempts_abandoned, operations_listed, operations_tracked, operations_abandoned, errors);
+        "attempts listed {}, tracked {}, abandoned {}; operations listed {}, tracked {}, abandoned {}; "
+        "claims listed {}, tracked {}, released {}; errors {}",
+        attempts_listed, attempts_tracked, attempts_abandoned, operations_listed, operations_tracked, operations_abandoned,
+        claims_listed, claims_tracked, claims_released, errors);
 }
 
 OwnerSelfCleanup::OwnerSelfCleanup(String root_, NodeOwner owner_, OwnRecordTrackerPtr own_records_, ZooKeeperGetter get_zookeeper_, LoggerPtr log_)
@@ -65,11 +68,10 @@ OwnerSelfCleanupStats OwnerSelfCleanup::run()
     cleanupAttempts(*zk, stats);
     for (const auto & table_root : own_records->operationTables())
         cleanupOperations(*zk, table_root, stats);
-    /// Extension point for work item `P2.2`: the claimed assignments `T/merges/queue/*` of this process that it does not
-    /// track are released here with `M-RELEASE`, which also abandons the claim's blobset (protocol section 8.3), in every
-    /// table in which this process claimed one.
+    for (const auto & table_root : own_records->claimTables())
+        cleanupClaims(*zk, table_root, stats);
 
-    if (stats.attempts_abandoned || stats.operations_abandoned || stats.errors)
+    if (stats.attempts_abandoned || stats.operations_abandoned || stats.claims_released || stats.errors)
         LOG_INFO(log, "Self-cleanup of `{}` (incarnation {}, process {}): {}", owner.node, owner.incarnation, owner.process, stats.toString());
     else
         LOG_TRACE(log, "Self-cleanup of `{}`: {}", owner.node, stats.toString());
@@ -240,6 +242,64 @@ void OwnerSelfCleanup::cleanupOperation(
     if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
         return;
     throw zkutil::KeeperException::fromPath(code, path);
+}
+
+void OwnerSelfCleanup::cleanupClaims(ZooKeeperWithFaultInjection & zk, const String & table_root, OwnerSelfCleanupStats & stats)
+{
+    const CatalogTablePaths paths(table_root);
+    zk.sync(paths.mergeQueue());
+    Strings names;
+    const auto code = zk.tryGetChildren(paths.mergeQueue(), names);
+    /// The table was purged (protocol section 11.4): its assignments were removed, and GC abandons the claims' blobsets.
+    if (code == Coordination::Error::ZNONODE)
+        return;
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, paths.mergeQueue());
+
+    for (const auto & name : names)
+    {
+        ++stats.claims_listed;
+        try
+        {
+            cleanupClaim(zk, table_root, name, stats);
+        }
+        catch (const Exception & e)
+        {
+            if (endsPass(e))
+                throw;
+            ++stats.errors;
+            tryLogCurrentException(log, fmt::format("Self-cleanup cannot process the merge assignment {} of `{}`", name, table_root));
+        }
+    }
+}
+
+void OwnerSelfCleanup::cleanupClaim(
+    ZooKeeperWithFaultInjection & zk, const String & table_root, const String & name, OwnerSelfCleanupStats & stats)
+{
+    /// After the listing (see the class comment): tracked now means in use, untracked means its worker is done with it.
+    if (own_records->isClaimTracked(table_root, name))
+    {
+        ++stats.claims_tracked;
+        return;
+    }
+
+    const CatalogTablePaths paths(table_root);
+    String data;
+    if (!zk.tryGet(paths.mergeQueue() + "/" + name, data))
+        return;
+    const auto assignment = MergeAssignment::parse(data);
+    /// Unclaimed, or claimed by another incarnation or process (of this node too): the scheduler decides on those by
+    /// owner liveness (protocol sections 8.4, 11.5).
+    if (!assignment.isOwnedBy(owner) || !assignment.blobset)
+        return;
+
+    /// `M-RELEASE` (protocol section 11.5) of a claim nobody uses: the assignment can be claimed again.
+    if (releaseMergeClaim(zk, root, paths, name, owner, *assignment.blobset, ABANDON_REASON, /*not_before_ms=*/ 0)
+        == MergeReleaseResult::Released)
+    {
+        ++stats.claims_released;
+        LOG_INFO(log, "Self-cleanup released merge assignment {} of `{}`: its owner, this process, does not track the claim", name, table_root);
+    }
 }
 
 }

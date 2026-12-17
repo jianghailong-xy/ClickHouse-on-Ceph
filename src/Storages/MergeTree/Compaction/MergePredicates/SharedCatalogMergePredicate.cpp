@@ -40,7 +40,28 @@ SharedCatalogMergePredicate::SharedCatalogMergePredicate(
     }
 
     if (has_patches)
+    {
         data_versions_by_partition = getDataVersionsByPartition(part_infos);
+
+        /// Protocol section 7.2 (notes): a `MUTATE` result committed after the basis gets the version of a mutation
+        /// pending at the basis as its data version, so a merge of patch parts must not span those versions either.
+        for (const auto & [version, mutation] : state.pendingMutations())
+        {
+            if (!mutation.partition_filter.empty())
+            {
+                if (auto it = data_versions_by_partition.find(mutation.partition_filter); it != data_versions_by_partition.end())
+                    it->second.push_back(static_cast<Int64>(version));
+                continue;
+            }
+            for (auto & [_, versions] : data_versions_by_partition)
+                versions.push_back(static_cast<Int64>(version));
+        }
+        for (auto & [_, versions] : data_versions_by_partition)
+        {
+            std::sort(versions.begin(), versions.end());
+            versions.erase(std::unique(versions.begin(), versions.end()), versions.end());
+        }
+    }
 }
 
 bool SharedCatalogMergePredicate::areMergesBlockedInPartition(const String & partition_id) const

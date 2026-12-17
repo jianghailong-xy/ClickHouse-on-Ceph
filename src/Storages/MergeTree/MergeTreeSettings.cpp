@@ -3267,6 +3267,12 @@ Only for the `SharedCatalogMergeTree` family. The maximum number of parts in one
 (one per partition) is committed in several commits, each with its own blobset, so it is atomic only up to this number of parts.
 )", 0, \
         {"26.12", 1000, 1000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(String, merges_executor, "local", R"(
+Only for the `SharedCatalogMergeTree` family. Where the merges of the table run. `'local'`: the server that wins the table's scheduler
+election (`T/leaders/scheduler`) schedules merges as assignments in `T/merges/queue` and executes them itself, claiming each one. The
+value `'service'` (dedicated merge nodes) is not supported yet.
+)", 0, \
+        {"26.12", "local", "local", "New setting, only for the `SharedCatalogMergeTree` engines"}) \
 
 #define MAKE_OBSOLETE_MERGE_TREE_SETTING(M, TYPE, NAME, DEFAULT, ...) \
     M(TYPE, NAME, DEFAULT, "Obsolete setting, does nothing.", SettingsTierType::OBSOLETE __VA_OPT__(,) __VA_ARGS__)

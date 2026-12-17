@@ -74,6 +74,28 @@ OwnRecordTracker::HandlePtr OwnRecordTracker::trackOperation(const String & tabl
     }
 }
 
+OwnRecordTracker::HandlePtr OwnRecordTracker::trackClaim(const String & table_root, const String & assignment)
+{
+    auto key = std::make_pair(table_root, assignment);
+    {
+        std::lock_guard lock(mutex);
+        /// The table first: if remembering it throws, nothing is tracked yet.
+        claim_tables.insert(table_root);
+        if (!claims.insert(key).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The claim of merge assignment {} of `{}` is tracked already", assignment, table_root);
+    }
+    try
+    {
+        return HandlePtr(new Handle(shared_from_this(), Handle::Kind::Claim, UUIDHelpers::Nil, table_root, assignment));
+    }
+    catch (...)
+    {
+        std::lock_guard lock(mutex);
+        claims.erase(key);
+        throw;
+    }
+}
+
 void OwnRecordTracker::untrack(const Handle & handle)
 {
     std::lock_guard lock(mutex);
@@ -84,6 +106,9 @@ void OwnRecordTracker::untrack(const Handle & handle)
             break;
         case Handle::Kind::Operation:
             operations.erase(std::make_pair(handle.table_root, handle.op_id));
+            break;
+        case Handle::Kind::Claim:
+            claims.erase(std::make_pair(handle.table_root, handle.op_id));
             break;
     }
 }
@@ -98,6 +123,18 @@ bool OwnRecordTracker::isOperationTracked(const String & table_root, const Strin
 {
     std::lock_guard lock(mutex);
     return operations.contains(std::make_pair(table_root, op_id));
+}
+
+bool OwnRecordTracker::isClaimTracked(const String & table_root, const String & assignment) const
+{
+    std::lock_guard lock(mutex);
+    return claims.contains(std::make_pair(table_root, assignment));
+}
+
+VectorWithMemoryTracking<String> OwnRecordTracker::claimTables() const
+{
+    std::lock_guard lock(mutex);
+    return VectorWithMemoryTracking<String>(claim_tables.begin(), claim_tables.end());
 }
 
 VectorWithMemoryTracking<String> OwnRecordTracker::operationTables() const

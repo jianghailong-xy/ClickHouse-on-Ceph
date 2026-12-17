@@ -1,0 +1,232 @@
+#pragma once
+
+#include <Storages/MergeTree/MergeType.h>
+#include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
+
+#include <Common/Logger.h>
+#include <Common/VectorWithMemoryTracking.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Core/Names.h>
+#include <base/UUID.h>
+
+#include <functional>
+#include <optional>
+#include <string_view>
+
+namespace DB::SharedCatalog
+{
+
+/// The type of a merge assignment (design section 8.2, protocol section 11.5).
+enum class MergeAssignmentType : UInt8
+{
+    Merge,
+    /// Written by the mutation scheduling of work item `P2.6`.
+    Mutate,
+    Ttl,
+};
+
+std::string_view toString(MergeAssignmentType type);
+
+/// The data of `T/merges/queue/assignment-<seq>` (protocol section 11.5, work item `P2.2`). Its Keeper data version is
+/// the lease version `x` of the protocol.
+///
+/// Every version of the basis (the range fence of the partition, `table_fence`, `layout_version`) is taken from the
+/// scheduler's applied catalog state at `basis_position` (invariant `I-BASIS`, design sections 5.5 and 8.2), never
+/// from a read of Keeper; the worker commits with exactly these versions (protocol section 7.2).
+///
+/// The record is text, one `key: value` line per field in a fixed order, so that operators can read it through
+/// `system.zookeeper`. It starts with its format version; a record of another format version, or one that is
+/// malformed, is refused (`CORRUPTED_DATA`): the reader fails closed.
+struct MergeAssignment
+{
+    MergeAssignmentType type = MergeAssignmentType::Merge;
+    MergeType merge_type = MergeType::Regular;
+    /// The partition of the source parts.
+    String partition_id;
+    /// The base partition `q` whose range fence the commit checks (`FENCE-CHECK({q})`).
+    String base_partition_id;
+    UInt32 bucket = 0;
+    /// The name of the planned result part; informational (the worker derives the name from the sources again).
+    String result_part_name;
+    VectorWithMemoryTracking<UUID> source_parts;
+
+    /// The basis: the scheduler's applied position and the versions in its applied state at that position.
+    UInt64 basis_position = 0;
+    UInt64 metadata_version = 0;
+    /// Absent while the range fence of `base_partition_id` does not exist at the basis (`check-absent`).
+    std::optional<UInt64> range_fence_version;
+    UInt64 table_fence_version = 0;
+    UInt64 layout_version = 0;
+    /// For `MUTATE` (`P2.6`): the version of the mutation the result gets. 0 otherwise.
+    UInt64 mutation_version = 0;
+
+    /// Smaller is executed first (design section 8.5: small merges first).
+    UInt64 priority = 0;
+    UInt64 estimated_bytes = 0;
+    UInt64 estimated_rows = 0;
+
+    /// What the selection decided for the executor (`OPTIMIZE ... FINAL`, `DEDUPLICATE [BY]`, `CLEANUP`).
+    bool final = false;
+    bool deduplicate = false;
+    Names deduplicate_by_columns;
+    bool cleanup = false;
+
+    /// The claim (`M-CLAIM`): the owner process, its attempt number, and the blobset the result is written into.
+    std::optional<NodeOwner> owner;
+    UInt64 owner_attempt = 0;
+    std::optional<UUID> blobset;
+
+    /// Failure bookkeeping, written by `M-RELEASE` and `M-REASSIGN`.
+    UInt64 attempts = 0;
+    String last_exception;
+    /// Not claimed before this time (milliseconds since the epoch); 0: any time.
+    UInt64 not_before_ms = 0;
+
+    String serialize() const;
+    static MergeAssignment parse(std::string_view data);
+
+    /// Sets the basis fields from the applied state `state` (which must have a position): the position, the metadata
+    /// and layout versions, `table_fence`, and the range fence of `base_partition_id`.
+    void setBasis(const CatalogState & state);
+
+    /// The commit basis of `M-MERGE` reconstructed from the assignment (only what the commit checks: the position,
+    /// the range fence of `base_partition_id`, `table_fence`, `layout_version`).
+    CatalogCommitBasis commitBasis() const;
+
+    bool isClaimed() const { return owner.has_value(); }
+    bool isOwnedBy(const NodeOwner & process) const;
+};
+
+/// An assignment read from the queue: its name `assignment-<seq>`, its Keeper data version, and its data.
+struct QueuedMergeAssignment
+{
+    String name;
+    int32_t version = 0;
+    MergeAssignment assignment;
+
+    /// The sequence number of `name`, parsed (K2: never compared as a string).
+    UInt64 sequence() const;
+};
+
+using QueuedMergeAssignments = VectorWithMemoryTracking<QueuedMergeAssignment>;
+
+/// The sequence number of an assignment name, or nullopt for a name that is not `assignment-<digits>`.
+std::optional<UInt64> parseAssignmentSequence(std::string_view name);
+
+/// Lists `T/merges/queue` after `sync` and reads every assignment, ordered by sequence number. An assignment removed
+/// between the listing and its read is skipped. Throws `CORRUPTED_DATA` on a malformed name or record.
+QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
+
+/// Reads one assignment after `sync`; nullopt if it does not exist.
+std::optional<QueuedMergeAssignment> readMergeAssignment(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, const String & name);
+
+/// `M-ASSIGN` (protocol section 11.5), by the scheduler leader: `SCHED-FENCE` (`scheduler_fence`, a `check` of the
+/// leader's own candidate), then one `create-seq T/merges/queue/assignment-` per assignment, in one `multi`. Returns
+/// the names created. Throws `ABORTED` if the fence fails (the leadership is lost). An unknown outcome propagates: the
+/// next round lists the queue, and a duplicate assignment is harmless and cancelled (protocol section 3.7).
+Strings assignMerges(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const Coordination::RequestPtr & scheduler_fence,
+    const VectorWithMemoryTracking<MergeAssignment> & assignments);
+
+/// `M-CANCEL` (protocol section 11.5), by the scheduler leader: `SCHED-FENCE`, `remove T/merges/queue/{a} v{x}`.
+/// Returns false if the assignment changed or disappeared meanwhile (the next round reads it again). Throws `ABORTED`
+/// if the fence fails.
+bool cancelMergeAssignment(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const Coordination::RequestPtr & scheduler_fence,
+    const QueuedMergeAssignment & queued);
+
+/// `M-REASSIGN` (protocol section 11.5), by the scheduler leader, for an assignment whose owner is dead:
+/// `SCHED-FENCE`, `set T/merges/queue/{a} v{x} {owner: none, attempts + 1}`. Returns false if the assignment changed
+/// or disappeared meanwhile. Throws `ABORTED` if the fence fails. The old attempt's blobset is abandoned by GC, and the
+/// old owner can still commit (protocol section 7.2).
+bool reassignMergeAssignment(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const Coordination::RequestPtr & scheduler_fence,
+    const QueuedMergeAssignment & queued);
+
+/// A claim of this process on an assignment (`M-CLAIM` applied). The claim and the attempt of its blobset stay
+/// tracked (`OwnRecordTracker`) while a copy of the claim exists; the worker drops it once it committed, released, or
+/// gave up on the claim.
+struct MergeClaim
+{
+    String table_root;
+    String name;
+    /// The version of the assignment after the claim.
+    int32_t version = 0;
+    /// The assignment as claimed: with `owner`, `owner_attempt` and `blobset` set.
+    MergeAssignment assignment;
+    Blobset blobset;
+    OwnRecordTracker::HandlePtr tracking;
+};
+
+/// `M-CLAIM` (protocol section 11.5), by a worker: `set T/merges/queue/{a} v{x} {owner: (n, incarnation, process,
+/// attempt), blobset: b}` and the operations of `M-INTENT` for `b`, in one `multi`. The claim and the attempt are
+/// tracked from before the `multi` is sent (protocol section 8.3).
+///
+/// Returns nullopt if operation 1 fails (`ZBADVERSION`, `ZNONODE`: claimed by another worker, reassigned, or cancelled;
+/// skip it). An unknown outcome is resolved as protocol section 3.7 says: read the assignment after `sync`; our owner
+/// and blobset in it means applied; the version unchanged means not applied, and the identical `multi` is issued again;
+/// otherwise it is not applied and never will be. If the retries run out while the outcome is still unknown, the claim
+/// is untracked, the self-cleanup is asked to run (`OwnRecordTracker::notifyUnknownOutcome`), and the error propagates:
+/// a lost claim that applies later is released by the self-cleanup.
+std::optional<MergeClaim> claimMergeAssignment(
+    const std::function<ZooKeeperWithFaultInjectionPtr()> & get_zookeeper,
+    const String & root,
+    const CatalogTablePaths & paths,
+    const NodeRegistry & registry,
+    const UUID & table_uuid,
+    const String & storage,
+    const String & blob_namespace,
+    const QueuedMergeAssignment & queued,
+    size_t max_retries,
+    LoggerPtr log);
+
+/// The result of `releaseMergeClaim`.
+enum class MergeReleaseResult : UInt8
+{
+    /// The assignment no longer names the claim, and its blobset is not `writing`: nothing was left to release.
+    Nothing,
+    /// `M-RELEASE` (or one of its two halves) applied.
+    Released,
+};
+
+/// `M-RELEASE` (protocol section 11.5), by a worker that gives up after an exception and by the self-cleanup of
+/// protocol section 8.3: `set T/merges/queue/{a} v{x'} {owner: none, attempts + 1, last exception, not before}` while
+/// the assignment still names the claim (`owner` and `blobset`), and the operations of `M-ABANDON-OWN(b)` while `b` is
+/// `writing`; both read after `sync`. Each part is versioned (the assignment's version read, the blobset's `v0`), so a
+/// failure means a change meanwhile (a reassignment, a cancellation, a commit, GC): the parts are read and issued again
+/// for what is left, which is the resolution of protocol sections 3.7 and 11.5 ("issue `M-ABANDON-OWN(b)` alone",
+/// "issue operation 1 alone"). Throws on a Keeper hardware error; the caller retries with a new session.
+MergeReleaseResult releaseMergeClaim(
+    ZooKeeperWithFaultInjection & zk,
+    const String & root,
+    const CatalogTablePaths & paths,
+    const String & name,
+    const NodeOwner & owner,
+    const UUID & blobset,
+    const String & exception,
+    UInt64 not_before_ms);
+
+/// `releaseMergeClaim` with up to `max_retries` new sessions after Keeper hardware errors.
+MergeReleaseResult releaseMergeClaimWithRetries(
+    const std::function<ZooKeeperWithFaultInjectionPtr()> & get_zookeeper,
+    const String & root,
+    const CatalogTablePaths & paths,
+    const String & name,
+    const NodeOwner & owner,
+    const UUID & blobset,
+    const String & exception,
+    UInt64 not_before_ms,
+    size_t max_retries,
+    LoggerPtr log);
+
+}

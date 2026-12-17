@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTask.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/StorageInMemoryMetadata.h>
 
@@ -21,11 +22,18 @@ namespace DB
 
 class StorageSharedCatalogMergeTree;
 
-/// Selection state carried from `StorageSharedCatalogMergeTree::selectPartsToMerge` into
-/// `MergeSharedCatalogTask` (work item `P1.18`, design sections 5.9 and 8.1).
+/// A claimed merge assignment prepared for `MergeSharedCatalogTask` by the local executor
+/// (`StorageSharedCatalogMergeTree::claimMergeAssignment`; work items `P1.18`, `P2.2`; design sections 5.9, 8.1, 8.2).
 struct SharedCatalogMergeEntry
 {
     FutureMergedMutatedPartPtr future_part;
+    /// The claim (`M-CLAIM`): the assignment, its blobset, and the tracking of both (protocol section 8.3). Reset by
+    /// `finalize`, which untracks them; the task releases an uncommitted claim before (`M-RELEASE`).
+    std::optional<SharedCatalog::MergeClaim> claim;
+    /// An assignment that `OPTIMIZE` created for itself: cancelled (`M-CANCEL`) when its execution fails, so that the
+    /// background does not repeat the user's request later.
+    bool cancel_on_failure = false;
+    /// From the assignment: the basis of the scheduler's applied state (invariant `I-BASIS`).
     SharedCatalog::CatalogCommitBasis basis;
     VectorWithMemoryTracking<UUID> source_uuids;
     String base_partition_id;
@@ -48,12 +56,15 @@ struct SharedCatalogMergeEntry
 
 using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 
-/// In-process merge task of `SharedCatalogMergeTree` (work item `P1.18`, design section 8.1, protocol section 7.2).
+/// The merge of a claimed assignment, executed by the local executor of `SharedCatalogMergeTree` (work items
+/// `P1.18`, `P2.2`; design sections 8.1, 8.2; protocol sections 7.2, 11.5).
 ///
-/// Creates a `"merge"` blobset (`M-INTENT`), executes `MergeTask` into `DataPartStorageFromManifest`
-/// (`WriteKind::Merge`), seals the manifest, and commits `REPLACE_PARTS` (`M-MERGE`) fenced by the P1
-/// scheduler candidate path (`SCHED-FENCE`). Any definitive failure, cancellation, or destruction before
-/// commit abandons the blobset (`M-ABANDON-OWN`).
+/// Executes `MergeTask` into `DataPartStorageFromManifest` (`WriteKind::Merge`) in the blobset of the claim (created
+/// by `M-CLAIM`), seals the manifest, and commits `REPLACE_PARTS` (`M-MERGE`) with the basis of the assignment, removing
+/// the assignment (operation 5) and fenced by the scheduler candidate path (`SCHED-FENCE`, operation 0): the local
+/// executor works in the scheduler leader's role. Any failure, cancellation, or destruction before commit releases
+/// the claim (`M-RELEASE`), which also abandons the blobset while it is `writing`; an assignment that `OPTIMIZE`
+/// created for itself is then cancelled (`M-CANCEL`).
 class MergeSharedCatalogTask final : public IExecutableTask
 {
 public:
@@ -83,7 +94,7 @@ public:
 private:
     void prepare();
     void finish();
-    void abandonBlobsetIfUncommitted(const String & reason) noexcept;
+    void releaseClaimIfUncommitted(const String & reason) noexcept;
     ContextMutablePtr createTaskContext() const;
 
     enum class State : uint8_t

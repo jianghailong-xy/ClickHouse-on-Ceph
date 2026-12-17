@@ -1,0 +1,193 @@
+#include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
+
+#include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+
+#include <Common/Exception.h>
+#include <Common/logger_useful.h>
+#include <Core/UUID.h>
+#include <IO/WriteHelpers.h>
+
+#include <fmt/format.h>
+
+#include <limits>
+
+namespace DB::ErrorCodes
+{
+    extern const int LOGICAL_ERROR;
+}
+
+namespace DB::SharedCatalog
+{
+
+String MergeSchedulerRoundResult::toString() const
+{
+    return fmt::format(
+        "{}queued {}, assigned {}, cancelled {}, reassigned {}",
+        lagging ? "lagging; " : "", queued, assigned, cancelled, reassigned);
+}
+
+MergeScheduler::MergeScheduler(String root_, CatalogTablePaths paths_, LoggerPtr log_)
+    : root(std::move(root_))
+    , paths(std::move(paths_))
+    , log(std::move(log_))
+{
+}
+
+std::optional<String> MergeScheduler::staleReason(const MergeAssignment & assignment, const CatalogState & state)
+{
+    if (!state.hasPosition() || *state.position() < assignment.basis_position)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The staleness of a merge assignment needs the applied state at or after its basis");
+
+    for (const auto & source : assignment.source_parts)
+    {
+        if (!state.findActivePart(source))
+            return fmt::format("source part {} is no longer active", DB::toString(source));
+    }
+    /// The checks of the commit (protocol section 7.2, operations 2 and 3) against the applied state: a version that
+    /// moved since the basis fails the commit definitively.
+    if (state.rangeFenceVersion(assignment.base_partition_id) != assignment.range_fence_version)
+        return fmt::format("the range fence of partition {} moved since the basis (a range drop)", assignment.base_partition_id);
+    if (state.tableFenceVersion() != assignment.table_fence_version)
+        return "`table_fence` moved since the basis (`TRUNCATE` or `DROP PARTITION ALL`)";
+    if (state.layoutVersion() != assignment.layout_version)
+        return "`layout_version` moved since the basis (a layout-changing `ALTER`)";
+    return std::nullopt;
+}
+
+SetWithMemoryTracking<UUID> MergeScheduler::queuedSources(const QueuedMergeAssignments & queue)
+{
+    SetWithMemoryTracking<UUID> result;
+    for (const auto & queued : queue)
+        result.insert(queued.assignment.source_parts.begin(), queued.assignment.source_parts.end());
+    return result;
+}
+
+MergeSchedulerRoundResult MergeScheduler::runRound(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogState & state,
+    const Coordination::RequestPtr & scheduler_fence,
+    const Selector & selector,
+    size_t max_queue_size,
+    size_t max_new_per_round)
+{
+    std::lock_guard lock(round_mutex);
+    MergeSchedulerRoundResult result;
+
+    if (!state.hasPosition())
+    {
+        result.lagging = true;
+        return result;
+    }
+    const UInt64 position = *state.position();
+
+    /// 1. The queue, ordered by sequence number.
+    QueuedMergeAssignments queue = listMergeQueue(zk, paths);
+    for (const auto & queued : queue)
+    {
+        if (queued.assignment.basis_position > position)
+        {
+            LOG_DEBUG(log, "The applied position {} is behind the basis {} of merge assignment {}: catching up first",
+                position, queued.assignment.basis_position, queued.name);
+            result.lagging = true;
+            result.queued = queue.size();
+            result.queue = std::move(queue);
+            return result;
+        }
+    }
+
+    /// 2. and 3. `M-CANCEL` and `M-REASSIGN`.
+    QueuedMergeAssignments kept;
+    SetWithMemoryTracking<UUID> kept_sources;
+    for (auto & queued : queue)
+    {
+        std::optional<String> cancel_reason = staleReason(queued.assignment, state);
+        if (!cancel_reason && !queued.assignment.isClaimed())
+        {
+            for (const auto & source : queued.assignment.source_parts)
+            {
+                if (kept_sources.contains(source))
+                {
+                    cancel_reason = fmt::format("duplicate: source part {} is in an earlier assignment", DB::toString(source));
+                    break;
+                }
+            }
+        }
+
+        if (cancel_reason)
+        {
+            if (cancelMergeAssignment(zk, paths, scheduler_fence, queued))
+            {
+                ++result.cancelled;
+                LOG_INFO(log, "Cancelled merge assignment {} (M-CANCEL): {}", queued.name, *cancel_reason);
+                continue;
+            }
+            /// Changed or removed meanwhile (a commit, a claim): the next round reads it again.
+            if (auto current = readMergeAssignment(zk, paths, queued.name))
+                queued = std::move(*current);
+            else
+                continue;
+        }
+        else if (queued.assignment.owner
+            && NodeRegistry::isOwnerDead(
+                zk, root, *queued.assignment.owner, /*clock_mtime_ms=*/ 0, /*timeout_ms=*/ std::numeric_limits<Int64>::max()))
+        {
+            /// The owner's node record is gone or names another incarnation or process: the owner is dead whatever
+            /// the heartbeat says (protocol section 8.4).
+            if (reassignMergeAssignment(zk, paths, scheduler_fence, queued))
+            {
+                ++result.reassigned;
+                LOG_INFO(log, "Reassigned merge assignment {} (M-REASSIGN): its owner `{}` (incarnation {}, process {}) is dead",
+                    queued.name, queued.assignment.owner->node, queued.assignment.owner->incarnation, queued.assignment.owner->process);
+            }
+            auto current = readMergeAssignment(zk, paths, queued.name);
+            if (!current)
+                continue;
+            queued = std::move(*current);
+        }
+
+        kept_sources.insert(queued.assignment.source_parts.begin(), queued.assignment.source_parts.end());
+        kept.push_back(std::move(queued));
+    }
+
+    /// 4. The selectors over the applied state, with the basis from the same state.
+    VectorWithMemoryTracking<MergeAssignment> new_assignments;
+    while (kept.size() + new_assignments.size() < max_queue_size && new_assignments.size() < max_new_per_round)
+    {
+        auto selected = selector(state, kept_sources);
+        if (!selected)
+            break;
+        if (selected->source_parts.empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector returned an assignment without sources");
+        for (const auto & source : selected->source_parts)
+        {
+            if (!state.findActivePart(source))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is not active at the basis", DB::toString(source));
+            if (!kept_sources.insert(source).second)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is in another assignment", DB::toString(source));
+        }
+        selected->setBasis(state);
+        new_assignments.push_back(std::move(*selected));
+    }
+
+    if (!new_assignments.empty())
+    {
+        result.new_assignments = assignMerges(zk, paths, scheduler_fence, new_assignments);
+        result.assigned = result.new_assignments.size();
+        for (size_t i = 0; i < new_assignments.size(); ++i)
+        {
+            LOG_DEBUG(log, "Assigned merge {} of {} parts in partition {} as {} (M-ASSIGN, basis {})",
+                new_assignments[i].result_part_name, new_assignments[i].source_parts.size(), new_assignments[i].partition_id,
+                result.new_assignments[i], new_assignments[i].basis_position);
+            /// The data version of a new node is 0.
+            kept.push_back(QueuedMergeAssignment{.name = result.new_assignments[i], .version = 0, .assignment = std::move(new_assignments[i])});
+        }
+    }
+
+    result.queued = kept.size();
+    result.queue = std::move(kept);
+    if (result.assigned || result.cancelled || result.reassigned)
+        LOG_DEBUG(log, "Merge scheduler round at position {}: {}", position, result.toString());
+    return result;
+}
+
+}

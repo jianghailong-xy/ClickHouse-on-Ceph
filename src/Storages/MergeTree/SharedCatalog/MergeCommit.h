@@ -22,6 +22,8 @@ class CatalogLogTailer;
 /// Every version in `basis` comes from the applied catalog state at selection time (invariant `I-BASIS`), never from a
 /// read of Keeper. In P1 (design section 8.1) the scheduler leader executes the merge itself and sets
 /// `scheduler_candidate_path` (checked as op 0, `SCHED-FENCE`); in P2 a worker sets `assignment_name` (removed in op 5).
+/// With `merges_executor = 'local'` (work item `P2.2`) the scheduler leader executes its claimed assignments in its leader
+/// role and sets both.
 struct MergeCommitRequest
 {
     String root;
