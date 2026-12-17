@@ -1556,6 +1556,17 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in the `P1.18` follow-up (`SYSTEM CHECK SCMT CATALOG` after merges, 2026-12-17)
+
+- **Merges covered by the catalog checker.** The stateless test `06213_scmt_catalog_check_merges` runs
+  `SYSTEM CHECK SCMT CATALOG` on a healthy catalog after inserts, `OPTIMIZE TABLE ... FINAL`, GC rounds, and after a
+  merge whose source parts a range drop removed meanwhile (the `scmt_m_merge_leader_lost` race of `06211`), and shows
+  no rows; its negative control removes the reference `refs/<u>` of a merged result part through Keeper and shows the
+  `R2` row, and no row after the repair. The checker needed no change: `CatalogState::applyGroup` applies
+  `REPLACE_PARTS` groups since `P1.18`, so the merge group kind and its record states were already known to it, and
+  `06211_scmt_merges_fault_injection` already runs the statement after its faults. The list of checked invariants of
+  section 5.13 does not change.
+
 ### Changes in `P1.18` (in-process merges, 2026-12-16)
 
 - **Catalog-driven merge selection and predicate.** Added `SharedCatalogMergePredicate`

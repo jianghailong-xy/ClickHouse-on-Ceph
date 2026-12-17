@@ -1,0 +1,14 @@
+-- empty table
+-- after inserts
+3	1
+-- after OPTIMIZE FINAL
+-- after GC rounds
+ABORTED
+0
+0
+-- after a range drop removed the source parts of a merge
+-- a merged part without its reference
+R2	/clickhouse/scmt/blobsets/<blobset>/refs/<part>	missing, the record /clickhouse/scmt/tables/<table>/parts/<part> lists the blobset
+-- the reference is back
+-- after the final GC round
+rows	60	15270
