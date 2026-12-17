@@ -1,0 +1,32 @@
+-- 1. M-ASSIGN: the basis of an assignment comes from the applied state of the leader
+assignments of partition 1: 1
+type MERGE, owner none, blobset none, attempts 0
+basis position is the applied tip: 1
+range fence none
+table fence is the version of table_fence: 1
+layout version is the version of layout_version: 1
+sources are active parts of the partition	1	1
+-- 2. the local executor claims, merges, and the commit removes the assignment
+queue 0, merged 1
+6	21
+-- 3. M-CANCEL after DROP PARTITION; a new assignment carries the range fence
+assigned: 1
+cancelled: -
+range fence 1, the version of the fence: 1
+-- 4. M-CANCEL after TRUNCATE; a new assignment carries the new table_fence
+cancelled: -
+table fence +1, the version of table_fence +1
+-- 5. a claim whose M-RELEASE failed is released by the self-cleanup
+ABORTED
+owner none, blobset none, attempts 1
+last exception: self-cleanup: untracked by its owner
+merge blobset: A
+-- 6. the self-cleanup never releases a claim that the process tracks
+claimed by this server: 1, attempts 1
+still claimed after the self-cleanup: 1
+rc=0
+assignment: -, partition 3 merged: 1
+6	195
+-- 7. R1, IBS1 and the catalog check
+0
+0
