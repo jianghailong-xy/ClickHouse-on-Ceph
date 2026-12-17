@@ -403,13 +403,15 @@ class SharedEngineReplacer:
         r"|`(?:\\[\s\S]|``|[^`\\])*`"
         r"|\"(?:\\[\s\S]|\"\"|[^\"\\])*\""
         r"|\b(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
-        rf"|\b(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
+        rf"|\b(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b"
+        rf"|\b(TABLE\s+ENGINE\s+ON\s+)(?:Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
         re.IGNORECASE,
     )
     _SHELL_SCAN_RE = re.compile(
         r"^[ \t]*#[^\n]*"
         r"|(?:\b|(?<=\\[ntr]))(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
-        rf"|(?:\b|(?<=\\[ntr]))(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
+        rf"|(?:\b|(?<=\\[ntr]))(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b"
+        rf"|(?:\b|(?<=\\[ntr]))(TABLE\s+ENGINE\s+ON\s+)(?:Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
         re.IGNORECASE | re.MULTILINE,
     )
     ENGINES_NON_REPLICATED_REGEXP = (
@@ -700,7 +702,32 @@ class SharedEngineReplacer:
 
             # Matched `default_table_engine = ...`
             if m.group(1) is not None:
+                if is_reference:
+                    line_start = text.rfind("\n", 0, m.start()) + 1
+                    if text[line_start : m.start()].lstrip().startswith(("--", "#")):
+                        out.append(m.group(0))
+                        pos = m.end()
+                        continue
                 out.append(f"{m.group(1)}{prefix}{m.group(2)}{m.group(3) or ''}")
+                pos = m.end()
+                continue
+
+            # Matched `TABLE ENGINE ON ...`
+            if m.group(7) is not None:
+                if is_reference:
+                    line_start = text.rfind("\n", 0, m.start()) + 1
+                    line_end = text.find("\n", m.start())
+                    if line_end == -1:
+                        line_end = n
+                    if not re.match(
+                        r"^\s*(?:GRANT|REVOKE)\b",
+                        text[line_start:line_end],
+                        re.IGNORECASE,
+                    ):
+                        out.append(m.group(0))
+                        pos = m.end()
+                        continue
+                out.append(f"{m.group(7)}{prefix}{m.group(8)}")
                 pos = m.end()
                 continue
 
@@ -789,6 +816,62 @@ class SharedEngineReplacer:
             return modified_statement
         return line
 
+    def _rewrite_libs_recursive(
+        self, text: str, base_dir: str, rewritten_map: Dict[str, str], visiting: Set[str]
+    ) -> str:
+        # Recursively rewrite `.lib` helpers sourced alongside a shell test so
+        # `CREATE TABLE ... ENGINE = MergeTree` inside helper libraries does not bypass rewriting.
+        lib_refs = []
+        for m in re.finditer(r"([A-Za-z0-9_.-]+\.lib)\b", text):
+            lib_name = m.group(1)
+            if lib_name not in lib_refs and SharedEngineReplacer.TEMP_FILE_MARKER not in lib_name:
+                lib_refs.append(lib_name)
+        for lib_name in lib_refs:
+            lib_path = os.path.join(base_dir, lib_name)
+            if not os.path.isfile(lib_path) or lib_name in visiting:
+                continue
+            if lib_name not in rewritten_map:
+                visiting.add(lib_name)
+                try:
+                    with open(
+                        lib_path, "r", newline="", encoding="utf-8", errors="surrogateescape"
+                    ) as lfd:
+                        lib_content = lfd.read()
+                    new_lib = self._replace_merge_tree_engine_text(
+                        lib_content, is_sql_like=False, is_reference=False
+                    )
+                    new_lib = self._rewrite_libs_recursive(
+                        new_lib, base_dir, rewritten_map, visiting
+                    )
+                    if new_lib != lib_content:
+                        stem, ext = os.path.splitext(lib_name)
+                        tmp_lib_name = (
+                            f"{stem}.{SharedEngineReplacer.TEMP_FILE_MARKER}.{os.getpid()}{ext}"
+                        )
+                        tmp_lib_path = os.path.join(base_dir, tmp_lib_name)
+                        with open(
+                            tmp_lib_path,
+                            "w",
+                            newline="",
+                            encoding="utf-8",
+                            errors="surrogateescape",
+                        ) as out_fd:
+                            out_fd.write(new_lib)
+                        self.temp_lib_paths.append(tmp_lib_path)
+                        rewritten_map[lib_name] = tmp_lib_name
+                    else:
+                        rewritten_map[lib_name] = lib_name
+                finally:
+                    visiting.remove(lib_name)
+            target_name = rewritten_map[lib_name]
+            if target_name != lib_name:
+                text = re.sub(
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(lib_name)}(?![A-Za-z0-9_.-])",
+                    target_name,
+                    text,
+                )
+        return text
+
     def __init__(
         self,
         args,
@@ -805,6 +888,7 @@ class SharedEngineReplacer:
         self.reference_file = reference_file
         self.cloud = cloud
         self.with_echo = False
+        self.temp_lib_paths: List[str] = []
         use_random_path = not reference_file and not self._has_show_create_table()
 
         if not self._need_to_replace_something():
@@ -826,6 +910,10 @@ class SharedEngineReplacer:
             rewritten = self._replace_merge_tree_engine_text(
                 content, is_sql_like=is_sql_like, is_reference=reference_file
             )
+            if not reference_file and self.file_name.endswith(".sh"):
+                rewritten = self._rewrite_libs_recursive(
+                    rewritten, os.path.dirname(os.path.abspath(self.file_name)), {}, set()
+                )
             with open(
                 self.temp_file_path, "w", newline="", encoding="utf-8", errors="surrogateescape"
             ) as modified:
@@ -908,6 +996,9 @@ class SharedEngineReplacer:
         return self
 
     def __exit__(self, exc_type, exc_value, exc_tb):
+        for lib_path in getattr(self, "temp_lib_paths", []):
+            if os.path.exists(lib_path):
+                os.unlink(lib_path)
         if not self._need_to_replace_something():
             return
         if os.path.exists(self.temp_file_path):
