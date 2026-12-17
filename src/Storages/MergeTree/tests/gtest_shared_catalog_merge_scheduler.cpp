@@ -32,6 +32,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+
 using namespace DB;
 using namespace DB::SharedCatalog;
 
@@ -719,6 +721,38 @@ TEST(SharedCatalogMergeScheduler, PredicateForPendingMutationVersions)
     EXPECT_FALSE(predicate->canMergeParts(prop(p2), prop(p3)).has_value());
     EXPECT_FALSE(predicate->canMergeParts(prop(q1), prop(q2)).has_value());
     EXPECT_FALSE(predicate->canMergeParts(prop(q2), prop(q3)).has_value());
+
+    /// Merges of patch parts (protocol section 7.2, notes): patches of partition 2 at data versions 9 and 11 span no
+    /// data version of a regular part (8, 18, 28), but they span version 10 of the mutation of partition 2 pending at
+    /// the basis, which a `MUTATE` result committed later takes as its data version. The mutation versions do not catch
+    /// this: the filter of that mutation names the base partition, not the patch partition.
+    const String patch_partition = "patch-0123456789abcdef0123456789abcdef-2";
+    const auto add_patch = [&](UInt64 header_seq, const String & seed, UInt64 position, UInt64 fence_version)
+    {
+        CatalogLogHeader header = scmt_test::makeHeader(CatalogLogGroupType::Patch, "patch-" + seed);
+        header.part_count = 1;
+        header.patch_position = position;
+        header.fence_versions = {{"2", fence_version}};
+        auto part = scmt_test::makePart(seed, patch_partition);
+        part.kind = CatalogPartKind::Patch;
+        state.applyGroup(header_seq, header, std::array{part});
+        return *state.findActivePart(part.part_uuid);
+    };
+    const auto x1 = add_patch(15, "x1", 4, 1);  /// data version 9
+    const auto x2 = add_patch(17, "x2", 5, 2);  /// data version 11
+    const auto x3 = add_patch(19, "x3", 6, 3);  /// data version 13
+    ASSERT_EQ(x1.data_version, 9u);
+    ASSERT_EQ(x2.data_version, 11u);
+
+    const auto patch_predicate = std::make_shared<SharedCatalogMergePredicate>(state, SetWithMemoryTracking<UUID>{}, nullptr);
+    const auto patch_prop = [](const CatalogPartRecord & r)
+    {
+        const auto info = catalogPartInfoFromRecord(r);
+        return PartProperties{.name = info.getPartNameV1(), .info = info};
+    };
+    ASSERT_TRUE(patch_prop(x1).info.isPatch());
+    EXPECT_FALSE(patch_predicate->canMergeParts(patch_prop(x1), patch_prop(x2)).has_value());
+    EXPECT_TRUE(patch_predicate->canMergeParts(patch_prop(x2), patch_prop(x3)).has_value());
 }
 
 /// The owner's self-cleanup of claims (protocol section 8.3, work item `P2.2`): `M-RELEASE` of an untracked claim of this
