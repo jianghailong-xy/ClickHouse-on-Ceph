@@ -14,6 +14,8 @@
 
 #include <limits>
 #include <fmt/format.h>
+
+#include <algorithm>
 #include <map>
 #include <thread>
 #include <unordered_set>
@@ -4099,6 +4101,31 @@ TEST_P(CoordinationTest, TestStatCountersWrapAround)
     EXPECT_EQ(set_acl("/node", max_value), Error::ZBADVERSION);
     EXPECT_EQ(set_acl("/node", min_value), Error::ZOK);
     EXPECT_EQ(get_stats("/node").aversion, min_value + 1);
+}
+
+/// `removeCommittedNode` without an outstanding read view, which frees the key of the erased node. The set of children
+/// of the parent holds a view of that key, so the name must be removed from the set before the node is erased (with
+/// the other order, `removeChild` reads freed memory). Covers a set of several children and a single child.
+TEST_P(CoordinationTest, TestRemoveCommittedNodeWithoutReadView)
+{
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+
+    addNode(storage, "/parent", "");
+    for (size_t i = 0; i < 3; ++i)
+        addNode(storage, fmt::format("/parent/child_{}", i), "data");
+    addNode(storage, "/single", "");
+    addNode(storage, "/single/child", "data");
+
+    storage.nodes_storage->removeCommittedNode("/parent/child_1");
+    storage.nodes_storage->removeCommittedNode("/single/child");
+
+    auto names = storage.nodes_storage->listCommittedChildrenNames("/parent");
+    std::ranges::sort(names);
+    EXPECT_EQ(names, (std::vector<std::string>{"child_0", "child_2"}));
+    EXPECT_TRUE(storage.nodes_storage->listCommittedChildrenNames("/single").empty());
+    EXPECT_FALSE(committedNodeExists(storage, "/parent/child_1"));
+    EXPECT_FALSE(committedNodeExists(storage, "/single/child"));
 }
 
 #endif

@@ -339,7 +339,7 @@ The [previous section](#server-setting-and-system-statements) describes these st
 
 * In-process merges run on the per-table elected scheduler leader among query nodes rather than on dedicated `merge_worker` nodes (planned in `P2.1`–`P2.4`), and the catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
-* `BACKUP` of a `SharedCatalogMergeTree` table reports success but saves only the table definition, **not the data**.
+* `BACKUP` of the data of a `SharedCatalogMergeTree` table fails with `NOT_IMPLEMENTED` (backups are planned in `P5.5`); this includes `BACKUP DATABASE` of a database that has such a table. Only a backup with `structure_only = 1` is allowed, and it saves just the table definition.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
