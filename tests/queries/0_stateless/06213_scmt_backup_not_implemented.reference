@@ -1,0 +1,9 @@
+-- BACKUP TABLE with data
+NOT_IMPLEMENTED
+-- BACKUP DATABASE with data
+NOT_IMPLEMENTED
+-- structure_only is allowed
+ok
+-- BACKUP DATABASE of a Replicated database
+NOT_IMPLEMENTED
+NOT_IMPLEMENTED
