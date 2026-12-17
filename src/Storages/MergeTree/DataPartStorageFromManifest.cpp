@@ -169,6 +169,23 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
 {
 }
 
+DataPartStorageFromManifest::DataPartStorageFromManifest(
+    SyntheticTag, const DataPartStorageFromManifest & parent, String projection_, bool is_tmp_projection_)
+    : root_path(parent.fullPath())
+    , part_dir(projection_ + String(is_tmp_projection_ ? TMP_PROJECTION_SUFFIX : PROJECTION_SUFFIX))
+    , object_storage(parent.object_storage)
+    , manifest_key(parent.manifest_key)
+    , state(std::make_shared<State>())
+    , projection(std::move(projection_))
+    , is_tmp_projection(is_tmp_projection_)
+    , directory_created(false)
+    , files(&state->manifest.files)
+    , small_files(state->manifest.small_files)
+    , projection_files(state->manifest.projection_files)
+{
+    state->sealed = true;
+}
+
 String DataPartStorageFromManifest::fullPath() const
 {
     return root_path.empty() ? part_dir : root_path + "/" + part_dir;
@@ -223,24 +240,24 @@ MutableDataPartStoragePtr DataPartStorageFromManifest::getProjection(const std::
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Not a projection directory: {} in part {}", name, fullPath());
 }
 
+std::pair<String, bool> DataPartStorageFromManifest::parseProjectionName(const std::string & name) const
+{
+    if (!projection.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid nested projection {}", name);
+
+    if (name.ends_with(PROJECTION_SUFFIX) && name.size() > PROJECTION_SUFFIX.size())
+        return {name.substr(0, name.size() - PROJECTION_SUFFIX.size()), false};
+    if (name.ends_with(TMP_PROJECTION_SUFFIX) && name.size() > TMP_PROJECTION_SUFFIX.size())
+        return {name.substr(0, name.size() - TMP_PROJECTION_SUFFIX.size()), true};
+
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid projection {}", name);
+}
+
 MutableDataPartStoragePtr DataPartStorageFromManifest::getProjectionNoInitialize(const std::string & name, bool) // NOLINT
 {
     std::lock_guard lock(state->mutex);
     requireWritable();
-    if (!projection.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid nested projection {}", name);
-
-    bool is_tmp = false;
-    String dir;
-    if (name.ends_with(PROJECTION_SUFFIX) && name.size() > PROJECTION_SUFFIX.size())
-        dir = name.substr(0, name.size() - PROJECTION_SUFFIX.size());
-    else if (name.ends_with(TMP_PROJECTION_SUFFIX) && name.size() > TMP_PROJECTION_SUFFIX.size())
-    {
-        dir = name.substr(0, name.size() - TMP_PROJECTION_SUFFIX.size());
-        is_tmp = true;
-    }
-    else
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid projection {}", name);
+    auto [dir, is_tmp] = parseProjectionName(name);
 
     auto & target_map = is_tmp ? state->tmp_projection_files : state->manifest.projection_files;
     if (!target_map.try_emplace(dir).second)
@@ -248,6 +265,12 @@ MutableDataPartStoragePtr DataPartStorageFromManifest::getProjectionNoInitialize
     auto result = std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(*this, std::move(dir), is_tmp));
     result->directory_created = false;
     return result;
+}
+
+MutableDataPartStoragePtr DataPartStorageFromManifest::getSyntheticProjection(const std::string & name, bool) // NOLINT
+{
+    auto [dir, is_tmp] = parseProjectionName(name);
+    return std::shared_ptr<DataPartStorageFromManifest>(new DataPartStorageFromManifest(SyntheticTag{}, *this, std::move(dir), is_tmp));
 }
 
 bool DataPartStorageFromManifest::exists() const

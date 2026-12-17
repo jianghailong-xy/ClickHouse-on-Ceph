@@ -120,6 +120,13 @@ public:
         return getProjection(name, use_parent_transaction);
     }
 
+    /// Return a non-persisted handle for in-memory synthetic projections (e.g. `EXPLAIN WHATIF`),
+    /// leaving the parent part storage untouched even when read-only.
+    virtual std::shared_ptr<IDataPartStorage> getSyntheticProjection(const std::string & name, bool use_parent_transaction = true) // NOLINT
+    {
+        return getProjectionNoInitialize(name, use_parent_transaction);
+    }
+
     [[nodiscard]] virtual std::shared_ptr<const IDataPartStorage> getProjection(const std::string & name) const = 0;
 
     /// Part directory exists.

@@ -2087,9 +2087,12 @@ MergeTreeDataPartBuilder IMergeTreeDataPart::getProjectionPartBuilder(
     MutableDataPartStoragePtr projection_storage;
     {
         ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
-        projection_storage = intent == PartDirIntent::OpenExisting
-            ? getDataPartStorage().getProjection(projection_name + projection_extension, !is_temp_projection)
-            : getDataPartStorage().getProjectionNoInitialize(projection_name + projection_extension, !is_temp_projection);
+        if (intent == PartDirIntent::OpenExisting)
+            projection_storage = getDataPartStorage().getProjection(projection_name + projection_extension, !is_temp_projection);
+        else if (intent == PartDirIntent::Synthetic)
+            projection_storage = getDataPartStorage().getSyntheticProjection(projection_name + projection_extension, !is_temp_projection);
+        else
+            projection_storage = getDataPartStorage().getProjectionNoInitialize(projection_name + projection_extension, !is_temp_projection);
     }
     if (intent == PartDirIntent::CreateFresh && projection_storage->exists())
     {

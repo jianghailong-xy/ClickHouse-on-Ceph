@@ -390,6 +390,35 @@ TEST_F(ManifestWriterTest, RoundTrip)
     EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
 }
 
+TEST_F(ManifestWriterTest, SyntheticProjectionOnLoadedManifest)
+{
+    auto attempt = intent();
+    auto output = writer(attempt);
+    output.createDirectories();
+    write(output, "x.bin", "column");
+    write(output, "count.txt", "1");
+    output.precommitTransaction();
+    output.commitTransaction();
+    output.rename("table", "all_1_1_0", {}, false, false);
+
+    DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, attempt.manifestKey(part), object_storage);
+    EXPECT_THROW(reader.getProjectionNoInitialize("synth.tmp_proj"), DB::Exception);
+
+    auto synthetic = reader.getSyntheticProjection("synth.tmp_proj");
+    ASSERT_NE(synthetic, nullptr);
+    EXPECT_FALSE(synthetic->exists());
+    EXPECT_TRUE(synthetic->isReadonly());
+    try
+    {
+        write(*synthetic, "x.bin", "data");
+        FAIL() << "Expected write to synthetic projection on loaded manifest to fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::NOT_IMPLEMENTED);
+    }
+}
+
 #if USE_LIBFIU
 TEST_F(ManifestWriterTest, LostIntent)
 {
