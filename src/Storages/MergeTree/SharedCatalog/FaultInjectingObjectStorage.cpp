@@ -325,7 +325,8 @@ void FaultInjectingObjectStorage::removeObjectIfExists(const StoredObject & obje
     {
         throw Exception(ErrorCodes::ABORTED, "Injected object storage delete error for {}", object.remote_path);
     });
-    underlying->removeObjectIfExists(object);
+    for (auto storage = underlying; storage; storage = storage->getUnderlying())
+        storage->removeObjectIfExists(object);
 }
 
 void FaultInjectingObjectStorage::removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects)
@@ -334,7 +335,25 @@ void FaultInjectingObjectStorage::removeObjectsIfExist(const StoredObjects & obj
     {
         throw Exception(ErrorCodes::ABORTED, "Injected object storage batch delete error");
     });
-    underlying->removeObjectsIfExist(objects, successful_objects);
+    /// `CachedObjectStorage::removeObjectsIfExist` only evicts the local cache and marks every object
+    /// successful; pass `successful_objects` only to the innermost backing storage layer.
+    for (auto storage = underlying; storage; storage = storage->getUnderlying())
+    {
+        auto next = storage->getUnderlying();
+        storage->removeObjectsIfExist(objects, next ? nullptr : successful_objects);
+    }
+}
+
+ObjectStoragePtr unwrapUnderlyingObjectStorage(ObjectStoragePtr storage)
+{
+    while (storage)
+    {
+        auto next = storage->getUnderlying();
+        if (!next)
+            break;
+        storage = std::move(next);
+    }
+    return storage;
 }
 
 }

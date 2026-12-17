@@ -248,8 +248,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
             "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
             getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
     disk_name = disk->getName();
-    object_storage = std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(disk->getObjectStorage());
-    meta_store = SharedCatalog::createPlainCatalogMetaStore(object_storage, "scmt/");
+    auto disk_storage = disk->getObjectStorage();
+    object_storage = std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(disk_storage);
+    auto raw_storage = SharedCatalog::unwrapUnderlyingObjectStorage(disk_storage);
+    auto meta_object_storage = raw_storage == disk_storage
+        ? object_storage
+        : std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(raw_storage);
+    meta_store = SharedCatalog::createPlainCatalogMetaStore(meta_object_storage, "scmt/");
     manifest_store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta_store);
 
     if (context_)

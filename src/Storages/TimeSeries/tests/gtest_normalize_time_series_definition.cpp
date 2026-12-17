@@ -406,6 +406,13 @@ TEST_F(NormalizeTimeSeriesDefinitionTest, DefaultTableEngineChoosesInnerEngineFa
     EXPECT_TRUE(extractInnerEngine(definition, "TAGS").starts_with("SharedReplacingMergeTree ")) << definition;
     EXPECT_TRUE(extractInnerEngine(definition, "METRIC FAMILIES").starts_with("SharedReplacingMergeTree ")) << definition;
 
+    query_settings[Setting::default_table_engine] = DefaultTableEngine::SharedCatalogMergeTree;
+    definition = normalizeNewTableWithSettings("CREATE TABLE db.ts ENGINE = TimeSeries", query_settings);
+    EXPECT_TRUE(extractInnerEngine(definition, "SAMPLES").starts_with("SharedCatalogAggregatingMergeTree ")) << definition;
+    EXPECT_TRUE(extractInnerEngine(definition, "RECENT SAMPLES").starts_with("SharedCatalogAggregatingMergeTree ")) << definition;
+    EXPECT_TRUE(extractInnerEngine(definition, "TAGS").starts_with("SharedCatalogReplacingMergeTree ")) << definition;
+    EXPECT_TRUE(extractInnerEngine(definition, "METRIC FAMILIES").starts_with("SharedCatalogReplacingMergeTree ")) << definition;
+
     /// A declared inner engine chooses the family of the other inner engines.
     definition = normalizeNewTableWithSettings("CREATE TABLE db.ts ENGINE = TimeSeries SAMPLES ENGINE = AggregatingMergeTree", query_settings);
     EXPECT_TRUE(extractInnerEngine(definition, "SAMPLES").starts_with("AggregatingMergeTree ")) << definition;

@@ -172,14 +172,20 @@ CatalogNode::CatalogNode(
         auto resolve_storage = [context = global_context](const String & storage, const String & objects_namespace) -> BlobsetStorage
         {
             const auto disk = context->getDisk(storage);
-            if (disk->getDataSourceDescription().type != DataSourceType::ObjectStorage)
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "The disk `{}` of a blobset is not an object storage", storage);
-            auto object_storage = std::make_shared<FaultInjectingObjectStorage>(disk->getObjectStorage());
+            const auto description = disk->getDataSourceDescription();
+            if (description.type != DataSourceType::ObjectStorage || description.is_encrypted)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "The disk `{}` of a blobset is not an unencrypted object storage", storage);
+            auto disk_storage = disk->getObjectStorage();
+            auto object_storage = std::make_shared<FaultInjectingObjectStorage>(disk_storage);
+            auto raw_storage = unwrapUnderlyingObjectStorage(disk_storage);
+            auto meta_object_storage = raw_storage == disk_storage
+                ? object_storage
+                : std::make_shared<FaultInjectingObjectStorage>(raw_storage);
             if (object_storage->getObjectsNamespace() != objects_namespace)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The disk `{}` has the namespace `{}`, a blobset names `{}`: its objects are not deleted",
                     storage, object_storage->getObjectsNamespace(), objects_namespace);
-            return {object_storage, createPlainCatalogMetaStore(object_storage, "scmt/")};
+            return {object_storage, createPlainCatalogMetaStore(meta_object_storage, "scmt/")};
         };
         garbage_collector = std::make_unique<GarbageCollector>(
             catalog_root,

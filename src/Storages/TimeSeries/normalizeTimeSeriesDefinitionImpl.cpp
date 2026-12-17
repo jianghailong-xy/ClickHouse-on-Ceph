@@ -382,6 +382,8 @@ namespace
                     return "replicated";
                 case DefaultTableEngine::SharedMergeTree:
                     return "shared";
+                case DefaultTableEngine::SharedCatalogMergeTree:
+                    return "shared catalog";
                 default:
                     return "not replicated";
             }
@@ -397,6 +399,8 @@ namespace
             DefaultTableEngine family = DefaultTableEngine::MergeTree;
             if (engine_name.starts_with("Replicated"))
                 family = DefaultTableEngine::ReplicatedMergeTree;
+            else if (engine_name.starts_with("SharedCatalog"))
+                family = DefaultTableEngine::SharedCatalogMergeTree;
             else if (engine_name.starts_with("Shared"))
                 family = DefaultTableEngine::SharedMergeTree;
 
@@ -565,12 +569,13 @@ namespace
             case DefaultTableEngine::MergeTree:
             case DefaultTableEngine::ReplicatedMergeTree:
             case DefaultTableEngine::SharedMergeTree:
+            case DefaultTableEngine::SharedCatalogMergeTree:
             case DefaultTableEngine::None:
                 return default_table_engine;
             default:
                 throw Exception(ErrorCodes::INCORRECT_QUERY,
                     "{}: The `default_table_engine` setting value '{}' cannot be used to choose the engines of the inner tables "
-                    "of a TimeSeries table (supported values are MergeTree, ReplicatedMergeTree and SharedMergeTree); "
+                    "of a TimeSeries table (supported values are MergeTree, ReplicatedMergeTree, SharedMergeTree and SharedCatalogMergeTree); "
                     "specify the inner tables' engines explicitly", table_id.getNameForLogs(), magic_enum::enum_name(default_table_engine));
         }
     }
@@ -586,6 +591,8 @@ namespace
                 return "Replicated";
             case DefaultTableEngine::SharedMergeTree:
                 return "Shared";
+            case DefaultTableEngine::SharedCatalogMergeTree:
+                return "SharedCatalog";
             case DefaultTableEngine::None:
                 throw Exception(ErrorCodes::INCORRECT_QUERY,
                     "The inner {} table of a TimeSeries table requires an explicit engine "

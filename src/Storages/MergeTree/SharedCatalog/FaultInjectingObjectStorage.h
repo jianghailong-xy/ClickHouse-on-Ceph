@@ -112,4 +112,8 @@ private:
     SetWithMemoryTracking<String> recent_writes;
 };
 
+/// Unwraps cache/wrapper `IObjectStorage` decorators to reach the innermost backing storage
+/// (e.g. `S3ObjectStorage` or `LocalObjectStorage` beneath `CachedObjectStorage`).
+ObjectStoragePtr unwrapUnderlyingObjectStorage(ObjectStoragePtr storage);
+
 }
