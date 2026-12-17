@@ -1368,6 +1368,38 @@ class JobConfigs:
             for batch in range(1, total_batches + 1)
         ],
     )
+    # Stateless test suite running on `SharedCatalogMergeTree` over `s3` (SeaweedFS/MinIO)
+    # using `tests/scmt_allowlist.txt` (P1.23).
+    functional_tests_scmt_jobs = common_ft_job_config.parametrize(
+        *[
+            Job.ParamSet(
+                parameter=f"amd_release, SCMT, s3 storage, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+                requires=[ArtifactNames.CH_AMD_RELEASE],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
+        Job.ParamSet(
+            parameter="amd_release, SCMT, s3 storage, sequential",
+            runs_on=RunnerLabels.AMD_SMALL,
+            requires=[ArtifactNames.CH_AMD_RELEASE],
+        ),
+        *[
+            Job.ParamSet(
+                parameter=f"amd_asan_ubsan, SCMT, s3 storage, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_MEDIUM,
+                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
+        Job.ParamSet(
+            parameter="amd_asan_ubsan, SCMT, s3 storage, sequential",
+            runs_on=RunnerLabels.AMD_SMALL_MEM,
+            requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+        ),
+    )
     # PRs run the azure configuration as one targeted job (the changed tests, the tests covering
     # the changed lines and the tests that failed in the PR before) instead of the full suite:
     # over 30 days its PR failure rate (1.55% parallel, 0.76% sequential) was the same as on

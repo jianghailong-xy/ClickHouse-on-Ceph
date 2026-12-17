@@ -66,6 +66,7 @@ workflow = Workflow.Config(
         *JobConfigs.compatibility_test_jobs,
         *MASTER_FUNCTIONAL_TESTS_JOBS,
         *JobConfigs.functional_tests_jobs_azure,
+        *JobConfigs.functional_tests_scmt_jobs,
         *JobConfigs.integration_test_jobs_required,
         *JobConfigs.integration_test_jobs_non_required,
         *JobConfigs.integration_test_arm_release_coverage_replacement_pr_jobs,

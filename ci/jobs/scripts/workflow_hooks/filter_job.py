@@ -248,9 +248,10 @@ _COVERAGE_PIPELINE_PATHS = (
     ".github/workflows/pull_request.yml",
     "tests/clickhouse-test",
     "tests/config/",
-    # Select the tests of the `ParallelReplicas` and `AsyncInsert` configurations.
+    # Select the tests of the `ParallelReplicas`, `AsyncInsert` and `SCMT` configurations.
     "tests/parallel_replicas_blacklist.txt",
     "tests/async_insert_blacklist.txt",
+    "tests/scmt_allowlist.txt",
 )
 
 

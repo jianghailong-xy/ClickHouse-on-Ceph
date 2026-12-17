@@ -393,6 +393,25 @@ class SharedEngineReplacer:
     TEMP_FILE_MARKER = "shared_engine_replacer_tmp"
 
     SPECIALIZED_ENGINES = "Collapsing|VersionedCollapsing|Summing|Replacing|Aggregating|Coalescing"
+    SCMT_SPECIALIZED_ENGINES = (
+        "Collapsing|VersionedCollapsing|Summing|Replacing|Aggregating|Coalescing|Graphite"
+    )
+    _SQL_SCAN_RE = re.compile(
+        r"--[^\n]*"
+        r"|/\*[\s\S]*?\*/"
+        r"|'(?:\\[\s\S]|''|[^'\\])*'"
+        r"|`(?:\\[\s\S]|``|[^`\\])*`"
+        r"|\"(?:\\[\s\S]|\"\"|[^\"\\])*\""
+        r"|\b(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
+        rf"|\b(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
+        re.IGNORECASE,
+    )
+    _SHELL_SCAN_RE = re.compile(
+        r"^[ \t]*#[^\n]*"
+        r"|(?:\b|(?<=\\[ntr]))(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
+        rf"|(?:\b|(?<=\\[ntr]))(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
     ENGINES_NON_REPLICATED_REGEXP = (
         rf"(?i)ENGINE[ =]{{0,5}}(({SPECIALIZED_ENGINES}|)MergeTree\(?\)?)"
     )
@@ -525,6 +544,8 @@ class SharedEngineReplacer:
         return line
 
     def _need_to_replace_something(self):
+        if not self.file_name:
+            return False
         return (
             (
                 (self.replace_replicated or self.replace_non_replicated)
@@ -536,7 +557,9 @@ class SharedEngineReplacer:
         )
 
     def _has_show_create_table(self):
-        with open(self.file_name, "r", encoding="utf-8") as f:
+        if not self.file_name:
+            return False
+        with open(self.file_name, "r", encoding="utf-8", errors="replace") as f:
             return re.search("show create table", f.read(), re.IGNORECASE)
 
     def _remove_rmt_parameters(self, line):
@@ -573,27 +596,170 @@ class SharedEngineReplacer:
             return modified_statement
         return line
 
-    def _replace_merge_tree_engine(self, line):
-        # Rewrite `[Replicated|Shared]<Kind>MergeTree[(args)]` in an `ENGINE =` clause to
-        # `<engine_prefix><Kind>MergeTree` without arguments (the catalog needs no Keeper path or replica name).
-        # This is unrelated to `--shared-catalog`, which refers to Cloud's database-level shared catalog.
-        prefix = self.args.replace_merge_tree_engine.removesuffix("MergeTree")
-        if re.search(r"(?i)ENGINE\s*=?\s*(Shared|SharedCatalog)", line):
-            return line
-        pattern = (
-            rf"(?i)(ENGINE\s*=?\s*)(Replicated)?((?:{self.SPECIALIZED_ENGINES})?MergeTree)"
-            r"(?:\(((?:\\?'[^']*\\?'|[^()'])*)\))?"
+    @staticmethod
+    def _consume_balanced_parens(text: str, open_pos: int):
+        """Consume a balanced `(...)` starting at `open_pos`, splitting top-level commas."""
+        if open_pos >= len(text) or text[open_pos] != "(":
+            return None
+        depth = 1
+        quote = None
+        args = []
+        arg_start = open_pos + 1
+        i = open_pos + 1
+        n = len(text)
+        while i < n:
+            if quote is not None:
+                if quote in ("\\'", '\\"'):
+                    if text[i : i + 2] == quote:
+                        quote = None
+                        i += 2
+                        continue
+                    if text[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    quote = None
+                    i += 1
+                    continue
+                i += 1
+                continue
+
+            if text[i : i + 2] in ("\\'", '\\"'):
+                quote = text[i : i + 2]
+                i += 2
+                continue
+            if text[i] in ("'", '"'):
+                quote = text[i]
+                i += 1
+                continue
+            if text[i] == "(":
+                depth += 1
+            elif text[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    args.append(text[arg_start:i])
+                    return i + 1, args
+            elif text[i] == "," and depth == 1:
+                args.append(text[arg_start:i])
+                arg_start = i + 1
+            i += 1
+        return None
+
+    @staticmethod
+    def _looks_like_zk_arg(arg: str) -> bool:
+        s = arg.strip()
+        return bool(
+            s
+            and (
+                s.startswith(("'", '"', "\\'", '\\"', "$", "{"))
+                or any(ch in s for ch in ("'", '"', "/", "{", "$", "("))
+            )
         )
 
-        def rewrite(m):
-            args = m.group(4)
-            if m.group(2) and args is not None:
-                # Drop the Keeper path and the replica name, keep the engine parameters
-                args = re.sub(r"^\s*\\?'[^']*\\?'\s*,\s*\\?'[^']*\\?'\s*,?\s*", "", args)
-            call = f"({args})" if args else ""
-            return f"{m.group(1)}{prefix}{m.group(3)}{call}"
+    @staticmethod
+    def _is_rewritable_reference_line(line: str) -> bool:
+        if re.match(r"^\s*SELECT\b", line, re.IGNORECASE):
+            return False
+        if re.match(r"^\s*(?:\)|ENGINE\b|CREATE\b|ATTACH\b)", line, re.IGNORECASE):
+            return True
+        return bool(
+            re.search(
+                r"\b(?:CREATE|ATTACH)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?(?:TABLE|MATERIALIZED\s+VIEW|LIVE\s+VIEW|WINDOW\s+VIEW|VIEW)\b",
+                line,
+                re.IGNORECASE,
+            )
+        )
 
-        return re.sub(pattern, rewrite, line)
+    def _replace_merge_tree_engine_text(self, text: str, is_sql_like: bool, is_reference: bool) -> str:
+        # Rewrite `[Replicated]<Kind>MergeTree[(args)]` in an `ENGINE =` clause and
+        # `default_table_engine` settings to `<engine_prefix><Kind>MergeTree` across whole
+        # statements (spanning newlines and nested parentheses). Unrelated to `--shared-catalog`.
+        prefix = self.args.replace_merge_tree_engine.removesuffix("MergeTree")
+        scanner = (
+            self._SQL_SCAN_RE
+            if (is_sql_like and not is_reference)
+            else self._SHELL_SCAN_RE
+        )
+        out = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            m = scanner.search(text, pos)
+            if m is None:
+                out.append(text[pos:])
+                break
+            out.append(text[pos : m.start()])
+
+            # Matched `default_table_engine = ...`
+            if m.group(1) is not None:
+                out.append(f"{m.group(1)}{prefix}{m.group(2)}{m.group(3) or ''}")
+                pos = m.end()
+                continue
+
+            # Matched `ENGINE ... [Replicated]<Kind>MergeTree`
+            if m.group(4) is not None:
+                if is_reference:
+                    line_start = text.rfind("\n", 0, m.start()) + 1
+                    line_end = text.find("\n", m.start())
+                    if line_end == -1:
+                        line_end = n
+                    if not self._is_rewritable_reference_line(text[line_start:line_end]):
+                        out.append(m.group(0))
+                        pos = m.end()
+                        continue
+
+                engine_kw = m.group(4)
+                is_replicated = m.group(5)
+                kind_mt = m.group(6)
+                end_pos = m.end()
+                call = ""
+
+                after_ws = end_pos
+                while after_ws < n and text[after_ws].isspace():
+                    after_ws += 1
+                if after_ws < n and text[after_ws] == "(":
+                    parsed = self._consume_balanced_parens(text, after_ws)
+                    if parsed is not None:
+                        close_pos, arg_list = parsed
+                        if is_replicated:
+                            if (
+                                len(arg_list) >= 2
+                                and self._looks_like_zk_arg(arg_list[0])
+                                and self._looks_like_zk_arg(arg_list[1])
+                            ):
+                                kept = [a.strip() for a in arg_list[2:] if a.strip()]
+                            else:
+                                kept = [a.strip() for a in arg_list if a.strip()]
+                            call = f"({', '.join(kept)})" if kept else ""
+                        else:
+                            inner = text[after_ws + 1 : close_pos - 1]
+                            call = f"({inner})" if inner.strip() else ""
+                        end_pos = close_pos
+
+                out.append(f"{engine_kw}{prefix}{kind_mt}{call}")
+                pos = end_pos
+                continue
+
+            # Matched skipped comment, string literal, or quoted identifier
+            out.append(m.group(0))
+            pos = m.end()
+
+        return "".join(out)
+
+    def _replace_merge_tree_engine(self, line):
+        return self._replace_merge_tree_engine_text(
+            line,
+            is_sql_like=not self.reference_file and self.file_name.endswith((".sql", ".sql.j2")),
+            is_reference=self.reference_file,
+        )
 
     def _replace_temporary_tables(self, line):
         # These table engines are not supported
@@ -651,6 +817,21 @@ class SharedEngineReplacer:
         )
         shutil.copy2(self.file_name, self.temp_file_path)
 
+        if self.args.replace_merge_tree_engine:
+            is_sql_like = (not reference_file) and self.file_name.endswith((".sql", ".sql.j2"))
+            with open(
+                self.file_name, "r", newline="", encoding="utf-8", errors="surrogateescape"
+            ) as source:
+                content = source.read()
+            rewritten = self._replace_merge_tree_engine_text(
+                content, is_sql_like=is_sql_like, is_reference=reference_file
+            )
+            with open(
+                self.temp_file_path, "w", newline="", encoding="utf-8", errors="surrogateescape"
+            ) as modified:
+                modified.write(rewritten)
+            return
+
         with (
             open(self.file_name, "r", newline="", encoding="utf-8") as source,
             open(self.temp_file_path, "w", newline="", encoding="utf-8") as modified,
@@ -665,16 +846,6 @@ class SharedEngineReplacer:
                 if self.cloud and self.with_echo:
                     self.replace_replicated = True
                     self.replace_non_replicated = True
-
-                if self.args.replace_merge_tree_engine:
-                    if self._is_select_line(line) or (
-                        reference_file and not self._is_create_query(line)
-                    ):
-                        modified.write(line)
-                        continue
-                    line = self._replace_merge_tree_engine(line)
-                    modified.write(line)
-                    continue
 
                 if self.args.replace_log_memory_with_mergetree:
                     line = self._replace_data_engines(
@@ -739,7 +910,8 @@ class SharedEngineReplacer:
     def __exit__(self, exc_type, exc_value, exc_tb):
         if not self._need_to_replace_something():
             return
-        os.unlink(self.temp_file_path)
+        if os.path.exists(self.temp_file_path):
+            os.unlink(self.temp_file_path)
 
     def get_path(self):
         if not self._need_to_replace_something():
@@ -1793,6 +1965,9 @@ class FailureReason(enum.Enum):
     )
     INTERNAL_QUERY_FAIL = "Internal query (CREATE/DROP DATABASE) failed:"
     CONNECTION_ERROR = "Connection error: "
+    UNREPLACED_MERGE_TREE_ENGINE = (
+        "non-replaced *MergeTree table created under --replace-merge-tree-engine"
+    )
 
     # SKIPPED reasons
     NOT_SUPPORTED = "not supported"
@@ -1821,6 +1996,7 @@ class FailureReason(enum.Enum):
     SHARED_MERGE_TREE = "no-shared-merge-tree"
     REQUIRE_REPLICATED_TO_SHARED_MERGE_TREE_REPLACEMENT = "Test with shared_merge_tree in name require option --replace-replicated-with-shared for clickhouse-test"
     SCMT = "no-scmt"
+    SCMT_ALLOWLIST = "scmt-allowlist"
     SHARED_CATALOG = "no-shared-catalog"
     SHARED_CATALOG_ONLY = "shared-catalog"
     RADOS_ONLY = "needs the rados configuration (--rados)"
@@ -2987,7 +3163,11 @@ class TestCase:
         same order, so the last one wins. The MergeTree settings are left out: the client applies
         them by rewriting `CREATE TABLE` queries, which only `clickhouse-client` does."""
         args = self.testcase_args
-        settings = [(name, str(value)) for name, value in self.effective_settings.items()]
+        settings = [
+            (name, str(value))
+            for name, value in getattr(self.args, "scmt_injected_settings", {}).items()
+        ]
+        settings += [(name, str(value)) for name, value in self.effective_settings.items()]
         settings += [option.split("=", 1) for option in args.client_option or []]
         settings += [(name, str(value)) for name, value in self.feature_tag_override_settings().items()]
         settings.append(("log_comment", f"{args.testcase_basename}-{database}"))
@@ -3088,20 +3268,28 @@ class TestCase:
         return False
 
     def add_effective_settings(self, client_options):
+        scmt_injected = getattr(self.args, "scmt_injected_settings", {})
+        scmt_cli = self.cli_format_settings(scmt_injected) if scmt_injected else ""
+        scmt_url = self.http_format_settings(scmt_injected) if scmt_injected else ""
+
         new_options = ""
+        url_parts = [p for p in (scmt_url, self.base_url_params) if p]
         if self.effective_settings:
             http_params = self.http_format_settings(self.effective_settings)
-            if len(self.base_url_params) == 0:
-                os.environ["CLICKHOUSE_URL_PARAMS"] = http_params
-            else:
-                os.environ["CLICKHOUSE_URL_PARAMS"] = (
-                    self.base_url_params + "&" + http_params
-                )
-
+            url_parts.append(http_params)
             new_options += f" {self.cli_format_settings(self.effective_settings)}"
+        if scmt_url:
+            os.environ["CLICKHOUSE_URL_PARAMS"] = "&".join(url_parts)
+        elif self.effective_settings:
+            os.environ["CLICKHOUSE_URL_PARAMS"] = "&".join(url_parts)
 
         if self.effective_merge_tree_settings:
             new_options += f" --allow_merge_tree_settings {self.cli_format_settings(self.effective_merge_tree_settings)}"
+
+        if scmt_cli:
+            new_options = f"{scmt_cli} {new_options}".strip()
+            if new_options:
+                new_options = " " + new_options
 
         # Put randomized settings BEFORE base_client_options / client_options so
         # that user-supplied --client-option values win over them: with
@@ -3905,6 +4093,8 @@ class TestCase:
             and BuildFlags.RELEASE not in args.build_flags
         ):
             return FailureReason.OBJECT_STORAGE
+        if self.name in suite.scmt_allowlist_skip:
+            return FailureReason.SCMT_ALLOWLIST
         if tags and ("no-coverage" in tags) and (args.collect_per_test_coverage):
             return FailureReason.COVERAGE
 
@@ -4785,6 +4975,53 @@ class TestCase:
 
         return proc, total_time
 
+    def _check_unreplaced_merge_tree_engine(self, result):
+        if (
+            result.status == TestStatus.FAIL
+            and "(SCMT_ENGINE_NOT_REPLACED)" in (result.description or "")
+        ):
+            result.status = TestStatus.FAIL
+            result.reason = FailureReason.UNREPLACED_MERGE_TREE_ENGINE
+            return
+        if (
+            result.reason
+            in (
+                FailureReason.SERVER_DIED,
+                FailureReason.LIVENESS_CHECK_FAILED,
+                FailureReason.CONNECTION_ERROR,
+                FailureReason.TIMEOUT,
+            )
+            or not self.testcase_args
+            or not getattr(self.testcase_args, "testcase_database", None)
+            or (self.args.database and self.is_concurrent)
+        ):
+            return
+        db = self.testcase_args.testcase_database
+        try:
+            unreplaced = (
+                clickhouse_execute(
+                    self.args,
+                    "SELECT database, name, engine FROM system.tables "
+                    f"WHERE (database = '{db}' OR startsWith(database, '{db}_')) "
+                    "AND engine LIKE '%MergeTree' "
+                    "AND engine NOT LIKE 'SharedCatalog%' "
+                    "FORMAT TSV",
+                )
+                .decode(errors="replace")
+                .strip()
+            )
+        except Exception:
+            return
+        if unreplaced:
+            result.status = TestStatus.FAIL
+            result.reason = FailureReason.UNREPLACED_MERGE_TREE_ENGINE
+            result.description = (
+                (result.description or "")
+                + "\nNon-replaced *MergeTree table(s) created under --replace-merge-tree-engine:\n"
+                + unreplaced
+                + "\n"
+            )
+
     def run(self, args, suite, client_options):
         start_time = datetime.now()
 
@@ -4843,8 +5080,11 @@ class TestCase:
                         f"\nCannot arm per-test coverage: {e}\n",
                     )
 
-            if not is_valid_utf_8(self.case_file) or (
-                self.reference_file and not is_valid_utf_8(self.reference_file)
+            if not args.replace_merge_tree_engine and (
+                not is_valid_utf_8(self.case_file)
+                or (
+                    self.reference_file and not is_valid_utf_8(self.reference_file)
+                )
             ):
                 proc, total_time = self.run_single_test(
                     args.server_logs_level, client_options
@@ -4908,6 +5148,9 @@ class TestCase:
                     # to avoid breaking CSV parser
                     result.description = result.description.replace("\0", "")
 
+            if args.replace_merge_tree_engine == "SharedCatalogMergeTree":
+                self._check_unreplaced_merge_tree_engine(result)
+
             if result.status == TestStatus.FAIL:
                 result.description = self.add_info_about_settings(result.description)
 
@@ -4919,15 +5162,16 @@ class TestCase:
                         result.reason = FailureReason.NOT_SUPPORTED_IN_CLOUD_POSTFILTER
                         break
 
-            if self.name in suite.blacklist_check:
-                if result.status == TestStatus.OK:
-                    result.status = TestStatus.NOT_FAILED
-                    result.reason = FailureReason.NOT_FAILED
-                if result.status == TestStatus.FAIL:
-                    result.status = TestStatus.SKIPPED
-            elif self.name in suite.blacklist_tolerate_only:
-                if result.status == TestStatus.FAIL:
-                    result.status = TestStatus.SKIPPED
+            if result.reason != FailureReason.UNREPLACED_MERGE_TREE_ENGINE:
+                if self.name in suite.blacklist_check:
+                    if result.status == TestStatus.OK:
+                        result.status = TestStatus.NOT_FAILED
+                        result.reason = FailureReason.NOT_FAILED
+                    if result.status == TestStatus.FAIL:
+                        result.status = TestStatus.SKIPPED
+                elif self.name in suite.blacklist_tolerate_only:
+                    if result.status == TestStatus.FAIL:
+                        result.status = TestStatus.SKIPPED
 
             self._cleanup(result.status == TestStatus.OK)
 
@@ -5292,6 +5536,7 @@ class TestSuite:
         # optimization only switches a query when its statistics say it pays off, so most of the
         # blacklisted tests legitimately keep passing and must not be reported as needing removal.
         self.blacklist_tolerate_only: List[str] = []
+        self.scmt_allowlist_skip: Set[str] = set()
 
         if args.run_by_hash_num is not None and args.run_by_hash_total is not None:
             if args.run_by_hash_num > args.run_by_hash_total:
@@ -5553,6 +5798,7 @@ def run_diagnose_from_artifacts(args, stop_testing):
     print(f"Found {len(entries)} test(s) to diagnose.")
 
     base_dir = os.path.abspath(args.queries)
+    probe_scmt_injected_settings(args)
     results_path = get_random_settings_diagnostics_results_path(args)
     # Non-zero exit code is reserved for unexpected script termination
     # (e.g. uncaught exception in the diagnosis machinery). Environmental
@@ -5674,6 +5920,7 @@ def run_tests_array(
         multiprocessing.sharedctypes.Synchronized,
         int,
         multiprocessing.sharedctypes.Synchronized,
+        multiprocessing.sharedctypes.Synchronized,
     ],
 ):
     (
@@ -5693,6 +5940,7 @@ def run_tests_array(
         progress_counter,
         total_tests,
         stop_exit_code,
+        unreplaced_merge_tree_caught,
     ) = all_tests_with_params
 
     # %c enables continuous mode so a client killed mid-write (query timeouts
@@ -5893,6 +6141,12 @@ def run_tests_array(
                 test_result = None
                 try:
                     test_result = test_case.run(args, test_suite, client_options)
+                    if (
+                        unreplaced_merge_tree_caught is not None
+                        and test_result.reason == FailureReason.UNREPLACED_MERGE_TREE_ENGINE
+                    ):
+                        with unreplaced_merge_tree_caught.get_lock():
+                            unreplaced_merge_tree_caught.value += 1
                     test_result = test_case.process_result(test_result, MESSAGES)
                 except TimeoutError:
                     break
@@ -6885,6 +7139,7 @@ def do_run_tests(
     restarted_tests,
     stop_testing,
     runner_process_killed,
+    unreplaced_merge_tree_caught=None,
 ):
     print(
         "Found",
@@ -6992,6 +7247,7 @@ def do_run_tests(
                             progress_counter,
                             total_tests,
                             stop_exit_code,
+                            unreplaced_merge_tree_caught,
                         ),
                     ),
                 )
@@ -7250,6 +7506,7 @@ def do_run_tests(
                     progress_counter,
                     total_tests,
                     stop_exit_code,
+                    unreplaced_merge_tree_caught,
                 )
             )
         finally:
@@ -7513,6 +7770,117 @@ def try_get_skip_list(base_dir, name, remove_comment=True):
     return test_names_to_skip
 
 
+def probe_scmt_injected_settings(args):
+    args.scmt_injected_settings = {}
+    if args.replace_merge_tree_engine != "SharedCatalogMergeTree":
+        return
+    try:
+        probe_out = (
+            clickhouse_execute(
+                args,
+                "SELECT getSetting('default_table_engine'), getSetting('scmt_forbid_non_replaced_merge_tree') FORMAT TSV",
+            )
+            .decode(errors="replace")
+            .strip()
+        )
+        probe_parts = probe_out.split("\t")
+        if len(probe_parts) == 2:
+            if probe_parts[0] != "SharedCatalogMergeTree":
+                args.scmt_injected_settings["default_table_engine"] = "SharedCatalogMergeTree"
+            if probe_parts[1].lower() not in ("1", "true"):
+                args.scmt_injected_settings["scmt_forbid_non_replaced_merge_tree"] = "1"
+        else:
+            args.scmt_injected_settings = {
+                "default_table_engine": "SharedCatalogMergeTree",
+                "scmt_forbid_non_replaced_merge_tree": "1",
+            }
+    except Exception as e:
+        print(f"WARNING: Failed to probe SCMT default settings on server: {e}", file=sys.stderr)
+        args.scmt_injected_settings = {
+            "default_table_engine": "SharedCatalogMergeTree",
+            "scmt_forbid_non_replaced_merge_tree": "1",
+        }
+    if args.scmt_injected_settings:
+        print(
+            "Injecting missing SCMT session settings via client/URL options: "
+            + ", ".join(f"{k}={v}" for k, v in args.scmt_injected_settings.items())
+        )
+
+
+VALID_SCMT_ALLOWLIST_PHASES = frozenset(
+    {
+        "P1.10",
+        "P1.16",
+        "P1.17",
+        "P2.6",
+        "P2.7",
+        "P2.8",
+        "P4",
+        "P5.1",
+        "P5.2",
+        "P5.3",
+        "P5.4",
+        "P5.5",
+        "P5.6",
+        "P6.1",
+        "non-goal",
+    }
+)
+SCMT_ALLOWLIST_LINE_RE = re.compile(
+    r"^([^\s#]+)\s+#\s+\[([^|\[\]]+?)\s*\|\s*([^|\[\]]+?)\]\s+(.+?)\s*$"
+)
+
+
+def load_scmt_allowlist(base_dir, name="../scmt_allowlist.txt"):
+    allowlist_path = os.path.join(base_dir, name)
+    if not os.path.exists(allowlist_path):
+        raise ConfigException(f"SCMT allow-list file does not exist: {allowlist_path}")
+
+    ordered_names = []
+    entries = {}
+    phase_counts = {}
+    feature_counts = {}
+
+    with open(allowlist_path, "r", encoding="utf-8") as fd:
+        for lineno, raw_line in enumerate(fd, 1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = SCMT_ALLOWLIST_LINE_RE.match(raw_line.rstrip("\r\n"))
+            if m is None:
+                raise ConfigException(
+                    f"{allowlist_path}:{lineno}: malformed allow-list entry "
+                    "(expected '<test_name>  # [<phase> | <feature>] <reason>'): "
+                    f"{raw_line.rstrip()}"
+                )
+            test_name, phase, feature, reason = (
+                m.group(1),
+                m.group(2).strip(),
+                m.group(3).strip(),
+                m.group(4).strip(),
+            )
+            if phase not in VALID_SCMT_ALLOWLIST_PHASES:
+                raise ConfigException(
+                    f"{allowlist_path}:{lineno}: invalid phase '{phase}' for '{test_name}' "
+                    f"(valid: {', '.join(sorted(VALID_SCMT_ALLOWLIST_PHASES))})"
+                )
+            if not feature or not reason:
+                raise ConfigException(
+                    f"{allowlist_path}:{lineno}: empty feature or reason for '{test_name}'"
+                )
+            if test_name in entries:
+                raise ConfigException(
+                    f"{allowlist_path}:{lineno}: duplicate allow-list entry for '{test_name}'"
+                )
+            entries[test_name] = (phase, feature, reason)
+            ordered_names.append(test_name)
+            phase_counts[phase] = phase_counts.get(phase, 0) + 1
+            key = (phase, feature)
+            feature_counts[key] = feature_counts.get(key, 0) + 1
+
+    return ordered_names, entries, phase_counts, feature_counts
+
+
 # Values that `shell_config.sh` reads with `clickhouse extract-from-config` unless they are already set.
 SHELL_CONFIG_EXTRACTED_VARIABLES = [
     "CLICKHOUSE_PORT_TCP",
@@ -7549,6 +7917,7 @@ def export_shell_config_ports(queries_dir):
 
 def main(args):
     exit_code = multiprocessing.Value("i", 0)
+    unreplaced_merge_tree_caught = multiprocessing.Value("i", 0)
     stop_testing = multiprocessing.Event()
     runner_process_killed = multiprocessing.Event()
     multiprocessing_manager = multiprocessing.Manager()
@@ -7669,6 +8038,7 @@ def main(args):
         args.skip = set(args.skip)
 
     base_dir = os.path.abspath(args.queries)
+    probe_scmt_injected_settings(args)
 
     # Keep same default values as in queries/shell_config.sh
     os.environ.setdefault("CLICKHOUSE_BINARY", args.binary)
@@ -7839,11 +8209,41 @@ ORDER BY (test_name, callee_offset)
     private_skip_list = try_get_skip_list(base_dir, "../queries-no-private-tests.txt")
     skip_list = []
     blacklist_check = []
+    scmt_allowlist_skip: Set[str] = set()
 
     blacklist_check.extend(try_get_skip_list(base_dir, "../analyzer_tech_debt.txt"))
 
     # Each implementation of parallel replicas fails its own tests, so it has its own list.
     blacklist_tolerate_only = []
+
+    if (
+        args.replace_merge_tree_engine == "SharedCatalogMergeTree"
+        and args.scmt_allowlist_mode != "off"
+    ):
+        scmt_names, _scmt_entries, scmt_phase_counts, scmt_feature_counts = (
+            load_scmt_allowlist(base_dir, "../scmt_allowlist.txt")
+        )
+        phase_summary = (
+            ", ".join(f"{p}={c}" for p, c in sorted(scmt_phase_counts.items()))
+            if scmt_phase_counts
+            else "none"
+        )
+        print(
+            f"Loaded {len(scmt_names)} SCMT allow-list entries "
+            f"(mode={args.scmt_allowlist_mode}): {phase_summary}"
+        )
+        if scmt_feature_counts:
+            feature_summary = ", ".join(
+                f"{phase}/{feat}={cnt}"
+                for (phase, feat), cnt in sorted(scmt_feature_counts.items())
+            )
+            print(f"SCMT allow-list features: {feature_summary}")
+        if args.scmt_allowlist_mode == "skip":
+            scmt_allowlist_skip.update(scmt_names)
+        elif args.scmt_allowlist_mode == "check":
+            blacklist_check.extend(scmt_names)
+        elif args.scmt_allowlist_mode == "tolerate":
+            blacklist_tolerate_only.extend(scmt_names)
     if args.no_parallel_replicas is True:
         blacklist = try_get_skip_list(
             base_dir,
@@ -7940,6 +8340,7 @@ ORDER BY (test_name, callee_offset)
             test_suite.cloud_skip_errors_list = cloud_skip_errors_list
             test_suite.blacklist_check = blacklist_check
             test_suite.blacklist_tolerate_only = blacklist_tolerate_only
+            test_suite.scmt_allowlist_skip = scmt_allowlist_skip
             total_tests_run += do_run_tests(
                 args.jobs,
                 test_suite,
@@ -7948,6 +8349,7 @@ ORDER BY (test_name, callee_offset)
                 restarted_tests,
                 stop_testing,
                 runner_process_killed,
+                unreplaced_merge_tree_caught,
             )
 
     if runner_process_killed.is_set():
@@ -8090,6 +8492,10 @@ ORDER BY (test_name, callee_offset)
             print(test_result.description)
 
     if total_tests_run == 0:
+        if args.replace_merge_tree_engine:
+            print(
+                f"Unreplaced *MergeTree engine check caught {unreplaced_merge_tree_caught.value} test(s)."
+            )
         if runner_process_killed.is_set() or exit_code.value != 0:
             print("No tests were run.")
         elif args.test and set(args.test).issubset(explicit_test_selectors_matched):
@@ -8101,6 +8507,10 @@ ORDER BY (test_name, callee_offset)
         sys.exit(1)
     else:
         print("All tests have finished.")
+        if args.replace_merge_tree_engine:
+            print(
+                f"Unreplaced *MergeTree engine check caught {unreplaced_merge_tree_caught.value} test(s)."
+            )
 
     if args.collect_per_test_coverage and BuildFlags.WITH_COVERAGE_DEPTH in args.build_flags:
         try:
@@ -8737,6 +9147,12 @@ def parse_args():
         default=os.environ.get("REPLACE_MERGE_TREE_ENGINE") or None,
         help="Rewrite `MergeTree` and `ReplicatedMergeTree` families to the given engine family; "
         "tests tagged `no-scmt` are skipped. Unrelated to --shared-catalog (Cloud's shared catalog)",
+    )
+    parser.add_argument(
+        "--scmt-allowlist-mode",
+        choices=["skip", "check", "tolerate", "off"],
+        default="skip",
+        help="How tests listed in tests/scmt_allowlist.txt are handled when --replace-merge-tree-engine=SharedCatalogMergeTree is active",
     )
     parser.add_argument(
         "--replace-log-memory-with-mergetree",

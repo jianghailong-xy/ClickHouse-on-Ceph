@@ -1,0 +1,16 @@
+# Allow-list of stateless tests that do not yet pass on `SharedCatalogMergeTree`
+# under `clickhouse-test --replace-merge-tree-engine=SharedCatalogMergeTree`.
+#
+# Owner: ClickHouse on Ceph (`P1.23`). Count and phase/feature breakdown are printed
+# at startup by `tests/clickhouse-test` for weekly burn-down tracking.
+#
+# Every entry MUST follow the strict format (enforced fail-closed by `load_scmt_allowlist`):
+#   <test_name>  # [<phase> | <feature>] <reason>
+#
+# Valid <phase> values:
+#   P1.10, P1.16, P1.17  (late P1 edge cases / async insert / orphan / snapshot)
+#   P2.6, P2.7, P2.8     (mutations / ALTER / lightweight updates)
+#   P4                   (multi-bucket sharding / bucket_count > 1 / rebalance)
+#   P5.1..P5.6           (projections / TTL / detach-attach / attach-replace / backup / snapshot reads)
+#   P6.1                 (system tables / system.part_log)
+#   non-goal             (design section 1 non-goals or plain/Replicated MergeTree internals)
