@@ -449,6 +449,9 @@ private:
     std::unique_ptr<SharedCatalog::CatalogLeaderElection> scheduler_election;
     /// The merge scheduler of the table (work item `P2.2`); used while this node is the scheduler leader.
     std::unique_ptr<SharedCatalog::MergeScheduler> merge_scheduler;
+    /// Wakes the worker of the merge service when the queue changes (work item `P2.3`); guarded by
+    /// `scheduler_election_mutex`, stopped by the deactivation.
+    std::unique_ptr<SharedCatalog::MergeQueueWatch> merge_queue_watch;
 
     mutable std::mutex currently_merging_mutex;
     mutable std::condition_variable currently_merging_condition;

@@ -8,6 +8,9 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <base/types.h>
 
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -91,6 +94,34 @@ public:
     /// which the scheduler judges the heartbeats of owners (protocol section 8.4). 0 if the clock does not exist, which
     /// makes no owner dead by its heartbeat. Never the local clock.
     static Int64 readKeeperClock(ZooKeeperWithFaultInjection & zk, const String & root);
+};
+
+/// Wakes a worker that does not lead the scheduler when the queue changes (an `M-ASSIGN`, `M-REASSIGN` or `M-RELEASE`
+/// of another node), so that it claims new assignments at once instead of after the backoff of an idle background task.
+/// A one-shot children watch on `T/merges/queue`, armed again before every listing of the queue (so that no change after
+/// the listing is missed); arming it repeatedly registers one callback, because the watch callback is always the same
+/// object. Only a wake-up: what the worker claims is decided by
+/// reading the queue.
+class MergeQueueWatch
+{
+public:
+    explicit MergeQueueWatch(std::function<void()> wake);
+    ~MergeQueueWatch();
+
+    /// Sets the watch on `T/merges/queue`; the caller lists the queue afterwards.
+    void arm(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
+
+    /// After it returns, the wake function never runs again (a callback that runs meanwhile finishes first).
+    void stop();
+
+private:
+    struct Hook
+    {
+        std::mutex mutex;
+        std::function<void()> wake;
+    };
+    std::shared_ptr<Hook> hook;
+    Coordination::WatchCallbackPtr callback;
 };
 
 }

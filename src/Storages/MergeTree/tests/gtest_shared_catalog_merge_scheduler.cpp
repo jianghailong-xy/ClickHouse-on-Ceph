@@ -36,6 +36,8 @@
 #include <fmt/ranges.h>
 
 #include <array>
+#include <condition_variable>
+#include <mutex>
 #include <limits>
 #include <thread>
 
@@ -854,6 +856,62 @@ TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
     EXPECT_EQ(env.blobsetState(new_claim->blobset.id()), "A");
     EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);
     env.assertCleanCatalog();
+}
+
+/// A worker that does not lead the scheduler is woken by a change of the queue (an `M-ASSIGN` of the leader), once per
+/// arming however often it is armed, and never after `stop`.
+TEST(SharedCatalogMergeWorker, QueueWatch)
+{
+    SchedulerEnv env;
+    std::mutex mutex;
+    std::condition_variable woken_cv;
+    size_t wakes = 0;
+    MergeQueueWatch watch([&]
+    {
+        std::lock_guard lock(mutex);
+        ++wakes;
+        woken_cv.notify_all();
+    });
+    const auto wait_for_wakes = [&](size_t expected)
+    {
+        std::unique_lock lock(mutex);
+        return woken_cv.wait_for(lock, std::chrono::seconds(30), [&] { return wakes >= expected; });
+    };
+
+    auto session = env.zk();
+    watch.arm(*session, env.paths);
+    watch.arm(*session, env.paths);
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    /// Inserts do not touch the queue; the assignment of the scheduler does.
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(wakes, 0u);
+    }
+    env.round();
+    ASSERT_TRUE(wait_for_wakes(1));
+
+    /// Armed again; a claim changes the data of an assignment, not the children: its removal by the commit wakes.
+    watch.arm(*session, env.paths);
+    auto claim = env.claim(*env.registry, env.queue().at(0));
+    ASSERT_TRUE(claim.has_value());
+    env.commitClaim(*claim, env.election->candidatePath());
+    ASSERT_TRUE(wait_for_wakes(2));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(wakes, 2u);
+    }
+
+    /// Stopped: a later change wakes nobody.
+    watch.arm(*session, env.paths);
+    watch.stop();
+    env.insertPart("b1", "2");
+    env.insertPart("b2", "2");
+    env.round();
+    ASSERT_EQ(env.queue().size(), 1u);
+    /// The watch fired (its callback ran without the wake function): a new arm after the change would find the child.
+    std::lock_guard lock(mutex);
+    EXPECT_EQ(wakes, 2u);
 }
 
 /// The pending mutation versions in the merge predicate (design section 8.2): parts on different sides of a pending

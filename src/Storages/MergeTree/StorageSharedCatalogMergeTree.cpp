@@ -637,6 +637,13 @@ void StorageSharedCatalogMergeTree::startServing()
         if (!merge_scheduler)
             merge_scheduler = std::make_unique<MergeScheduler>(catalog_node->root(), *catalog_paths, log.load());
     }
+    /// A worker of the merge service learns of the assignments of the scheduler, which may run on another node, from a
+    /// watch on the queue (work item `P2.3`).
+    if (role.executes && !role.executes_as_leader)
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        merge_queue_watch = std::make_unique<MergeQueueWatch>([this] { background_operations_assignee.trigger(); });
+    }
 
     /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
     /// registry thread, which also writes the positions; the start from a snapshot (`P1.17`) provides the loader.
@@ -741,6 +748,8 @@ void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
 {
     {
         std::lock_guard election_lock(scheduler_election_mutex);
+        if (merge_queue_watch)
+            merge_queue_watch->stop();
         if (scheduler_election)
         {
             scheduler_election->setWakeCallback({});
@@ -2049,6 +2058,17 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     /// The scheduler (work item `P2.2`, design section 8.2): assignments in `T/merges/queue`.
     QueuedMergeAssignments queue;
     bool queue_listed = false;
+    try
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        if (merge_queue_watch)
+            merge_queue_watch->arm(*makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeQueueWatch")(), *catalog_paths);
+    }
+    catch (...)
+    {
+        /// Only a wake-up: the idle backoff of the background task still lists the queue.
+        tryLogCurrentException(log, "Cannot watch the merge queue");
+    }
     if (candidate)
     {
         try

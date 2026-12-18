@@ -104,4 +104,36 @@ Int64 MergeWorker::readKeeperClock(ZooKeeperWithFaultInjection & zk, const Strin
     return stat.mtime;
 }
 
+MergeQueueWatch::MergeQueueWatch(std::function<void()> wake)
+    : hook(std::make_shared<Hook>())
+{
+    hook->wake = std::move(wake);
+    callback = std::make_shared<Coordination::WatchCallback>(
+        [weak = std::weak_ptr<Hook>(hook)](const Coordination::WatchResponse &)
+        {
+            if (auto locked = weak.lock())
+            {
+                std::lock_guard lock(locked->mutex);
+                if (locked->wake)
+                    locked->wake();
+            }
+        });
+}
+
+MergeQueueWatch::~MergeQueueWatch()
+{
+    stop();
+}
+
+void MergeQueueWatch::stop()
+{
+    std::lock_guard lock(hook->mutex);
+    hook->wake = {};
+}
+
+void MergeQueueWatch::arm(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
+{
+    zk.getChildrenWatch(paths.mergeQueue(), nullptr, callback);
+}
+
 }
