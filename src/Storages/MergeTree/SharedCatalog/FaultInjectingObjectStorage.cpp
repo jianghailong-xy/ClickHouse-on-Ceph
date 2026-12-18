@@ -82,11 +82,21 @@ namespace
 class MissingBlobCheckingReadBuffer final : public ReadBufferFromFileDecorator
 {
 public:
-    MissingBlobCheckingReadBuffer(std::unique_ptr<ReadBufferFromFileBase> impl_, ObjectStoragePtr storage_, StoredObject object_)
+    MissingBlobCheckingReadBuffer(
+        std::unique_ptr<ReadBufferFromFileBase> impl_,
+        ObjectStoragePtr storage_,
+        StoredObject object_,
+        bool use_external_buffer_)
         : ReadBufferFromFileDecorator(std::move(impl_), object_.local_path)
         , storage(std::move(storage_))
         , object(std::move(object_))
+        , use_external_buffer(use_external_buffer_)
     {
+    }
+
+    bool supportsExternalBufferMode() const override
+    {
+        return use_external_buffer && impl->supportsExternalBufferMode();
     }
 
     bool nextImpl() override
@@ -162,6 +172,7 @@ public:
 private:
     const ObjectStoragePtr storage;
     const StoredObject object;
+    const bool use_external_buffer;
 };
 
 class LostReplyWriteBuffer final : public WriteBufferFromFileDecorator
@@ -320,7 +331,7 @@ std::unique_ptr<ReadBufferFromFileBase> FaultInjectingObjectStorage::readObject(
     {
         rethrowReadError(*underlying, object);
     }
-    return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object);
+    return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object, use_external_buffer);
 }
 
 void FaultInjectingObjectStorage::prepareRead(
