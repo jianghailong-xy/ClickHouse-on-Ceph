@@ -43,6 +43,7 @@
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSubquery.h>
+#include <Parsers/ASTWithAlias.h>
 #include <Parsers/ExpressionElementParsers.h>
 #include <Parsers/ExpressionListParsers.h>
 #include <Parsers/ParserCreateQuery.h>
@@ -164,12 +165,14 @@ bool ColumnDescription::operator==(const ColumnDescription & other) const
 /// This is how a column is serialized into ZooKeeper, and `ColumnsDescription::operator==` compares
 /// two sets of columns through it, so the text must not depend on the redundant parentheses the user
 /// has written around a `DEFAULT`, `CODEC` or `TTL` expression.
-static String formatASTStateAware(IAST & ast, IAST::FormatState & state)
+static String formatASTStateAware(IAST & ast, IAST::FormatState & state, bool need_parens = false)
 {
     WriteBufferFromOwnString buf;
     IAST::FormatSettings settings(true);
     settings.ignore_redundant_parentheses = true;
-    ast.format(buf, settings, state, IAST::FormatStateStacked());
+    IAST::FormatStateStacked frame;
+    frame.need_parens = need_parens;
+    ast.format(buf, settings, state, frame);
     return buf.str();
 }
 
@@ -186,7 +189,8 @@ void ColumnDescription::writeText(WriteBuffer & buf, IAST::FormatState & state, 
         writeChar('\t', buf);
         DB::writeText(DB::toString(default_desc.kind), buf);
         writeChar('\t', buf);
-        writeEscapedString(formatASTStateAware(*default_desc.expression, state), buf);
+        const auto * ast_alias = dynamic_cast<const ASTWithAlias *>(default_desc.expression.get());
+        writeEscapedString(formatASTStateAware(*default_desc.expression, state, ast_alias && !ast_alias->tryGetAlias().empty()), buf);
     }
 
     if (!comment.empty() && include_comment)
@@ -213,7 +217,8 @@ void ColumnDescription::writeText(WriteBuffer & buf, IAST::FormatState & state, 
     {
         writeChar('\t', buf);
         DB::writeText("TTL ", buf);
-        writeEscapedString(formatASTStateAware(*ttl, state), buf);
+        const auto * ast_alias = dynamic_cast<const ASTWithAlias *>(ttl.get());
+        writeEscapedString(formatASTStateAware(*ttl, state, ast_alias && !ast_alias->tryGetAlias().empty()), buf);
     }
 
     if (!settings.empty())

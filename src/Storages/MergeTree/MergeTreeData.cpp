@@ -5596,8 +5596,10 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
 
             part->last_removal_attempt_time.store(time_now, std::memory_order_relaxed);
 
-            /// Do not remove outdated part if it may be visible for some transaction
-            if (!part->version->canBeRemoved())
+            /// Do not remove outdated part if it may be visible for some transaction.
+            /// A table whose parts are not on its disks (`SharedCatalogMergeTree`) has no transactions
+            /// and does not write removal TIDs in `removePartsFromWorkingSet`; its catalog already records removal.
+            if (removesPartsFromDisks() && !part->version->canBeRemoved())
             {
                 part->removal_state.store(DataPartRemovalState::VISIBLE_TO_TRANSACTIONS, std::memory_order_relaxed);
                 skipped_parts.push_back(part->info);

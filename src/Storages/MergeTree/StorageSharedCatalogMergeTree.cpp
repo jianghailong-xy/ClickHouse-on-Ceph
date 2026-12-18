@@ -956,88 +956,100 @@ MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOfU
 void StorageSharedCatalogMergeTree::syncWorkingSet()
 {
     using namespace SharedCatalog;
-    std::lock_guard sync_lock(working_set_mutex);
-
-    /// Not `getTailer`: the activation builds the working set before the table is activated.
-    if (!tailer)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is synchronized before its applier is created",
-            getStorageID().getNameForLogs());
-    auto & catalog_tailer = *tailer;
-    const auto applied = catalog_tailer.appliedPosition();
-    /// The buckets the node serves in the current map (work item `P4.5`, design section 5.10).
-    const auto map = bucket_map->current();
-    if (!applied || (applied == working_set_position && map->epoch == working_set_epoch))
-        return;
-    auto served = map->servedBuckets(catalog_node->registry().nodeId());
-
-    const CatalogState state = catalog_tailer.stateSnapshot();
-    if (!working_set_position)
+    bool had_removals = false;
     {
-        /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
-        if (state.metadata().empty())
+        std::lock_guard sync_lock(working_set_mutex);
+
+        /// Not `getTailer`: the activation builds the working set before the table is activated.
+        if (!tailer)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is synchronized before its applier is created",
+                getStorageID().getNameForLogs());
+        auto & catalog_tailer = *tailer;
+        const auto applied = catalog_tailer.appliedPosition();
+        /// The buckets the node serves in the current map (work item `P4.5`, design section 5.10).
+        const auto map = bucket_map->current();
+        if (!applied || (applied == working_set_position && map->epoch == working_set_epoch))
             return;
-        checkCatalogTableMetadata(state);
-    }
+        auto served = map->servedBuckets(catalog_node->registry().nodeId());
 
-    const auto & active_records = state.activeParts();
-
-    MapWithMemoryTracking<UUID, DataPartPtr> current;
-    DataPartsVector to_remove;
-    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
-    {
-        if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
-                part->name, getStorageID().getNameForLogs(), part->uuid);
-        auto record_it = active_records.find(part->uuid);
-        /// A bucket the node no longer serves: its parts leave the working set. A query that reads them still holds
-        /// them, so they leave memory when the last query that uses the old map ends (design section 7.5, step 5).
-        if (record_it == active_records.end() || !served[checkedBucket(record_it->second)])
-            to_remove.push_back(part);
-    }
-
-    /// Loading reads the manifests, outside the parts lock.
-    MutableDataPartsVector to_add;
-    size_t unserved = 0;
-    for (const auto & [part_uuid, record] : active_records)
-    {
-        if (!served[checkedBucket(record)])
+        const CatalogState state = catalog_tailer.stateSnapshot();
+        if (!working_set_position)
         {
-            ++unserved;
-            continue;
+            /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
+            if (state.metadata().empty())
+                return;
+            checkCatalogTableMetadata(state);
         }
-        auto it = current.find(part_uuid);
-        if (it == current.end())
+
+        const auto & active_records = state.activeParts();
+
+        MapWithMemoryTracking<UUID, DataPartPtr> current;
+        DataPartsVector to_remove;
+        for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
         {
-            to_add.push_back(loadPartFromCatalog(record));
-            continue;
+            if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
+                    part->name, getStorageID().getNameForLogs(), part->uuid);
+            auto record_it = active_records.find(part->uuid);
+            /// A bucket the node no longer serves: its parts leave the working set. A query that reads them still holds
+            /// them, so they leave memory when the last query that uses the old map ends (design section 7.5, step 5).
+            if (record_it == active_records.end() || !served[checkedBucket(record_it->second)])
+                to_remove.push_back(part);
         }
-        /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
-        if (it->second->info.min_block != static_cast<Int64>(record.min_block) || it->second->info.max_block != static_cast<Int64>(record.max_block)
-            || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
-                it->second->name, part_uuid, getStorageID().getNameForLogs());
+
+        /// Loading reads the manifests, outside the parts lock.
+        MutableDataPartsVector to_add;
+        size_t unserved = 0;
+        for (const auto & [part_uuid, record] : active_records)
+        {
+            if (!served[checkedBucket(record)])
+            {
+                ++unserved;
+                continue;
+            }
+            auto it = current.find(part_uuid);
+            if (it == current.end())
+            {
+                to_add.push_back(loadPartFromCatalog(record));
+                continue;
+            }
+            /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
+            if (it->second->info.min_block != static_cast<Int64>(record.min_block) || it->second->info.max_block != static_cast<Int64>(record.max_block)
+                || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
+                    it->second->name, part_uuid, getStorageID().getNameForLogs());
+        }
+
+        had_removals = !to_remove.empty();
+        if (!to_add.empty() || had_removals)
+        {
+            /// Until the change is complete, the working set matches neither the old nor the new position and buckets: a
+            /// query must not capture it (`createPinnedStorageSnapshot`), it would miss the removed parts.
+            working_set_consistent = false;
+            auto parts_lock = lockParts();
+            /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
+            /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
+            /// the new ones again.
+            removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
+            addLoadedPartsToWorkingSet(to_add, parts_lock);
+        }
+        working_set_consistent = true;
+
+        working_set_position = state.position();
+        working_set_epoch = map->epoch;
+        working_set_buckets = std::move(served);
+        LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
+            "{} active, of which {} in buckets the node does not serve",
+            *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
     }
 
-    if (!to_add.empty() || !to_remove.empty())
+    if (had_removals)
     {
-        /// Until the change is complete, the working set matches neither the old nor the new position and buckets: a
-        /// query must not capture it (`createPinnedStorageSnapshot`), it would miss the removed parts.
-        working_set_consistent = false;
-        auto parts_lock = lockParts();
-        /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
-        /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
-        /// the new ones again.
-        removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
-        addLoadedPartsToWorkingSet(to_add, parts_lock);
+        /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
+        removeOldPartsFromMemory(/*force=*/ true);
+        if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
+            working_set_task->scheduleAfter(1000);
     }
-    working_set_consistent = true;
-
-    working_set_position = state.position();
-    working_set_epoch = map->epoch;
-    working_set_buckets = std::move(served);
-    LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
-        "{} active, of which {} in buckets the node does not serve",
-        *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
 }
 
 void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()

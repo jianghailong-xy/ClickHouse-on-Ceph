@@ -297,6 +297,11 @@ TEST(CatalogPartRecord, RoundTrip)
     EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
     EXPECT_EQ(catalogLogEntryKind(record.serialize()), CatalogLogEntryKind::PartNode);
 
+    /// An insert with `optimize_on_insert = 1` sets `level = 1` without an explicit range.
+    record.level = 1;
+    EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
+    record.level = 0;
+
     /// A merge result: explicit range, level and data version; no TTL (the format drops the values), no projections.
     record.has_explicit_range = true;
     record.min_block = 100;

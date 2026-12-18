@@ -88,13 +88,16 @@ TEST(CatalogState, FullLifecycleAllGroupTypes)
     add1.committing_blobset = makeUUID("bs1");
     auto p1 = makePart("p1", "202612");
     auto p2 = makePart("p2", "202612");
+    p2.level = 1;
     auto p3 = makePart("p3", "202611");
     state.applyGroup(1, add1, std::array{p1, p2, p3});
     EXPECT_EQ(state.position(), 4ULL);
     EXPECT_EQ(state.activeParts().size(), 3UL);
     /// Sequence numbers of the part nodes are 2, 3, 4 -> block numbers 4, 6, 8.
     EXPECT_EQ(state.findActivePart(p1.part_uuid)->min_block, 4ULL);
+    EXPECT_EQ(state.findActivePart(p1.part_uuid)->level, 0U);
     EXPECT_EQ(state.findActivePart(p2.part_uuid)->min_block, 6ULL);
+    EXPECT_EQ(state.findActivePart(p2.part_uuid)->level, 1U);
     EXPECT_EQ(state.findActivePart(p3.part_uuid)->min_block, 8ULL);
     EXPECT_EQ(state.findActivePart(p3.part_uuid)->data_version, 8ULL);
 

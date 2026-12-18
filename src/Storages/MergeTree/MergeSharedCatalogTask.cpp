@@ -14,6 +14,7 @@
 #include <Interpreters/PartLog.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -349,6 +350,10 @@ void MergeSharedCatalogTask::finish()
     MergeCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
     const auto result = commit.run();
     committed.store(true, std::memory_order_release);
+    /// The catalog owns this part now; `clearCaches` during `new_part.reset` must not evict the active part loaded under `new_part->name`.
+    new_part->is_duplicate = true;
+    for (const auto & [_, projection] : new_part->getProjectionParts())
+        projection->is_duplicate = true;
 
     LOG_DEBUG(log, "Committed M-MERGE for part {} ({}) of table {} at catalog position {} ({} attempts, {} unknown outcomes)",
         new_part->name, result_part_uuid, storage.getStorageID().getNameForLogs(), result.position, result.attempts, result.unknown_outcomes);
@@ -363,6 +368,30 @@ void MergeSharedCatalogTask::finish()
     }
 
     storage.syncWorkingSet();
+
+    if (auto active_part = storage.getActiveContainingPart(new_part->name);
+        active_part && active_part->uuid == result_part_uuid)
+    {
+        auto prewarm_caches = storage.getCachesToPrewarm(new_part->getBytesUncompressedOnDisk());
+
+        if (prewarm_caches.mark_cache)
+        {
+            auto marks = merge_task->releaseCachedMarks();
+            addMarksToCache(*active_part, marks, prewarm_caches.mark_cache.get());
+        }
+
+        if (prewarm_caches.index_mark_cache)
+        {
+            auto index_marks = merge_task->releaseCachedIndexMarks();
+            addMarksToCache(*active_part, index_marks, prewarm_caches.index_mark_cache.get());
+        }
+
+        if (prewarm_caches.primary_index_cache)
+            new_part->moveIndexToCacheForPart(*active_part, *prewarm_caches.primary_index_cache);
+
+        if (prewarm_caches.statistics_cache)
+            active_part->loadStatisticsToCache(*prewarm_caches.statistics_cache);
+    }
 
     ThreadFuzzer::maybeInjectSleep();
     ThreadFuzzer::maybeInjectMemoryLimitException();

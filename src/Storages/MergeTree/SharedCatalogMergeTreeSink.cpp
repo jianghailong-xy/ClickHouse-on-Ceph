@@ -255,6 +255,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 record.bucket = 0;
                 record.kind = CatalogPartKind::Regular;
                 record.has_explicit_range = false;
+                record.level = part->info.level;
                 record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
                 record.layout_version = basis->layout_version;
                 record.rows = part->rows_count;
@@ -343,6 +344,25 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             /// committed parts are loaded from their manifests like the parts of any other node, and the insert is
             /// acknowledged once they are in the working set.
             storage.syncWorkingSet();
+
+            /// Prewarm caches under the active working-set part's key (`temp_part->part` keeps `tmp_insert_...` so its
+            /// destruction does not evict `active_part`'s cache entries).
+            for (size_t i = 0; i < written.size(); ++i)
+            {
+                if (result.parts[i].outcome != InsertCommitPartOutcome::Committed)
+                    continue;
+                const auto & part = written[i].temp_part->part;
+                const MergeTreePartInfo committed_info(
+                    part->info.getPartitionId(),
+                    static_cast<Int64>(result.parts[i].block_number),
+                    static_cast<Int64>(result.parts[i].block_number),
+                    part->info.level);
+                if (auto active_part = storage.getActiveContainingPart(committed_info.getPartNameV1());
+                    active_part && active_part->uuid == part->uuid)
+                {
+                    written[i].temp_part->prewarmCachesForPart(*active_part);
+                }
+            }
         }
         catch (...)
         {
