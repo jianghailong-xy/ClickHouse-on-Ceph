@@ -865,7 +865,9 @@ class SharedEngineReplacer:
             "CLICKHOUSE_HOST",
             "clickhouse-client",
             "clickhouse client",
-            "127.0.0.1",
+            "127.0.0.1:8123",
+            "127.0.0.1:9000",
+            "127.0.0.1:9440",
             "localhost:8123",
             "localhost:9000",
             "localhost:9440",
@@ -885,7 +887,7 @@ class SharedEngineReplacer:
                 has_local = True
             if any(marker in text for marker in server_markers):
                 return False
-            for m in re.finditer(r"([A-Za-z0-9_.-]+\.lib)\b", text):
+            for m in re.finditer(r"([A-Za-z0-9_.-]+\.(?:lib|data|sql|python))\b", text):
                 lib_path = os.path.join(base_dir, m.group(1))
                 if os.path.exists(lib_path):
                     queue.append(os.path.abspath(lib_path))
@@ -4474,7 +4476,10 @@ class TestCase:
             and BuildFlags.RELEASE not in args.build_flags
         ):
             return FailureReason.OBJECT_STORAGE
-        if self.name in suite.scmt_allowlist_skip:
+        if (
+            self.name in suite.scmt_allowlist_skip
+            or removesuffix(self.name, ".gen") in suite.scmt_allowlist_skip
+        ):
             return FailureReason.SCMT_ALLOWLIST
         if tags and ("no-coverage" in tags) and (args.collect_per_test_coverage):
             return FailureReason.COVERAGE
@@ -5596,13 +5601,20 @@ class TestCase:
                         break
 
             if result.reason != FailureReason.UNREPLACED_MERGE_TREE_ENGINE:
-                if self.name in suite.blacklist_check:
+                base_name = removesuffix(self.name, ".gen")
+                if (
+                    self.name in suite.blacklist_check
+                    or base_name in suite.blacklist_check
+                ):
                     if result.status == TestStatus.OK:
                         result.status = TestStatus.NOT_FAILED
                         result.reason = FailureReason.NOT_FAILED
                     if result.status == TestStatus.FAIL:
                         result.status = TestStatus.SKIPPED
-                elif self.name in suite.blacklist_tolerate_only:
+                elif (
+                    self.name in suite.blacklist_tolerate_only
+                    or base_name in suite.blacklist_tolerate_only
+                ):
                     if result.status == TestStatus.FAIL:
                         result.status = TestStatus.SKIPPED
 
@@ -7913,6 +7925,19 @@ def do_run_tests(
         # after the check at the top of the iteration is only observable here.
         if stop_testing.is_set():
             raise_stop_from_carrier(stop_exit_code)
+
+    if (
+        args.replace_merge_tree_engine == "SharedCatalogMergeTree"
+        and test_suite.parallel_tests
+        and test_suite.sequential_tests
+    ):
+        # Flush dropped parallel-phase SCMT tables past drop_delay_sec (3 s in test config)
+        # so the first sequential SYSTEM SCMT GC test does not hit the 180 s per-test timeout.
+        sleep(4)
+        try:
+            clickhouse_execute(args, "SYSTEM SCMT GC", timeout=600)
+        except Exception as e:
+            print(f"WARNING: Pre-sequential SYSTEM SCMT GC failed: {e}", file=sys.stderr)
 
     if test_suite.sequential_tests:
         # Sequential runner shares the total_failures_shared counter with parallel workers

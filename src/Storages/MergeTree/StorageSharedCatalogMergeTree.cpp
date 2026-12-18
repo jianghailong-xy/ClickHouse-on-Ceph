@@ -849,10 +849,13 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
             from_catalog, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext()))
         throw Exception(ErrorCodes::METADATA_MISMATCH, "The table metadata of table {} differs from its catalog", getStorageID().getNameForLogs());
 
-    const auto catalog_columns = ColumnsDescription::parse(text.columns);
-    if (catalog_columns != metadata_snapshot->getColumns())
-        throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "The columns of table {} differ from its catalog: {} in the catalog, {} in the table",
-            getStorageID().getNameForLogs(), catalog_columns.toString(true), metadata_snapshot->getColumns().toString(true));
+    if (text.columns != metadata_snapshot->getColumns().toString(true))
+    {
+        const auto catalog_columns = ColumnsDescription::parse(text.columns);
+        if (catalog_columns != metadata_snapshot->getColumns())
+            throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "The columns of table {} differ from its catalog: {} in the catalog, {} in the table",
+                getStorageID().getNameForLogs(), catalog_columns.toString(true), metadata_snapshot->getColumns().toString(true));
+    }
 }
 
 MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const
