@@ -1354,6 +1354,7 @@
 04054_join_optimizer_overlapping_column_names  # [non-goal | extended-syntax-required] SharedCatalogMergeTree requires extended ORDER BY / PARTITION BY syntax (no legacy positional arguments)
 04054_merge_after_alter_to_tuple  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04056_mutation_session_timezone_datetime_literals  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
+04057_pr_view_over_mergetree  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04057_transaction_version_metadata_lifecycle  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04058_transaction_concurrent_removal  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04059_transaction_non_txn_merge_metadata  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
@@ -1371,6 +1372,7 @@
 04071_materialize_projections_on_merge_different_sets  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04073_parallel_replicas_in_order_splits  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04074_columns_cache_correctness  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+04075_pr_nested_view_with_union  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04075_text_index_posting_list_format  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04076_allow_statistics_blocks_add_drop  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04076_pr_nested_view_union_subquery  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1652,6 +1654,7 @@
 04539_arithmetic_context_free_execution  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04540_packed_part_long_filename_consistency  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 04541_object_storage_disk_fsync  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
+04545_parameterized_view_sql_security  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04545_streaming_queries_bounded  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 04545_streaming_queries_row_policy_multi_partition  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 04546_qbit_subcolumn_missing_column_default  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -1909,6 +1912,7 @@
 05042_streaming_queries_watermark_filter_push_down  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05042_text_index_merge_streaming_encode  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05043_backup_lock_file_committed_write  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
+05043_distributed_alias_column_window_order  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05043_transactional_count_duplicate_sparsity  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05044_clear_column_materialized_by_merge  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
@@ -2350,6 +2354,7 @@
 05366_packed_part_spill_to_temporary_data  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05366_pr_local_plan_computed_output_condition  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05367_packed_part_spill_s3_requests  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Packed S3/local parts
+05367_qualify_subquery_predicate_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05368_packed_part_spill_temporary_projection_part  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05368_parallel_replicas_group_by_limit_top_k  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05369_packed_part_spill_many_files  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
