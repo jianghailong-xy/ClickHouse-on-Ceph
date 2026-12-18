@@ -45,9 +45,11 @@ struct MergeSchedulerRoundResult
 ///     partition, `table_fence`, or `layout_version` moved since its basis; and of every unclaimed assignment that
 ///     shares a source with an earlier one (a duplicate left by an unknown outcome of `M-ASSIGN`, protocol section
 ///     3.7);
-///  3. `M-REASSIGN` of every claimed assignment whose owner is dead by its node record (the node record is gone, or it
-///     names another incarnation or process: protocol section 8.4 without the heartbeat timeout, which work item `P2.3`
-///     adds with Keeper time);
+///  3. `M-REASSIGN` of every claimed assignment whose owner is dead (protocol section 8.4): its node record is gone or
+///     names another incarnation or process, or its heartbeat (the `mtime` of `R/nodes/<n>`) is older than
+///     `owner_timeout_ms` against the Keeper time of the last GC round (the `mtime` of `R/gc/clock`, read once per
+///     round; work item `P2.3`, the heartbeat lease of design section 8.3). Without GC rounds the clock does not move,
+///     and only the record verdict applies;
 ///  4. the selectors: while the queue has fewer than `max_queue_size` assignments (and at most
 ///     `max_new_per_round` new ones), `selector` chooses a merge among the active parts that no assignment in the
 ///     queue uses, and the round fills in its basis from the applied state (`MergeAssignment::setBasis`): the position,
@@ -74,7 +76,8 @@ public:
         const Coordination::RequestPtr & scheduler_fence,
         const Selector & selector,
         size_t max_queue_size,
-        size_t max_new_per_round);
+        size_t max_new_per_round,
+        Int64 owner_timeout_ms);
 
     /// Why the commit of `assignment` would fail definitively at the applied state `state`, or nullopt if it can still
     /// commit. Requires `state` at or after the assignment's basis.

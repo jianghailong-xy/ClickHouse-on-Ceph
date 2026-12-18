@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 
 #include <Common/Exception.h>
@@ -9,7 +10,6 @@
 
 #include <fmt/format.h>
 
-#include <limits>
 
 namespace DB::ErrorCodes
 {
@@ -68,7 +68,8 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     const Coordination::RequestPtr & scheduler_fence,
     const Selector & selector,
     size_t max_queue_size,
-    size_t max_new_per_round)
+    size_t max_new_per_round,
+    Int64 owner_timeout_ms)
 {
     std::lock_guard lock(round_mutex);
     MergeSchedulerRoundResult result;
@@ -94,6 +95,16 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
             return result;
         }
     }
+
+    /// The Keeper time against which the heartbeats of owners are judged (protocol section 8.4), read once per round
+    /// and only if some assignment is claimed.
+    std::optional<Int64> clock_ms;
+    const auto keeper_clock = [&]
+    {
+        if (!clock_ms)
+            clock_ms = MergeWorker::readKeeperClock(zk, root);
+        return *clock_ms;
+    };
 
     /// 2. and 3. `M-CANCEL` and `M-REASSIGN`.
     QueuedMergeAssignments kept;
@@ -128,16 +139,18 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
                 continue;
         }
         else if (queued.assignment.owner
-            && NodeRegistry::isOwnerDead(
-                zk, root, *queued.assignment.owner, /*clock_mtime_ms=*/ 0, /*timeout_ms=*/ std::numeric_limits<Int64>::max()))
+            && NodeRegistry::isOwnerDead(zk, root, *queued.assignment.owner, keeper_clock(), owner_timeout_ms))
         {
-            /// The owner's node record is gone or names another incarnation or process: the owner is dead whatever
-            /// the heartbeat says (protocol section 8.4).
+            /// The owner's node record is gone or names another incarnation or process, or its heartbeat stopped: the
+            /// lease is over (design section 8.3, protocol section 8.4). The old owner may still commit; then the new
+            /// owner's commit fails on the sources (protocol section 7.2).
             if (reassignMergeAssignment(zk, paths, scheduler_fence, queued))
             {
                 ++result.reassigned;
-                LOG_INFO(log, "Reassigned merge assignment {} (M-REASSIGN): its owner `{}` (incarnation {}, process {}) is dead",
-                    queued.name, queued.assignment.owner->node, queued.assignment.owner->incarnation, queued.assignment.owner->process);
+                LOG_INFO(log, "Reassigned merge assignment {} (M-REASSIGN): its owner `{}` (incarnation {}, process {}) is dead "
+                    "(node record, or heartbeat older than {} ms at Keeper time {})",
+                    queued.name, queued.assignment.owner->node, queued.assignment.owner->incarnation, queued.assignment.owner->process,
+                    owner_timeout_ms, keeper_clock());
             }
             auto current = readMergeAssignment(zk, paths, queued.name);
             if (!current)

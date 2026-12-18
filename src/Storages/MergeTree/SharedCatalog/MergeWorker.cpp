@@ -1,0 +1,107 @@
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+
+#include <Common/Exception.h>
+#include <Core/UUID.h>
+#include <IO/WriteHelpers.h>
+
+#include <fmt/format.h>
+
+#include <algorithm>
+
+namespace DB::ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+}
+
+namespace DB::SharedCatalog
+{
+
+MergesExecutor parseMergesExecutor(std::string_view value)
+{
+    if (value == "local")
+        return MergesExecutor::Local;
+    if (value == "service")
+        return MergesExecutor::Service;
+    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown value `{}` of `merges_executor`, expected 'local' or 'service'", value);
+}
+
+MergeExecutionRole MergeExecutionRole::of(MergesExecutor executor, bool merge_worker_node, bool scheduler_eligible)
+{
+    MergeExecutionRole role;
+    switch (executor)
+    {
+        case MergesExecutor::Local:
+            /// The local executor is the scheduler leader itself (design section 8.1).
+            role.schedules = scheduler_eligible && !merge_worker_node;
+            role.executes = role.schedules;
+            role.executes_as_leader = true;
+            break;
+        case MergesExecutor::Service:
+            /// One active scheduler among the merge nodes (design section 8.2); every merge node is a worker.
+            role.schedules = scheduler_eligible && merge_worker_node;
+            role.executes = merge_worker_node;
+            role.executes_as_leader = false;
+            break;
+    }
+    return role;
+}
+
+VectorWithMemoryTracking<const QueuedMergeAssignment *> MergeWorker::claimable(
+    const QueuedMergeAssignments & queue, UInt64 now_ms, const String & partition_id)
+{
+    VectorWithMemoryTracking<const QueuedMergeAssignment *> result;
+    for (const auto & queued : queue)
+    {
+        const auto & assignment = queued.assignment;
+        if (assignment.owner || assignment.not_before_ms > now_ms)
+            continue;
+        /// `MUTATE` assignments are executed by the mutations of work item `P2.6`.
+        if (assignment.type == MergeAssignmentType::Mutate)
+            continue;
+        if (!partition_id.empty() && assignment.partition_id != partition_id)
+            continue;
+        result.push_back(&queued);
+    }
+    std::stable_sort(result.begin(), result.end(), [](const auto * lhs, const auto * rhs)
+    {
+        return lhs->assignment.priority < rhs->assignment.priority;
+    });
+    return result;
+}
+
+std::optional<String> MergeWorker::leaseLostReason(
+    const std::optional<QueuedMergeAssignment> & current, const NodeOwner & owner, const UUID & blobset)
+{
+    if (!current)
+        return String("the assignment is gone (cancelled, or committed by an earlier owner)");
+    const auto & assignment = current->assignment;
+    if (!assignment.owner)
+        return fmt::format("the assignment was reassigned (attempts {})", assignment.attempts);
+    if (!assignment.isOwnedBy(owner) || assignment.blobset != blobset)
+        return fmt::format(
+            "the assignment was reassigned and claimed by `{}` (incarnation {}, process {}, attempt {})",
+            assignment.owner->node, assignment.owner->incarnation, assignment.owner->process, assignment.owner_attempt);
+    return std::nullopt;
+}
+
+std::optional<String> MergeWorker::leaseLostReason(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const String & name,
+    const NodeOwner & owner,
+    const UUID & blobset)
+{
+    return leaseLostReason(readMergeAssignment(zk, paths, name), owner, blobset);
+}
+
+Int64 MergeWorker::readKeeperClock(ZooKeeperWithFaultInjection & zk, const String & root)
+{
+    const String path = CatalogPaths::gcClockPath(root);
+    zk.sync(path);
+    Coordination::Stat stat;
+    if (!zk.exists(path, &stat))
+        return 0;
+    return stat.mtime;
+}
+
+}

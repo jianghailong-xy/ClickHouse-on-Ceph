@@ -10,6 +10,7 @@
 #include <Disks/IDisk.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <base/getFQDNOrHostName.h>
@@ -33,9 +34,15 @@ namespace DB::ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
 }
 
+namespace DB::FailPoints
+{
+    extern const char scmt_node_heartbeat_skip[];
+}
+
 namespace DB::ServerSetting
 {
     extern const ServerSettingsUInt64 database_atomic_delay_before_drop_table_sec;
+    extern const ServerSettingsBool merge_worker;
 }
 
 namespace DB::SharedCatalog
@@ -144,7 +151,10 @@ CatalogNode::CatalogNode(
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
     , scheduler_eligible(scheduler_eligible_)
-    , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), "query")
+    , merge_worker(global_context->getServerSettings()[ServerSetting::merge_worker])
+    , owner_timeout_ms(gc_settings.blobset_owner_timeout_ms)
+    /// The role of the node record is informational (protocol section 11.1).
+    , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), merge_worker ? "merge" : "query")
     , log(getLogger("SharedCatalogNode"))
     , self_cleanup_interval_ms(self_cleanup_interval_ms_)
 {
@@ -379,6 +389,15 @@ void CatalogNode::heartbeat()
 {
     if (zombie.load())
         return;
+    /// The node looks dead to the others while its process goes on (the leases of its merge claims expire, work item
+    /// `P2.3`); for tests.
+    bool skip = false;
+    fiu_do_on(FailPoints::scmt_node_heartbeat_skip, { skip = true; });
+    if (skip)
+    {
+        heartbeat_task->scheduleAfter(HEARTBEAT_INTERVAL_MS);
+        return;
+    }
     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNodeHeartbeat");
     try
     {

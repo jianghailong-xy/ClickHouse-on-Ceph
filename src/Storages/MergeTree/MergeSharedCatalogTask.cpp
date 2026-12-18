@@ -20,6 +20,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <ctime>
@@ -29,6 +30,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -47,6 +49,9 @@ namespace
 {
 
 constexpr UInt64 APPLY_OWN_MERGE_TIMEOUT_MS = 300'000;
+/// How often an executing merge checks that its claim is still its lease (work item `P2.3`). Only saves work: a merge
+/// whose lease is gone cannot commit anyway once the new owner commits or GC abandons its blobset (protocol section 7.2).
+constexpr UInt64 LEASE_CHECK_INTERVAL_MS = 5'000;
 
 }
 
@@ -167,6 +172,7 @@ bool MergeSharedCatalogTask::executeStep()
         {
             try
             {
+                checkLease();
                 if (merge_task->execute())
                     return true;
 
@@ -285,6 +291,39 @@ void MergeSharedCatalogTask::prepare()
         std::move(part_storage_factory));
 }
 
+void MergeSharedCatalogTask::checkLease()
+{
+    if (lease_check_watch && lease_check_watch->elapsedMilliseconds() < LEASE_CHECK_INTERVAL_MS)
+        return;
+    if (!lease_check_watch)
+        lease_check_watch.emplace();
+    else
+        lease_check_watch->restart();
+
+    /// A zombie stops all catalog work (protocol section 11.1).
+    storage.catalog_node->checkNotZombie();
+
+    const auto & claim = *merge_entry->claim;
+    std::optional<String> lost;
+    try
+    {
+        auto zk = get_zookeeper();
+        lost = SharedCatalog::MergeWorker::leaseLostReason(
+            *zk, *storage.catalog_paths, claim.name, *claim.assignment.owner, claim.blobset.id());
+    }
+    catch (const Coordination::Exception & e)
+    {
+        /// The check is hygiene: the merge goes on, and the next check reads again.
+        if (!Coordination::isHardwareError(e.code))
+            throw;
+        LOG_INFO(log, "Cannot check the lease of merge assignment {}: {}", claim.name, e.message());
+        return;
+    }
+    if (lost)
+        throw Exception(ErrorCodes::ABORTED,
+            "The merge of {} lost its lease on assignment {}: {}", future_part->name, claim.name, *lost);
+}
+
 void MergeSharedCatalogTask::finish()
 {
     using namespace SharedCatalog;
@@ -341,8 +380,10 @@ void MergeSharedCatalogTask::finish()
         .base_partition_id = merge_entry->base_partition_id,
         .result_part = std::move(record),
         .replace_kind = isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
-        /// The local executor commits in the scheduler leader's role (design sections 5.16, 8.1): `SCHED-FENCE`.
-        .scheduler_candidate_path = merge_entry->scheduler_candidate_path,
+        /// The local executor commits in the scheduler leader's role (design sections 5.16, 8.1): `SCHED-FENCE`. A worker
+        /// of the merge service commits without a leader fence: its lease is the assignment (protocol section 11.2).
+        .scheduler_candidate_path = merge_entry->scheduler_candidate_path.empty()
+            ? std::nullopt : std::optional<String>(merge_entry->scheduler_candidate_path),
         .assignment_name = merge_entry->claim->name,
     };
 

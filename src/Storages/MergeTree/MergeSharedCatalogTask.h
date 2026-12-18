@@ -38,6 +38,7 @@ struct SharedCatalogMergeEntry
     VectorWithMemoryTracking<UUID> source_uuids;
     String base_partition_id;
     UInt32 bucket = 0;
+    /// The local executor's leader candidate (`SCHED-FENCE` on the commit); empty for a worker of the merge service.
     String scheduler_candidate_path;
     /// Keeps the node's published reader pin at or below selection time while source manifests and blobs are read.
     SharedCatalog::ReaderQueryPinPtr reader_pin;
@@ -56,13 +57,14 @@ struct SharedCatalogMergeEntry
 
 using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 
-/// The merge of a claimed assignment, executed by the local executor of `SharedCatalogMergeTree` (work items
-/// `P1.18`, `P2.2`; design sections 8.1, 8.2; protocol sections 7.2, 11.5).
+/// The merge of a claimed assignment, executed by the local executor or by a worker of the merge service of
+/// `SharedCatalogMergeTree` (work items `P1.18`, `P2.2`, `P2.3`; design sections 8.1-8.3; protocol sections 7.2, 11.5).
 ///
 /// Executes `MergeTask` into `DataPartStorageFromManifest` (`WriteKind::Merge`) in the blobset of the claim (created
 /// by `M-CLAIM`), seals the manifest, and commits `REPLACE_PARTS` (`M-MERGE`) with the basis of the assignment, removing
-/// the assignment (operation 5) and fenced by the scheduler candidate path (`SCHED-FENCE`, operation 0): the local
-/// executor works in the scheduler leader's role. Any failure, cancellation, or destruction before commit releases
+/// the assignment (operation 5); the local executor works in the scheduler leader's role and fences its commit by the
+/// scheduler candidate path (`SCHED-FENCE`, operation 0), a worker of the merge service does not. While it executes, the
+/// task checks that the claim is still its lease (`MergeWorker::leaseLostReason`) and stops early if not. Any failure, cancellation, or destruction before commit releases
 /// the claim (`M-RELEASE`), which also abandons the blobset while it is `writing`; an assignment that `OPTIMIZE`
 /// created for itself is then cancelled (`M-CANCEL`).
 class MergeSharedCatalogTask final : public IExecutableTask
@@ -93,6 +95,9 @@ public:
 
 private:
     void prepare();
+    /// Throws `ABORTED` once the claim is no longer this worker's lease (reassigned, cancelled, or committed by an
+    /// earlier owner) or the node is a zombie; checked at most every few seconds while the merge executes.
+    void checkLease();
     void finish();
     void releaseClaimIfUncommitted(const String & reason) noexcept;
     ContextMutablePtr createTaskContext() const;
@@ -125,6 +130,8 @@ private:
     MergeListEntryPtr merge_list_entry;
 
     std::unique_ptr<Stopwatch> stopwatch_ptr;
+    /// Since the last lease check; empty before the first.
+    std::optional<Stopwatch> lease_check_watch;
     std::function<void(const ExecutionStatus &)> write_part_log;
     bool part_log_written = false;
 

@@ -12,6 +12,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
@@ -32,7 +33,11 @@
 
 #include <gtest/gtest.h>
 
+#include <fmt/ranges.h>
+
 #include <array>
+#include <limits>
+#include <thread>
 
 using namespace DB;
 using namespace DB::SharedCatalog;
@@ -180,10 +185,27 @@ struct SchedulerEnv
         };
     }
 
-    MergeSchedulerRoundResult round(size_t max_queue = 10)
+    /// The default owner timeout never makes an owner dead by its heartbeat, only by its node record.
+    MergeSchedulerRoundResult round(size_t max_queue = 10, Int64 owner_timeout_ms = std::numeric_limits<Int64>::max())
     {
         EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
-        return scheduler.runRound(*leader_zk, tailer->stateSnapshot(), election->fence(), allPartsOfOnePartition(), max_queue, 4);
+        return scheduler.runRound(
+            *leader_zk, tailer->stateSnapshot(), election->fence(), allPartsOfOnePartition(), max_queue, 4, owner_timeout_ms);
+    }
+
+    /// `M-GC-CLOCK` as the GC leader writes it: a `set` of `R/gc/clock`, whose `mtime` is the Keeper time.
+    Int64 tickClock() const
+    {
+        Coordination::Stat stat;
+        harness.writer_zk->set(CatalogPaths::gcClockPath(root), "format version: 1\nleader: test\n", -1, &stat);
+        return stat.mtime;
+    }
+
+    Int64 nodeMtime(const String & node_id) const
+    {
+        Coordination::Stat stat;
+        harness.writer_zk->get(CatalogPaths::nodePath(root, node_id), &stat);
+        return stat.mtime;
     }
 
     QueuedMergeAssignments queue() const
@@ -210,8 +232,9 @@ struct SchedulerEnv
 
     /// `M-MERGE` of a claimed assignment, as the local executor issues it: with the assignment's basis, `SCHED-FENCE`
     /// and the removal of the assignment.
-    MergeCommitResult commitClaim(const MergeClaim & claim, std::optional<String> candidate)
+    MergeCommitResult commitClaim(const MergeClaim & claim, std::optional<String> candidate, const NodeRegistry * owner = nullptr)
     {
+        const NodeRegistry & committer = owner ? *owner : *registry;
         const auto & a = claim.assignment;
         CatalogPartRecord res;
         res.part_uuid = UUIDHelpers::generateV4();
@@ -243,8 +266,8 @@ struct SchedulerEnv
             .root = root,
             .paths = paths,
             .blobset = claim.blobset,
-            .owner_node = registry->nodeId(),
-            .owner_incarnation = registry->incarnation(),
+            .owner_node = committer.nodeId(),
+            .owner_incarnation = committer.incarnation(),
             .basis = a.commitBasis(),
             .commit_id = UUIDHelpers::generateV4(),
             .source_parts = a.source_parts,
@@ -438,7 +461,8 @@ TEST(SharedCatalogMergeScheduler, CancelsStaleAndDuplicateAssignments)
     ASSERT_EQ(env.queue().size(), 2u);
 
     /// A scheduler whose applied state is behind the basis of an assignment does nothing (design section 8.4).
-    const auto lagging = env.scheduler.runRound(*env.leader_zk, old_state, env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4);
+    const auto lagging = env.scheduler.runRound(
+        *env.leader_zk, old_state, env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4, std::numeric_limits<Int64>::max());
     EXPECT_TRUE(lagging.lagging);
     EXPECT_EQ(env.queue().size(), 2u);
 
@@ -646,6 +670,190 @@ TEST(SharedCatalogMergeScheduler, ReassignsClaimsOfDeadOwners)
     auto new_claim = env.claim(restarted, *reassigned);
     ASSERT_TRUE(new_claim.has_value());
     EXPECT_EQ(env.blobsetState(dead_claim->blobset.id()), "W");
+}
+
+/// `M-REASSIGN` on heartbeat timeout (work item `P2.3`, design section 8.3, protocol section 8.4): a claim whose owner
+/// stopped heartbeating is reassigned once its heartbeat is older than the owner timeout against the Keeper time of the
+/// last GC round; a claim whose owner heartbeats stays. Keeper time only: a clock that did not move reassigns nothing.
+TEST(SharedCatalogMergeScheduler, ReassignsOnHeartbeatTimeout)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    env.insertPart("b1", "2");
+    env.insertPart("b2", "2");
+    env.round();
+    const auto queue = env.queue();
+    ASSERT_EQ(queue.size(), 2u);
+
+    NodeRegistry silent(env.root, "silent-node", "silent-proc", "host", "merge");
+    silent.start(env.getter());
+    auto silent_claim = env.claim(silent, queue[0]);
+    ASSERT_TRUE(silent_claim.has_value());
+    auto live_claim = env.claim(*env.registry, queue[1]);
+    ASSERT_TRUE(live_claim.has_value());
+
+    constexpr Int64 timeout_ms = 300;
+    const Int64 silent_mtime = env.nodeMtime("silent-node");
+
+    /// The clock right after the heartbeat: both owners alive.
+    const Int64 fresh_clock = env.tickClock();
+    ASSERT_LE(fresh_clock - silent_mtime, timeout_ms);
+    EXPECT_EQ(env.round(10, timeout_ms).reassigned, 0u);
+
+    /// Keeper time passes beyond the timeout of the silent owner's last heartbeat. The local clock decides nothing: the
+    /// loop waits until the Keeper time of `R/gc/clock` shows it.
+    while (env.tickClock() - silent_mtime <= timeout_ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    /// The live owner heartbeats, then the GC leader writes the clock: its heartbeat is fresh against that clock.
+    env.registry->heartbeat(env.getter());
+    const Int64 clock = env.tickClock();
+    ASSERT_GT(clock - silent_mtime, timeout_ms);
+    ASSERT_LE(clock - env.nodeMtime(env.registry->nodeId()), timeout_ms);
+
+    /// A scheduler with a longer timeout still sees the silent owner alive.
+    EXPECT_EQ(env.round(10, std::numeric_limits<Int64>::max()).reassigned, 0u);
+
+    const auto result = env.round(10, timeout_ms);
+    EXPECT_EQ(result.reassigned, 1u);
+    EXPECT_EQ(result.cancelled, 0u);
+    auto session = env.zk();
+    const auto reassigned = readMergeAssignment(*session, env.paths, queue[0].name);
+    ASSERT_TRUE(reassigned.has_value());
+    EXPECT_FALSE(reassigned->assignment.isClaimed());
+    EXPECT_EQ(reassigned->assignment.attempts, 1u);
+    const auto kept = readMergeAssignment(*session, env.paths, queue[1].name);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_TRUE(kept->assignment.isOwnedBy(env.registry->owner()));
+
+    /// The silent owner's lease is lost; the live one keeps its lease.
+    EXPECT_TRUE(MergeWorker::leaseLostReason(*session, env.paths, queue[0].name, silent.owner(), silent_claim->blobset.id()).has_value());
+    EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queue[1].name, env.registry->owner(), live_claim->blobset.id()).has_value());
+
+    /// The silent owner heartbeats again: it is alive, but its claim is gone, and nothing is reassigned twice.
+    silent.heartbeat(env.getter());
+    env.tickClock();
+    EXPECT_EQ(env.round(10, timeout_ms).reassigned, 0u);
+}
+
+/// What a node does for the merges of a table (work item `P2.3`, design section 8.1): with `'local'` the scheduler leader
+/// among the query nodes executes in its leader role; with `'service'` the merge nodes schedule and execute without a
+/// leader fence, and query nodes do nothing.
+TEST(SharedCatalogMergeWorker, Roles)
+{
+    EXPECT_EQ(parseMergesExecutor("local"), MergesExecutor::Local);
+    EXPECT_EQ(parseMergesExecutor("service"), MergesExecutor::Service);
+    EXPECT_NE(errorCodeOf([] { parseMergesExecutor("remote"); }), 0);
+
+    const auto local_query = MergeExecutionRole::of(MergesExecutor::Local, /*merge_worker_node=*/ false, /*scheduler_eligible=*/ true);
+    EXPECT_TRUE(local_query.schedules);
+    EXPECT_TRUE(local_query.executes);
+    EXPECT_TRUE(local_query.executes_as_leader);
+    EXPECT_FALSE(MergeExecutionRole::of(MergesExecutor::Local, false, false).any());
+    EXPECT_FALSE(MergeExecutionRole::of(MergesExecutor::Local, true, true).any());
+
+    EXPECT_FALSE(MergeExecutionRole::of(MergesExecutor::Service, false, true).any());
+    const auto service_worker = MergeExecutionRole::of(MergesExecutor::Service, true, true);
+    EXPECT_TRUE(service_worker.schedules);
+    EXPECT_TRUE(service_worker.executes);
+    EXPECT_FALSE(service_worker.executes_as_leader);
+    /// A merge node that is not eligible as the scheduler is still a worker.
+    const auto plain_worker = MergeExecutionRole::of(MergesExecutor::Service, true, false);
+    EXPECT_FALSE(plain_worker.schedules);
+    EXPECT_TRUE(plain_worker.executes);
+}
+
+/// The assignments a worker may claim, in the order it tries them (design section 8.5).
+TEST(SharedCatalogMergeWorker, Claimable)
+{
+    const auto make = [](String name, UInt64 priority, String partition)
+    {
+        QueuedMergeAssignment queued;
+        queued.name = std::move(name);
+        queued.assignment.priority = priority;
+        queued.assignment.partition_id = std::move(partition);
+        return queued;
+    };
+    QueuedMergeAssignments queue;
+    queue.push_back(make("assignment-0000000001", 300, "1"));
+    queue.push_back(make("assignment-0000000002", 100, "1"));
+    queue.push_back(make("assignment-0000000003", 300, "2"));
+    queue.push_back(make("assignment-0000000004", 50, "2"));
+    queue.back().assignment.owner = NodeOwner{"n", 1, "p"};
+    queue.push_back(make("assignment-0000000005", 10, "1"));
+    queue.back().assignment.not_before_ms = 2000;
+    queue.push_back(make("assignment-0000000006", 10, "1"));
+    queue.back().assignment.type = MergeAssignmentType::Mutate;
+
+    const auto names = [](const auto & list)
+    {
+        Strings result;
+        for (const auto * queued : list)
+            result.push_back(queued->name.substr(queued->name.size() - 1));
+        return fmt::format("{}", fmt::join(result, ","));
+    };
+    EXPECT_EQ(names(MergeWorker::claimable(queue, 1000, "")), "2,1,3");
+    EXPECT_EQ(names(MergeWorker::claimable(queue, 2000, "")), "5,2,1,3");
+    EXPECT_EQ(names(MergeWorker::claimable(queue, 2000, "2")), "3");
+}
+
+/// A worker of the merge service commits without a leader fence (protocol sections 7.2, 11.2), and the lease decides
+/// nothing about safety: after a reassignment both the old and the new owner may try to commit, and at most one does.
+TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    env.round();
+    const auto queued = env.queue().at(0);
+
+    NodeRegistry old_worker(env.root, "worker-a", "proc-a", "host", "merge");
+    old_worker.start(env.getter());
+    auto old_claim = env.claim(old_worker, queued);
+    ASSERT_TRUE(old_claim.has_value());
+    {
+        auto session = env.zk();
+        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id()));
+    }
+
+    /// The old worker restarts: its claim is reassigned and another worker claims it.
+    NodeRegistry restarted(env.root, "worker-a", "proc-a2", "host", "merge");
+    restarted.start(env.getter());
+    EXPECT_EQ(env.round().reassigned, 1u);
+    {
+        auto session = env.zk();
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id());
+        ASSERT_TRUE(reason.has_value());
+        EXPECT_NE(reason->find("reassigned"), String::npos) << *reason;
+    }
+    NodeRegistry new_worker(env.root, "worker-b", "proc-b", "host", "merge");
+    new_worker.start(env.getter());
+    auto new_claim = env.claim(new_worker, *readMergeAssignment(*env.zk(), env.paths, queued.name));
+    ASSERT_TRUE(new_claim.has_value());
+    {
+        auto session = env.zk();
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id());
+        ASSERT_TRUE(reason.has_value());
+        EXPECT_NE(reason->find("claimed by `worker-b`"), String::npos) << *reason;
+        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset.id()));
+    }
+
+    /// The old owner commits first, without `SCHED-FENCE`: operation 5 accepts any version of the assignment.
+    env.commitClaim(*old_claim, std::nullopt, &old_worker);
+    EXPECT_TRUE(env.queue().empty());
+    EXPECT_EQ(env.blobsetState(old_claim->blobset.id()), "C");
+    {
+        auto session = env.zk();
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset.id());
+        ASSERT_TRUE(reason.has_value());
+        EXPECT_NE(reason->find("gone"), String::npos) << *reason;
+    }
+
+    /// The new owner's commit fails on the consumed sources, and its blobset is abandoned.
+    EXPECT_NE(errorCodeOf([&] { env.commitClaim(*new_claim, std::nullopt, &new_worker); }), 0);
+    EXPECT_EQ(env.blobsetState(new_claim->blobset.id()), "A");
+    EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);
+    env.assertCleanCatalog();
 }
 
 /// The pending mutation versions in the merge predicate (design section 8.2): parts on different sides of a pending

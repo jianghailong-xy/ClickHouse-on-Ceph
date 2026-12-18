@@ -3283,8 +3283,10 @@ Only for the `SharedCatalogMergeTree` family. The maximum number of parts in one
         {"26.12", 1000, 1000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
     DECLARE(String, merges_executor, "local", R"(
 Only for the `SharedCatalogMergeTree` family. Where the merges of the table run. `'local'`: the server that wins the table's scheduler
-election (`T/leaders/scheduler`) schedules merges as assignments in `T/merges/queue` and executes them itself, claiming each one. The
-value `'service'` (dedicated merge nodes) is not supported yet.
+election (`T/leaders/scheduler`) schedules merges as assignments in `T/merges/queue` and executes them itself, claiming each one.
+`'service'`: the merge service; the servers with the server setting `merge_worker` elect the scheduler among themselves, and each of
+them claims and executes assignments, while the other servers neither select nor execute merges of the table. `OPTIMIZE` is not
+supported yet with `'service'`.
 )", 0, \
         {"26.12", "local", "local", "New setting, only for the `SharedCatalogMergeTree` engines"}) \
 
