@@ -177,6 +177,26 @@ with SharedEngineReplacer(args, no_ddl_sql, False, False, False, False) as no_dd
 
 assert SharedEngineReplacer._has_unquoted_sql_ddl_text("/* CREATE */ CREATE TABLE t (x UInt8);") is True
 assert SharedEngineReplacer._has_unquoted_sql_ddl_text("ATTACH TABLE t;") is True
+assert SharedEngineReplacer._has_unquoted_sql_ddl_text("CREATE TABLE t (x UInt8) ENGINE = Memory;") is False
+assert SharedEngineReplacer._has_unquoted_sql_ddl_text("CREATE FUNCTION f LANGUAGE WASM ABI ROW_DIRECT FROM 'm' ARGUMENTS (n UInt32) RETURNS UInt32;") is False
+
+lit_sql = os.path.join(work_dir, "lit_select.sql")
+lit_ref = os.path.join(work_dir, "lit_select.reference")
+with open(lit_sql, "w", encoding="utf-8") as f:
+    f.write(f"SELECT 'create table t (k UInt64) engine={MT} order by k;';\n")
+with open(lit_ref, "w", encoding="utf-8") as f:
+    f.write(
+        f"create table t (k UInt64) engine={MT} order by k;\n"
+        f"CREATE TABLE u (k UInt64) {ENG} = {MT} ORDER BY k\n"
+    )
+preserved_lines = SharedEngineReplacer._extract_sql_string_literals(open(lit_sql, encoding="utf-8").read())
+assert f"create table t (k UInt64) engine={MT} order by k;" in preserved_lines
+with SharedEngineReplacer(
+    args, lit_ref, False, False, True, False, preserved_reference_lines=preserved_lines
+) as lit_ref_replacer:
+    rewritten_lit_ref = open(lit_ref_replacer.get_path(), encoding="utf-8").read().splitlines()
+    assert rewritten_lit_ref[0] == f"create table t (k UInt64) engine={MT} order by k;"
+    assert rewritten_lit_ref[1] == f"CREATE TABLE u (k UInt64) {ENG} = {SCMT} ORDER BY k"
 
 # 7. Allow-list parser validation
 queries_dir = os.path.join(work_dir, "queries")

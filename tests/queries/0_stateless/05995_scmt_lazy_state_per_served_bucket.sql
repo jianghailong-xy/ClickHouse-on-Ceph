@@ -1,5 +1,6 @@
--- Tags: no-ordinary-database, no-fasttest
+-- Tags: no-ordinary-database, no-fasttest, no-scmt
 -- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+-- no-scmt: creates an explicit plain `MergeTree` control table to contrast against `SharedCatalogMergeTree`.
 --
 -- P4.5: a `SharedCatalogMergeTree` node keeps the parts (manifests, marks, primary indexes) of the buckets it serves
 -- only. The bucket map is changed in the catalog to give bucket 0, where every part is until `P4.2` splits inserts by

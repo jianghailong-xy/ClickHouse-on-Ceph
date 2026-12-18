@@ -680,7 +680,13 @@ class SharedEngineReplacer:
             )
         )
 
-    def _replace_merge_tree_engine_text(self, text: str, is_sql_like: bool, is_reference: bool) -> str:
+    def _replace_merge_tree_engine_text(
+        self,
+        text: str,
+        is_sql_like: bool,
+        is_reference: bool,
+        preserved_lines: Optional[Set[str]] = None,
+    ) -> str:
         # Rewrite `[Replicated]<Kind>MergeTree[(args)]` in an `ENGINE =` clause and
         # `default_table_engine` settings to `<engine_prefix><Kind>MergeTree` across whole
         # statements (spanning newlines and nested parentheses). Unrelated to `--shared-catalog`.
@@ -704,7 +710,12 @@ class SharedEngineReplacer:
             if m.group(1) is not None:
                 if is_reference:
                     line_start = text.rfind("\n", 0, m.start()) + 1
-                    if text[line_start : m.start()].lstrip().startswith(("--", "#")):
+                    line_end = text.find("\n", m.start())
+                    if line_end == -1:
+                        line_end = n
+                    if text[line_start : m.start()].lstrip().startswith(("--", "#")) or (
+                        preserved_lines and text[line_start:line_end].strip() in preserved_lines
+                    ):
                         out.append(m.group(0))
                         pos = m.end()
                         continue
@@ -719,9 +730,10 @@ class SharedEngineReplacer:
                     line_end = text.find("\n", m.start())
                     if line_end == -1:
                         line_end = n
-                    if not re.match(
+                    line_text = text[line_start:line_end]
+                    if (preserved_lines and line_text.strip() in preserved_lines) or not re.match(
                         r"^\s*(?:GRANT|REVOKE)\b",
-                        text[line_start:line_end],
+                        line_text,
                         re.IGNORECASE,
                     ):
                         out.append(m.group(0))
@@ -738,7 +750,10 @@ class SharedEngineReplacer:
                     line_end = text.find("\n", m.start())
                     if line_end == -1:
                         line_end = n
-                    if not self._is_rewritable_reference_line(text[line_start:line_end]):
+                    line_text = text[line_start:line_end]
+                    if (preserved_lines and line_text.strip() in preserved_lines) or not self._is_rewritable_reference_line(
+                        line_text
+                    ):
                         out.append(m.group(0))
                         pos = m.end()
                         continue
@@ -786,6 +801,7 @@ class SharedEngineReplacer:
             line,
             is_sql_like=not self.reference_file and self.file_name.endswith((".sql", ".sql.j2")),
             is_reference=self.reference_file,
+            preserved_lines=self.preserved_reference_lines,
         )
 
     def _replace_temporary_tables(self, line):
@@ -856,9 +872,103 @@ class SharedEngineReplacer:
         return has_local
 
     @staticmethod
-    def _has_unquoted_sql_ddl_text(text: str) -> bool:
+    def _extract_sql_string_literals(text: str) -> Set[str]:
+        # Extract lines appearing inside single-quoted SQL string literals so `.reference`
+        # lines produced by `SELECT '...MergeTree...'` stay unrewritten under SCMT.
+        preserved: Set[str] = set()
+        escape_map = {
+            "n": "\n",
+            "t": "\t",
+            "r": "\r",
+            "\\": "\\",
+            "'": "'",
+            '"': '"',
+        }
         i = 0
         n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "-" and i + 1 < n and text[i + 1] == "-":
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                continue
+            if ch == "'":
+                i += 1
+                buf = []
+                while i < n:
+                    c = text[i]
+                    if c == "\\" and i + 1 < n:
+                        nxt = text[i + 1]
+                        buf.append(escape_map.get(nxt, "\\" + nxt))
+                        i += 2
+                    elif c == "'":
+                        i += 1
+                        if i < n and text[i] == "'":
+                            buf.append("'")
+                            i += 1
+                        else:
+                            break
+                    else:
+                        buf.append(c)
+                        i += 1
+                literal = "".join(buf).replace("\r\n", "\n")
+                for ln in literal.split("\n"):
+                    stripped = ln.strip()
+                    if stripped:
+                        preserved.add(stripped)
+                continue
+            if ch in ('"', "`"):
+                quote = ch
+                i += 1
+                while i < n:
+                    if text[i] == "\\" and quote != "`" and i + 1 < n:
+                        i += 2
+                    elif text[i] == quote:
+                        i += 1
+                        if i < n and text[i] == quote:
+                            i += 1
+                        else:
+                            break
+                    else:
+                        i += 1
+                continue
+            i += 1
+        return preserved
+
+    @staticmethod
+    def _has_unquoted_sql_ddl_text(text: str) -> bool:
+        def stmt_needs_ref_rewrite(tokens: List[str]) -> bool:
+            if not tokens:
+                return False
+            if tokens[0] == "ATTACH":
+                return "TABLE" in tokens[1:4]
+            if tokens[0] == "CREATE" and "TABLE" in tokens[1:5]:
+                for j, rtok in enumerate(tokens[1:], start=1):
+                    if rtok == "ENGINE":
+                        eng = tokens[j + 1] if j + 1 < len(tokens) else ""
+                        if eng == "=" and j + 2 < len(tokens):
+                            eng = tokens[j + 2]
+                        return eng == "TIMESERIES"
+                return True
+            return False
+
+        i = 0
+        n = len(text)
+        paren_depth = 0
+        stmt_tokens: List[str] = []
         while i < n:
             ch = text[i]
             if ch == "-" and i + 1 < n and text[i + 1] == "-":
@@ -893,16 +1003,35 @@ class SharedEngineReplacer:
                     else:
                         i += 1
                 continue
+            if ch == "(":
+                paren_depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                i += 1
+                continue
+            if ch == ";" and paren_depth == 0:
+                if stmt_needs_ref_rewrite(stmt_tokens):
+                    return True
+                stmt_tokens = []
+                i += 1
+                continue
+            if ch == "=" and paren_depth == 0:
+                stmt_tokens.append("=")
+                i += 1
+                continue
             if ch.isalpha() or ch == "_":
                 j = i + 1
                 while j < n and (text[j].isalnum() or text[j] == "_"):
                     j += 1
-                if text[i:j].upper() in ("CREATE", "ATTACH"):
-                    return True
+                if paren_depth == 0:
+                    stmt_tokens.append(text[i:j].upper())
                 i = j
                 continue
             i += 1
-        return False
+        return stmt_needs_ref_rewrite(stmt_tokens)
 
     def _rewrite_libs_recursive(
         self, text: str, base_dir: str, rewritten_map: Dict[str, str], visiting: Set[str]
@@ -968,6 +1097,7 @@ class SharedEngineReplacer:
         replace_non_replicated,
         reference_file,
         cloud,
+        preserved_reference_lines: Optional[Set[str]] = None,
     ):
         self.args = args
         self.file_name = file_name
@@ -975,6 +1105,7 @@ class SharedEngineReplacer:
         self.replace_non_replicated = replace_non_replicated
         self.reference_file = reference_file
         self.cloud = cloud
+        self.preserved_reference_lines = preserved_reference_lines
         self.with_echo = False
         self.temp_lib_paths: List[str] = []
         self.was_rewritten: bool = False
@@ -997,7 +1128,10 @@ class SharedEngineReplacer:
             ) as source:
                 content = source.read()
             rewritten = self._replace_merge_tree_engine_text(
-                content, is_sql_like=is_sql_like, is_reference=reference_file
+                content,
+                is_sql_like=is_sql_like,
+                is_reference=reference_file,
+                preserved_lines=self.preserved_reference_lines,
             )
             if not reference_file and self.file_name.endswith(".sh"):
                 rewritten = self._rewrite_libs_recursive(
@@ -5300,11 +5434,11 @@ class TestCase:
                         args.cloud,
                     ) as test_replacer:
                         skip_ref = False
+                        preserved_ref_lines: Optional[Set[str]] = None
                         if (
                             args.replace_merge_tree_engine
                             and self.reference_file
                             and self.case_file.endswith(".sql")
-                            and not test_replacer.was_rewritten
                         ):
                             with open(
                                 self.case_file,
@@ -5313,8 +5447,13 @@ class TestCase:
                                 encoding="utf-8",
                                 errors="surrogateescape",
                             ) as cf:
+                                case_text = cf.read()
+                            preserved_ref_lines = SharedEngineReplacer._extract_sql_string_literals(
+                                case_text
+                            )
+                            if not test_replacer.was_rewritten:
                                 skip_ref = not SharedEngineReplacer._has_unquoted_sql_ddl_text(
-                                    cf.read()
+                                    case_text
                                 )
 
                         ref_cm = (
@@ -5328,6 +5467,7 @@ class TestCase:
                                 args.replace_non_replicated_with_shared or args.cloud,
                                 True,
                                 args.cloud,
+                                preserved_reference_lines=preserved_ref_lines,
                             )
                         )
                         with ref_cm as reference_replacer:

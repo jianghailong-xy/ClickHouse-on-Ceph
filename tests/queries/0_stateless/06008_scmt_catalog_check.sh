@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tags: no-ordinary-database, no-replicated-database, no-fasttest, no-parallel
+# Tags: no-ordinary-database, no-replicated-database, no-fasttest, no-parallel, no-scmt
 # no-ordinary-database, no-replicated-database: `UNDROP TABLE` needs an `Atomic` database.
 # no-fasttest: needs Keeper.
 # no-parallel: a GC round acts on the catalogs of all tables of the server.
+# no-scmt: creates an explicit plain `MergeTree` control table to contrast against `SharedCatalogMergeTree`.
 #
 # P1.19 follow-up: `SYSTEM CHECK SCMT CATALOG`, the catalog invariant checker of the fault-injection test plan (section
 # 2, item 3; design section 5.13). It applies the table's whole catalog log and checks the invariants of protocol
