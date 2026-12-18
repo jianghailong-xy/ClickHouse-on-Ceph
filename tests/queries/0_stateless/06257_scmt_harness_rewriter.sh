@@ -231,5 +231,75 @@ for idx, (label, content) in enumerate(bad_cases):
     except ConfigException:
         pass
 
+# 7. Extended P1.23 patterns: default_temporary_table_engine, quoted arrays, standalone calls, .data/.sql/.python helpers, dedup gate
+DTTE = "default_temporary_table_" + "engine"
+dtte_sql = replacer._replace_merge_tree_engine_text(
+    f"SET {DTTE} = '{MT}';\nCREATE TEMPORARY TABLE t3 AS t;",
+    is_sql_like=True,
+    is_reference=False,
+)
+assert f"SET {DTTE} = '{SCMT}';" in dtte_sql
+
+arr_and_fn_sh = (
+    f'declare -a ENGINES=("Memory" "{MT} order by n")\n'
+    f"test_func {MT}\n"
+    f"test_func Aggregating{MT}\n"
+    f"echo {MT}\n"
+)
+arr_and_fn_out = replacer._replace_merge_tree_engine_text(arr_and_fn_sh, is_sql_like=False, is_reference=False)
+assert f'"{SCMT} order by n"' in arr_and_fn_out
+assert f"test_func {SCMT}" in arr_and_fn_out
+assert f"test_func SharedCatalogAggregating{MT}" in arr_and_fn_out
+assert f"echo {MT}" in arr_and_fn_out
+arr_ref_out = replacer._replace_merge_tree_engine_text(f'"{MT} order by n"\ntest_func {MT}\n', is_sql_like=False, is_reference=True)
+assert f'"{MT} order by n"' in arr_ref_out and f"test_func {MT}" in arr_ref_out
+
+helper_data = os.path.join(work_dir, "helper_sample.data")
+helper_sql = os.path.join(work_dir, "helper_sample.sql")
+helper_py = os.path.join(work_dir, "helper_sample.python")
+caller_sh = os.path.join(work_dir, "caller_sample.sh")
+with open(helper_data, "w", encoding="utf-8") as f:
+    f.write(f"CREATE TABLE d1 (k UInt64) {ENG} = {MT}() ORDER BY k;\n")
+with open(helper_sql, "w", encoding="utf-8") as f:
+    f.write(f"CREATE TABLE s1 (k UInt64) {ENG} = {MT} ORDER BY k;\n")
+with open(helper_py, "w", encoding="utf-8") as f:
+    f.write(f'q = "CREATE TABLE p1 (k UInt64) {ENG} {MT}() ORDER BY k"\n')
+with open(caller_sh, "w", encoding="utf-8") as f:
+    f.write(
+        "#!/usr/bin/env bash\n"
+        ". helper_sample.data\n"
+        "cat helper_sample.sql\n"
+        "python3 helper_sample.python\n"
+    )
+
+with SharedEngineReplacer(args, caller_sh, False, False, False, False) as sh_rep:
+    with open(sh_rep.get_path(), "r", encoding="utf-8") as cf:
+        caller_rewritten = cf.read()
+    assert sh_rep.was_rewritten
+    assert len(sh_rep.temp_lib_paths) == 3
+    for helper_tmp in sh_rep.temp_lib_paths:
+        assert os.path.basename(helper_tmp) in caller_rewritten
+        with open(helper_tmp, "r", encoding="utf-8") as hf:
+            assert SCMT in hf.read()
+for helper_tmp in sh_rep.temp_lib_paths:
+    assert not os.path.exists(helper_tmp)
+
+plain_mt_sql = os.path.join(work_dir, "plain_mt_dedup.sql")
+with open(plain_mt_sql, "w", encoding="utf-8") as f:
+    f.write(f"CREATE TABLE pd1 (k UInt64) {ENG} = {MT}() ORDER BY k;\nINSERT INTO pd1 VALUES (1);\n")
+assert SharedEngineReplacer.needs_scmt_dedup_disabled(args, plain_mt_sql)
+
+for marker_name, marker_body in [
+    ("rep", f"CREATE TABLE pr1 (k UInt64) {ENG} = {REP}{MT}('/p', 'r') ORDER BY k;\n"),
+    ("scmt", f"CREATE TABLE ps1 (k UInt64) {ENG} = {SCMT} ORDER BY k;\n"),
+    ("dedup", f"SET insert_deduplicate = 1;\nCREATE TABLE pdd (k UInt64) {ENG} = {MT}() ORDER BY k;\n"),
+    ("readonly", f"SET readonly = 1;\nCREATE TABLE pro (k UInt64) {ENG} = {MT}() ORDER BY k;\n"),
+    ("settings", f"CREATE TABLE pst (k UInt64) {ENG} = {MT}() ORDER BY k;\nSELECT name FROM system.settings;\n"),
+]:
+    mp = os.path.join(work_dir, f"no_dedup_dis_{marker_name}.sql")
+    with open(mp, "w", encoding="utf-8") as f:
+        f.write(marker_body)
+    assert not SharedEngineReplacer.needs_scmt_dedup_disabled(args, mp), marker_name
+
 print("scmt_harness_rewriter_ok")
 EOF

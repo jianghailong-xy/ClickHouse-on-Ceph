@@ -61,8 +61,8 @@ $CLICKHOUSE_CLIENT $settings -q "OPTIMIZE TABLE scmt_check_merge FINAL"
 $CLICKHOUSE_CLIENT -q "SELECT count(), min(level) > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_check_merge' AND active"
 check "after OPTIMIZE FINAL"
 
-$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
-$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
 check "after GC rounds"
 
 # A merge whose source parts a range drop removes meanwhile: the failpoint pauses the merge commit right before it
@@ -85,7 +85,7 @@ grep -o -m1 -E "ABORTED" "$out_dir/optimize.out" || echo "FAIL: the merge did no
 rm -rf "$out_dir"
 $CLICKHOUSE_CLIENT -q "SELECT enabled FROM system.fail_points WHERE name = 'scmt_m_merge_leader_lost'"
 $CLICKHOUSE_CLIENT -q "SELECT count() FROM scmt_check_merge WHERE p = 10"
-$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
 check "after a range drop removed the source parts of a merge"
 
 # Negative control for a merge group: the reference of a merged result part is gone.
@@ -107,7 +107,7 @@ check "a merged part without its reference"
 "${keeper_client[@]}" -q "touch '/clickhouse/scmt/blobsets/${blobset}/refs/${part}'"
 check "the reference is back"
 
-$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
 check "after the final GC round"
 $CLICKHOUSE_CLIENT -q "SELECT 'rows', count(), sum(k) FROM scmt_check_merge"
 

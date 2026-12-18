@@ -402,16 +402,18 @@ class SharedEngineReplacer:
         r"|'(?:\\[\s\S]|''|[^'\\])*'"
         r"|`(?:\\[\s\S]|``|[^`\\])*`"
         r"|\"(?:\\[\s\S]|\"\"|[^\"\\])*\""
-        r"|\b(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
+        r"|\b(default(?:_temporary)?_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
         rf"|\b(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b"
         rf"|\b(TABLE\s+ENGINE\s+ON\s+)(?:Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
         re.IGNORECASE,
     )
     _SHELL_SCAN_RE = re.compile(
         r"^[ \t]*#[^\n]*"
-        r"|(?:\b|(?<=\\[ntr]))(default_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
+        r"|(?:\b|(?<=\\[ntr]))(default(?:_temporary)?_table_engine\s*=\s*(?:\\?['\"])?)(?:Replicated)?((?:Replacing)?MergeTree)((?:\\?['\"])?)"
         rf"|(?:\b|(?<=\\[ntr]))(ENGINE(?:\s*=\s*|\s+))(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b"
-        rf"|(?:\b|(?<=\\[ntr]))(TABLE\s+ENGINE\s+ON\s+)(?:Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b",
+        rf"|(?:\b|(?<=\\[ntr]))(TABLE\s+ENGINE\s+ON\s+)(?:Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))\b"
+        rf"|([\"'])(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))(?=\s+ORDER\s+BY\b)"
+        rf"|^[ \t]*((?!(?:echo|printf|grep|sed|awk|return|case|export)\b)[A-Za-z_][A-Za-z0-9_]*[ \t]+)(Replicated)?((?:(?:{SCMT_SPECIALIZED_ENGINES})?MergeTree))(?=[ \t]*(?:#|$))",
         re.IGNORECASE | re.MULTILINE,
     )
     ENGINES_NON_REPLICATED_REGEXP = (
@@ -743,6 +745,24 @@ class SharedEngineReplacer:
                 pos = m.end()
                 continue
 
+            # Matched standalone shell function engine call (`test_func <Kind>MergeTree`)
+            if m.lastindex and m.lastindex >= 12 and m.group(12) is not None:
+                if is_reference:
+                    out.append(m.group(0))
+                else:
+                    out.append(f"{m.group(12)}{prefix}{m.group(14)}")
+                pos = m.end()
+                continue
+
+            # Matched quoted `"<Kind>MergeTree ORDER BY ..."` shell/array entries
+            if m.lastindex and m.lastindex >= 9 and m.group(9) is not None:
+                if is_reference:
+                    out.append(m.group(0))
+                else:
+                    out.append(f"{m.group(9)}{prefix}{m.group(11)}")
+                pos = m.end()
+                continue
+
             # Matched `ENGINE ... [Replicated]<Kind>MergeTree`
             if m.group(4) is not None:
                 if is_reference:
@@ -1036,10 +1056,11 @@ class SharedEngineReplacer:
     def _rewrite_libs_recursive(
         self, text: str, base_dir: str, rewritten_map: Dict[str, str], visiting: Set[str]
     ) -> str:
-        # Recursively rewrite `.lib` helpers sourced alongside a shell test so
-        # `CREATE TABLE ... ENGINE = MergeTree` inside helper libraries does not bypass rewriting.
+        # Recursively rewrite `.lib`, `.data`, `.sql`, and `.python` companion helpers
+        # referenced alongside a shell test so `CREATE TABLE ... ENGINE = MergeTree`
+        # inside helper files does not bypass rewriting.
         lib_refs = []
-        for m in re.finditer(r"([A-Za-z0-9_.-]+\.lib)\b", text):
+        for m in re.finditer(r"([A-Za-z0-9_.-]+\.(?:lib|data|sql|python))\b", text):
             lib_name = m.group(1)
             if lib_name not in lib_refs and SharedEngineReplacer.TEMP_FILE_MARKER not in lib_name:
                 lib_refs.append(lib_name)
@@ -1055,7 +1076,9 @@ class SharedEngineReplacer:
                     ) as lfd:
                         lib_content = lfd.read()
                     new_lib = self._replace_merge_tree_engine_text(
-                        lib_content, is_sql_like=False, is_reference=False
+                        lib_content,
+                        is_sql_like=lib_name.endswith((".data", ".sql")),
+                        is_reference=False,
                     )
                     new_lib = self._rewrite_libs_recursive(
                         new_lib, base_dir, rewritten_map, visiting
@@ -1088,6 +1111,49 @@ class SharedEngineReplacer:
                     text,
                 )
         return text
+
+    @classmethod
+    def needs_scmt_dedup_disabled(cls, args, case_file: str) -> bool:
+        if args.replace_merge_tree_engine != "SharedCatalogMergeTree":
+            return False
+        if cls._is_clickhouse_local_only_script(case_file):
+            return False
+
+        replacer = cls(args, None, False, False, False, False)
+        base_dir = os.path.dirname(os.path.abspath(case_file))
+        queue = [os.path.abspath(case_file)]
+        visited: Set[str] = set()
+        rewritten_any = False
+
+        while queue:
+            cur = queue.pop(0)
+            if cur in visited or not os.path.isfile(cur):
+                continue
+            visited.add(cur)
+            with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
+                content = f.read()
+            low = content.lower()
+            if any(
+                marker in low
+                for marker in ("replicated", "sharedcatalog", "dedup", "readonly", "system.settings")
+            ):
+                return False
+            is_sql_like = cur.endswith((".sql", ".sql.j2", ".data"))
+            if (
+                not rewritten_any
+                and replacer._replace_merge_tree_engine_text(
+                    content, is_sql_like=is_sql_like, is_reference=False
+                )
+                != content
+            ):
+                rewritten_any = True
+            if cur.endswith(".sh"):
+                for m in re.finditer(r"([A-Za-z0-9_.-]+\.(?:lib|data|sql|python))\b", content):
+                    helper = os.path.join(base_dir, m.group(1))
+                    if os.path.isfile(helper):
+                        queue.append(os.path.abspath(helper))
+
+        return rewritten_any
 
     def __init__(
         self,
@@ -5380,131 +5446,146 @@ class TestCase:
                 args, self.case_file, suite.suite_tmp_path
             )
 
-            client_options = self.add_effective_settings(client_options)
+            scmt_dedup_overridden = False
+            scmt_had_dedup_setting = "deduplicate_insert" in self.effective_settings
+            scmt_prev_dedup_setting = self.effective_settings.get("deduplicate_insert")
+            if SharedEngineReplacer.needs_scmt_dedup_disabled(args, self.case_file):
+                self.effective_settings["deduplicate_insert"] = "disable"
+                scmt_dedup_overridden = True
 
-            if args.collect_per_test_coverage and BuildFlags.WITH_COVERAGE_DEPTH in args.build_flags:
-                try:
-                    safe_case = self.case.replace("'", "\\'")
-                    clickhouse_execute(args, f"SYSTEM SET COVERAGE TEST '{safe_case}'")
-                except Exception as e:
-                    return TestResult(
-                        self.name,
-                        TestStatus.FAIL,
-                        None,
-                        0.0,
-                        f"\nCannot arm per-test coverage: {e}\n",
+            try:
+                client_options = self.add_effective_settings(client_options)
+
+                if args.collect_per_test_coverage and BuildFlags.WITH_COVERAGE_DEPTH in args.build_flags:
+                    try:
+                        safe_case = self.case.replace("'", "\\'")
+                        clickhouse_execute(args, f"SYSTEM SET COVERAGE TEST '{safe_case}'")
+                    except Exception as e:
+                        return TestResult(
+                            self.name,
+                            TestStatus.FAIL,
+                            None,
+                            0.0,
+                            f"\nCannot arm per-test coverage: {e}\n",
+                        )
+
+                if not args.replace_merge_tree_engine and (
+                    not is_valid_utf_8(self.case_file)
+                    or (
+                        self.reference_file and not is_valid_utf_8(self.reference_file)
+                    )
+                ):
+                    proc, total_time = self.run_single_test(
+                        args.server_logs_level, client_options
                     )
 
-            if not args.replace_merge_tree_engine and (
-                not is_valid_utf_8(self.case_file)
-                or (
-                    self.reference_file and not is_valid_utf_8(self.reference_file)
-                )
-            ):
-                proc, total_time = self.run_single_test(
-                    args.server_logs_level, client_options
-                )
-
-                result = self.process_result_impl(proc, total_time)
-                retry_input = self.retry_matcher_input(result.description)
-                result.check_if_need_retry(
-                    args, retry_input, retry_input, self.runs_count
-                )
-                # to avoid breaking CSV parser
-                result.description = result.description.replace("\0", "")
-            else:
-
-                @contextmanager
-                def switch_to_smt():
-                    if (
-                        args.replace_merge_tree_engine
-                        and SharedEngineReplacer._is_clickhouse_local_only_script(
-                            self.case_file
-                        )
-                    ):
-                        yield
-                        return
-
-                    with SharedEngineReplacer(
-                        args,
-                        self.case_file,
-                        args.replace_replicated_with_shared,
-                        args.replace_non_replicated_with_shared,
-                        False,
-                        args.cloud,
-                    ) as test_replacer:
-                        skip_ref = False
-                        preserved_ref_lines: Optional[Set[str]] = None
-                        if (
-                            args.replace_merge_tree_engine
-                            and self.reference_file
-                            and self.case_file.endswith(".sql")
-                        ):
-                            with open(
-                                self.case_file,
-                                "r",
-                                newline="",
-                                encoding="utf-8",
-                                errors="surrogateescape",
-                            ) as cf:
-                                case_text = cf.read()
-                            preserved_ref_lines = SharedEngineReplacer._extract_sql_string_literals(
-                                case_text
-                            )
-                            if not test_replacer.was_rewritten:
-                                skip_ref = not SharedEngineReplacer._has_unquoted_sql_ddl_text(
-                                    case_text
-                                )
-
-                        ref_cm = (
-                            nullcontext(None)
-                            if skip_ref
-                            else SharedEngineReplacer(
-                                args,
-                                self.reference_file,
-                                # cloud_mode_engine=2 in cloud, expect all engines to be Shared*
-                                args.replace_replicated_with_shared or args.cloud,
-                                args.replace_non_replicated_with_shared or args.cloud,
-                                True,
-                                args.cloud,
-                                preserved_reference_lines=preserved_ref_lines,
-                            )
-                        )
-                        with ref_cm as reference_replacer:
-                            old_case_file = self.case_file
-                            old_reference_file = self.reference_file
-                            self.case_file = test_replacer.get_path()
-                            if reference_replacer is not None:
-                                self.reference_file = reference_replacer.get_path()
-                            try:
-                                yield
-                            finally:
-                                self.case_file = old_case_file
-                                self.reference_file = old_reference_file
-
-                with switch_to_smt():
-                    (
-                        proc,
-                        total_time,
-                    ) = self.run_single_test(args.server_logs_level, client_options)
-
                     result = self.process_result_impl(proc, total_time)
-
                     retry_input = self.retry_matcher_input(result.description)
                     result.check_if_need_retry(
-                        args,
-                        retry_input,
-                        retry_input,
-                        self.runs_count,
+                        args, retry_input, retry_input, self.runs_count
                     )
                     # to avoid breaking CSV parser
                     result.description = result.description.replace("\0", "")
+                else:
 
-            if args.replace_merge_tree_engine == "SharedCatalogMergeTree":
-                self._check_unreplaced_merge_tree_engine(result)
+                    @contextmanager
+                    def switch_to_smt():
+                        if (
+                            args.replace_merge_tree_engine
+                            and SharedEngineReplacer._is_clickhouse_local_only_script(
+                                self.case_file
+                            )
+                        ):
+                            yield
+                            return
 
-            if result.status == TestStatus.FAIL:
-                result.description = self.add_info_about_settings(result.description)
+                        with SharedEngineReplacer(
+                            args,
+                            self.case_file,
+                            args.replace_replicated_with_shared,
+                            args.replace_non_replicated_with_shared,
+                            False,
+                            args.cloud,
+                        ) as test_replacer:
+                            skip_ref = False
+                            preserved_ref_lines: Optional[Set[str]] = None
+                            if (
+                                args.replace_merge_tree_engine
+                                and self.reference_file
+                                and self.case_file.endswith(".sql")
+                            ):
+                                with open(
+                                    self.case_file,
+                                    "r",
+                                    newline="",
+                                    encoding="utf-8",
+                                    errors="surrogateescape",
+                                ) as cf:
+                                    case_text = cf.read()
+                                preserved_ref_lines = SharedEngineReplacer._extract_sql_string_literals(
+                                    case_text
+                                )
+                                if not test_replacer.was_rewritten:
+                                    skip_ref = not SharedEngineReplacer._has_unquoted_sql_ddl_text(
+                                        case_text
+                                    )
+
+                            ref_cm = (
+                                nullcontext(None)
+                                if skip_ref
+                                else SharedEngineReplacer(
+                                    args,
+                                    self.reference_file,
+                                    # cloud_mode_engine=2 in cloud, expect all engines to be Shared*
+                                    args.replace_replicated_with_shared or args.cloud,
+                                    args.replace_non_replicated_with_shared or args.cloud,
+                                    True,
+                                    args.cloud,
+                                    preserved_reference_lines=preserved_ref_lines,
+                                )
+                            )
+                            with ref_cm as reference_replacer:
+                                old_case_file = self.case_file
+                                old_reference_file = self.reference_file
+                                self.case_file = test_replacer.get_path()
+                                if reference_replacer is not None:
+                                    self.reference_file = reference_replacer.get_path()
+                                try:
+                                    yield
+                                finally:
+                                    self.case_file = old_case_file
+                                    self.reference_file = old_reference_file
+
+                    with switch_to_smt():
+                        (
+                            proc,
+                            total_time,
+                        ) = self.run_single_test(args.server_logs_level, client_options)
+
+                        result = self.process_result_impl(proc, total_time)
+
+                        retry_input = self.retry_matcher_input(result.description)
+                        result.check_if_need_retry(
+                            args,
+                            retry_input,
+                            retry_input,
+                            self.runs_count,
+                        )
+                        # to avoid breaking CSV parser
+                        result.description = result.description.replace("\0", "")
+
+                if args.replace_merge_tree_engine == "SharedCatalogMergeTree":
+                    self._check_unreplaced_merge_tree_engine(result)
+
+                if result.status == TestStatus.FAIL:
+                    result.description = self.add_info_about_settings(result.description)
+            finally:
+                if scmt_dedup_overridden:
+                    if scmt_had_dedup_setting:
+                        self.effective_settings["deduplicate_insert"] = scmt_prev_dedup_setting
+                    else:
+                        self.effective_settings.pop("deduplicate_insert", None)
+                    self.remove_settings_from_env()
 
             if args.cloud and result.status == TestStatus.FAIL:
                 # If error is in list of skipped errors, mark this test as SKIPPED

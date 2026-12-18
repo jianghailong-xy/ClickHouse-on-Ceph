@@ -46,6 +46,7 @@ namespace FailPoints
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
 }
 
 namespace ErrorCodes
@@ -132,9 +133,9 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
     IColumn::Selector partition_selector;
     auto part_blocks = MergeTreeDataWriter::splitBlockIntoParts(std::move(block), max_parts_per_block, metadata_snapshot, context, &partition_selector);
 
-    /// Deduplication is on for every insert, as in `ReplicatedMergeTree`; `insert_deduplicate = 0` disables the info.
-    const bool deduplicate = true;
-    if (!deduplication_info->isDisabled())
+    /// Deduplication is on unless `replicated_deduplication_window = 0` (`insert_deduplicate = 0` or `deduplicate_insert = 'disable'` disables the info).
+    const bool deduplicate = (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window] != 0;
+    if (deduplicate && !deduplication_info->isDisabled())
         deduplication_info->prewarmDataHashes();
 
     VectorWithMemoryTracking<PendingPart> pending;
