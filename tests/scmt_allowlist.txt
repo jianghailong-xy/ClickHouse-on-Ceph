@@ -2637,6 +2637,7 @@
 05840_key_expression_named_like_column  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05840_lazy_materialization_defaults_pending_mutations_and_privileges  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05840_prewhere_subcolumn_sizes_of_parts_in_parallel  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+05840_query_condition_cache_full_definition_attach_on_cluster  # [non-goal | attach-without-catalog] ATTACH TABLE with explicit UUID of a just-dropped table reuses the pre-GC catalog entry with mismatched randomized metadata (design section 5.2)
 05842_part_move_to_shard_source_part_mutated  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05843_columns_cache_killed_rename_mutation  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05843_wait_for_outdated_parts_is_cancellable  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
@@ -2719,6 +2720,7 @@
 05961_replicated_partition_commands_on_readonly_replica  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05961_skip_empty_columns_default_reads_omitted_column  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05962_attach_partition_from_more_granular_partition_key  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05962_pr_plan_based_subquery_compatibility  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05963_attach_partition_from_more_granular_partition_key_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05978_join_by_partitions_mismatched_parts  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05979_primary_index_server_owned_free  # [P4 | lazy-primary-index] server-owned lazy primary index unloading across buckets awaits P4.5
