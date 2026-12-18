@@ -13,6 +13,8 @@
 # - it joins a database through `ON CLUSTER` DDL and receives the DDL of the database, in a replica group of its own
 #   that keeps it out of the cluster of the database on the query nodes;
 # - it reads the sources of merges without the filesystem cache.
+# P2.3: with `merges_executor = 'service'` the worker schedules and executes the merges of a `SharedCatalogMergeTree`
+# table, reading its sources without the filesystem cache; the query node takes no part.
 
 import pytest
 
@@ -434,3 +436,51 @@ def test_merge_worker_reads_sources_without_cache(started_cluster):
 
     node1.query("DROP TABLE mw_cache.r SYNC")
     node1.query("DROP DATABASE mw_cache ON CLUSTER query_and_merge SYNC")
+
+
+def test_merge_worker_executes_scmt_merges(started_cluster):
+    # P2.3: with `merges_executor = 'service'` the merges of a `SharedCatalogMergeTree` table run on the merge worker
+    # (design section 8.1): it is the only scheduler candidate, it claims the assignment and commits the merge, and it
+    # reads the sources without the filesystem cache of the disk. The query node neither schedules nor executes.
+    node1.query(
+        "CREATE DATABASE mw_scmt ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/mw_scmt', 's1', '{replica}')"
+    )
+    node1.query(
+        "CREATE TABLE mw_scmt.t (k UInt64, s String) ENGINE = SharedCatalogMergeTree ORDER BY k "
+        "SETTINGS disk = 's3_cache', merges_executor = 'service', min_bytes_for_wide_part = 0"
+    )
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw_scmt")
+    uuid = table_uuid(node1, "mw_scmt", "t")
+    assert table_uuid(worker, "mw_scmt", "t") == uuid
+
+    # Six parts: the merge selector does not merge fewer fresh small parts, as with `MergeTree`.
+    for i in range(6):
+        node1.query(
+            f"INSERT INTO mw_scmt.t SELECT number, repeat('a', 100) FROM numbers({i * 1000}, 1000)"
+        )
+
+    active_parts = "SELECT count(), max(level) FROM system.parts WHERE database = 'mw_scmt' AND table = 't' AND active"
+    assert_eq_with_retry(node1, active_parts, "1\t1\n", retry_count=120, sleep_time=0.5)
+    assert node1.query("SELECT count(), sum(k) FROM mw_scmt.t") == "6000\t17997000\n"
+
+    zk = cluster.get_kazoo_client("zoo1")
+    table_root = f"{CATALOG_ROOT}/tables/{uuid}"
+    # The committed merge removed its assignment; the only scheduler candidate is the worker's.
+    assert zk.get_children(f"{table_root}/merges/queue") == []
+    candidates = zk.get_children(f"{table_root}/leaders/scheduler")
+    assert len(candidates) == 1, candidates
+    assert b"worker" in zk.get(f"{table_root}/leaders/scheduler/{candidates[0]}")[0]
+
+    # The worker executed the merge and read its sources from S3, never through the cache; the query node merged nothing.
+    worker_events = merge_read_events(worker, "mw_scmt", "t")
+    assert cache_read_bytes(worker_events) == 0, worker_events
+    assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
+    assert s3_reads(worker_events) > 0, worker_events
+    node1.query("SYSTEM FLUSH LOGS part_log")
+    assert node1.query(
+        "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
+    ) == "0\n"
+
+    node1.query("DROP TABLE mw_scmt.t SYNC")
+    node1.query("DROP DATABASE mw_scmt ON CLUSTER query_and_merge SYNC")
