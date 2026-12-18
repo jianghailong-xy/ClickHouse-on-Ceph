@@ -1365,8 +1365,17 @@ duplicate executions safe). P2 replaces this path by the scheduler and workers; 
 executor: it claims an assignment (`M-CLAIM`), merges, and commits `M-MERGE` with `SCHED-FENCE` (it still commits in
 the leader role) and the removal of the assignment; a failed merge releases its claim (`M-RELEASE`). `OPTIMIZE` drains
 the assignments queued for its partition, then assigns its own merge (`M-ASSIGN`), executes it, and cancels it
-(`M-CANCEL`) if it fails. `merges_executor = 'service'` is refused (`NOT_IMPLEMENTED`) until `P2.5`; heartbeat
-leases and the worker of merge nodes arrive in `P2.3`.
+(`M-CANCEL`) if it fails.
+
+`P2.3` added the worker of merge nodes (`SharedCatalog::MergeWorker`, `MergeExecutionRole`). With
+`merges_executor = 'service'` the merge nodes elect the scheduler among themselves (`shared_catalog.scheduler_eligible`
+still applies), and every merge node is a worker: it lists the queue, claims the claimable assignments in order of
+priority (`M-CLAIM`), executes them with `MergeTask` through `MergeSharedCatalogTask`, and commits `M-MERGE` with the
+removal of the assignment and without a leader fence. A merge node keeps a children watch on `T/merges/queue`
+(`MergeQueueWatch`) that wakes its background job when an assignment arrives, so an idle worker does not wait out its
+backoff. Query nodes neither run the election nor claim. With `'local'` only
+the nodes that are not merge nodes take part, as before. `OPTIMIZE` of a table with `'service'` is refused
+(`NOT_IMPLEMENTED`) until `P2.5` routes it to the merge service.
 
 ### 8.2 Scheduler
 
@@ -1394,6 +1403,13 @@ Liveness is the owner node's heartbeat in `nodes/<node_id>` (section 5.6); lease
 Keeper session loss does not invalidate hours of merge work. The scheduler reassigns an assignment whose owner is
 dead. Reassignment does not need to stop the old owner: both attempts remove the same source `parts/` records in
 their commits, so at most one commits; the loser's blobset is abandoned and collected.
+
+`P2.3`: the owner is dead by the verdict of protocol section 8.4, the heartbeat included: the scheduler reassigns a
+claim whose owner's heartbeat is older than `shared_catalog.gc.blobset_owner_timeout_ms` against the Keeper time of the
+last GC round (the `mtime` of `R/gc/clock`), the same verdict and timeout after which GC abandons the claim's blobset.
+Without GC rounds the clock does not move and only the node record decides. A worker checks every few seconds while its
+merge executes that the assignment still names its owner and blobset, and stops the merge early otherwise; this saves
+work and decides nothing about safety.
 
 ### 8.4 Failure handling
 
@@ -1572,6 +1588,22 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.3` (merge worker and heartbeat leases, 2026-12-19)
+
+- **Worker of merge nodes.** `SharedCatalog::MergeWorker` (`src/Storages/MergeTree/SharedCatalog/MergeWorker.{h,cpp}`)
+  and `MergeExecutionRole`: `merges_executor = 'service'` is accepted; the merge nodes (server setting `merge_worker`)
+  elect the scheduler and claim, execute, and commit assignments without `SCHED-FENCE`, and query nodes take no part;
+  with `'local'` merge nodes take no part; a watch on `T/merges/queue` (`MergeQueueWatch`) wakes idle workers.
+  `OPTIMIZE` with `'service'` raises `NOT_IMPLEMENTED` until `P2.5`. Sections 8.1, 8.3.
+- **Heartbeat leases.** `M-REASSIGN` uses the full owner verdict of protocol section 8.4 (the heartbeat against the
+  `mtime` of `R/gc/clock`, with `blobset_owner_timeout_ms`), not only the node record; a worker whose lease is gone stops
+  its merge (`MergeSharedCatalogTask::checkLease`). Section 8.3; protocol section 11.5. No commit check, fence, `refs`
+  rule (R1), or GC horizon rule changed: the commit of a merge is still guarded by `COMMIT-BLOBSET` and the removal of its
+  sources at version 0.
+- **Verification.** Gtests `SharedCatalogMergeScheduler.ReassignsOnHeartbeatTimeout`, `SharedCatalogMergeWorker.*`; the
+  stateless test `06255_scmt_merge_worker_leases` (with the failpoint `scmt_node_heartbeat_skip`, which stops the
+  heartbeat of the node); `test_merge_worker_executes_scmt_merges` in `tests/integration/test_scmt_replicated_database`.
 
 ### Changes in `P2.2` (merge scheduler, 2026-12-18)
 

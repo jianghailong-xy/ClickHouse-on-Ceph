@@ -1662,6 +1662,14 @@ Implemented by `assignMerges`, `claimMergeAssignment`, `releaseMergeClaim`, `rea
 not applied. The self-cleanup of section 8.3 releases the claims of its node, incarnation, and process that the process
 does not track (`OwnerSelfCleanup`).
 
+`P2.3` (`MergeWorker`, `src/Storages/MergeTree/SharedCatalog/MergeWorker.cpp`): `M-REASSIGN` judges owners by the full
+verdict of section 8.4, the heartbeat included: the scheduler reads the `mtime` of `R/gc/clock` (the Keeper time of the
+last `M-GC-CLOCK`) once per round and uses `blobset_owner_timeout`, the timeout after which GC abandons the claim's
+blobset (`M-GC-ABANDON`) anyway. A worker of the merge service (`merges_executor = 'service'`) commits `M-MERGE`
+without operation 0, as section 11.2 says. While it executes, a worker reads its assignment every few seconds and stops
+its merge once the assignment no longer names its owner and blobset; that read only saves work, the commit stays guarded
+by operations 1 and 4 of section 7.2. No write is added or changed.
+
 ### 11.6 `M-DEDUP-CLEANUP` (design §5.11)
 
 By GC, per partition: the last `replicated_deduplication_window` hashes by `ctime`, and the hashes younger than
