@@ -1,0 +1,27 @@
+-- 1. the local executor claims an assignment and its merge pauses after the claim
+assignments of partition 1: 1
+claimed by this server: 1, attempts 0
+blobset of the claim: W
+the record of the owner names this process: 1
+-- 2. a live owner keeps its lease
+partition 2 merged: 1
+owner unchanged: 1, attempts 0
+-- 3. the heartbeat stops: in Keeper time the lease expires, and the scheduler reassigns the claim
+heartbeat older than the timeout: 1
+blobset of the claim abandoned: 1
+owner none, attempts 1
+the record of the owner names this process: 1
+-- 4. the old owner resumes: its merge finds its lease lost and stops; the assignment is claimed again and committed once
+queue 0, merged 1
+1	1
+6	21
+merges of partition 1 in part_log: failed with a lost lease	1	committed	1
+-- 5. R1, IBS1 and the catalog check
+0
+0
+-- 6. merges_executor = 'service': a query node takes no part in the merges of the table
+scheduler candidates	0
+assignments	0
+6	21
+NOT_IMPLEMENTED
+BAD_ARGUMENTS

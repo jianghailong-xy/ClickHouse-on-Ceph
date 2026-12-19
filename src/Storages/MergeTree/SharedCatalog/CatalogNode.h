@@ -89,6 +89,14 @@ public:
     /// Whether this node is eligible to compete for per-table scheduler leadership under `T/leaders/scheduler`.
     bool isSchedulerEligible() const { return scheduler_eligible; }
 
+    /// Whether this node is a merge node of the merge service (the server setting `merge_worker`, design section 8.1):
+    /// it schedules and executes the merges of the tables with `merges_executor = 'service'` (work item `P2.3`).
+    bool isMergeWorker() const { return merge_worker; }
+
+    /// The owner timeout of protocol section 8.4 (`shared_catalog.gc.blobset_owner_timeout_ms`): GC abandons the
+    /// attempts of an owner whose heartbeat is older, and the merge scheduler reassigns its claims (work item `P2.3`).
+    Int64 ownerTimeoutMs() const { return owner_timeout_ms; }
+
     /// The node's reader registry (work item `P1.12`): one thread that writes the reader positions of every table on
     /// the node and runs the upkeep of their registrations. Tables add their registration at startup.
     ReaderRegistry & readerRegistry() const { return *reader_registry; }
@@ -141,6 +149,8 @@ private:
     mutable std::mutex last_gc_round_mutex;
     std::optional<LastGcRound> last_gc_round;
     const bool scheduler_eligible;
+    const bool merge_worker;
+    const Int64 owner_timeout_ms;
     NodeRegistry node_registry;
     LoggerPtr log;
     std::atomic<bool> zombie{false};

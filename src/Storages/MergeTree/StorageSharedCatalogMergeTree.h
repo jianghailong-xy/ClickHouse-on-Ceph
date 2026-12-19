@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
@@ -333,7 +334,11 @@ private:
     void startBackgroundMovesIfNeeded() override;
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
 
-    /// Ensures this scheduler-eligible node participates in `T/leaders/scheduler/` and returns its
+    /// What this node does for the merges of the table (work item `P2.3`): from `merges_executor`, whether the server is
+    /// a merge node, and whether it is eligible as the scheduler. Nothing before the catalog node is known.
+    SharedCatalog::MergeExecutionRole mergeExecutionRole() const;
+
+    /// Ensures this node participates in `T/leaders/scheduler/` if its role schedules, and returns its
     /// own candidate path if it is currently the scheduler leader.
     std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context);
 
@@ -356,8 +361,9 @@ private:
     SharedCatalog::MergeSchedulerRoundResult runSchedulerRound(
         const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
 
-    /// The local executor (`merges_executor = 'local'`): claims the assignment `queued` (`M-CLAIM`) and prepares its
-    /// merge. Returns nullptr, with nothing claimed, if the assignment cannot be executed now (a source executes on this
+    /// The worker (work items `P2.2`, `P2.3`): claims the assignment `queued` (`M-CLAIM`) and prepares its merge. A
+    /// non-empty `candidate_path` is the local executor's leader role, whose commit carries `SCHED-FENCE`; a worker of the
+    /// merge service passes an empty one. Returns nullptr, with nothing claimed, if the assignment cannot be executed now (a source executes on this
     /// node already, the applied state is behind its basis or lost a source, or another worker claimed it first). The
     /// sources are tagged as merging before the claim and untagged when the entry is finalized.
     SharedCatalogMergeEntryPtr claimMergeAssignment(
@@ -436,10 +442,16 @@ private:
     double keeper_fault_injection_probability = 0.0;
     UInt64 keeper_fault_injection_seed = 0;
 
+    /// `merges_executor`, read by the constructor.
+    SharedCatalog::MergesExecutor merges_executor = SharedCatalog::MergesExecutor::Local;
+
     mutable std::mutex scheduler_election_mutex;
     std::unique_ptr<SharedCatalog::CatalogLeaderElection> scheduler_election;
     /// The merge scheduler of the table (work item `P2.2`); used while this node is the scheduler leader.
     std::unique_ptr<SharedCatalog::MergeScheduler> merge_scheduler;
+    /// Wakes the worker of the merge service when the queue changes (work item `P2.3`); guarded by
+    /// `scheduler_election_mutex`, stopped by the deactivation.
+    std::unique_ptr<SharedCatalog::MergeQueueWatch> merge_queue_watch;
 
     mutable std::mutex currently_merging_mutex;
     mutable std::condition_variable currently_merging_condition;

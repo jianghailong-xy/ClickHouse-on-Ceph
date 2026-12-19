@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/Stopwatch.h>
@@ -56,6 +57,7 @@
 #include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
+#include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
@@ -77,6 +79,11 @@ namespace DB::FailPoints
 namespace ProfileEvents
 {
     extern const Event MergesRejectedByMemoryLimit;
+}
+
+namespace CurrentMetrics
+{
+    extern const Metric BackgroundMergesAndMutationsPoolTask;
 }
 
 namespace DB
@@ -252,13 +259,9 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
 
-    /// Work item `P2.2`: the scheduler and its local executor; the merge service (`'service'`) arrives with `P2.5`.
-    if (const String executor = (*getSettings())[MergeTreeSetting::merges_executor]; executor != "local")
-    {
-        if (executor == "service")
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "`merges_executor = 'service'` is not supported yet; use 'local'");
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown value `{}` of `merges_executor`, expected 'local'", executor);
-    }
+    /// Work items `P2.2` and `P2.3`: the scheduler with its local executor (`'local'`), or the merge service of the merge
+    /// nodes (`'service'`). Fails on an unknown value.
+    merges_executor = SharedCatalog::parseMergesExecutor((*getSettings())[MergeTreeSetting::merges_executor].value);
 
     /// The catalog is keyed by the table UUID (design section 5.2), which databases with `Ordinary` engine do not have.
     if (table_id_.uuid == UUIDHelpers::Nil)
@@ -627,7 +630,8 @@ void StorageSharedCatalogMergeTree::startServing()
         background_operations_assignee.trigger();
     });
 
-    if (catalog_node->isSchedulerEligible())
+    const auto role = mergeExecutionRole();
+    if (role.schedules)
     {
         std::lock_guard election_lock(scheduler_election_mutex);
         scheduler_election = std::make_unique<CatalogLeaderElection>(
@@ -637,6 +641,13 @@ void StorageSharedCatalogMergeTree::startServing()
         scheduler_election->setWakeCallback([this] { background_operations_assignee.trigger(); });
         if (!merge_scheduler)
             merge_scheduler = std::make_unique<MergeScheduler>(catalog_node->root(), *catalog_paths, log.load());
+    }
+    /// A worker of the merge service learns of the assignments of the scheduler, which may run on another node, from a
+    /// watch on the queue (work item `P2.3`).
+    if (role.executes && !role.executes_as_leader)
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        merge_queue_watch = std::make_unique<MergeQueueWatch>([this] { background_operations_assignee.trigger(); });
     }
 
     /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
@@ -701,11 +712,18 @@ void StorageSharedCatalogMergeTree::startServing()
         LOG_WARNING(log, "The node is not registered as a reader of the table yet (phase {}), retrying in the background",
             static_cast<int>(reader_registration->phase()));
 
-    if (catalog_node->isSchedulerEligible())
+    if (role.any())
     {
         background_operations_assignee.start();
         background_operations_assignee.trigger();
     }
+}
+
+SharedCatalog::MergeExecutionRole StorageSharedCatalogMergeTree::mergeExecutionRole() const
+{
+    if (!catalog_node)
+        return {};
+    return SharedCatalog::MergeExecutionRole::of(merges_executor, catalog_node->isMergeWorker(), catalog_node->isSchedulerEligible());
 }
 
 void StorageSharedCatalogMergeTree::stopReaderRegistration() noexcept
@@ -735,6 +753,8 @@ void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
 {
     {
         std::lock_guard election_lock(scheduler_election_mutex);
+        if (merge_queue_watch)
+            merge_queue_watch->stop();
         if (scheduler_election)
         {
             scheduler_election->setWakeCallback({});
@@ -1663,7 +1683,7 @@ void StorageSharedCatalogMergeTree::onActionLockRemove(StorageActionBlockType ac
 std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(const ContextPtr & query_context)
 {
     if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire)
-        || !catalog_node || !catalog_node->isSchedulerEligible())
+        || !catalog_node || !mergeExecutionRole().schedules)
         return std::nullopt;
 
     std::lock_guard election_lock(scheduler_election_mutex);
@@ -1847,12 +1867,14 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         return std::move(*selected);
     };
 
-    /// The local executor runs at most as many merges as the pool has slots: more assignments would only wait.
+    /// The local executor runs at most as many merges as the pool has slots: more assignments would only wait. The
+    /// workers of the merge service have pools of their own.
     size_t max_queue_size = (*getSettings())[MergeTreeSetting::max_replicated_merges_in_queue];
-    if (auto executor = getContext()->getMergeMutateExecutor())
+    if (auto executor = getContext()->getMergeMutateExecutor(); executor && mergeExecutionRole().executes_as_leader)
         max_queue_size = std::min(max_queue_size, executor->getMaxTasksCount());
 
-    return merge_scheduler->runRound(*zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND);
+    return merge_scheduler->runRound(
+        *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs());
 }
 
 SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
@@ -2006,21 +2028,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimNextMergeAssignme
     const UInt64 now_ms = static_cast<UInt64>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
-    VectorWithMemoryTracking<const SharedCatalog::QueuedMergeAssignment *> candidates;
-    for (const auto & queued : queue)
-    {
-        if (queued.assignment.owner || queued.assignment.not_before_ms > now_ms)
-            continue;
-        if (!partition_id.empty() && queued.assignment.partition_id != partition_id)
-            continue;
-        candidates.push_back(&queued);
-    }
-    std::stable_sort(candidates.begin(), candidates.end(), [](const auto * lhs, const auto * rhs)
-    {
-        return lhs->assignment.priority < rhs->assignment.priority;
-    });
-
-    for (const auto * queued : candidates)
+    for (const auto * queued : SharedCatalog::MergeWorker::claimable(queue, now_ms, partition_id))
     {
         if (auto entry = claimMergeAssignment(*queued, candidate_path, query_context, /*cancel_on_failure=*/ false))
             return entry;
@@ -2030,25 +2038,37 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimNextMergeAssignme
 
 bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
 {
+    using namespace SharedCatalog;
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::scheduleDataProcessingJob");
 
     if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire))
         return false;
 
-    if (!tailer || tailer->status() != SharedCatalog::CatalogTailerStatus::Running || merger_mutator.merges_blocker.isCancelled())
+    if (!tailer || tailer->status() != CatalogTailerStatus::Running || merger_mutator.merges_blocker.isCancelled())
+        return false;
+
+    /// What this node does for the merges of the table (work item `P2.3`, design section 8.1): with `'local'` the
+    /// scheduler leader runs the rounds and executes as the local executor; with `'service'` the leader among the merge
+    /// nodes runs the rounds, and every merge node is a worker.
+    const MergeExecutionRole role = mergeExecutionRole();
+    if (!role.any())
         return false;
 
     std::optional<String> candidate;
-    try
+    if (role.schedules)
     {
-        candidate = ensureSchedulerLeadership(nullptr);
+        try
+        {
+            candidate = ensureSchedulerLeadership(nullptr);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Scheduler election refresh failed");
+            if (role.executes_as_leader)
+                return false;
+        }
     }
-    catch (...)
-    {
-        tryLogCurrentException(log, "Scheduler election refresh failed");
-        return false;
-    }
-    if (!candidate)
+    if (role.executes_as_leader && !candidate)
         return false;
 
     auto shared_lock = lockForShare(RWLockImpl::NO_QUERY, (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
@@ -2056,26 +2076,59 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     StorageMetadataPtr metadata_snapshot = metadata_snapshot_handle;
 
     /// The scheduler (work item `P2.2`, design section 8.2): assignments in `T/merges/queue`.
-    SharedCatalog::MergeSchedulerRoundResult round;
+    QueuedMergeAssignments queue;
+    bool queue_listed = false;
     try
     {
-        round = runSchedulerRound(*candidate, metadata_snapshot, nullptr);
+        std::lock_guard election_lock(scheduler_election_mutex);
+        if (merge_queue_watch)
+            merge_queue_watch->arm(*makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeQueueWatch")(), *catalog_paths);
     }
     catch (...)
     {
-        tryLogCurrentException(log, "Merge scheduler round failed");
-        return false;
+        /// Only a wake-up: the idle backoff of the background task still lists the queue.
+        tryLogCurrentException(log, "Cannot watch the merge queue");
     }
-    if (round.lagging)
+    if (candidate)
+    {
+        try
+        {
+            MergeSchedulerRoundResult round = runSchedulerRound(*candidate, metadata_snapshot, nullptr);
+            /// A lagging leader catches up with the log first. A worker claims only assignments whose basis it applied.
+            if (round.lagging && role.executes_as_leader)
+                return false;
+            /// A round without an applied position lists nothing.
+            queue_listed = !round.lagging || !round.queue.empty();
+            queue = std::move(round.queue);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Merge scheduler round failed");
+            if (role.executes_as_leader)
+                return false;
+        }
+    }
+    if (!role.executes)
         return false;
 
-    /// The local executor (`merges_executor = 'local'`, design section 8.1): claims an assignment and merges.
+    /// The worker (work item `P2.3`, design section 8.3): claims an assignment and merges. The local executor commits
+    /// in the leader role of `candidate` (`SCHED-FENCE`), a worker of the merge service without a leader fence.
     fiu_do_on(FailPoints::scmt_merge_executor_idle, { return false; });
+
+    /// A claim that the pool cannot take would only be released again, with one more failed attempt.
+    if (auto executor = getContext()->getMergeMutateExecutor();
+        executor && static_cast<size_t>(CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)) >= executor->getMaxTasksCount())
+        return false;
 
     SharedCatalogMergeEntryPtr merge_entry;
     try
     {
-        merge_entry = claimNextMergeAssignment(round.queue, *candidate, nullptr, /*partition_id=*/ {});
+        if (!queue_listed)
+        {
+            auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeWorker")();
+            queue = listMergeQueue(*zookeeper, *catalog_paths);
+        }
+        merge_entry = claimNextMergeAssignment(queue, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {});
     }
     catch (...)
     {
@@ -2285,6 +2338,13 @@ bool StorageSharedCatalogMergeTree::optimize(
     auto table_lock_holder = lockForShare(
         local_context->getCurrentQueryId(),
         local_context->getSettingsRef()[Setting::lock_acquire_timeout]);
+
+    /// `OPTIMIZE` executes its merge on the node of the query, which needs the local executor. Routing it to the merge
+    /// service is work item `P2.5`.
+    if (merges_executor == SharedCatalog::MergesExecutor::Service)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "OPTIMIZE of table {} with `merges_executor = 'service'` is not supported yet: the merge service merges it in the background",
+            getStorageID().getNameForLogs());
 
     if (!ensureSchedulerLeadership(local_context))
     {
