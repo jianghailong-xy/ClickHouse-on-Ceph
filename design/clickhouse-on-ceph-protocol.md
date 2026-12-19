@@ -649,7 +649,8 @@ Inputs: parts `s_1 .. s_k` active at the basis, in partitions `Q`. A patch part 
 
 Operations:
 
-0. In the P1 interim path only: `SCHED-FENCE`.
+0. In the P1 interim path, and for the local executor of `merges_executor = 'local'` executing a `TTL` assignment
+   (`P5.2`, as for `M-MERGE` in section 7.2): `SCHED-FENCE`.
 1. For each part: `remove T/parts/<s_i> v0`.
 2. `FENCE-CHECK(Q)`.
 3. With an assignment: `remove T/merges/queue/<a>`.
@@ -660,14 +661,21 @@ On failure:
 - 1, `ZNONODE` or `ZBADVERSION`: the part was merged, collected after a range drop, or detached meanwhile. `DROP PART`
   raises an exception; it never drops the merged part instead, which would drop rows that were not asked for (section
   13). TTL drops are recomputed by the scheduler.
-- 2: a range drop after the basis. Retry on a new basis; if the part is no longer active, `DROP PART` raises the "no
-  such part" exception.
+- 2: a range drop after the basis. `DROP PART`: retry on a new basis; if the part is no longer active, it raises the "no
+  such part" exception. With an assignment: definitive, the basis is the assignment's; the scheduler cancels it.
 - 3, `ZNONODE`: the assignment was cancelled. Definitive.
 - 0: the scheduler leadership was lost. Definitive; the new leader decides again.
 - Unknown outcome: the guard is operation 1.
 
 Notes. Fences are checked, not bumped, so merges of other parts of the partition are not aborted (design §5.5). The
 references of the dropped parts are removed by `M-GC-COLLECT-PART`.
+
+Whole-part TTL drops (`P5.2`). The scheduler writes a `TTL` assignment of merge type `TTLDrop` when every source's rows
+TTL has expired and the table has only an unconditional rows TTL (`MergeTask` would drop every row without reading
+it); its claim has no blobset (`M-CLAIM` without `M-INTENT`, section 11.5), and the worker commits this operation with
+the assignment's basis and kind `ttl`. A TTL merge whose result has no rows commits this operation too instead of
+`M-MERGE`, then issues `M-ABANDON-OWN(b)` for its blobset, which no part references. Implemented by `DropCommit`
+(`DropCommitRequest::assignment_name`) and `MergeSharedCatalogTask::commitTTLDrop`.
 
 ### 7.4 `M-DETACH`: `DETACH PART`, `DETACH PARTITION` (`DETACH`)
 
@@ -2058,7 +2066,11 @@ Keeper memory per part low (design section 6).
   presence bytes for the optional fields (the explicit block range of a part, TTL, conversion commands, the source
   of a `REPLACE PARTITION`). The block range, level and data version of a part added by `ADD_PARTS`, `ATTACH` or
   `DROP_RANGE` follow from the node's sequence number and are not stored (section 3.1); only an attached part's
-  level is stored, as the optional explicit range.
+  level is stored, as the optional explicit range. The TTL of a part node is one flags byte (`P5.2`): bit 0, the
+  table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
+  the text of its `ttl.txt`); bit 2, the part's default codec follows (a string, set only for tables with a
+  `RECOMPRESS` TTL). Other bits are rejected (`CORRUPTED_DATA`). A node written before `P5.2` has the byte 0 or 1, which
+  reads the same; the infos and the codec are stored only for tables with a TTL, so tables without one pay nothing.
 - **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
   version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
   `set` writes the full record, so a reader must not depend on the version alone.

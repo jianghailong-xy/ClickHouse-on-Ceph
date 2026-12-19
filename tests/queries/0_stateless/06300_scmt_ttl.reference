@@ -1,0 +1,20 @@
+-- whole-part TTL drop
+4
+10	10045
+1	0
+TTLDropMerge	3
+0
+-- TTL merge deleting expired rows
+5	25
+1
+TTLDeleteMerge	1
+-- TTL merge whose result has no rows
+0
+TTLDeleteMerge	1
+0
+-- RECOMPRESS TTL
+10	45
+TTLRecompressMerge	1
+-- ttl_only_drop_parts
+10	45
+TTLDropMerge	1

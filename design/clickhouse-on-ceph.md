@@ -535,7 +535,9 @@ attribute every manifest to a blobset by its key.
 
 The catalog log entry for an added part carries what the merge scheduler and query planning need without reading
 the manifest: part UUID, partition ID, bucket, level, data version, metadata version, rows, bytes, TTL min/max
-infos, projection names, creation time, manifest key and checksum. This is about 400–500 bytes per part.
+infos, projection names, creation time, manifest key and checksum. This is about 400–500 bytes per part. For tables with
+a TTL it also carries the part's full TTL infos (the text of `ttl.txt`) and, with a `RECOMPRESS` TTL, the part's default
+codec, so that the scheduler runs every TTL selector, recompression included, over the applied state (`P5.2`).
 
 Part storage is implemented at the `IDataPartStorage` level, not as an `IMetadataStorage`:
 `IMetadataStorage` models a filesystem (directories, `moveDirectory`, `createHardLink`, `replaceFile`; about 85
@@ -1588,6 +1590,34 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P5.2` (TTL, 2026-12-19)
+
+- **TTL infos in the catalog record.** A part node of a table with a TTL carries the part's full TTL infos (the text of
+  `ttl.txt`) and, with a `RECOMPRESS` TTL, its default codec, behind a TTL flags byte that replaces the presence byte of
+  the TTL bounds (protocol Appendix A; a node written before reads the same). `SharedCatalogPartsCollector` builds the
+  same `PartProperties` from them as `buildPartProperties` does from a loaded part, so the scheduler runs every TTL
+  selector over the applied state, recompression included (before, recompression TTL was never selected, and `WHERE`,
+  `GROUP BY` and column TTLs were judged by the table TTL bounds only). Section 5.3. Records of tables without a TTL do
+  not grow. A part loaded from the catalog takes its TTL infos from the record (`loadColumnsChecksumsIndexes` does not
+  read `ttl.txt` from a sealed manifest, which is read-only storage), so a merge sees the bounds the scheduler selected
+  on: the rows a TTL merge removes and the codec of a `RECOMPRESS` result.
+- **Whole-part TTL drops.** A `TTLDrop` choice of the selectors becomes a `TTL` assignment of merge type `TTLDrop` only
+  when every source's rows TTL has expired and the table has only an unconditional rows TTL (where `MergeTask` drops
+  every row without reading it); otherwise it is executed as a `TTLDelete` merge. Such an assignment writes no data: it
+  is claimed without a blobset (`M-CLAIM` without `M-INTENT`; `M-RELEASE` is operation 1 alone), and the worker commits
+  `M-PART-DROP` with the removal of the assignment and kind `ttl` (`DropCommit` with an assignment), with the fences of
+  the assignment's basis checked and not bumped; every failure is definitive and the scheduler cancels and recomputes.
+  The local executor adds `SCHED-FENCE`, as for `M-MERGE` (protocol section 7.3 now allows operation 0 for it). Section
+  5.5; protocol sections 7.3, 11.5.
+- **Empty TTL merge results.** A TTL merge whose result has no rows commits `M-PART-DROP` of its sources (kind `ttl`)
+  instead of adding an empty part, then abandons its blobset (`M-ABANDON-OWN`); upstream adds the empty part and removes
+  it later (`clearEmptyParts`), which the catalog has no equivalent of.
+- **Verification.** Gtests `SharedCatalogMergeTtl.*` (record fields, assignment record rules, the commit and its
+  failures: range drop after the basis, cancelled assignment, lost leadership, consumed part; release and self-cleanup
+  of a claim without a blobset; the TTL infos text round trip); the stateless test `06300_scmt_ttl` (whole-part drop without a blobset, TTL delete
+  merge, empty TTL result, `RECOMPRESS` TTL, `ttl_only_drop_parts`). No commit check, fence, `refs` rule (R1), or GC
+  horizon rule changed: a TTL drop removes its sources at version 0 and checks the fences of its basis like `DROP PART`.
 
 ### Changes in `P2.3` (merge worker and heartbeat leases, 2026-12-19)
 
