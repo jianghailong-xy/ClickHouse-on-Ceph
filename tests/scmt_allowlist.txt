@@ -1694,10 +1694,12 @@
 04627_streaming_queries_unordered  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 04627_system_replicas_killed_query_keeps_no_table_reference  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04627_text_index_flush_memory_tracking  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+04628_lwu_patch_only_column_expired_on_merge  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 04628_multistep_prewhere_default_column  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04628_mutation_stale_tmp_dir_reclaim  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 04628_rmv_non_append_fresh_definition_engine_validation  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 04628_system_replicas_dots_in_names  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+04629_lwu_patch_only_rename_merge_race  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 04629_lwu_patch_parts_mixed_versions  # [P2.8 | lightweight-updates] Lightweight updates / patch parts are deferred to work item P2.8
 04629_multistep_prewhere_default_column_patch_parts  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04630_prewhere_subcolumn_guard_throwing_expression  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2322,6 +2324,7 @@
 05338_mutation_killed_during_commit  # [P2.6 | mutations] Mutations on SharedCatalogMergeTree await work item P2.6
 05338_projection_calculation_type_folded_constants  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05338_text_index_multi_search_any_dictionary_scan  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+05338_text_index_scoring_attach  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 05339_alter_add_column_data_type_default_nullable  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05339_backup_lock_file_half_written_exclusive  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 05339_backup_table_function_table_without_source  # [P5.5 | backup-restore] BACKUP/RESTORE on SharedCatalogMergeTree awaits work item P5.5
@@ -2330,9 +2333,11 @@
 05339_projection_rebuild_by_mutation_after_lightweight_delete  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05339_s3queue_ordered_migrate_to_buckets  # [P2.7 | alter] ALTER on SharedCatalogMergeTree awaits work item P2.7
 05339_temporary_table_limits_restore  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
+05340_commit_order_projection_partial_mutation  # [P2.6 | mutations] Mutations are not supported by SharedCatalogMergeTree
 05340_distributed_sharding_key_in_subquery_stored_metadata  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05340_projection_lightweight_delete_rebuild_normal_projection  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05340_streaming_queries_lazy_materialization_for_join  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+05341_text_index_stale_substreams_after_redefinition  # [P5.3 | detach-attach-part] DETACH PARTITION (work item P5.3) is not implemented yet for SharedCatalogMergeTree
 05343_text_index_stale_positions_after_redefinition  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05344_exact_division_metadata  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05345_async_insert_dedup_cache_no_stale_wait  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
@@ -2363,9 +2368,11 @@
 05371_iceberg_maintenance_fuzzer  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05385_lazy_load_tables_static_storage  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
 05385_transaction_invalid_tid_stored_in_keeper  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
+05393_text_index_weights_merge_rebuilds_old_parts  # [P5.3 | detach-attach-part] DETACH PARTITION (work item P5.3) is not implemented yet for SharedCatalogMergeTree
 05394_alter_drop_column_used_in_constraint  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05394_force_primary_key_reverse_order_time_series_view_restore  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 05394_parallel_replicas_insert_select_select_level_settings  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
+05394_text_index_scoring_non_adaptive_granularity  # [P5.6 | check-table] CHECK TABLE is not supported for SharedCatalogMergeTree storage
 05394_vertical_merge_packed_part  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
 05395_backup_restore_tar_archive_password  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 05395_vertical_merge_packed_part_empty_result  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Packed S3/local parts
@@ -2477,6 +2484,7 @@
 05493_join_runtime_filters_index_analysis_global_row_index  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 05493_merge_prefetch_limits  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 05493_projection_where_tuple_equals_const  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+05493_time_series_samples_downsampling_periods  # [P5.2 | ttl] TimeSeries TTL GROUP BY downsampling rules and ALTER MODIFY SETTING are not supported yet for SharedCatalogMergeTree
 05493_time_series_target_clause_order  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 05493_ttl_merge_timeout_after_restart  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05493_unique_key_disk_without_append  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
@@ -2523,6 +2531,7 @@
 05516_hypothetical_binding_scope_and_matchers  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05517_hypothetical_binding_folded_column  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05522_partition_split_every_key_type  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
+05528_column_ttl_dynamic_streams  # [P2.6 | mutations] Mutations are not supported by SharedCatalogMergeTree
 05534_optimize_merge_profile_events_counted_once_globally  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05546_pr_plan_based_ship_limit  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05546_replicated_database_restore_replica_waits_for_initial_alter  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2530,6 +2539,7 @@
 05556_restore_on_cluster_creation_modes  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 05557_query_log_used_data_skipping_indices_reanalysis  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05564_custom_disk_source_grant  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+05564_fetch_partition_source_grant  # [P5.4 | attach-replace-move-partition] FETCH PARTITION and ATTACH PARTITION are not implemented yet for SharedCatalogMergeTree
 05565_part_move_to_shard_source_part_removed  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05565_projection_global_in_parallel_replicas  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05567_query_log_used_data_skipping_indices_disjunction  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2557,6 +2567,7 @@
 05617_incremental_refreshable_mv_projection_block_number  # [P5.1 | projections] Projections on SharedCatalogMergeTree are deferred to work item P5.1
 05617_reattach_tables_before_query_access_and_transactions  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05617_s3queue_parallel_inserts_setting  # [P1.10 | async-insert] async insert sub-insert deduplication and block ID cleanup are deferred to P1.10
+05617_text_index_scoring_materialize_temporary_segments  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 05617_vector_similarity_index_specialized_merge_tree  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05618_alter_through_alias_add_enum_values_race  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05618_backup_restore_on_cluster_current_database  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
@@ -2600,6 +2611,7 @@
 05768_mutation_same_set_in_two_stages  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05768_parallel_replicas_projections_settings_in_subquery  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05768_statistics_probe_parallel_index_load  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+05768_text_index_scoring_gate_alter_with_setting  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 05769_pr_plan_based_in_set_temporary_table  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 05770_streaming_queries_replicated_cursors  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05772_async_insert_native_protocol_transaction  # [P1.10 | async-insert] async insert sub-insert deduplication and block ID cleanup are deferred to P1.10
@@ -2622,6 +2634,7 @@
 05830_mutation_same_inner_set_in_two_sets  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05830_projection_column_and_its_subcolumn  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05830_query_condition_cache_parts_renumbered_by_restore_replica  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
+05830_replicated_database_partition_command_bare_table_name  # [P5.4 | attach-replace-move-partition] MOVE PARTITION TO TABLE and REPLACE PARTITION are not implemented yet for SharedCatalogMergeTree
 05832_force_primary_key_reverse_order_drop_database_replica  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05832_projection_insert_ignores_query_settings  # [P5.1 | projections] Projections on SharedCatalogMergeTree are deferred to work item P5.1
 05833_projection_column_named_as_expression  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2639,6 +2652,7 @@
 05839_drop_database_refuses_concurrent_rename  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05839_insert_format_serialization_hints_concurrent_alter  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05839_lazy_materialization_nondeterministic_defaults  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+05839_replicated_database_partition_value_subquery  # [P5.4 | attach-replace-move-partition] MOVE PARTITION TO TABLE, REPLACE PARTITION, and ALTER are not implemented yet for SharedCatalogMergeTree
 05839_system_tables_owner_table  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05840_key_expression_named_like_column  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05840_lazy_materialization_defaults_pending_mutations_and_privileges  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2780,6 +2794,7 @@
 06051_clear_column_then_modify_same_alter  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06057_column_shadowing_subcolumn_unrelated_map  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06057_hypothetical_projection_matcher_transformers  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+06057_json_shared_typed_paths_separate_compact  # [P5.6 | check-table] CHECK TABLE is not supported for SharedCatalogMergeTree storage
 06057_statistics_function_of_column_bounds  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06057_ttl_group_by_only_fully_expired_parts  # [P5.2 | ttl] TTL merges, TTL info propagation, and recompression on SharedCatalogMergeTree await P5.2
 06057_ttl_group_by_set_nested_sizes  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -2833,19 +2848,24 @@
 06145_database_backup_deprecated_syntax  # [non-goal | extended-syntax-required] SharedCatalogMergeTree requires extended ORDER BY / PARTITION BY syntax (no legacy positional arguments)
 06145_leader_election_old_leader_restart_replica  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06147_database_backup_database_name_escaping  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
+06155_alter_modify_sample_by_select_access  # [P2.7 | alter] ALTER is not implemented yet for SharedCatalogMergeTree
 06155_azure_source_grant_account_and_container  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 06155_column_shadowing_drop_numeric_map_key_with_dynamic_value  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06155_create_as_masked_definition_row_policy  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
 06155_mergetreeindex_output_source_column_grants  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06158_replicated_queue_stopped_while_selecting_entry  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+06160_text_index_scoring_delete_only_merge  # [P2.6 | mutations] Mutations are not supported by SharedCatalogMergeTree
+06163_text_index_doc_lengths_name_of_another_index  # [P5.6 | check-table] CHECK TABLE is not supported for SharedCatalogMergeTree storage
 06168_column_shadowing_nested_leaf_json_path_with_cleared_longer_leaf  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06169_shared_storage_snapshot_in_query  # [P5.6 | snapshot-reads] intra-query shared storage snapshot reuse awaits P5.6 snapshot reads
 06169_storage_alias_partition_commands_target_grant  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 06169_summing_merge_tree_composite_map_array_sizes  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 06169_system_merges_optimize_waiting_for_pool_slot  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06170_system_merges_replicated_waiting_for_pool_slot  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
+06186_database_backup_pins_authorized_backups  # [P5.5 | backup-restore] BACKUP/RESTORE of SharedCatalogMergeTree data is not implemented yet (work item P5.5)
 06186_lwu_subcolumns_of_renamed_column  # [P2.8 | lightweight-updates] Lightweight updates / patch parts are deferred to work item P2.8
 06186_quorum_insert_retry_deduplicated_against_lost_quorum  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+06191_database_backup_recreated_reads_its_backups  # [P5.5 | backup-restore] BACKUP/RESTORE of SharedCatalogMergeTree data is not implemented yet (work item P5.5)
 06191_hypothetical_object_lives_as_long_as_its_table  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 06191_streaming_queries_tail  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06200_refresh_of_materialized_view_with_row_policy_on_target  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
@@ -2853,10 +2873,13 @@
 06206_rename_of_time_series_with_inner_tables_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06207_rename_of_dictionary_with_row_policy_on_its_name  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 06208_rename_of_view_with_time_series_inner_table_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+06210_rewrite_aggregate_function_or_null  # [P4 | parallel-replicas] Query-based parallel replicas are disabled on SharedCatalogMergeTree (Code: 344)
 06213_unique_key_truncate_drops_bitmap_links  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 06217_has_token_separator_needle_mutation  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 06229_patch_join_cache_shared_entry  # [P2.8 | lightweight-updates] Lightweight updates / patch parts are deferred to work item P2.8
 06238_replicated_database_secondary_create_metadata_mismatch  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+06252_backup_write_task_error_drains_tracker  # [P5.5 | backup-restore] BACKUP/RESTORE of SharedCatalogMergeTree data is not implemented yet (work item P5.5)
 06252_explain_whatif_full_report  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 06253_backup_on_cluster_cleanup_after_error_reading_file_infos  # [P5.5 | backup-restore] BACKUP/RESTORE on SharedCatalogMergeTree awaits work item P5.5
+06269_named_collections_of_create_database_on_cluster  # [P5.5 | backup-restore] BACKUP/RESTORE of SharedCatalogMergeTree data is not implemented yet (work item P5.5)
 4061_truncate_many_dedup_blocks  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
