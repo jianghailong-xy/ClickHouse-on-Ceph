@@ -1599,14 +1599,16 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   backstop that fails the run if any non-replaced `*MergeTree` table slips through (catching `0` tests across all
   10 shards; negative control caught `1` test). Added a pre-sequential `SYSTEM SCMT GC` flush in
   `tests/clickhouse-test` when running `SharedCatalogMergeTree` with both parallel and sequential phases.
-- **Fail-closed allow-list.** Added `tests/scmt_allowlist.txt` (`2,845` entries, validated fail-closed by
+- **Fail-closed allow-list.** Added `tests/scmt_allowlist.txt` (`2,868` entries, validated fail-closed by
   `load_scmt_allowlist` with `--scmt-allowlist-mode=skip|check` and startup burn-down counts printed per phase and
-  feature): `868` `non-goal` entries plus `1,977` scheduled phase items (`P1.10`: `36`, `P2.6`: `421`, `P2.7`: `985`,
-  `P2.8`: `145`, `P4`: `85`, `P5.1`: `19`, `P5.2`: `16`, `P5.3`: `59`, `P5.4`: `63`, `P5.5`: `108`, `P5.6`: `40`).
-  Zero `*scmt*` entries are allow-listed.
+  feature): `868` `non-goal` entries plus `2,000` scheduled phase items (`P1.10`: `36`, `P2.6`: `424`, `P2.7`: `991`,
+  `P2.8`: `145`, `P4`: `86`, `P5.1`: `19`, `P5.2`: `17`, `P5.3`: `61`, `P5.4`: `66`, `P5.5`: `112`, `P5.6`: `43`;
+  `23` entries added for new upstream tests from the `f5392dc` sync in `ee0b1b037428`). Zero `*scmt*` entries are
+  allow-listed.
 - **CI jobs and test configs.** Added 6 `JobConfigs.functional_tests_scmt_jobs` entries (`amd_release` and
   `amd_asan_ubsan`, `parallel 1/2`, `2/2`, and `sequential` over `s3` storage) in `ci/defs/job_configs.py`, wired in
-  `ci/workflows/master.py`, `ci/jobs/functional_tests.py` (`"SCMT": "--scmt"`), and
+  `ci/workflows/master.py` (`master_test_jobs`), `ci/workflows/master_tests.py` (`.github/workflows/master_tests.yml`
+  after merging `ee0b1b037428`), `ci/jobs/functional_tests.py` (`"SCMT": "--scmt"`), and
   `ci/jobs/scripts/workflow_hooks/filter_job.py` (`tests/scmt_allowlist.txt`), plus `tests/config/users.d/scmt.xml`,
   `tests/config/config.d/scmt_local_storage_policy_by_default.xml`, and `tests/config/install.sh` support.
 - **Burn-down fixes (no safety rules weakened).** Fixed external-buffer reads, `system.part_log` events, `DROP` on
@@ -1615,17 +1617,25 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   `StorageSharedCatalogMergeTree::checkCatalogTableMetadata`, `skp_idx.packed` handling on manifest parts, synthetic
   projections, `ReadPipeline` cache/prefetch stages, `TimeSeries` `Memory` inner tables, and probabilistic
   `zookeeper.*` `CLIENT` span filtering in `02417_opentelemetry_insert_on_distributed_table` (emitted by
-  `ZooKeeper::sampleForOpenTelemetryTracing` on Keeper-backed engines). No commit check, fence, R1 `refs` rule, or
-  GC horizon rule was weakened.
-- **Verification.** 10-shard randomized stateless suite on `SharedCatalogMergeTree` with `s3` (MinIO): `18,600`
-  passed, `3,858` skipped, `0` failed, `0` unreplaced `*MergeTree` catches (Shards 0, 1, 2, 4, 6, 7, 8, 9 in
-  `bgj_0e40d7140aeb`; Shards 3 and 5 with `--timeout 600` in `bgj_fd18c1a2e1a4`). Also passed: `17/17`
-  `local_blob_storage` SCMT tests (`bgj_c68c814f9b99`), `223/223` `unit_tests_dbms` tests across 33 suites
-  (`bgj_b1dab4ca6888`), `120/120` native runs (`38` `*scmt*` + `03999_stateless_settings_history` +
-  `04652_system_documentation_settings_history` x3, `bgj_ec7e3c10125c`), and `check_cpp.sh`, `py_compile`, CI wiring,
-  `check_scmt_catalog_writes`, `load_scmt_allowlist`, `02417` x5, and Negative Controls A/B/C (`bgj_778789aa0ca3`).
-  RADOS and ASan suite execution remain open for `P3.3`, and scheduled allow-list burn-down remains open for
-  `P1.10`, `P2.11`, and `P5.7`.
+  `ZooKeeper::sampleForOpenTelemetryTracing` on Keeper-backed engines). After merging project tip `ee0b1b037428`
+  (`f5392dc` + `P2.3`), made `scmt_catalog_tailer_pause_background_apply` `PAUSEABLE` (instead of `PAUSEABLE_ONCE`) in
+  `src/Common/FailPoint.cpp` and switched `06000_scmt_gc_horizon_above_node.sh` to unblock directly with
+  `SYSTEM DISABLE FAILPOINT` (`e1fb93733949`, because `tpch` `SharedCatalogMergeTree` tailers could consume the
+  one-shot pause before `scmt_gate`), and kept `clickhouse-local` alive with an interruptible `sleepEachRow` loop in
+  `05991_scmt_read_path_pin_and_missing_blob.sh` (`2f33913ec9ac`) so `wait_node2_reader` does not race process exit
+  under parallel load. No commit check, fence, R1 `refs` rule, or GC horizon rule was weakened.
+- **Verification.** Pre-merge 10-shard randomized stateless suite on `SharedCatalogMergeTree` with `s3` (MinIO):
+  `18,600` passed, `3,858` skipped, `0` failed, `0` unreplaced `*MergeTree` catches (Shards 0, 1, 2, 4, 6, 7, 8, 9
+  in `bgj_0e40d7140aeb`; Shards 3 and 5 with `--timeout 600` in `bgj_fd18c1a2e1a4`). Post-merge verification on merged
+  project tip `ee0b1b037428` (rebuilt binaries `bgj_47f1bb712c20`, `bgj_73addfeed31e`): `254/254` `unit_tests_dbms`
+  tests across `39` suites (`bgj_b6c4fe55e31b`), `201` delta tests from `ee0b1b037428` under SCMT MinIO (`161` passed,
+  `42` skipped [`39` `scmt-allowlist`, `2` `object-storage`, `1` `s3-storage`], `0` failed, `0` catches,
+  `bgj_8d9ba1bf381a`), `123/123` native runs (`39` `*scmt*` + `03999_stateless_settings_history` +
+  `04652_system_documentation_settings_history` x3 with `--long-test-runs-ratio 1`, `06000` and `05991` each `3/3`,
+  `bgj_c1413a237e13`), `18/18` `local_blob_storage` / default-disk SCMT tests (`0` catches, `bgj_8fd02d6d146d`), and
+  `check_cpp.sh`, `py_compile`, CI wiring, `check_scmt_catalog_writes`, `load_scmt_allowlist` (`2,868`), `02417` x5,
+  and Negative Controls A1/A2/B/C (`bgj_9021e27190d9`). RADOS and ASan suite execution remain open for `P3.3`, and
+  scheduled allow-list burn-down remains open for `P1.10`, `P2.11`, and `P5.7`.
 
 ### Changes in `P2.3` (merge worker and heartbeat leases, 2026-12-19)
 
@@ -2703,7 +2713,7 @@ Gaps found while writing the project plan:
 | MinIO honours `If-None-Match` on `PutObject` | 5.15 | P1 |
 | `quay.io/ceph/demo` maintenance status | 10 | done in `P1R.2`: not maintained (last tags 2024-12-10), not used |
 | Keeper memory and operations per second at the target part count | 6 | P0 (synthetic), P1 |
-| What the existing test tags exclude | 3 | done in `P1.2` / `P1.23`: `no-scmt` excludes incompatible tests, `shared_merge_tree` / `no-shared-or-replicated-merge-tree` remain unchanged, and `tests/scmt_allowlist.txt` tracks `2,845` categorized entries (`868` `non-goal`, `1,977` scheduled) |
+| What the existing test tags exclude | 3 | done in `P1.2` / `P1.23`: `no-scmt` excludes incompatible tests, `shared_merge_tree` / `no-shared-or-replicated-merge-tree` remain unchanged, and `tests/scmt_allowlist.txt` tracks `2,868` categorized entries (`868` `non-goal`, `2,000` scheduled) |
 
 ### Open items for P0
 
