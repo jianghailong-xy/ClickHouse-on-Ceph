@@ -253,8 +253,11 @@ MergeAssignment MergeAssignment::parse(std::string_view data)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Malformed blobset `{}` of a merge assignment", blobset);
             result.blobset = uuid;
         }
-        if (result.owner.has_value() != result.blobset.has_value())
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "A merge assignment has an owner without a blobset, or a blobset without an owner");
+        /// A claim has a blobset unless the assignment writes no data (a whole-part TTL drop, work item `P5.2`).
+        if (result.blobset && (!result.owner || result.writesNoData()))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "A merge assignment has a blobset without an owner, or one for an assignment that writes no data");
+        if (result.owner && !result.blobset && !result.writesNoData())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "A merge assignment that writes data has an owner without a blobset");
         result.attempts = readUInt(in, "attempts");
         result.last_exception = readField(in, "last exception");
         result.not_before_ms = readUInt(in, "not before");
@@ -464,25 +467,41 @@ std::optional<MergeClaim> claimMergeAssignment(
 
     const String path = paths.mergeQueue() + "/" + queued.name;
 
-    /// Tracked from before the claim is sent (protocol section 8.3): the claim, and the attempt of its blobset.
+    /// Tracked from before the claim is sent (protocol section 8.3): the claim, and the attempt of its blobset. An
+    /// assignment that writes no data (a whole-part TTL drop) is claimed without a blobset (protocol section 11.5).
     auto claim_tracking = registry.ownRecords()->trackClaim(paths.root, queued.name);
-    auto intent = Blobset::prepareIntent(root, registry, table_uuid, "merge", storage, blob_namespace);
+    const bool writes_data = !queued.assignment.writesNoData();
+    std::optional<Blobset::Intent> intent;
+    if (writes_data)
+        intent.emplace(Blobset::prepareIntent(root, registry, table_uuid, "merge", storage, blob_namespace));
 
     MergeAssignment claimed = queued.assignment;
     claimed.owner = registry.owner();
     claimed.owner_attempt = queued.assignment.attempts + 1;
-    claimed.blobset = intent.id;
+    if (intent)
+        claimed.blobset = intent->id;
 
     /// Protocol section 11.5, `M-CLAIM`: 1. `set T/merges/queue/{a} v{x} {owner, blobset: b}`; 2. `M-INTENT(b)`.
     Coordination::Requests ops;
     ops.push_back(zkutil::makeSetRequest(path, claimed.serialize(), queued.version));
-    for (const auto & op : intent.ops)
-        ops.push_back(op);
+    if (intent)
+    {
+        for (const auto & op : intent->ops)
+            ops.push_back(op);
+    }
+
+    const auto applied_blobset = [&]() -> std::optional<Blobset>
+    {
+        if (!intent)
+            return std::nullopt;
+        return Blobset::fromAppliedIntent(std::move(*intent));
+    };
 
     const auto give_up_unknown = [&]
     {
         /// A lost claim may still apply: nobody tracks it any more, and the self-cleanup releases it.
-        intent.tracking.reset();
+        if (intent)
+            intent->tracking.reset();
         claim_tracking.reset();
         registry.ownRecords()->notifyUnknownOutcome();
     };
@@ -498,7 +517,8 @@ std::optional<MergeClaim> claimMergeAssignment(
             {
                 /// Protocol section 3.7: read the assignment after `sync`.
                 const auto current = readMergeAssignment(*zk, paths, queued.name);
-                if (current && current->assignment.isOwnedBy(registry.owner()) && current->assignment.blobset == intent.id)
+                if (current && current->assignment.isOwnedBy(registry.owner()) && current->assignment.blobset == claimed.blobset
+                    && current->assignment.owner_attempt == claimed.owner_attempt)
                 {
                     LOG_DEBUG(log, "M-CLAIM of {} applied with its response lost", queued.name);
                     return MergeClaim{
@@ -506,7 +526,7 @@ std::optional<MergeClaim> claimMergeAssignment(
                         .name = queued.name,
                         .version = current->version,
                         .assignment = std::move(claimed),
-                        .blobset = Blobset::fromAppliedIntent(std::move(intent)),
+                        .blobset = applied_blobset(),
                         .tracking = std::move(claim_tracking)};
                 }
                 if (!current || current->version != queued.version)
@@ -524,7 +544,7 @@ std::optional<MergeClaim> claimMergeAssignment(
                     .name = queued.name,
                     .version = set_response.stat.version,
                     .assignment = std::move(claimed),
-                    .blobset = Blobset::fromAppliedIntent(std::move(intent)),
+                    .blobset = applied_blobset(),
                     .tracking = std::move(claim_tracking)};
             }
             if (Coordination::isHardwareError(code))
@@ -565,12 +585,13 @@ MergeReleaseResult releaseMergeClaim(
     const CatalogTablePaths & paths,
     const String & name,
     const NodeOwner & owner,
-    const UUID & blobset,
+    const std::optional<UUID> & blobset,
     const String & exception,
     UInt64 not_before_ms)
 {
     const String assignment_path = paths.mergeQueue() + "/" + name;
-    const String blobset_path = CatalogPaths::blobsetPath(root, blobset);
+    /// None for a claim of an assignment that writes no data: only operation 1.
+    const String blobset_path = blobset ? CatalogPaths::blobsetPath(root, *blobset) : String{};
 
     for (size_t round = 0; round < MAX_RELEASE_ROUNDS; ++round)
     {
@@ -599,12 +620,12 @@ MergeReleaseResult releaseMergeClaim(
         const bool has_assignment_op = !ops.empty();
         String blobset_data;
         Coordination::Stat blobset_stat;
-        if (zk.tryGet(blobset_path, blobset_data, &blobset_stat) && Blobset::parseState(blobset_data) == BlobsetState::Writing)
+        if (blobset && zk.tryGet(blobset_path, blobset_data, &blobset_stat) && Blobset::parseState(blobset_data) == BlobsetState::Writing)
         {
             if (blobset_stat.version != 0)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: `writing` blobset {} has version {}", blobset, blobset_stat.version);
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: `writing` blobset {} has version {}", *blobset, blobset_stat.version);
             ops.push_back(zkutil::makeSetRequest(blobset_path, BlobsetRecord::withState(blobset_data, BlobsetState::Abandoned, exception), 0));
-            ops.push_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(root, blobset), -1));
+            ops.push_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(root, *blobset), -1));
         }
 
         if (ops.empty())
@@ -620,9 +641,9 @@ MergeReleaseResult releaseMergeClaim(
 
         const size_t failed = zkutil::getFailedOpIndex(code, responses);
         const auto error = responses[failed]->error;
-        const bool is_refs_remove = ops[failed]->getPath() == CatalogPaths::blobsetRefsPath(root, blobset);
+        const bool is_refs_remove = blobset && ops[failed]->getPath() == CatalogPaths::blobsetRefsPath(root, *blobset);
         if (is_refs_remove && error == Coordination::Error::ZNOTEMPTY)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: the `writing` blobset {} has references", blobset);
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: the `writing` blobset {} has references", *blobset);
         /// A versioned part failed: the assignment or the blobset changed meanwhile. Read both again and issue what is left.
         if (error != Coordination::Error::ZBADVERSION && error != Coordination::Error::ZNONODE)
             throw zkutil::KeeperException::fromPath(error, ops[failed]->getPath());
@@ -636,7 +657,7 @@ MergeReleaseResult releaseMergeClaimWithRetries(
     const CatalogTablePaths & paths,
     const String & name,
     const NodeOwner & owner,
-    const UUID & blobset,
+    const std::optional<UUID> & blobset,
     const String & exception,
     UInt64 not_before_ms,
     size_t max_retries,

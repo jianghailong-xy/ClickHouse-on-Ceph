@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
@@ -261,13 +262,13 @@ struct SchedulerEnv
         res.bytes = 200;
         res.storage_type = CatalogPartStorageType::PlainObject;
         res.creation_time_sec = 2000;
-        res.manifest_blobset = claim.blobset.id();
+        res.manifest_blobset = claim.blobset->id();
         res.manifest_checksum = 0x55AA;
-        res.blobsets.push_back(claim.blobset.id());
+        res.blobsets.push_back(claim.blobset->id());
         MergeCommitRequest request{
             .root = root,
             .paths = paths,
-            .blobset = claim.blobset,
+            .blobset = *claim.blobset,
             .owner_node = committer.nodeId(),
             .owner_incarnation = committer.incarnation(),
             .basis = a.commitBasis(),
@@ -543,17 +544,17 @@ TEST(SharedCatalogMergeScheduler, ClaimReleaseAndCommit)
     auto claim = env.claim(*env.registry, queued);
     ASSERT_TRUE(claim.has_value());
     EXPECT_TRUE(env.registry->ownRecords()->isClaimTracked(env.paths.root, queued.name));
-    EXPECT_TRUE(env.registry->ownRecords()->isAttemptTracked(claim->blobset.id()));
-    EXPECT_EQ(env.blobsetState(claim->blobset.id()), "W");
+    EXPECT_TRUE(env.registry->ownRecords()->isAttemptTracked(claim->blobset->id()));
+    EXPECT_EQ(env.blobsetState(claim->blobset->id()), "W");
     {
         auto session = env.zk();
         const auto current = readMergeAssignment(*session, env.paths, queued.name);
         ASSERT_TRUE(current.has_value());
         EXPECT_EQ(current->version, claim->version);
         EXPECT_TRUE(current->assignment.isOwnedBy(env.registry->owner()));
-        EXPECT_EQ(current->assignment.blobset, claim->blobset.id());
+        EXPECT_EQ(current->assignment.blobset, claim->blobset->id());
         EXPECT_EQ(current->assignment.owner_attempt, 1u);
-        EXPECT_TRUE(session->exists(CatalogPaths::nodeAttemptPath(env.root, env.registry->nodeId(), claim->blobset.id())));
+        EXPECT_TRUE(session->exists(CatalogPaths::nodeAttemptPath(env.root, env.registry->nodeId(), claim->blobset->id())));
     }
     /// A claim of another worker from the old version is refused, and that worker tracks nothing.
     {
@@ -566,9 +567,9 @@ TEST(SharedCatalogMergeScheduler, ClaimReleaseAndCommit)
     /// `M-RELEASE`: owner none, attempts + 1, the exception; the blobset abandoned.
     {
         auto session = env.zk();
-        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset.id(), "boom", 0),
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset->id(), "boom", 0),
             MergeReleaseResult::Released);
-        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset.id(), "boom", 0),
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset->id(), "boom", 0),
             MergeReleaseResult::Nothing);
         const auto current = readMergeAssignment(*session, env.paths, queued.name);
         ASSERT_TRUE(current.has_value());
@@ -576,7 +577,7 @@ TEST(SharedCatalogMergeScheduler, ClaimReleaseAndCommit)
         EXPECT_EQ(current->assignment.attempts, 1u);
         EXPECT_EQ(current->assignment.last_exception, "boom");
     }
-    EXPECT_EQ(env.blobsetState(claim->blobset.id()), "A");
+    EXPECT_EQ(env.blobsetState(claim->blobset->id()), "A");
     claim.reset();
 
     /// Claimed again (attempt 2) and committed with `SCHED-FENCE` and the removal of the assignment.
@@ -585,15 +586,15 @@ TEST(SharedCatalogMergeScheduler, ClaimReleaseAndCommit)
     EXPECT_EQ(again->assignment.owner_attempt, 2u);
     env.commitClaim(*again, env.election->candidatePath());
     EXPECT_TRUE(env.queue().empty());
-    EXPECT_EQ(env.blobsetState(again->blobset.id()), "C");
+    EXPECT_EQ(env.blobsetState(again->blobset->id()), "C");
     EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);
     /// Nothing is left to release after the commit.
     {
         auto session = env.zk();
-        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), again->blobset.id(), "late", 0),
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), again->blobset->id(), "late", 0),
             MergeReleaseResult::Nothing);
     }
-    EXPECT_EQ(env.blobsetState(again->blobset.id()), "C");
+    EXPECT_EQ(env.blobsetState(again->blobset->id()), "C");
     env.assertCleanCatalog();
 }
 
@@ -671,7 +672,7 @@ TEST(SharedCatalogMergeScheduler, ReassignsClaimsOfDeadOwners)
     /// The new claim and the old one consume the same sources, so at most one commits.
     auto new_claim = env.claim(restarted, *reassigned);
     ASSERT_TRUE(new_claim.has_value());
-    EXPECT_EQ(env.blobsetState(dead_claim->blobset.id()), "W");
+    EXPECT_EQ(env.blobsetState(dead_claim->blobset->id()), "W");
 }
 
 /// `M-REASSIGN` on heartbeat timeout (work item `P2.3`, design section 8.3, protocol section 8.4): a claim whose owner
@@ -729,8 +730,8 @@ TEST(SharedCatalogMergeScheduler, ReassignsOnHeartbeatTimeout)
     EXPECT_TRUE(kept->assignment.isOwnedBy(env.registry->owner()));
 
     /// The silent owner's lease is lost; the live one keeps its lease.
-    EXPECT_TRUE(MergeWorker::leaseLostReason(*session, env.paths, queue[0].name, silent.owner(), silent_claim->blobset.id()).has_value());
-    EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queue[1].name, env.registry->owner(), live_claim->blobset.id()).has_value());
+    EXPECT_TRUE(MergeWorker::leaseLostReason(*session, env.paths, queue[0].name, silent.owner(), silent_claim->blobset->id()).has_value());
+    EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queue[1].name, env.registry->owner(), live_claim->blobset->id()).has_value());
 
     /// The silent owner heartbeats again: it is alive, but its claim is gone, and nothing is reassigned twice.
     silent.heartbeat(env.getter());
@@ -815,7 +816,7 @@ TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
     ASSERT_TRUE(old_claim.has_value());
     {
         auto session = env.zk();
-        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id()));
+        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset->id()));
     }
 
     /// The old worker restarts: its claim is reassigned and another worker claims it.
@@ -824,7 +825,7 @@ TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
     EXPECT_EQ(env.round().reassigned, 1u);
     {
         auto session = env.zk();
-        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id());
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset->id());
         ASSERT_TRUE(reason.has_value());
         EXPECT_NE(reason->find("reassigned"), String::npos) << *reason;
     }
@@ -834,26 +835,26 @@ TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
     ASSERT_TRUE(new_claim.has_value());
     {
         auto session = env.zk();
-        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset.id());
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, old_worker.owner(), old_claim->blobset->id());
         ASSERT_TRUE(reason.has_value());
         EXPECT_NE(reason->find("claimed by `worker-b`"), String::npos) << *reason;
-        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset.id()));
+        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset->id()));
     }
 
     /// The old owner commits first, without `SCHED-FENCE`: operation 5 accepts any version of the assignment.
     env.commitClaim(*old_claim, std::nullopt, &old_worker);
     EXPECT_TRUE(env.queue().empty());
-    EXPECT_EQ(env.blobsetState(old_claim->blobset.id()), "C");
+    EXPECT_EQ(env.blobsetState(old_claim->blobset->id()), "C");
     {
         auto session = env.zk();
-        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset.id());
+        const auto reason = MergeWorker::leaseLostReason(*session, env.paths, queued.name, new_worker.owner(), new_claim->blobset->id());
         ASSERT_TRUE(reason.has_value());
         EXPECT_NE(reason->find("gone"), String::npos) << *reason;
     }
 
     /// The new owner's commit fails on the consumed sources, and its blobset is abandoned.
     EXPECT_NE(errorCodeOf([&] { env.commitClaim(*new_claim, std::nullopt, &new_worker); }), 0);
-    EXPECT_EQ(env.blobsetState(new_claim->blobset.id()), "A");
+    EXPECT_EQ(env.blobsetState(new_claim->blobset->id()), "A");
     EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);
     env.assertCleanCatalog();
 }
@@ -1040,7 +1041,7 @@ TEST(OwnerSelfCleanup, ReleasesUntrackedClaims)
     ASSERT_TRUE(tracked.has_value());
     auto untracked = env.claim(*env.registry, queue[1]);
     ASSERT_TRUE(untracked.has_value());
-    const UUID untracked_blobset = untracked->blobset.id();
+    const UUID untracked_blobset = untracked->blobset->id();
     /// The worker gives up on the claim without releasing it (a lost release, or a claim applied late).
     untracked.reset();
     EXPECT_FALSE(env.registry->ownRecords()->isClaimTracked(env.paths.root, queue[1].name));
@@ -1067,8 +1068,341 @@ TEST(OwnerSelfCleanup, ReleasesUntrackedClaims)
     EXPECT_FALSE(released->assignment.isClaimed());
     EXPECT_EQ(released->assignment.attempts, 1u);
     EXPECT_TRUE(readMergeAssignment(*session, env.paths, queue[2].name)->assignment.isOwnedBy(other.owner()));
-    EXPECT_EQ(env.blobsetState(tracked->blobset.id()), "W");
+    EXPECT_EQ(env.blobsetState(tracked->blobset->id()), "W");
 
     /// A second pass finds nothing to do.
     EXPECT_EQ(cleanup.run().claims_released, 0u);
+}
+
+
+namespace
+{
+
+/// A selector that proposes a whole-part TTL drop of every unexcluded active part of the first partition.
+MergeScheduler::Selector wholePartTTLDropOfOnePartition()
+{
+    return [](const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded) -> std::optional<MergeAssignment>
+    {
+        auto assignment = SchedulerEnv::allPartsOfOnePartition()(state, excluded);
+        if (assignment)
+        {
+            assignment->type = MergeAssignmentType::Ttl;
+            assignment->merge_type = MergeType::TTLDrop;
+        }
+        return assignment;
+    };
+}
+
+MergeSchedulerRoundResult ttlRound(SchedulerEnv & env)
+{
+    EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    return env.scheduler.runRound(
+        *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), wholePartTTLDropOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max());
+}
+
+/// `M-PART-DROP` of a claimed whole-part TTL drop, as `MergeSharedCatalogTask::commitTTLDrop` issues it.
+DropCommitResult commitTTLDrop(SchedulerEnv & env, const MergeClaim & claim, std::optional<String> candidate)
+{
+    DropCommitRequest request;
+    request.kind = DropCommitRequest::Kind::Parts;
+    request.root = env.root;
+    request.table_root = env.paths.root;
+    request.issuer_node = env.registry->nodeId();
+    request.issuer_incarnation = env.registry->incarnation();
+    request.commit_id = UUIDHelpers::generateV4();
+    request.parts = claim.assignment.source_parts;
+    request.assignment_name = claim.name;
+    request.assignment_basis = claim.assignment.commitBasis();
+    request.assignment_partitions = {claim.assignment.base_partition_id};
+    request.scheduler_candidate_path = std::move(candidate);
+    request.replace_kind = CatalogReplaceKind::Ttl;
+    auto result = DropCommit(std::move(request), env.getter(), *env.tailer, /*max_retries=*/ 5).run();
+    EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    return result;
+}
+
+size_t attemptCount(const SchedulerEnv & env)
+{
+    auto session = env.harness.newSession().first;
+    return session->getChildren(CatalogPaths::nodeAttemptsPath(env.root, env.registry->nodeId())).size();
+}
+
+CatalogLogHeader lastHeader(const SchedulerEnv & env)
+{
+    auto session = env.harness.newSession().first;
+    auto entries = session->getChildren(env.paths.log());
+    std::sort(entries.begin(), entries.end());
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+    {
+        const String data = session->get(env.paths.log() + "/" + *it);
+        if (catalogLogEntryKind(data) == CatalogLogEntryKind::Header)
+            return CatalogLogHeader::parse(data);
+    }
+    throw Exception(ErrorCodes::ABORTED, "No header in the log");
+}
+
+}
+
+/// Work item `P5.2`: the TTL fields of a part node (protocol Appendix A): the flags byte with the table TTL bounds, the
+/// full TTL infos and the default codec round-trips; a node with only the bounds is encoded as before; unknown flags
+/// and empty flagged strings are rejected.
+TEST(SharedCatalogMergeTtl, PartRecordTTLFields)
+{
+    CatalogPartRecord record;
+    record.part_uuid = scmt_test::makeUUID("ttl-part");
+    record.partition_id = "p";
+    record.rows = 3;
+    record.bytes = 30;
+    record.has_ttl = true;
+    record.ttl_min_sec = 100;
+    record.ttl_max_sec = 200;
+    record.manifest_blobset = scmt_test::makeUUID("ttl-bs");
+    record.blobsets.push_back(record.manifest_blobset);
+
+    const String bounds_only = record.serialize();
+    EXPECT_EQ(CatalogPartRecord::parse(bounds_only), record);
+
+    record.ttl_infos = R"({"table":{"min":100,"max":200},"recompression":[{"name":"x","min":100,"max":200}]})";
+    record.default_codec = "CODEC(LZ4)";
+    const String full = record.serialize();
+    EXPECT_EQ(CatalogPartRecord::parse(full), record);
+    EXPECT_EQ(full.size(), bounds_only.size() + 1 + record.ttl_infos.size() + 1 + record.default_codec.size());
+
+    /// The flags byte is followed by 37 bytes here: the projection count, the storage type, the creation time, the
+    /// manifest blobset (16), the manifest checksum, and the blobset list (a count and one UUID).
+    CatalogPartRecord plain = record;
+    plain.has_ttl = false;
+    plain.ttl_infos.clear();
+    plain.default_codec.clear();
+    const String plain_data = plain.serialize();
+    const size_t flags_offset = plain_data.size() - 37 - 1;
+    ASSERT_EQ(plain_data[flags_offset], 0);
+    for (UInt8 bad : {UInt8(8), UInt8(0x80)})
+    {
+        String corrupted = plain_data;
+        corrupted[flags_offset] = static_cast<char>(bad);
+        EXPECT_EQ(errorCodeOf([&] { CatalogPartRecord::parse(corrupted); }), ErrorCodes::CORRUPTED_DATA);
+    }
+}
+
+/// Work item `P5.2`: an assignment that writes no data (`TTL` with merge type `TTLDrop`) is claimed without a blobset;
+/// any other claim has one, and a blobset never comes without an owner or with a whole-part drop.
+TEST(SharedCatalogMergeTtl, AssignmentWithoutBlobset)
+{
+    MergeAssignment a;
+    a.type = MergeAssignmentType::Ttl;
+    a.merge_type = MergeType::TTLDrop;
+    a.partition_id = "p";
+    a.base_partition_id = "p";
+    a.result_part_name = "p_1_2_1";
+    a.source_parts = {scmt_test::makeUUID("s1"), scmt_test::makeUUID("s2")};
+    a.owner = NodeOwner{.node = "n1", .incarnation = 1, .process = "proc"};
+    a.owner_attempt = 1;
+    EXPECT_TRUE(a.writesNoData());
+    EXPECT_EQ(MergeAssignment::parse(a.serialize()).serialize(), a.serialize());
+
+    MergeAssignment with_blobset = a;
+    with_blobset.blobset = scmt_test::makeUUID("bs");
+    EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(with_blobset.serialize()); }), ErrorCodes::CORRUPTED_DATA);
+
+    MergeAssignment delete_merge = a;
+    delete_merge.merge_type = MergeType::TTLDelete;
+    EXPECT_FALSE(delete_merge.writesNoData());
+    EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(delete_merge.serialize()); }), ErrorCodes::CORRUPTED_DATA);
+
+    MergeAssignment merge = a;
+    merge.type = MergeAssignmentType::Merge;
+    merge.merge_type = MergeType::Regular;
+    EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(merge.serialize()); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+/// Work item `P5.2`, protocol sections 7.3 and 11.5: a whole-part TTL drop is claimed without `M-INTENT` (no blobset, no
+/// attempt), and its commit removes the parts and the assignment and appends `REPLACE_PARTS {kind: ttl}` without a
+/// result; nothing is left for GC but the dropped parts' references.
+TEST(SharedCatalogMergeTtl, WholePartDropCommit)
+{
+    SchedulerEnv env;
+    const UUID u1 = env.insertPart("ttl-a", "p");
+    const UUID u2 = env.insertPart("ttl-b", "p");
+    const UUID other = env.insertPart("ttl-other", "q");
+
+    const auto round = ttlRound(env);
+    ASSERT_EQ(round.assigned, 1u);
+    const auto queue = env.queue();
+    ASSERT_EQ(queue.size(), 1u);
+    EXPECT_TRUE(queue[0].assignment.writesNoData());
+
+    const size_t attempts_before = attemptCount(env);
+    auto claim = env.claim(*env.registry, queue[0]);
+    ASSERT_TRUE(claim.has_value());
+    EXPECT_FALSE(claim->blobset.has_value());
+    EXPECT_EQ(attemptCount(env), attempts_before);
+    {
+        const auto current = env.queue();
+        ASSERT_EQ(current.size(), 1u);
+        EXPECT_TRUE(current[0].assignment.isOwnedBy(env.registry->owner()));
+        EXPECT_FALSE(current[0].assignment.blobset.has_value());
+        auto session = env.zk();
+        EXPECT_FALSE(MergeWorker::leaseLostReason(*session, env.paths, claim->name, env.registry->owner(), std::nullopt).has_value());
+    }
+
+    /// The local executor commits in the leader role (`SCHED-FENCE`).
+    commitTTLDrop(env, *claim, env.election->candidatePath());
+    const auto state = env.tailer->stateSnapshot();
+    EXPECT_FALSE(state.findActivePart(u1));
+    EXPECT_FALSE(state.findActivePart(u2));
+    EXPECT_TRUE(state.findActivePart(other));
+    EXPECT_TRUE(env.queue().empty());
+    {
+        auto session = env.zk();
+        EXPECT_FALSE(session->exists(env.paths.part(u1)));
+        EXPECT_FALSE(session->exists(env.paths.part(u2)));
+    }
+    const auto header = lastHeader(env);
+    EXPECT_EQ(header.type, CatalogLogGroupType::ReplaceParts);
+    EXPECT_EQ(header.replace_kind, CatalogReplaceKind::Ttl);
+    EXPECT_EQ(header.part_count, 0u);
+    EXPECT_EQ(header.assignment, claim->name);
+    EXPECT_EQ(header.source_parts.size(), 2u);
+    EXPECT_EQ(attemptCount(env), attempts_before);
+    env.assertCleanCatalog();
+}
+
+/// Work item `P5.2`, protocol section 7.3: the commit of a whole-part TTL drop checks the fences of the assignment's
+/// basis without bumping them, and every failure is definitive: a range drop after the basis, a cancelled assignment, a
+/// lost scheduler leadership, or a part merged meanwhile. Nothing is removed by a failed drop.
+TEST(SharedCatalogMergeTtl, WholePartDropFailures)
+{
+    /// A range drop after the basis: `FENCE-CHECK` fails.
+    {
+        SchedulerEnv env;
+        env.insertPart("f-a", "p");
+        env.insertPart("f-b", "p");
+        ASSERT_EQ(ttlRound(env).assigned, 1u);
+        auto claim = env.claim(*env.registry, env.queue()[0]);
+        ASSERT_TRUE(claim.has_value());
+
+        DropCommitRequest range;
+        range.kind = DropCommitRequest::Kind::Range;
+        range.root = env.root;
+        range.table_root = env.paths.root;
+        range.issuer_node = env.registry->nodeId();
+        range.issuer_incarnation = env.registry->incarnation();
+        range.commit_id = UUIDHelpers::generateV4();
+        range.partitions = {"p"};
+        DropCommit(std::move(range), env.getter(), *env.tailer, 5).run();
+        EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+        const auto fence_before = env.tailer->stateSnapshot().rangeFenceVersion("p");
+        EXPECT_EQ(errorCodeOf([&] { commitTTLDrop(env, *claim, std::nullopt); }), ErrorCodes::ABORTED);
+        /// The parts' records are still there (GC collects them after the range drop); the assignment too.
+        auto session = env.zk();
+        for (const auto & source : claim->assignment.source_parts)
+            EXPECT_TRUE(session->exists(env.paths.part(source)));
+        EXPECT_EQ(env.queue().size(), 1u);
+        EXPECT_EQ(env.tailer->stateSnapshot().rangeFenceVersion("p"), fence_before);
+        env.assertCleanCatalog();
+    }
+
+    /// The assignment was cancelled: the removal of the assignment fails.
+    {
+        SchedulerEnv env;
+        const UUID u1 = env.insertPart("c-a", "p");
+        const UUID u2 = env.insertPart("c-b", "p");
+        ASSERT_EQ(ttlRound(env).assigned, 1u);
+        const auto queued = env.queue()[0];
+        auto claim = env.claim(*env.registry, queued);
+        ASSERT_TRUE(claim.has_value());
+        env.harness.writer_zk->remove(env.paths.mergeQueue() + "/" + claim->name);
+        EXPECT_EQ(errorCodeOf([&] { commitTTLDrop(env, *claim, std::nullopt); }), ErrorCodes::ABORTED);
+        const auto state = env.tailer->stateSnapshot();
+        EXPECT_TRUE(state.findActivePart(u1));
+        EXPECT_TRUE(state.findActivePart(u2));
+        env.assertCleanCatalog();
+    }
+
+    /// The local executor lost the scheduler leadership: `SCHED-FENCE` fails.
+    {
+        SchedulerEnv env;
+        const UUID u1 = env.insertPart("l-a", "p");
+        env.insertPart("l-b", "p");
+        ASSERT_EQ(ttlRound(env).assigned, 1u);
+        auto claim = env.claim(*env.registry, env.queue()[0]);
+        ASSERT_TRUE(claim.has_value());
+        const String candidate = *env.election->candidatePath();
+        env.harness.writer_zk->remove(candidate);
+        EXPECT_EQ(errorCodeOf([&] { commitTTLDrop(env, *claim, candidate); }), ErrorCodes::ABORTED);
+        EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(u1));
+        EXPECT_EQ(env.queue().size(), 1u);
+        env.assertCleanCatalog();
+    }
+
+    /// A source was consumed by another commit (an old owner's merge of the same parts): the record removal fails and
+    /// the drop never removes the merged part instead.
+    {
+        SchedulerEnv env;
+        env.insertPart("m-a", "p");
+        env.insertPart("m-b", "p");
+        ASSERT_EQ(ttlRound(env).assigned, 1u);
+        auto claim = env.claim(*env.registry, env.queue()[0]);
+        ASSERT_TRUE(claim.has_value());
+
+        DropCommitRequest part_drop;
+        part_drop.kind = DropCommitRequest::Kind::Parts;
+        part_drop.root = env.root;
+        part_drop.table_root = env.paths.root;
+        part_drop.issuer_node = env.registry->nodeId();
+        part_drop.issuer_incarnation = env.registry->incarnation();
+        part_drop.commit_id = UUIDHelpers::generateV4();
+        part_drop.parts = {claim->assignment.source_parts[1]};
+        DropCommit(std::move(part_drop), env.getter(), *env.tailer, 5).run();
+        EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+        EXPECT_NE(errorCodeOf([&] { commitTTLDrop(env, *claim, std::nullopt); }), 0);
+        EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(claim->assignment.source_parts[0]));
+        EXPECT_EQ(env.queue().size(), 1u);
+        /// The scheduler cancels the stale assignment and recomputes (design section 5.5).
+        EXPECT_EQ(ttlRound(env).cancelled, 1u);
+        env.assertCleanCatalog();
+    }
+}
+
+/// Work item `P5.2`: `M-RELEASE` of a claim without a blobset is operation 1 alone; the claim can be taken again, and
+/// the self-cleanup releases such a claim of this process when nobody tracks it.
+TEST(SharedCatalogMergeTtl, ReleaseClaimWithoutBlobset)
+{
+    SchedulerEnv env;
+    env.insertPart("r-a", "p");
+    env.insertPart("r-b", "p");
+    ASSERT_EQ(ttlRound(env).assigned, 1u);
+    const auto queued = env.queue()[0];
+    auto claim = env.claim(*env.registry, queued);
+    ASSERT_TRUE(claim.has_value());
+    {
+        auto session = env.zk();
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, claim->name, env.registry->owner(), std::nullopt, "boom", 0),
+            MergeReleaseResult::Released);
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, claim->name, env.registry->owner(), std::nullopt, "boom", 0),
+            MergeReleaseResult::Nothing);
+    }
+    claim.reset();
+    auto current = env.queue();
+    ASSERT_EQ(current.size(), 1u);
+    EXPECT_FALSE(current[0].assignment.isClaimed());
+    EXPECT_EQ(current[0].assignment.attempts, 1u);
+
+    /// Claimed again and dropped by the tracker: the self-cleanup releases it.
+    auto again = env.claim(*env.registry, current[0]);
+    ASSERT_TRUE(again.has_value());
+    again.reset();
+    {
+        OwnerSelfCleanup cleanup(env.root, env.registry->owner(), env.registry->ownRecords(), env.getter(), env.log);
+        EXPECT_EQ(cleanup.run().claims_released, 1u);
+    }
+    current = env.queue();
+    ASSERT_EQ(current.size(), 1u);
+    EXPECT_FALSE(current[0].assignment.isClaimed());
+    EXPECT_EQ(current[0].assignment.attempts, 2u);
+    env.assertCleanCatalog();
 }

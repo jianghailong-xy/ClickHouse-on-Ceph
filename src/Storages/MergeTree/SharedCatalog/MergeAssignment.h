@@ -98,6 +98,11 @@ struct MergeAssignment
     CatalogCommitBasis commitBasis() const;
 
     bool isClaimed() const { return owner.has_value(); }
+
+    /// A whole-part TTL drop (work item `P5.2`): a `TTL` assignment of merge type `TTLDrop`, which writes no data. Its
+    /// claim has no blobset (`M-CLAIM` without `M-INTENT`, protocol section 11.5), and its commit is `M-PART-DROP` with
+    /// the removal of the assignment (protocol section 7.3).
+    bool writesNoData() const { return type == MergeAssignmentType::Ttl && merge_type == MergeType::TTLDrop; }
     bool isOwnedBy(const NodeOwner & process) const;
 };
 
@@ -162,15 +167,17 @@ struct MergeClaim
     String name;
     /// The version of the assignment after the claim.
     int32_t version = 0;
-    /// The assignment as claimed: with `owner`, `owner_attempt` and `blobset` set.
+    /// The assignment as claimed: with `owner`, `owner_attempt` and `blobset` set (`blobset` only if it writes data).
     MergeAssignment assignment;
-    Blobset blobset;
+    /// The blobset the result is written into; none for an assignment that writes no data (`writesNoData`).
+    std::optional<Blobset> blobset;
     OwnRecordTracker::HandlePtr tracking;
 };
 
 /// `M-CLAIM` (protocol section 11.5), by a worker: `set T/merges/queue/{a} v{x} {owner: (n, incarnation, process,
 /// attempt), blobset: b}` and the operations of `M-INTENT` for `b`, in one `multi`. The claim and the attempt are
-/// tracked from before the `multi` is sent (protocol section 8.3).
+/// tracked from before the `multi` is sent (protocol section 8.3). An assignment that writes no data (`writesNoData`) is
+/// claimed without a blobset and without `M-INTENT`.
 ///
 /// Returns nullopt if operation 1 fails (`ZBADVERSION`, `ZNONODE`: claimed by another worker, reassigned, or cancelled;
 /// skip it). An unknown outcome is resolved as protocol section 3.7 says: read the assignment after `sync`; our owner
@@ -212,7 +219,7 @@ MergeReleaseResult releaseMergeClaim(
     const CatalogTablePaths & paths,
     const String & name,
     const NodeOwner & owner,
-    const UUID & blobset,
+    const std::optional<UUID> & blobset,
     const String & exception,
     UInt64 not_before_ms);
 
@@ -223,7 +230,7 @@ MergeReleaseResult releaseMergeClaimWithRetries(
     const CatalogTablePaths & paths,
     const String & name,
     const NodeOwner & owner,
-    const UUID & blobset,
+    const std::optional<UUID> & blobset,
     const String & exception,
     UInt64 not_before_ms,
     size_t max_retries,

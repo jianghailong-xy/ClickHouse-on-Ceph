@@ -1767,6 +1767,9 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
 
     MergeTreePartInfo result_info;
     bool first = true;
+    /// Whether every source's rows TTL has expired (`MergeTask::isRowsTTLExpired` over the catalog records).
+    const time_t now = ::time(nullptr);
+    bool all_rows_expired = true;
     for (const auto & prop : choice.range)
     {
         const CatalogPartRecord * record = parts_collector->findRecord(prop.info);
@@ -1800,7 +1803,16 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
         assignment.source_parts.push_back(record->part_uuid);
         assignment.estimated_bytes += record->bytes;
         assignment.estimated_rows += record->rows;
+        if (!record->has_ttl || static_cast<time_t>(record->ttl_max_sec) > now)
+            all_rows_expired = false;
     }
+
+    /// A whole-part TTL drop (work item `P5.2`, design section 5.5): an assignment that writes no data and commits
+    /// `M-PART-DROP` of its sources. Only where `MergeTask` would drop every row without reading them (a table with only
+    /// an unconditional rows TTL, every source expired); any other `TTLDrop` choice is executed as a TTL merge, whose
+    /// result, if it has no rows, is committed as a drop as well.
+    if (choice.merge_type == MergeType::TTLDrop && !(metadata_snapshot->hasOnlyRowsTTL() && all_rows_expired))
+        assignment.merge_type = MergeType::TTLDelete;
     ++result_info.level;
     assignment.result_part_name = result_info.getPartNameV1();
     /// Small merges first (design section 8.5).
@@ -1921,6 +1933,21 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         LOG_DEBUG(log, "Not claiming merge assignment {}: {}", queued.name, *reason);
         return nullptr;
     }
+    if (assignment.writesNoData())
+    {
+        /// A whole-part TTL drop removes rows without reading them: every source's rows TTL must have expired by the
+        /// clock of this node too (the scheduler judged it by its own). Not yet: claim it later.
+        const time_t now = ::time(nullptr);
+        for (const auto & source : assignment.source_parts)
+        {
+            const CatalogPartRecord * record = state.findActivePart(source);
+            if (!record->has_ttl || static_cast<time_t>(record->ttl_max_sec) > now)
+            {
+                LOG_DEBUG(log, "Not claiming the whole-part TTL drop {} yet: the rows TTL of part {} has not expired", queued.name, source);
+                return nullptr;
+            }
+        }
+    }
 
     const ContextPtr effective_context = query_context ? query_context : getContext();
     const size_t max_retries = effective_context->getSettingsRef()[Setting::insert_keeper_max_retries];
@@ -1985,7 +2012,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         try
         {
             releaseMergeClaimWithRetries(
-                get_zookeeper, catalog_node->root(), *catalog_paths, claim->name, *claim->assignment.owner, claim->blobset.id(),
+                get_zookeeper, catalog_node->root(), *catalog_paths, claim->name, *claim->assignment.owner, claim->assignment.blobset,
                 message, /*not_before_ms=*/ 0, max_retries, log.load());
         }
         catch (...)

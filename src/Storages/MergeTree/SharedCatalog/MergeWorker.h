@@ -84,11 +84,11 @@ public:
         const CatalogTablePaths & paths,
         const String & name,
         const NodeOwner & owner,
-        const UUID & blobset);
+        const std::optional<UUID> & blobset);
 
     /// The pure part of `leaseLostReason`, for tests.
     static std::optional<String> leaseLostReason(
-        const std::optional<QueuedMergeAssignment> & current, const NodeOwner & owner, const UUID & blobset);
+        const std::optional<QueuedMergeAssignment> & current, const NodeOwner & owner, const std::optional<UUID> & blobset);
 
     /// The Keeper time of the last GC round (the `mtime` of `R/gc/clock`, `M-GC-CLOCK`) read after `sync`, against
     /// which the scheduler judges the heartbeats of owners (protocol section 8.4). 0 if the clock does not exist, which

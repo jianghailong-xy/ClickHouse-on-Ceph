@@ -290,11 +290,11 @@ void OwnerSelfCleanup::cleanupClaim(
     const auto assignment = MergeAssignment::parse(data);
     /// Unclaimed, or claimed by another incarnation or process (of this node too): the scheduler decides on those by
     /// owner liveness (protocol sections 8.4, 11.5).
-    if (!assignment.isOwnedBy(owner) || !assignment.blobset)
+    if (!assignment.isOwnedBy(owner) || (!assignment.blobset && !assignment.writesNoData()))
         return;
 
     /// `M-RELEASE` (protocol section 11.5) of a claim nobody uses: the assignment can be claimed again.
-    if (releaseMergeClaim(zk, root, paths, name, owner, *assignment.blobset, ABANDON_REASON, /*not_before_ms=*/ 0)
+    if (releaseMergeClaim(zk, root, paths, name, owner, assignment.blobset, ABANDON_REASON, /*not_before_ms=*/ 0)
         == MergeReleaseResult::Released)
     {
         ++stats.claims_released;

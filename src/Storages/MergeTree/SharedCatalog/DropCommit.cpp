@@ -116,6 +116,19 @@ DropCommit::DropCommit(DropCommitRequest request_, ZooKeeperGetter get_zookeeper
     {
         if (request.parts.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop needs at least one part");
+        if (request.assignment_name.has_value() != request.assignment_basis.has_value()
+            || request.assignment_name.has_value() != !request.assignment_partitions.empty()
+            || (request.assignment_name && request.assignment_name->empty()))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop of an assignment needs its name, its basis and its partitions");
+        if (request.scheduler_candidate_path && (!request.assignment_name || request.scheduler_candidate_path->empty()))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Only the local executor of an assignment drops parts in the scheduler's role");
+        if (request.replace_kind != CatalogReplaceKind::DropPart && request.replace_kind != CatalogReplaceKind::Ttl)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop is of kind drop_part or ttl");
+        if ((request.replace_kind == CatalogReplaceKind::Ttl) != request.assignment_name.has_value())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop has kind ttl if and only if it executes an assignment");
+        std::sort(request.assignment_partitions.begin(), request.assignment_partitions.end());
+        request.assignment_partitions.erase(
+            std::unique(request.assignment_partitions.begin(), request.assignment_partitions.end()), request.assignment_partitions.end());
         std::sort(request.parts.begin(), request.parts.end());
         if (std::adjacent_find(request.parts.begin(), request.parts.end()) != request.parts.end())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop lists a part more than once");
@@ -136,7 +149,7 @@ CatalogState DropCommit::syncedState()
     return state;
 }
 
-void DropCommit::buildOps(const CatalogState & state, const ZooKeeperWithFaultInjection & zookeeper)
+void DropCommit::buildOps(const CatalogState * state, const ZooKeeperWithFaultInjection & zookeeper)
 {
     ops.clear();
     op_kinds.clear();
@@ -144,7 +157,9 @@ void DropCommit::buildOps(const CatalogState & state, const ZooKeeperWithFaultIn
     new_fence_versions.clear();
     new_table_fence_version = 0;
 
-    const CatalogCommitBasis basis = state.commitBasis();
+    if (static_cast<bool>(state) == request.assignment_basis.has_value())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A drop is built either on an applied state or on the basis of its assignment");
+    const CatalogCommitBasis basis = state ? state->commitBasis() : *request.assignment_basis;
     basis_position = basis.position;
 
     const auto add = [&](Coordination::RequestPtr op, OpKind kind)
@@ -186,20 +201,31 @@ void DropCommit::buildOps(const CatalogState & state, const ZooKeeperWithFaultIn
     }
     else
     {
+        /// 0. The local executor of a `TTL` assignment commits in the scheduler leader's role: `SCHED-FENCE`.
+        if (request.scheduler_candidate_path)
+            add(zkutil::makeCheckRequest(*request.scheduler_candidate_path, -1), OpKind::SchedulerFence);
+
         /// 1. `remove T/parts/{s_i} v0` for every part; the first one is the guard.
         header.type = CatalogLogGroupType::ReplaceParts;
-        header.replace_kind = CatalogReplaceKind::DropPart;
+        header.replace_kind = request.replace_kind;
+        header.assignment = request.assignment_name.value_or("");
         for (const auto & part_uuid : request.parts)
         {
-            const auto * record = state.findActivePart(part_uuid);
-            if (!record)
-                throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
-                    "Part {} is not active in the catalog of {} at position {}: it was merged, dropped or detached",
-                    part_uuid, paths.root, basis.position);
+            if (state)
+            {
+                const auto * record = state->findActivePart(part_uuid);
+                if (!record)
+                    throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
+                        "Part {} is not active in the catalog of {} at position {}: it was merged, dropped or detached",
+                        part_uuid, paths.root, basis.position);
+                check_partitions.push_back(basePartitionIdOf(*record));
+            }
             add(zkutil::makeRemoveRequest(paths.part(part_uuid), 0), OpKind::PartRemove);
             header.source_parts.push_back(part_uuid);
-            check_partitions.push_back(basePartitionIdOf(*record));
         }
+        /// With an assignment, the partitions of its parts at its basis (the scheduler chose them there).
+        if (!state)
+            check_partitions = request.assignment_partitions;
         std::sort(check_partitions.begin(), check_partitions.end());
         check_partitions.erase(std::unique(check_partitions.begin(), check_partitions.end()), check_partitions.end());
 
@@ -208,20 +234,27 @@ void DropCommit::buildOps(const CatalogState & state, const ZooKeeperWithFaultIn
         appendFenceCheck(checks, zookeeper, paths, basis, check_partitions);
         for (size_t i = 0; i < checks.size(); ++i)
             add(std::move(checks[i]), i + 1 == checks.size() ? OpKind::TableFenceCheck : OpKind::FenceCheck);
+
+        /// 3. With an assignment: `remove T/merges/queue/{a}`, at any version, as `M-MERGE` does (protocol section 7.2):
+        /// the old owner of a reassigned assignment can still commit, and then the new owner fails on the parts.
+        if (request.assignment_name)
+            add(zkutil::makeRemoveRequest(paths.mergeQueue() + "/" + *request.assignment_name, -1), OpKind::AssignmentRemove);
     }
 
-    /// 2. (3. for `M-PART-DROP`) The group; nothing else of the `multi` creates anything under `T/log`.
+    /// 2. (4. for `M-PART-DROP`) The group; nothing else of the `multi` creates anything under `T/log`.
     add(zkutil::makeCreateRequest(paths.logEntryPrefix(), header.serialize(), zkutil::CreateMode::PersistentSequential), OpKind::LogHeader);
 
-    guard_path = ops.front()->getPath();
-    switch (op_kinds.front())
+    /// The guard is the first operation after the role guard (protocol section 3.5).
+    const size_t guard_index = op_kinds.front() == OpKind::SchedulerFence ? 1 : 0;
+    guard_path = ops.at(guard_index)->getPath();
+    switch (op_kinds.at(guard_index))
     {
         case OpKind::FenceCreate:
             guard_version.reset();
             break;
         case OpKind::FenceSet:
         case OpKind::TableFenceSet:
-            guard_version = dynamic_cast<const Coordination::SetRequest &>(*ops.front()).version;
+            guard_version = dynamic_cast<const Coordination::SetRequest &>(*ops[guard_index]).version;
             break;
         case OpKind::PartRemove:
             guard_version = 0;
@@ -234,8 +267,10 @@ void DropCommit::buildOps(const CatalogState & state, const ZooKeeperWithFaultIn
 void DropCommit::rebuildOnNewBasis(const ZooKeeperWithFaultInjection & zookeeper)
 {
     const UInt64 old_basis = basis_position;
+    if (request.assignment_basis)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The drop of an assignment is never rebuilt on a new basis");
     const auto state = syncedState();
-    buildOps(state, zookeeper);
+    buildOps(&state, zookeeper);
     ++new_bases;
     LOG_INFO(log, "Rebuilt the drop {} on the new basis {} (was {})", request.commit_id, basis_position, old_basis);
 }
@@ -284,7 +319,15 @@ DropCommitResult DropCommit::run()
     SCOPE_EXIT_SAFE(tailer.unregisterCommitId(request.commit_id));
 
     const CatalogWriteId write_id = request.kind == DropCommitRequest::Kind::Range ? CatalogWriteId::MDropRange : CatalogWriteId::MPartDrop;
-    buildOps(syncedState(), *get_zookeeper());
+    if (request.assignment_basis)
+    {
+        buildOps(nullptr, *get_zookeeper());
+    }
+    else
+    {
+        const auto state = syncedState();
+        buildOps(&state, *get_zookeeper());
+    }
     /// The basis is taken; another node may commit before the `multi` is sent (a lagging committer, design section 5.5).
     FailPointInjection::pauseFailPoint(FailPoints::scmt_drop_after_basis);
 
@@ -298,6 +341,9 @@ DropCommitResult DropCommit::run()
     bool need_new_basis = false;
     /// Set when a part record could not be removed: after the log check, the drop raises `NO_SUCH_DATA_PART`.
     std::optional<String> consumed_part;
+    /// Set on a definitive failure of the drop of an assignment (work item `P5.2`): after the log check, it raises.
+    std::optional<String> assignment_failure;
+    const bool fixed_basis = request.assignment_basis.has_value();
     /// `scmt_m_drop_range_late` (fault-injection test plan, section 3.2): the first `multi` is held back as a lost copy
     /// and sent only after the commit is resolved, where it must fail on the fence it bumps.
     std::optional<Coordination::Requests> late_copy;
@@ -323,7 +369,10 @@ DropCommitResult DropCommit::run()
                     /// Step 4: the lost copy can no longer apply; the log decides whether it did. Otherwise the guard was
                     /// changed by another commit: a concurrent range drop, or a commit that consumed or detached the part.
                     check_log = true;
-                    need_new_basis = true;
+                    if (fixed_basis)
+                        assignment_failure = fmt::format("its part {} was removed by another commit", guard_path);
+                    else
+                        need_new_basis = true;
                 }
                 else
                 {
@@ -342,6 +391,10 @@ DropCommitResult DropCommit::run()
                 }
                 check_log = false;
             }
+
+            if (assignment_failure)
+                throw Exception(ErrorCodes::ABORTED, "The TTL drop {} of merge assignment {} failed definitively: {}",
+                    request.commit_id, request.assignment_name.value_or(""), *assignment_failure);
 
             if (consumed_part)
                 throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
@@ -405,6 +458,18 @@ DropCommitResult DropCommit::run()
         if (code == Coordination::Error::ZNONODE && (kind == OpKind::TableFenceSet || kind == OpKind::TableFenceCheck || kind == OpKind::LogHeader))
             throw Exception(ErrorCodes::ABORTED, "{} does not exist: the table is being purged", failed_path);
 
+        /// Operation 0: the local executor lost the scheduler leadership; operation 3: the assignment was cancelled.
+        /// Definitive (protocol section 7.3), after the log check if a lost copy may have applied.
+        if ((kind == OpKind::SchedulerFence && code == Coordination::Error::ZNONODE)
+            || (kind == OpKind::AssignmentRemove && code == Coordination::Error::ZNONODE))
+        {
+            check_log = lost_copy_possible;
+            assignment_failure = kind == OpKind::SchedulerFence
+                ? fmt::format("the scheduler leadership fence {} failed: the leadership was lost", failed_path)
+                : fmt::format("the assignment {} no longer exists: it was cancelled", failed_path);
+            continue;
+        }
+
         const bool conflict
             = (kind == OpKind::FenceCreate && code == Coordination::Error::ZNODEEXISTS)
             || ((kind == OpKind::FenceSet || kind == OpKind::TableFenceSet) && code == Coordination::Error::ZBADVERSION)
@@ -431,6 +496,13 @@ DropCommitResult DropCommit::run()
         {
             /// Never retried against a merged part: that would drop rows that were not asked for (protocol section 7.3).
             consumed_part = failed_path;
+            continue;
+        }
+
+        if (fixed_basis)
+        {
+            /// The fence of the assignment's basis moved (a range drop after it): definitive, the scheduler cancels it.
+            assignment_failure = fmt::format("a range drop after its basis {} moved {} ({})", basis_position, failed_path, code);
             continue;
         }
 

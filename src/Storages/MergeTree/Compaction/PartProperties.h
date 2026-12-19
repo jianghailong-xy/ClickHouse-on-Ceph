@@ -15,6 +15,7 @@ namespace DB
 {
 
 class IMergeTreeDataPart;
+struct MergeTreeDataPartTTLInfos;
 using MergeTreeDataPartPtr = std::shared_ptr<const IMergeTreeDataPart>;
 
 struct StorageInMemoryMetadata;
@@ -77,5 +78,22 @@ PartProperties buildPartProperties(
     const StorageMetadataPtr & metadata_snapshot,
     const StoragePolicyPtr & storage_policy,
     time_t current_time);
+
+/// The TTL properties of a part from its TTL infos; shared by `buildPartProperties` and by the parts collector of
+/// `SharedCatalogMergeTree`, which has the TTL infos from the catalog record of the part (work item `P5.2`).
+std::optional<PartProperties::GeneralTTLInfo> buildGeneralTTLInfo(
+    const StorageMetadataPtr & metadata_snapshot, const MergeTreeDataPartTTLInfos & ttl_infos);
+
+/// `current_codec` is the description of the part's default codec (`getRecompressionCodecDescription`), or nullopt
+/// when it is not known exactly: then the part is always reconsidered for recompression.
+std::optional<PartProperties::RecompressTTLInfo> buildRecompressTTLInfo(
+    const StorageMetadataPtr & metadata_snapshot,
+    const MergeTreeDataPartTTLInfos & ttl_infos,
+    const std::optional<std::string> & current_codec,
+    time_t current_time);
+
+/// The description of the default codec of `part` as the recompression selector compares it, or nullopt when the
+/// codec is not known exactly (`IMergeTreeDataPart::default_codec_is_approximate`).
+std::optional<std::string> getRecompressionCodecDescription(const IMergeTreeDataPart & part);
 
 }

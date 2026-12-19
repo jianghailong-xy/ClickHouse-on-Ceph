@@ -70,7 +70,7 @@ VectorWithMemoryTracking<const QueuedMergeAssignment *> MergeWorker::claimable(
 }
 
 std::optional<String> MergeWorker::leaseLostReason(
-    const std::optional<QueuedMergeAssignment> & current, const NodeOwner & owner, const UUID & blobset)
+    const std::optional<QueuedMergeAssignment> & current, const NodeOwner & owner, const std::optional<UUID> & blobset)
 {
     if (!current)
         return String("the assignment is gone (cancelled, or committed by an earlier owner)");
@@ -89,7 +89,7 @@ std::optional<String> MergeWorker::leaseLostReason(
     const CatalogTablePaths & paths,
     const String & name,
     const NodeOwner & owner,
-    const UUID & blobset)
+    const std::optional<UUID> & blobset)
 {
     return leaseLostReason(readMergeAssignment(zk, paths, name), owner, blobset);
 }

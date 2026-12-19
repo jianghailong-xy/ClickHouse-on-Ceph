@@ -22,6 +22,11 @@ namespace
 
 constexpr UInt8 FORMAT_VERSION_U8 = static_cast<UInt8>(CATALOG_FORMAT_VERSION);
 
+/// The TTL flags of a part node.
+constexpr UInt8 PART_TTL_BOUNDS = 1;
+constexpr UInt8 PART_TTL_INFOS = 2;
+constexpr UInt8 PART_TTL_DEFAULT_CODEC = 4;
+
 void putVarUint(String & out, UInt64 value)
 {
     /// LEB128.
@@ -442,12 +447,19 @@ String CatalogPartRecord::serialize() const
     putVarUint(out, layout_version);
     putVarUint(out, rows);
     putVarUint(out, bytes);
-    out.push_back(static_cast<char>(has_ttl ? 1 : 0));
+    /// The TTL flags (protocol Appendix A): bit 0, the table TTL bounds; bit 1, the TTL infos; bit 2, the default codec.
+    const UInt8 ttl_flags = static_cast<UInt8>((has_ttl ? PART_TTL_BOUNDS : 0) | (ttl_infos.empty() ? 0 : PART_TTL_INFOS)
+        | (default_codec.empty() ? 0 : PART_TTL_DEFAULT_CODEC));
+    out.push_back(static_cast<char>(ttl_flags));
     if (has_ttl)
     {
         putU32LE(out, ttl_min_sec);
         putU32LE(out, ttl_max_sec);
     }
+    if (!ttl_infos.empty())
+        putString(out, ttl_infos);
+    if (!default_codec.empty())
+        putString(out, default_codec);
     putVarUint(out, projections.size());
     for (const auto & projection : projections)
         putString(out, projection);
@@ -484,11 +496,26 @@ CatalogPartRecord CatalogPartRecord::parse(std::string_view data)
     record.layout_version = reader.varUint();
     record.rows = reader.varUint();
     record.bytes = reader.varUint();
-    record.has_ttl = reader.u8() != 0;
+    const UInt8 ttl_flags = reader.u8();
+    if (ttl_flags & ~(PART_TTL_BOUNDS | PART_TTL_INFOS | PART_TTL_DEFAULT_CODEC))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: unknown TTL flags {}", static_cast<Int32>(ttl_flags));
+    record.has_ttl = (ttl_flags & PART_TTL_BOUNDS) != 0;
     if (record.has_ttl)
     {
         record.ttl_min_sec = reader.u32LE();
         record.ttl_max_sec = reader.u32LE();
+    }
+    if (ttl_flags & PART_TTL_INFOS)
+    {
+        record.ttl_infos = reader.string();
+        if (record.ttl_infos.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: empty TTL infos with their flag set");
+    }
+    if (ttl_flags & PART_TTL_DEFAULT_CODEC)
+    {
+        record.default_codec = reader.string();
+        if (record.default_codec.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: empty default codec with its flag set");
     }
     UInt64 projections_count = reader.varUint();
     record.projections.reserve(projections_count);

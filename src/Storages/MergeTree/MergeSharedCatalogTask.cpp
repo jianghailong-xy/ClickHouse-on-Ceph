@@ -12,12 +12,14 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/PartLog.h>
+#include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
@@ -172,6 +174,11 @@ bool MergeSharedCatalogTask::executeStep()
         {
             try
             {
+                if (dropsWholeParts())
+                {
+                    state = State::NEED_FINISH;
+                    return true;
+                }
                 checkLease();
                 if (merge_task->execute())
                     return true;
@@ -191,7 +198,10 @@ bool MergeSharedCatalogTask::executeStep()
         {
             try
             {
-                finish();
+                if (dropsWholeParts())
+                    finishTTLDrop();
+                else
+                    finish();
                 state = State::SUCCESS;
                 return false;
             }
@@ -248,10 +258,20 @@ void MergeSharedCatalogTask::prepare()
 
     result_part_uuid = UUIDHelpers::generateV4();
 
-    /// The blobset of the claim: `M-CLAIM` created it with the operations of `M-INTENT` (protocol section 11.5).
     if (!merge_entry->claim)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge of {} has no claimed assignment", future_part->name);
-    blobset.emplace(merge_entry->claim->blobset);
+    /// A whole-part TTL drop writes nothing: no blobset, no `MergeTask` (work item `P5.2`).
+    if (dropsWholeParts())
+    {
+        if (merge_entry->claim->blobset)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The whole-part TTL drop {} was claimed with a blobset", merge_entry->claim->name);
+        return;
+    }
+
+    /// The blobset of the claim: `M-CLAIM` created it with the operations of `M-INTENT` (protocol section 11.5).
+    if (!merge_entry->claim || !merge_entry->claim->blobset)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge of {} has no claimed assignment with a blobset", future_part->name);
+    blobset.emplace(*merge_entry->claim->blobset);
 
     /// The assignment is claimed and nothing is written yet (fault-injection hook of work item `P2.2`).
     FailPointInjection::pauseFailPoint(FailPoints::scmt_merge_after_claim);
@@ -309,7 +329,7 @@ void MergeSharedCatalogTask::checkLease()
     {
         auto zk = get_zookeeper();
         lost = SharedCatalog::MergeWorker::leaseLostReason(
-            *zk, *storage.catalog_paths, claim.name, *claim.assignment.owner, claim.blobset.id());
+            *zk, *storage.catalog_paths, claim.name, *claim.assignment.owner, claim.assignment.blobset);
     }
     catch (const Coordination::Exception & e)
     {
@@ -331,6 +351,43 @@ void MergeSharedCatalogTask::finish()
     new_part = merge_task->takeResultPart();
     new_part->is_temp = false;
     new_part->uuid = result_part_uuid;
+
+    if (new_part->rows_count == 0 && isTTLMergeType(future_part->merge_type))
+    {
+        /// The TTL removed every row: drop the sources instead of adding an empty part (protocol section 7.3; upstream
+        /// adds the empty part and removes it later, `clearEmptyParts`). The blobset holds only the empty part and is
+        /// abandoned after the commit: no part refers to it (rule R1).
+        const UInt64 position = commitTTLDrop();
+        LOG_DEBUG(log, "The TTL merge of {} removed every row: committed M-PART-DROP of its {} sources at catalog position {}",
+            future_part->name, merge_entry->source_uuids.size(), position);
+
+        merge_task.reset();
+        new_part.reset();
+        bool abandoned_blobset = false;
+        try
+        {
+            abandoned_blobset = SharedCatalog::InsertCommit::abandonOwn(
+                get_zookeeper, storage.catalog_node->root(), *blobset, "the TTL merge result has no rows", max_retries, log,
+                ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, fmt::format("Cannot abandon blobset {} of the empty TTL merge result", blobset->id()));
+        }
+        if (!abandoned_blobset)
+        {
+            /// Untracked from here: the self-cleanup abandons the `writing` blobset of this process (protocol section 8.3).
+            /// It is never `committed`: no `M-MERGE` was sent for it.
+            blobset.reset();
+            merge_entry->claim.reset();
+            storage.catalog_node->registry().ownRecords()->notifyUnknownOutcome();
+        }
+
+        if (!std::exchange(part_log_written, true))
+            write_part_log({});
+        merge_entry->finalize();
+        return;
+    }
 
     /// Seals the manifest so `getManifestChecksum` and `manifestKey` are final before `M-MERGE`.
     new_part->getDataPartStorage().commitTransaction();
@@ -354,12 +411,7 @@ void MergeSharedCatalogTask::finish()
     record.layout_version = merge_entry->basis.layout_version;
     record.rows = new_part->rows_count;
     record.bytes = new_part->getBytesOnDisk();
-    if (new_part->ttl_infos.table_ttl.min)
-    {
-        record.has_ttl = true;
-        record.ttl_min_sec = static_cast<UInt32>(new_part->ttl_infos.table_ttl.min);
-        record.ttl_max_sec = static_cast<UInt32>(new_part->ttl_infos.table_ttl.max);
-    }
+    SharedCatalogPartsCollector::fillCatalogTTLFields(record, *new_part, *metadata_snapshot);
     for (const auto & [projection_name, _] : new_part->getProjectionParts())
         record.projections.push_back(projection_name);
     record.storage_type = CatalogPartStorageType::PlainObject;
@@ -419,6 +471,62 @@ void MergeSharedCatalogTask::finish()
     merge_entry->finalize();
 }
 
+bool MergeSharedCatalogTask::dropsWholeParts() const
+{
+    return merge_entry && merge_entry->claim && merge_entry->claim->assignment.writesNoData();
+}
+
+UInt64 MergeSharedCatalogTask::commitTTLDrop()
+{
+    using namespace SharedCatalog;
+
+    const auto & node = *storage.catalog_node;
+    node.checkNotZombie();
+    auto & tailer = storage.getTailer();
+
+    /// Protocol section 7.3 with the assignment: the parts' records removed at version 0, the fences of the
+    /// assignment's basis checked (not bumped), the assignment removed, `REPLACE_PARTS {kind: ttl}` without a result.
+    DropCommitRequest request;
+    request.kind = DropCommitRequest::Kind::Parts;
+    request.root = node.root();
+    request.table_root = storage.catalog_paths->root;
+    request.issuer_node = node.registry().nodeId();
+    request.issuer_incarnation = node.registry().incarnation();
+    request.commit_id = UUIDHelpers::generateV4();
+    request.parts = merge_entry->source_uuids;
+    request.assignment_name = merge_entry->claim->name;
+    request.assignment_basis = merge_entry->basis;
+    request.assignment_partitions = {merge_entry->base_partition_id};
+    if (!merge_entry->scheduler_candidate_path.empty())
+        request.scheduler_candidate_path = merge_entry->scheduler_candidate_path;
+    request.replace_kind = CatalogReplaceKind::Ttl;
+
+    DropCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
+    const auto result = commit.run();
+    committed.store(true, std::memory_order_release);
+
+    tailer.notify();
+    const auto wait = tailer.waitForPosition(result.position, APPLY_OWN_MERGE_TIMEOUT_MS);
+    if (wait != CatalogWaitResult::Reached)
+    {
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The TTL drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            storage.getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
+    }
+    storage.syncWorkingSet();
+    return result.position;
+}
+
+void MergeSharedCatalogTask::finishTTLDrop()
+{
+    const UInt64 position = commitTTLDrop();
+    LOG_DEBUG(log, "Committed the whole-part TTL drop of {} parts ({}) of table {} at catalog position {}",
+        merge_entry->source_uuids.size(), future_part->name, storage.getStorageID().getNameForLogs(), position);
+    if (!std::exchange(part_log_written, true))
+        write_part_log({});
+    merge_entry->finalize();
+}
+
 void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) noexcept
 {
     if (!merge_entry || !merge_entry->claim || committed.load(std::memory_order_acquire) || abandoned.exchange(true, std::memory_order_acq_rel))
@@ -444,7 +552,7 @@ void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) no
             auto zk = zk_getter();
             SharedCatalog::releaseMergeClaim(
                 *zk, storage.catalog_node->root(), *storage.catalog_paths, claim.name, *claim.assignment.owner,
-                claim.blobset.id(), exception, /*not_before_ms=*/ 0);
+                claim.assignment.blobset, exception, /*not_before_ms=*/ 0);
             released = true;
             LOG_INFO(log, "Released merge assignment {} (M-RELEASE): {}", claim.name, exception);
 
@@ -462,7 +570,8 @@ void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) no
     }
     catch (...)
     {
-        tryLogCurrentException(log, fmt::format("Cannot release merge assignment {} (blobset {})", claim.name, claim.blobset.id()));
+        tryLogCurrentException(log, fmt::format("Cannot release merge assignment {} (blobset {})", claim.name,
+            claim.assignment.blobset ? DB::toString(*claim.assignment.blobset) : String("none")));
     }
 
     if (!released && storage.catalog_node)
