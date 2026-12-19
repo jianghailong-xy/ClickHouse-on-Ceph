@@ -4,7 +4,7 @@
 # no-fasttest: needs Keeper.
 #
 # P1.23: encrypted object-storage disks are rejected both when creating a `SharedCatalogMergeTree` table
-# (directly or beneath a `cache` disk) and when `CatalogNode` GC resolves a blobset's disk (`BAD_ARGUMENTS`,
+# (directly or above a `cache` disk) and when `CatalogNode` GC resolves a blobset's disk (`BAD_ARGUMENTS`,
 # leaving the blobset record and backing object files intact).
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -52,8 +52,8 @@ echo "$out1" | grep -q "SUPPORT_IS_DISABLED" && echo "create_encrypted_refused=1
 
 out2=$($CLICKHOUSE_CLIENT -q "
     CREATE TABLE scmt_enc_cached (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k
-    SETTINGS disk = disk(name = '${cache_disk}', type = 'cache', path = '${cache_path}', max_size = '16Mi', max_file_segment_size = '4Mi',
-        disk = disk(name = '${enc_disk2}', type = 'encrypted', key = '1234567812345678',
+    SETTINGS disk = disk(name = '${enc_disk2}', type = 'encrypted', key = '1234567812345678',
+        disk = disk(name = '${cache_disk}', type = 'cache', path = '${cache_path}', max_size = '16Mi', max_file_segment_size = '4Mi',
             disk = disk(name = '${raw_disk2}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${blob_path2}')))
 " 2>&1 || true)
 echo "$out2" | grep -q "SUPPORT_IS_DISABLED" && echo "create_cached_encrypted_refused=1" || echo "create_cached_encrypted_refused=0 ($out2)"
@@ -86,6 +86,10 @@ EOF
 
 cat > "$work_dir/node2/config.xml" <<EOF
 <clickhouse>
+    <logger>
+        <level>warning</level>
+        <console>1</console>
+    </logger>
     <zookeeper>
         <node>
             <host>${keeper_host}</host>
@@ -97,6 +101,10 @@ cat > "$work_dir/node2/config.xml" <<EOF
         <root>${isolated_root}</root>
         <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2</node_id>
         <gc_leader_eligible>1</gc_leader_eligible>
+        <gc>
+            <interval_ms>0</interval_ms>
+            <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+        </gc>
     </shared_catalog>
     <custom_local_disks_base_directory>${CLICKHOUSE_DISKS_FILES}</custom_local_disks_base_directory>
     <storage_configuration>
@@ -119,7 +127,7 @@ ${CLICKHOUSE_BINARY} local --config-file "$work_dir/node1/config.xml" --path "$w
     CREATE DATABASE d ENGINE = Atomic;
     CREATE TABLE d.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_enc_gc_disk';
     INSERT INTO d.t SETTINGS async_insert = 0, insert_keeper_fault_injection_probability = 0 SELECT number FROM numbers(10);
-    DROP TABLE d.t SYNC;
+    TRUNCATE TABLE d.t;
 "
 
 blobsets_before=$("${keeper_client[@]}" -q "ls '${isolated_root}/blobsets'" | wc -w)
