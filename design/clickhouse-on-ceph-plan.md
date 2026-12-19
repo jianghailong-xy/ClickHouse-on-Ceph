@@ -64,8 +64,13 @@ Entry: P0 exit, except that `P1.1`, `P1.2`, `P1.5`, and `P1.11` may start earlie
 
 Exit:
 
-- [ ] Stateless suite passes through the new engine-replacement option, with a reviewed allow-list of unsupported
+- [x] Stateless suite passes through the new engine-replacement option, with a reviewed allow-list of unsupported
       features; the allow-list has an owner and a count that is tracked per week.
+      Delivered by `P1.23` (2026-12-19): `tests/scmt_allowlist.txt` (`2,845` fail-closed entries: `868` `non-goal`,
+      `1,977` scheduled for `P1.10`/`P2.6`–`P2.8`/`P4`/`P5.1`–`P5.6`, startup counts printed by
+      `tests/clickhouse-test`), `18,600` passed across all 10 randomized MinIO shards with `0` failed and `0`
+      unreplaced `*MergeTree` catches (`17/17` on `local_blob_storage`, `120/120` native x3, `223/223` gtests).
+      `rados` and ASan execution are tracked in `P3.3`; allow-list burn-down continues in `P1.10`, `P2.11`, `P5.7`.
 - [ ] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
       checksums exact (no lost or duplicated rows).
 - [ ] A query longer than `old_parts_lifetime` completes while GC collects around it.
