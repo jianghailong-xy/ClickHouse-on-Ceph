@@ -323,7 +323,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
 | P5.1 | Projections: projection file lists in manifests, merges and mutations of projections | `PartManifest.*`, `DataPartStorageFromManifest.*` | P2 exit | M, 1.5 | `sql` |
-| P5.2 | TTL: `TTL` assignments, whole-part TTL drops as empty `REPLACE_PARTS` with fence checks, recompression | `MergeScheduler.*`, `Compaction/` | P2.3 | M, 2 | `sql` |
+| P5.2 | TTL: `TTL` assignments, whole-part TTL drops as empty `REPLACE_PARTS` with fence checks, recompression. As done: the catalog record carries the TTL infos and default codec for the selectors (`Compaction/`), the whole-part drop is `M-PART-DROP` with the assignment (`DropCommit`, `MergeSharedCatalogTask`); tests `06300_scmt_ttl`, `SharedCatalogMergeTtl.*` | `MergeScheduler.*`, `Compaction/` | P2.3 | M, 2 | `sql` |
 | P5.3 | `DETACH` / `ATTACH PART` and `PARTITION` as catalog operations (`detached` record state) | `StorageSharedCatalogMergeTree.cpp`, `CatalogState.*` | P2 exit | M, 2 | `sql` |
 | P5.4 | `ATTACH` / `REPLACE PARTITION FROM` as multi-step operations; copy across tenants and Keeper clusters | `MultiStepOperation.*` | P1.20, P5.3 | M, 2.5 | `sql`, failpoints |
 | P5.5 | `BACKUP` / `RESTORE`: copying backup first, then in-place with `backup-<id>` references; database backup carries the full statement | `src/Backups/`, `MultiStepOperation.*`, `DatabaseReplicated.cpp` | P1.20, P2.7 | L, 4 | `sql` / `sh` with a `local_blob_storage` backup destination |

@@ -203,6 +203,14 @@ struct CatalogPartRecord
     bool has_ttl = false;
     UInt32 ttl_min_sec = 0;
     UInt32 ttl_max_sec = 0;
+    /// The full TTL infos of the part: the text of its `ttl.txt` (`MergeTreeDataPartTTLInfos::write`), empty when the
+    /// part has nothing to store there. With it the scheduler runs every TTL selector (rows, `WHERE`, `GROUP BY`,
+    /// columns, recompression) over the applied state without reading manifests (work item `P5.2`).
+    String ttl_infos;
+    /// The description of the part's default codec, formatted in one line as the recompression selector compares it
+    /// (`getFullCodecDescription`), when the table has a `RECOMPRESS` TTL and the codec is known exactly; empty
+    /// otherwise, which the selector treats as unknown (work item `P5.2`).
+    String default_codec;
     VectorWithMemoryTracking<String> projections;
     CatalogPartStorageType storage_type = CatalogPartStorageType::PlainObject;
     UInt64 creation_time_sec = 0;

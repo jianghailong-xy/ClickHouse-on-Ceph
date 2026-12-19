@@ -179,6 +179,12 @@ void hashPartRecord(SipHash & hash, const CatalogPartRecord & part)
         hash.update(part.ttl_min_sec);
         hash.update(part.ttl_max_sec);
     }
+    /// Hashed only when present, so the digest of a record without them is the same as before work item `P5.2`.
+    if (!part.ttl_infos.empty() || !part.default_codec.empty())
+    {
+        hashString(hash, part.ttl_infos);
+        hashString(hash, part.default_codec);
+    }
     hash.update(static_cast<UInt64>(part.projections.size()));
     for (const auto & projection : part.projections)
         hashString(hash, projection);

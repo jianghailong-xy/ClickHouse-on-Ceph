@@ -69,6 +69,16 @@ struct DropCommitRequest
 
     /// `Parts`: the parts to drop, by UUID; they must be active at the basis.
     VectorWithMemoryTracking<UUID> parts;
+
+    /// `Parts` for a claimed `TTL` assignment that drops whole parts (work item `P5.2`, protocol section 7.3): the
+    /// assignment's name, removed by the commit; its basis, which is fixed (a failure is definitive, and the scheduler
+    /// decides again); the base partitions of its parts, whose fences are checked; and the group kind `ttl`. The local
+    /// executor of `merges_executor = 'local'` also sets `scheduler_candidate_path` (`SCHED-FENCE`), as for `M-MERGE`.
+    std::optional<String> assignment_name;
+    std::optional<CatalogCommitBasis> assignment_basis;
+    VectorWithMemoryTracking<String> assignment_partitions;
+    std::optional<String> scheduler_candidate_path;
+    CatalogReplaceKind replace_kind = CatalogReplaceKind::DropPart;
 };
 
 struct DropCommitResult
@@ -100,10 +110,15 @@ struct DropCommitResult
 /// else can fail: a range drop checks nothing that inserts or merges change, so it is never starved by them. The parts'
 /// records are not removed: GC collects them (design section 5.5).
 ///
-/// `M-PART-DROP` (section 7.3), without an assignment and outside the scheduler's role, so without `SCHED-FENCE`:
+/// `M-PART-DROP` (section 7.3):
+///  0. for the local executor of a `TTL` assignment only: `SCHED-FENCE`;
 ///  1. per part `remove T/parts/{s_i} v0`; the first one is the one-shot guard;
 ///  2. `FENCE-CHECK(Q)` of the partitions of the parts, with the versions of the basis;
-///  3. `GROUP(REPLACE_PARTS {sources, kind: drop_part};)`.
+///  3. with an assignment: `remove T/merges/queue/{a}`;
+///  4. `GROUP(REPLACE_PARTS {sources, assignment, kind: drop_part or ttl};)`.
+/// `DROP PART` has no assignment and is issued outside the scheduler's role, so without `SCHED-FENCE`. With an
+/// assignment (a whole-part TTL drop) the basis is the assignment's and every failure is definitive: the scheduler
+/// cancels the stale assignment and recomputes the TTL drops (design section 5.5).
 /// `ZNONODE` or `ZBADVERSION` on 1: the part was merged, collected after a range drop, or detached meanwhile; it raises
 /// `NO_SUCH_DATA_PART` and never drops a merged part instead. A failure of 2: a range drop after the basis; the commit
 /// is rebuilt on a new basis, where the covered part is no longer active, which raises `NO_SUCH_DATA_PART`.
@@ -152,11 +167,13 @@ private:
         FenceCheck,
         TableFenceCheck,
         LogHeader,
+        SchedulerFence,
+        AssignmentRemove,
     };
 
     /// Builds the `multi` on the applied state `state` (the basis). `Parts`: throws `NO_SUCH_DATA_PART` if a part is
-    /// not active in it.
-    void buildOps(const CatalogState & state, const ZooKeeperWithFaultInjection & zookeeper);
+    /// not active in it. With an assignment `state` is null: the basis is the assignment's.
+    void buildOps(const CatalogState * state, const ZooKeeperWithFaultInjection & zookeeper);
     /// Applies the log to its tip after `sync` and rebuilds the `multi` on the new applied state.
     void rebuildOnNewBasis(const ZooKeeperWithFaultInjection & zookeeper);
     CatalogState syncedState();

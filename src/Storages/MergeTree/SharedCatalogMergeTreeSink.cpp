@@ -6,6 +6,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/InsertDeduplication.h>
 #include <Interpreters/PartLog.h>
+#include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
@@ -290,12 +291,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 record.layout_version = basis->layout_version;
                 record.rows = part->rows_count;
                 record.bytes = part->getBytesOnDisk();
-                if (part->ttl_infos.table_ttl.min)
-                {
-                    record.has_ttl = true;
-                    record.ttl_min_sec = static_cast<UInt32>(part->ttl_infos.table_ttl.min);
-                    record.ttl_max_sec = static_cast<UInt32>(part->ttl_infos.table_ttl.max);
-                }
+                SharedCatalogPartsCollector::fillCatalogTTLFields(record, *part, *metadata_snapshot);
                 for (const auto & [projection_name, _] : part->getProjectionParts())
                     record.projections.push_back(projection_name);
                 record.storage_type = CatalogPartStorageType::PlainObject;

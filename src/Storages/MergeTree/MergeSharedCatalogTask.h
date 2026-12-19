@@ -67,6 +67,10 @@ using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 /// task checks that the claim is still its lease (`MergeWorker::leaseLostReason`) and stops early if not. Any failure, cancellation, or destruction before commit releases
 /// the claim (`M-RELEASE`), which also abandons the blobset while it is `writing`; an assignment that `OPTIMIZE`
 /// created for itself is then cancelled (`M-CANCEL`).
+///
+/// A whole-part TTL drop (a `TTL` assignment of merge type `TTLDrop`, claimed without a blobset) runs no `MergeTask`:
+/// it commits `M-PART-DROP` of its sources with the removal of the assignment (work item `P5.2`, protocol section 7.3).
+/// A TTL merge whose result has no rows commits the same way instead of adding an empty part, and abandons its blobset.
 class MergeSharedCatalogTask final : public IExecutableTask
 {
 public:
@@ -99,7 +103,13 @@ private:
     /// earlier owner) or the node is a zombie; checked at most every few seconds while the merge executes.
     void checkLease();
     void finish();
+    /// The commit of a whole-part TTL drop, and of a TTL merge whose result has no rows (work item `P5.2`): `M-PART-DROP`
+    /// of the sources with the removal of the assignment, kind `ttl` (protocol section 7.3). Returns the position.
+    UInt64 commitTTLDrop();
+    void finishTTLDrop();
     void releaseClaimIfUncommitted(const String & reason) noexcept;
+    /// Whether the claimed assignment is a whole-part TTL drop, which writes no data and runs no `MergeTask`.
+    bool dropsWholeParts() const;
     ContextMutablePtr createTaskContext() const;
 
     enum class State : uint8_t

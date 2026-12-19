@@ -4,6 +4,8 @@
 #include <Storages/MergeTree/Compaction/PartsCollectors/IPartsCollector.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 
+#include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
+
 #include <Common/MapWithMemoryTracking.h>
 
 namespace DB
@@ -19,6 +21,18 @@ public:
     ~SharedCatalogPartsCollector() override = default;
 
     static MergeTreePartInfo partInfoFromCatalogRecord(const SharedCatalog::CatalogPartRecord & record);
+
+    /// The TTL infos of the record (`ttl_infos`, the text of `ttl.txt` with its format header); throws on malformed text.
+    static MergeTreeDataPartTTLInfos parseCatalogTTLInfos(const SharedCatalog::CatalogPartRecord & record);
+
+    /// Fills the TTL fields of the catalog record of `part`: the table TTL bounds, the TTL infos, and, for a table with a
+    /// `RECOMPRESS` TTL, the default codec (work item `P5.2`). The infos and the codec are stored only for tables with a
+    /// TTL, so the records of other tables do not grow.
+    static void fillCatalogTTLFields(
+        SharedCatalog::CatalogPartRecord & record, const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata);
+
+    /// `IMergeTreeDataPart::checkAllTTLCalculated` over TTL infos from the catalog.
+    static bool allTTLCalculated(const StorageInMemoryMetadata & metadata, const MergeTreeDataPartTTLInfos & ttl_infos, UInt64 rows);
 
     static PartProperties buildPartPropertiesFromCatalogRecord(
         const SharedCatalog::CatalogPartRecord & record,
