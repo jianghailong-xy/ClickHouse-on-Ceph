@@ -58,3 +58,36 @@ TEST(MergeTreeDataPartTTLInfos, OnlyAppliedTimesRoundTrip)
     EXPECT_EQ(read_infos.delete_ttl_applied_at, infos.delete_ttl_applied_at);
     EXPECT_EQ(read_infos.recompression_ttl_applied_at, infos.recompression_ttl_applied_at);
 }
+
+TEST(MergeTreeDataPartTTLInfos, SignedExtendedTimestampsRoundTrip)
+{
+    MergeTreeDataPartTTLInfos infos;
+    infos.columns_ttl["str"].updateZeroAsNever(-2174774400);
+    infos.columns_ttl["never"].updateZeroAsNever(0);
+    infos.table_ttl.update(-2174774400);
+    infos.table_ttl.update(6314112000);
+    infos.rows_where_ttl["w"].update(-2174774400);
+
+    WriteBufferFromOwnString out;
+    infos.write(out);
+    out.finalize();
+
+    ReadBufferFromString in(out.str());
+    assertString("ttl format version: 1\n", in);
+    MergeTreeDataPartTTLInfos read_infos;
+    read_infos.read(in);
+
+    ASSERT_TRUE(read_infos.columns_ttl.contains("str"));
+    EXPECT_EQ(read_infos.columns_ttl.at("str").min, -2174774400);
+    EXPECT_EQ(read_infos.columns_ttl.at("str").max, 0);
+    ASSERT_TRUE(read_infos.columns_ttl.contains("never"));
+    EXPECT_EQ(read_infos.columns_ttl.at("never").min, 0);
+    EXPECT_EQ(read_infos.columns_ttl.at("never").max, MergeTreeDataPartTTLInfo::NEVER);
+    EXPECT_EQ(read_infos.table_ttl.min, -2174774400);
+    EXPECT_EQ(read_infos.table_ttl.max, 6314112000);
+    ASSERT_TRUE(read_infos.rows_where_ttl.contains("w"));
+    EXPECT_EQ(read_infos.rows_where_ttl.at("w").min, -2174774400);
+    EXPECT_EQ(read_infos.rows_where_ttl.at("w").max, 0);
+    EXPECT_EQ(read_infos.part_min_ttl, -2174774400);
+    EXPECT_EQ(read_infos.part_max_ttl, 6314112000);
+}

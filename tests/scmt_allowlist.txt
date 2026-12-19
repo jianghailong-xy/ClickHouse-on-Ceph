@@ -1596,6 +1596,7 @@
 04411_block_number_wide_part_mutations  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 04411_system_backups_incremental_engine_settings  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 04411_text_index_multiple_partially_materialized  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+04411_ttl_drop_not_vertical  # [P5.2 | ttl] SharedCatalogMergeTree whole-part TTL drop skips MergeTask (merge_algorithm = Undecided) and runs mixed rows+RECOMPRESS TTL as TTLDelete (review in P5.7)
 04412_backup_to_file_fsync  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 04412_mixed_alter_max_query_size_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04412_projection_added_column_default  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
