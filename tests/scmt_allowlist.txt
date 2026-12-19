@@ -2141,6 +2141,7 @@
 05234_constraint_repeated_name_legacy_metadata  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05234_constraint_scalar_subquery_over_distributed  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05234_lwu_lock_released_after_throwing_update  # [P2.8 | lightweight-updates] Lightweight updates / patch parts are deferred to work item P2.8
+05234_parallel_replicas_in_subquery_read_analyzed_once  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05234_restore_duplicate_definition_secret_mask  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 05234_streaming_queries_watermark_limit  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05235_alter_comment_column_alias_subcolumn  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
