@@ -66,13 +66,13 @@ $CLICKHOUSE_CLIENT -q "
 "
 check "after DROP PART and DROP PARTITION"
 
-$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
-$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
 check "after GC rounds"
 
 $CLICKHOUSE_CLIENT -q "TRUNCATE TABLE scmt_check"
 $CLICKHOUSE_CLIENT $settings -q "INSERT INTO scmt_check SELECT 1000 + number, number % 3 FROM numbers(30)"
-$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
+$CLICKHOUSE_CLIENT -q "SYSTEM SCMT GC"
 check "after TRUNCATE, an insert and a GC round"
 
 $CLICKHOUSE_CLIENT $drop_settings -q "DROP TABLE scmt_check"

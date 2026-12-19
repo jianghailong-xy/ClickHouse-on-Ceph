@@ -323,6 +323,37 @@ TEST(CatalogPartRecord, RoundTrip)
     EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
 }
 
+TEST(CatalogPartRecord, NonExplicitRangeNonZeroLevelRoundTrip)
+{
+    CatalogPartRecord record;
+    record.part_uuid = makeUUID("part-level");
+    record.partition_id = "2026-12";
+    record.bucket = 1;
+    record.kind = CatalogPartKind::Regular;
+    record.has_explicit_range = false;
+    record.level = 3;
+    record.metadata_version = 7;
+    record.layout_version = 2;
+    record.rows = 42;
+    record.bytes = 1024;
+    record.storage_type = CatalogPartStorageType::PlainObject;
+    record.creation_time_sec = 1765000000;
+    record.manifest_blobset = makeUUID("manifest-level");
+    record.manifest_checksum = 0xCAFE;
+    record.blobsets = {makeUUID("bs-level")};
+
+    const String serialized_level_3 = record.serialize();
+    const CatalogPartRecord parsed = CatalogPartRecord::parse(serialized_level_3);
+    EXPECT_EQ(parsed, record);
+    EXPECT_FALSE(parsed.has_explicit_range);
+    EXPECT_EQ(parsed.level, 3U);
+    EXPECT_EQ(parsed.metadata_version, 7ULL);
+    EXPECT_EQ(parsed.layout_version, 2ULL);
+
+    record.level = 0;
+    EXPECT_NE(record.serialize(), serialized_level_3);
+}
+
 /// The block range, level and data version derived from the sequence number for groups that add parts without an
 /// explicit range (protocol sections 3.1 and 5.1).
 TEST(CatalogPartRecord, DeriveFromSequence)

@@ -292,6 +292,55 @@ TEST(CatalogState, FullLifecycleAllGroupTypes)
     EXPECT_EQ(basis.rangeFenceVersion("never-dropped"), std::nullopt);
 }
 
+TEST(CatalogState, PreservesNonZeroLevelWithoutExplicitRange)
+{
+    CatalogState state;
+
+    auto create_hdr = makeHeader(CatalogLogGroupType::CreateTable, "c0");
+    create_hdr.metadata = "CREATE TABLE t (x UInt64) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    state.applyGroup(0, create_hdr);
+
+    /// `ADD_PARTS` with `has_explicit_range = false` and `level = 1` (e.g. `optimize_on_insert = 1`),
+    /// round-tripped through serialization just as a tailer reads it from Keeper.
+    auto add_hdr = makeHeader(CatalogLogGroupType::AddParts, "c1");
+    add_hdr.part_count = 1;
+    add_hdr.committing_blobset = makeUUID("bs-add");
+    auto added = makePart("p-add", "202612");
+    added.has_explicit_range = false;
+    added.level = 1;
+    const auto added_parsed = CatalogPartRecord::parse(added.serialize());
+    ASSERT_FALSE(added_parsed.has_explicit_range);
+    ASSERT_EQ(added_parsed.level, 1U);
+    state.applyGroup(1, add_hdr, std::array{added_parsed});
+
+    const auto * active_added = state.findActivePart(added.part_uuid);
+    ASSERT_NE(active_added, nullptr);
+    EXPECT_EQ(active_added->min_block, 4ULL);
+    EXPECT_EQ(active_added->max_block, 4ULL);
+    EXPECT_EQ(active_added->data_version, 4ULL);
+    EXPECT_EQ(active_added->level, 1U);
+
+    /// `DROP_RANGE` replacement part with `has_explicit_range = false` and `level = 2`.
+    auto drop_hdr = makeHeader(CatalogLogGroupType::DropRange, "c2");
+    drop_hdr.part_count = 1;
+    drop_hdr.fence_versions = {{"202612", 1}};
+    auto repl = makePart("p-repl", "202612");
+    repl.has_explicit_range = false;
+    repl.level = 2;
+    const auto repl_parsed = CatalogPartRecord::parse(repl.serialize());
+    ASSERT_FALSE(repl_parsed.has_explicit_range);
+    ASSERT_EQ(repl_parsed.level, 2U);
+    state.applyGroup(3, drop_hdr, std::array{repl_parsed});
+
+    EXPECT_EQ(state.findActivePart(added.part_uuid), nullptr);
+    const auto * active_repl = state.findActivePart(repl.part_uuid);
+    ASSERT_NE(active_repl, nullptr);
+    EXPECT_EQ(active_repl->min_block, 8ULL);
+    EXPECT_EQ(active_repl->max_block, 8ULL);
+    EXPECT_EQ(active_repl->data_version, 8ULL);
+    EXPECT_EQ(active_repl->level, 2U);
+}
+
 TEST(CatalogState, SnapshotRoundTripAndSequenceBeyondTenDigits)
 {
     /// Initialize from a snapshot past 10^10 (where string order of entry names diverges from numeric order).
