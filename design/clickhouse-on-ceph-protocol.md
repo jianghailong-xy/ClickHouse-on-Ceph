@@ -446,7 +446,7 @@ The catalog record of a part (design §5.3), about 400–500 bytes: part UUID, p
 patch), block range (for `REPLACE_PARTS` results and patch parts; for the others the range follows from the node's
 sequence number), level (stored on every part node, including sequence-derived `ADD_PARTS` with `optimize_on_insert = 1`,
 `ATTACH`, and `DROP_RANGE` new parts), data version (when the block range is explicit), metadata version, layout version
-(the layout under which its data was written), rows, bytes, TTL infos, projection names, part storage type, creation
+(the layout under which its data was written), rows, bytes, TTL bounds, optional `ttl.txt` infos, optional default codec, projection names, part storage type, creation
 time, manifest key (`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`.
 
 ### 5.3 Applying groups
