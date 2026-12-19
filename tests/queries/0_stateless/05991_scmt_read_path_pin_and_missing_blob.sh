@@ -25,6 +25,17 @@ node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_node2"
 node2_id="${CLICKHOUSE_TEST_UNIQUE_NAME}-node2"
 rm -rf "$node_dir" "$disk_path"
 
+node2_job=""
+function cleanup()
+{
+    if [ -n "$node2_job" ]; then
+        kill "$node2_job" 2>/dev/null ||:
+        wait "$node2_job" 2>/dev/null ||:
+    fi
+    rm -rf "$node_dir" "$disk_path"
+}
+trap cleanup EXIT
+
 # The reads of the missing-blob check must reach the object storage, not a cache of the server. The columns cache is
 # pinned off as well: the randomized `use_columns_cache = 1` serves `src` from the read before the blob is removed.
 server_settings="use_query_cache = 0, use_uncompressed_cache = 0, use_page_cache_for_disks_without_file_cache = 0, use_page_cache_for_object_storage = 0, use_columns_cache = 0"
@@ -136,7 +147,15 @@ $CLICKHOUSE_CLIENT -q "SELECT src, count(), sum(k) FROM scmt_rp GROUP BY src ORD
 echo "-- a running query on the second node keeps its reader's pinned position"
 # The second node starts at the tip, which is the position of its own insert: the server commits nothing until the
 # reader shows the pin. The query sleeps 0.3 s for each of its 55 rows, about 16 seconds.
-node2 "SELECT sleepEachRow(0.3) FROM d.scmt_rp SETTINGS max_threads = 1, function_sleep_max_microseconds_per_block = 60000000 FORMAT Null; SELECT sleep(1) FORMAT Null;" &
+# Keep the process (and its ephemeral reader node) alive after the query without holding a pin on `d.scmt_rp`,
+# so `wait_node2_reader` can observe `pinned` catching up even under heavy parallel load; stop it right after.
+node2_keepalive_dir="$node_dir/data_keepalive"
+${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node2_keepalive_dir" -q "
+    CREATE DATABASE d ENGINE = Atomic;
+    ATTACH TABLE d.scmt_rp UUID '${uuid}' ${node2_definition};
+    SET async_insert = 0, insert_keeper_fault_injection_probability = 0;
+    SELECT sleepEachRow(0.3) FROM d.scmt_rp SETTINGS max_threads = 1, function_sleep_max_microseconds_per_block = 60000000 FORMAT Null;
+    SELECT sleepEachRow(0.2) FROM numbers(600) SETTINGS max_threads = 1, max_block_size = 1 FORMAT Null;" &
 node2_job=$!
 read -r pinned_at_start _ _ <<< "$(wait_node2_reader '[ "$pinned" -eq '"$position"' ]')"
 echo "pinned at the query's position: $([ "$pinned_at_start" == "$position" ] && echo 1 || echo "0 ($pinned_at_start, expected $position)")"
@@ -152,7 +171,10 @@ echo "while the query runs: pinned stays at the query's position: $([ "$pinned" 
 
 read -r pinned applied _ <<< "$(wait_node2_reader '[ "$pinned" -ge '"$new_position"' ]')"
 echo "after the query: pinned follows applied: $([ "$pinned" == "$applied" ] && echo 1 || echo "0 ($pinned, $applied)")"
-wait $node2_job
+kill "$node2_job" 2>/dev/null ||:
+wait "$node2_job" 2>/dev/null ||:
+node2_job=""
+rm -rf "$node2_keepalive_dir"
 
 echo "-- a missing blob: a retryable error, the part is not broken"
 $CLICKHOUSE_CLIENT -q "SELECT src, count(), sum(k) FROM scmt_rp GROUP BY src ORDER BY src SETTINGS ${server_settings}"
