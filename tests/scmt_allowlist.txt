@@ -1279,6 +1279,7 @@
 03919_attach_partition_all_intersecting_detached_parts  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 03919_json_lazy_type_hints_incompatible  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 03919_modify_nullable_statistics  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+03920_drop_db_hang_with_trx  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 03920_formatting_consistency  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 03920_replace_partition_mutation_race  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 03921_merge_tree_settings_readonly  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
@@ -1556,6 +1557,7 @@
 04338_text_index_codec_setting_change_merge  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04339_add_column_max_query_size  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04339_ast_fuzzer_replicated_ddl_metadata_transaction  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
+04339_implicit_transaction_ast_fuzzer_commit  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04339_system_backups_engine_settings  # [P5.5 | backup-restore] BACKUP/RESTORE data support is deferred to work item P5.5
 04340_timeseries_rename_digest_mismatch  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 04341_broken_mutation_part_log_flush  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
@@ -1707,6 +1709,7 @@
 04633_async_insert_select_distributed_secondary  # [P1.10 | async-insert] async insert sub-insert deduplication and block ID cleanup are deferred to P1.10
 04633_async_insert_select_freeze_race  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04633_async_insert_select_internal_sync  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
+04633_async_insert_select_transaction  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04635_deduplication_alias_hop_deduplicating_inner  # [P1.10 | async-insert] async insert multi-hash deduplication is deferred to work item P1.10
 04635_skip_empty_columns_rename_drop  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 04638_deduplication_alias_hop_insert_into_mv  # [P1.10 | async-insert] async insert multi-hash deduplication is deferred to work item P1.10
@@ -1919,6 +1922,7 @@
 05044_clear_column_materialized_by_merge  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05045_merge_tree_analyze_indexes_unknown_optimization  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
+05045_parallel_replicas_join_runtime_filter_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05045_totime_alter_payload_expression_consistency  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05046_creating_set_deduplication_abandoning_event  # [P1.10 | async-insert] async insert / multi-block deduplication behavior awaits P1.10
 05046_lwu_patch_partition_detach_attach  # [P2.8 | lightweight-updates] Lightweight updates / patch parts are deferred to work item P2.8

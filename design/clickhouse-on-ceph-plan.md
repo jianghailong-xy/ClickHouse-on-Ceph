@@ -66,9 +66,9 @@ Exit:
 
 - [x] Stateless suite passes through the new engine-replacement option, with a reviewed allow-list of unsupported
       features; the allow-list has an owner and a count that is tracked per week.
-      Delivered by `P1.23` (2026-12-19): `tests/scmt_allowlist.txt` (`2,868` fail-closed entries: `868` `non-goal`,
-      `2,000` scheduled for `P1.10`/`P2.6`–`P2.8`/`P4`/`P5.1`–`P5.6`, startup counts printed by
-      `tests/clickhouse-test`), verified post-merge on project tip `ee0b1b037428` by the full 10-shard randomized
+      Delivered by `P1.23` (2026-12-19): `tests/scmt_allowlist.txt` (`2,872` fail-closed entries: `871` `non-goal`,
+      `2,001` scheduled for `P1.10`/`P2.6`–`P2.8`/`P4`/`P5.1`–`P5.6`, startup counts printed by
+      `tests/clickhouse-test`), verified post-merge on project tip `344b87b381d1` by the full 10-shard randomized
       MinIO suite under `--replace-merge-tree-engine SharedCatalogMergeTree`, `local_blob_storage` SCMT tests,
       `*scmt*` tests x3 with and without `zookeeper_auth.xml`, and SharedCatalog/module gtests (exact counts and job
       IDs recorded in the `P1.23` completion evidence). `rados` and ASan execution are tracked in `P3.3`; allow-list

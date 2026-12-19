@@ -1601,11 +1601,12 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   backstop that fails the run if any non-replaced `*MergeTree` table slips through (catching `0` tests across all
   10 shards; negative control caught `1` test). Added a pre-sequential `SYSTEM SCMT GC` flush in
   `tests/clickhouse-test` when running `SharedCatalogMergeTree` with both parallel and sequential phases.
-- **Fail-closed allow-list.** Added `tests/scmt_allowlist.txt` (`2,868` entries, validated fail-closed by
+- **Fail-closed allow-list.** Added `tests/scmt_allowlist.txt` (`2,872` entries, validated fail-closed by
   `load_scmt_allowlist` with `--scmt-allowlist-mode=skip|check` and startup burn-down counts printed per phase and
-  feature): `868` `non-goal` entries plus `2,000` scheduled phase items (`P1.10`: `36`, `P2.6`: `424`, `P2.7`: `991`,
-  `P2.8`: `145`, `P4`: `86`, `P5.1`: `19`, `P5.2`: `17`, `P5.3`: `61`, `P5.4`: `66`, `P5.5`: `112`, `P5.6`: `43`;
-  `23` entries added for new upstream tests from the `f5392dc` sync in `ee0b1b037428`). Zero `*scmt*` entries are
+  feature): `871` `non-goal` entries plus `2,001` scheduled phase items (`P1.10`: `36`, `P2.6`: `424`, `P2.7`: `991`,
+  `P2.8`: `145`, `P4`: `87`, `P5.1`: `19`, `P5.2`: `17`, `P5.3`: `61`, `P5.4`: `66`, `P5.5`: `112`, `P5.6`: `43`;
+  `23` entries added for new upstream tests from the `f5392dc` sync in `ee0b1b037428`, plus `3` `non-goal`
+  transaction tests and `1` `P4` parallel-replicas test). Zero `*scmt*` entries are
   allow-listed.
 - **CI jobs and test configs.** Added 6 `JobConfigs.functional_tests_scmt_jobs` entries (`amd_release` and
   `amd_asan_ubsan`, `parallel 1/2`, `2/2`, and `sequential` over `s3` storage) in `ci/defs/job_configs.py`, wired in
@@ -1693,7 +1694,7 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   `SYSTEM DISABLE FAILPOINT` (`e1fb93733949`), kept `clickhouse-local` alive with an interruptible `sleepEachRow`
   loop in `05991_scmt_read_path_pin_and_missing_blob.sh` (`2f33913ec9ac`), reverted `--send_logs_level=fatal` on
   `SYSTEM SCMT GC` in `06008_scmt_catalog_check.sh` and `06213_scmt_catalog_check_merges.sh`, and added
-  `06300_scmt_transactions_refused` and `06301_scmt_encrypted_disk_refused`.
+  `06302_scmt_transactions_refused` (renumbered from `06300` after merging `P5.2`'s `06300_scmt_ttl`) and `06301_scmt_encrypted_disk_refused`.
 - **Verification.** Verified on the final merged HEAD (with `system.build_options` `GIT_HASH` matching `HEAD`) by the
   full 10-shard randomized MinIO stateless suite under `--replace-merge-tree-engine SharedCatalogMergeTree`,
   SharedCatalog and module `unit_tests_dbms` gtests (including `CatalogPartRecord.NonExplicitRangeNonZeroLevelRoundTrip`
@@ -2807,7 +2808,7 @@ Gaps found while writing the project plan:
 | MinIO honours `If-None-Match` on `PutObject` | 5.15 | P1 |
 | `quay.io/ceph/demo` maintenance status | 10 | done in `P1R.2`: not maintained (last tags 2024-12-10), not used |
 | Keeper memory and operations per second at the target part count | 6 | P0 (synthetic), P1 |
-| What the existing test tags exclude | 3 | done in `P1.2` / `P1.23`: `no-scmt` excludes incompatible tests, `shared_merge_tree` / `no-shared-or-replicated-merge-tree` remain unchanged, and `tests/scmt_allowlist.txt` tracks `2,868` categorized entries (`868` `non-goal`, `2,000` scheduled) |
+| What the existing test tags exclude | 3 | done in `P1.2` / `P1.23`: `no-scmt` excludes incompatible tests, `shared_merge_tree` / `no-shared-or-replicated-merge-tree` remain unchanged, and `tests/scmt_allowlist.txt` tracks `2,872` categorized entries (`871` `non-goal`, `2,001` scheduled) |
 
 ### Open items for P0
 
