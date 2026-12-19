@@ -61,6 +61,9 @@ ${CLICKHOUSE_CLIENT} -q "
 function check_span_kind()
 {
     local count=0
+    # Exclude probabilistic `zookeeper.*` CLIENT spans emitted by
+    # `ZooKeeper::sampleForOpenTelemetryTracing` on Keeper-backed engines such as
+    # `SharedCatalogMergeTree`.
     for _ in {1..30}; do
         count=$(${CLICKHOUSE_CLIENT} -q "
             SYSTEM FLUSH LOGS opentelemetry_span_log;
@@ -70,6 +73,7 @@ function check_span_kind()
             WHERE finish_date >= yesterday()
             AND   lower(hex(trace_id))           = '${1}'
             AND   kind                           = '${2}'
+            AND   operation_name NOT LIKE 'zookeeper.%'
             ;")
         # Retry only while we got a numeric count below the expected value; a
         # non-numeric result (client/flush error) breaks out and is reported as-is
