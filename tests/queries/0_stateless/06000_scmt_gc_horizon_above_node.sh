@@ -27,7 +27,6 @@ applier_failpoint=scmt_catalog_tailer_pause_background_apply
 function cleanup()
 {
     for failpoint in $registration_failpoint $applier_failpoint; do
-        $CLICKHOUSE_CLIENT -q "SYSTEM NOTIFY FAILPOINT ${failpoint}" 2>/dev/null ||:
         $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${failpoint}" 2>/dev/null ||:
     done
 }
@@ -137,7 +136,6 @@ $CLICKHOUSE_CLIENT -q "SELECT count() FROM scmt_gate" 2>&1 | grep -o -m1 -E "SCM
 $CLICKHOUSE_CLIENT -q "SELECT count() FROM scmt_gate" 2>&1 | grep -o -m1 -E "SCMT_TABLE_NOT_SERVED|^[0-9]+$"
 
 echo "-- once the applier reaches the horizon, the node serves the state at it"
-$CLICKHOUSE_CLIENT -q "SYSTEM NOTIFY FAILPOINT ${applier_failpoint}"
 $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${applier_failpoint}"
 wait_query "SELECT count() FROM scmt_gate" "15"
 

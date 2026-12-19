@@ -818,7 +818,7 @@ namespace DB
     PAUSEABLE_ONCE(intersect_or_except_transform_counts_pause) \
     PAUSEABLE_ONCE(scmt_node_start_before_snapshot_read) \
     PAUSEABLE_ONCE(scmt_gc_after_listing_readers) \
-    PAUSEABLE_ONCE(scmt_catalog_tailer_pause_background_apply) \
+    PAUSEABLE(scmt_catalog_tailer_pause_background_apply) \
     REGULAR(host_resolvers_pool_drop_cache_during_resolve) \
     REGULAR(aggregate_function_state_transfer_throw) \
     REGULAR(aggregate_function_state_transfer_throw_after_child) \
