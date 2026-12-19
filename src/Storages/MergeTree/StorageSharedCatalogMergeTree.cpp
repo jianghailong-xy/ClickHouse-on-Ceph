@@ -910,6 +910,11 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCat
     part->uuid = record.part_uuid;
     part->modification_time = static_cast<time_t>(record.creation_time_sec);
     part->bucket = record.bucket;
+    /// `loadColumnsChecksumsIndexes` does not load `ttl.txt` from a sealed manifest (read-only storage), so the TTL infos
+    /// come from the record, which holds the same text (work item `P5.2`). Merges read them: the bounds decide which
+    /// rows a TTL merge removes and the recompression bounds the codec of the result, as the scheduler selected them.
+    if (!record.ttl_infos.empty())
+        part->ttl_infos = SharedCatalogPartsCollector::parseCatalogTTLInfos(record);
     return part;
 }
 

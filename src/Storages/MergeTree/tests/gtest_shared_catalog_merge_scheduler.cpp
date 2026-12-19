@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
+#include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
@@ -38,6 +39,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <limits>
 #include <thread>
@@ -1184,6 +1186,33 @@ TEST(SharedCatalogMergeTtl, PartRecordTTLFields)
         corrupted[flags_offset] = static_cast<char>(bad);
         EXPECT_EQ(errorCodeOf([&] { CatalogPartRecord::parse(corrupted); }), ErrorCodes::CORRUPTED_DATA);
     }
+}
+
+/// Work item `P5.2`: the TTL infos of a record are the text of `ttl.txt` as `MergeTreeDataPartTTLInfos::write` produces
+/// it, format header included, and `parseCatalogTTLInfos` reads exactly that text back.
+TEST(SharedCatalogMergeTtl, PartRecordTTLInfosRoundTrip)
+{
+    MergeTreeDataPartTTLInfos written;
+    written.table_ttl.update(946771200);
+    written.table_ttl.update(946771209);
+    written.recompression_ttl["x"].update(946771205);
+
+    CatalogPartRecord record;
+    WriteBufferFromString out(record.ttl_infos);
+    written.write(out);
+    out.finalize();
+    ASSERT_TRUE(record.ttl_infos.starts_with("ttl format version: 1\n"));
+
+    const MergeTreeDataPartTTLInfos read = SharedCatalogPartsCollector::parseCatalogTTLInfos(record);
+    EXPECT_EQ(read.table_ttl.min, 946771200);
+    EXPECT_EQ(read.table_ttl.max, 946771209);
+    ASSERT_TRUE(read.recompression_ttl.contains("x"));
+    EXPECT_EQ(read.recompression_ttl.at("x").min, 946771205);
+
+    CatalogPartRecord unknown_version = record;
+    unknown_version.ttl_infos.replace(0, std::strlen("ttl format version: 1"), "ttl format version: 2");
+    EXPECT_EQ(
+        errorCodeOf([&] { SharedCatalogPartsCollector::parseCatalogTTLInfos(unknown_version); }), ErrorCodes::CORRUPTED_DATA);
 }
 
 /// Work item `P5.2`: an assignment that writes no data (`TTL` with merge type `TTLDrop`) is claimed without a blobset;

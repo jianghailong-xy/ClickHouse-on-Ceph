@@ -22,7 +22,7 @@ public:
 
     static MergeTreePartInfo partInfoFromCatalogRecord(const SharedCatalog::CatalogPartRecord & record);
 
-    /// The TTL infos of the record (`ttl_infos`, the text of `ttl.txt`); throws on malformed text.
+    /// The TTL infos of the record (`ttl_infos`, the text of `ttl.txt` with its format header); throws on malformed text.
     static MergeTreeDataPartTTLInfos parseCatalogTTLInfos(const SharedCatalog::CatalogPartRecord & record);
 
     /// Fills the TTL fields of the catalog record of `part`: the table TTL bounds, the TTL infos, and, for a table with a

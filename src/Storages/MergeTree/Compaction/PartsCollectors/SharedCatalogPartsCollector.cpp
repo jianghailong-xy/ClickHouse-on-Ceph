@@ -4,14 +4,21 @@
 #include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Common/Exception.h>
 
 #include <algorithm>
 #include <tuple>
 
 namespace DB
 {
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
 
 namespace
 {
@@ -36,8 +43,16 @@ SharedCatalogPartsCollector::SharedCatalogPartsCollector(
 
 MergeTreeDataPartTTLInfos SharedCatalogPartsCollector::parseCatalogTTLInfos(const SharedCatalog::CatalogPartRecord & record)
 {
-    MergeTreeDataPartTTLInfos ttl_infos;
+    /// The text of `ttl.txt` as `MergeTreeDataPartTTLInfos::write` produces it: the format header, then the JSON that
+    /// `MergeTreeDataPartTTLInfos::read` parses (as `IMergeTreeDataPart::loadTTLInfos` reads the file).
     ReadBufferFromString in(record.ttl_infos);
+    assertString("ttl format version: ", in);
+    size_t format_version = 0;
+    readText(format_version, in);
+    assertChar('\n', in);
+    if (format_version != 1)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown TTL format version {} in the catalog record of a part", format_version);
+    MergeTreeDataPartTTLInfos ttl_infos;
     ttl_infos.read(in);
     return ttl_infos;
 }
