@@ -43,9 +43,9 @@ function q()
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_identity=""
-# Probe `/`, which always exists. `ls '/clickhouse/scmt'` returns "No node" on a fresh Keeper, so the
-# auth check misses and node2 later fails with "Not authenticated".
-env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+# Probe `/clickhouse`, which exists from server start and requires auth. `ls '/'` succeeds without
+# credentials, and `ls '/clickhouse/scmt'` returns `No node` on a fresh Keeper, so either misses auth.
+env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
 keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
 [ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 identity_xml=""
