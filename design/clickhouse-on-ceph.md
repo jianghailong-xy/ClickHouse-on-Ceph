@@ -1376,8 +1376,10 @@ priority (`M-CLAIM`), executes them with `MergeTask` through `MergeSharedCatalog
 removal of the assignment and without a leader fence. A merge node keeps a children watch on `T/merges/queue`
 (`MergeQueueWatch`) that wakes its background job when an assignment arrives, so an idle worker does not wait out its
 backoff. Query nodes neither run the election nor claim. With `'local'` only
-the nodes that are not merge nodes take part, as before. `OPTIMIZE` of a table with `'service'` is refused
-(`NOT_IMPLEMENTED`) until `P2.5` routes it to the merge service.
+the nodes that are not merge nodes take part, as before. `P2.5` routes `OPTIMIZE` of a table with `'service'` to the
+merge service: the query node verifies a merge-worker scheduler leader exists, writes `M-ASSIGN` to `T/merges/queue`
+with `SCHED-FENCE` on that leader's candidate (waking workers via `MergeQueueWatch`), and waits on Keeper for the
+assignment to disappear before syncing its working set to the catalog tip.
 
 ### 8.2 Scheduler
 
@@ -1618,6 +1620,21 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   of a claim without a blobset; the TTL infos text round trip); the stateless test `06300_scmt_ttl` (whole-part drop without a blobset, TTL delete
   merge, empty TTL result, `RECOMPRESS` TTL, `ttl_only_drop_parts`). No commit check, fence, `refs` rule (R1), or GC
   horizon rule changed: a TTL drop removes its sources at version 0 and checks the fences of its basis like `DROP PART`.
+
+### Changes in `P2.5` (`merges_executor` setting and `OPTIMIZE` routing, 2026-12-20)
+
+- **`OPTIMIZE` on the merge service.** Removed the `NOT_IMPLEMENTED` guard in `StorageSharedCatalogMergeTree::optimize`
+  for `merges_executor = 'service'`. When `merges_executor = 'service'`, `optimize` and `merge` check that a
+  `merge_worker` scheduler leader exists in `T/leaders/scheduler/`, drain any queued assignments for the partition,
+  write `M-ASSIGN` with `SCHED-FENCE` on the worker leader's candidate, wait on Keeper (`existsWatch`) for a worker to
+  claim, execute, and commit the assignment, and sync the query node's working set to the catalog tip. Both `'local'`
+  and `'service'` share `MergeScheduler`, `MergeAssignment`, and `MergeSharedCatalogTask`. Section 8.1.
+- **Documentation.** Updated `MergeTreeSettings.cpp` (`merges_executor`) and `README.md` (added "Deploying merge
+  workers" and updated Architecture, Status, and Known limits).
+- **Verification.** Stateless test `06301_scmt_merges_executor_optimize` (and updated `06255_scmt_merge_worker_leases`)
+  and `test_merge_worker_executes_scmt_merges` (including `OPTIMIZE TABLE ... FINAL`) in
+  `tests/integration/test_scmt_replicated_database`. No commit check, fence, `refs` rule (R1), or GC horizon rule
+  changed.
 
 ### Changes in `P2.3` (merge worker and heartbeat leases, 2026-12-19)
 

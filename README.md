@@ -7,7 +7,7 @@ IDs such as `P3.1` name work items of the [project plan](design/clickhouse-on-ce
 Contents: [Goals](#goals) · [Architecture](#architecture) · [Status](#status) ·
 [Building](#building-with-the-rados-disk) · [Preparing Ceph](#preparing-ceph) ·
 [Configuring a `rados` disk](#configuring-a-rados-disk) · [Using `SharedCatalogMergeTree`](#using-sharedcatalogmergetree) ·
-[`SYSTEM` statements](#server-setting-and-system-statements) · [Operations](#operations-and-status-checks) ·
+[Deploying merge workers](#deploying-merge-workers) · [`SYSTEM` statements](#server-setting-and-system-statements) · [Operations](#operations-and-status-checks) ·
 [Known limits](#known-limits) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Design documents](#design-documents)
 
 ## Goals
@@ -50,7 +50,7 @@ flowchart LR
     subgraph keeper["ClickHouse Keeper"]
         direction TB
         cat["Shared catalog<br/>catalog log, blobsets,<br/>references, bucket map"]
-        mq["Merge queue, leases<br/>(planned)"]
+        mq["Merge queue, leases"]
     end
 
     subgraph legend["Legend"]
@@ -65,13 +65,13 @@ flowchart LR
     mw -.-> ceph
     qn --> cat
     gcl -.-> cat
-    mw -.-> cat
-    mw -.-> mq
+    mw --> cat
+    mw --> mq
     %% Invisible link: places the GC leader beside the merge workers, so that no arrow crosses a box.
     mw ~~~ gcl
 
     classDef planned stroke-dasharray: 6 4
-    class mq,gcl,later planned
+    class gcl,later planned
 ```
 
 **Nodes and data.** Clients connect to the query and insert nodes. Every node of a table reads and writes the same
@@ -107,12 +107,11 @@ delivered system the GC leader is elected among the merge workers, which are the
 that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
 included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`.
 
-**Merges.** Today an elected per-table scheduler leader among eligible query nodes
-(`shared_catalog.scheduler_eligible`) runs in-process background merges and `OPTIMIZE` (`FINAL`, `PARTITION`,
-`DEDUPLICATE`, `CLEANUP`), committing merged parts through the catalog (`REPLACE_PARTS`). The `merge_worker` server
-role exists: such a server serves no clients and joins `Replicated` databases. The merge queue, leases, and running
-merges of `SharedCatalogMergeTree` tables on dedicated `merge_worker` nodes remain planned (`P2.1`–`P2.4`), which is
-why the merge queue and merge-worker arrows stay dashed in the target diagram.
+**Merges.** With `merges_executor = 'service'`, dedicated `merge_worker` nodes elect a per-table scheduler leader
+(`T/leaders/scheduler`), write merge assignments to `T/merges/queue`, and claim and execute merges (including
+`OPTIMIZE`) with heartbeat leases, committing merged parts through the catalog (`REPLACE_PARTS`); query nodes neither
+schedule nor execute merges. With `merges_executor = 'local'` (the default), the same scheduler and worker code runs
+in-process on the elected query node (`shared_catalog.scheduler_eligible`). See [Deploying merge workers](#deploying-merge-workers).
 
 **Elastic shards.** The bucket map is stored in the catalog and shown in `system.bucket_map`. Distributing rows over
 buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
@@ -151,13 +150,13 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 
 ## Status
 
-**The project is in development and is not ready for production.** Status as of 2026-12-16:
+**The project is in development and is not ready for production.** Status as of 2026-12-20:
 
 | Area | Works now | Planned |
 |------|-----------|---------|
 | `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process background merges and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, garbage collection | out-of-process worker merges, catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, TTL, `ATTACH` and `DETACH PARTITION`, backups |
-| Merge workers | The `merge_worker` server role | The merge queue and scheduler for running `SharedCatalogMergeTree` merges on dedicated merge workers |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, garbage collection | catalog snapshots, `ALTER` of columns and settings, mutations, `DELETE` and `UPDATE`, `ATTACH` and `DETACH PARTITION`, backups |
+| Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
 ## Building with the `rados` disk
@@ -276,9 +275,130 @@ SELECT * FROM demo.events ORDER BY user_id;
 
 Run the same `CREATE DATABASE` on another server, and it serves the same table from the same data, without copying parts. On a single server, an `Atomic` database works too.
 
+## Deploying merge workers
+
+With `merges_executor = 'service'`, `SharedCatalogMergeTree` tables offload background merges and `OPTIMIZE` to dedicated
+`merge_worker` nodes so query nodes spend no CPU, memory, or cache on merges.
+
+**Server configuration of a merge-worker node.** Start a `clickhouse-server` with `<merge_worker>1</merge_worker>`. It
+does not listen on client query ports (`tcp_port` stays the node's identity without being listened on), requires
+`interserver_http_port` (or `interserver_https_port`), reads source parts without the filesystem cache, and can expose
+an introspection native port (read-only and `SYSTEM` queries only) for operator checks. Give it the same ClickHouse
+Keeper cluster (`<zookeeper>`), the same shared storage disk, and its own `shard` / `replica` macros:
+
+```xml
+<clickhouse>
+    <merge_worker>1</merge_worker>
+    <interserver_http_port>9009</interserver_http_port>
+
+    <!-- Optional: read-only / SYSTEM introspection port for operators (no DDL or data writes). -->
+    <protocols>
+        <introspection_native>
+            <type>tcp</type>
+            <introspection>true</introspection>
+            <description>introspection native protocol (tcp)</description>
+            <port>9000</port>
+        </introspection_native>
+    </protocols>
+
+    <zookeeper>
+        <node>
+            <host>keeper1</host>
+            <port>9181</port>
+        </node>
+    </zookeeper>
+
+    <macros>
+        <shard>s1</shard>
+        <replica>worker1</replica>
+    </macros>
+
+    <storage_configuration>
+        <disks>
+            <shared_s3>
+                <type>s3</type>
+                <endpoint>http://rgw.example.com:8080/clickhouse/data/</endpoint>
+                <access_key_id>ACCESS_KEY</access_key_id>
+                <secret_access_key>SECRET_KEY</secret_access_key>
+            </shared_s3>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+Include the merge workers in an `ON CLUSTER` cluster definition (for example `query_and_merge` in
+`remote_servers`) and create databases with `CREATE DATABASE ... ON CLUSTER query_and_merge ENGINE = Replicated(...)`.
+Unless `replica_group_name` is set, a merge worker joins `Replicated` databases in the replica group `merge_workers`,
+keeping it out of the query-node database cluster.
+
+**Choosing `merges_executor` (`'service'` or `'local'`).**
+
+* **Per table:** pass `SETTINGS merges_executor = 'service'` (or `'local'`, the default) in `CREATE TABLE`:
+  ```sql
+  CREATE TABLE demo.events (...)
+  ENGINE = SharedCatalogMergeTree
+  ORDER BY (user_id, event_date)
+  SETTINGS disk = 'shared_s3', merges_executor = 'service';
+  ```
+* **Per server:** set the default in the server configuration under `<merge_tree>`:
+  ```xml
+  <clickhouse>
+      <merge_tree>
+          <merges_executor>service</merges_executor>
+      </merge_tree>
+  </clickhouse>
+  ```
+  When using `<merge_tree><merges_executor>service</merges_executor></merge_tree>`, set it consistently on both query
+  nodes and merge workers so they agree on the table's mode.
+
+With `'local'`, eligible query nodes (`shared_catalog.scheduler_eligible`, default `1`) elect the scheduler leader and
+execute merges themselves while `merge_worker` nodes take no part. With `'service'`, `merge_worker` nodes elect the
+scheduler leader among themselves, claim and execute assignments (including `OPTIMIZE`), and query nodes neither
+schedule nor execute merges.
+
+**How many workers to run.** Run at least one `merge_worker` node for any table with `merges_executor = 'service'`
+(without a worker, background merges stay queued and `OPTIMIZE` fails with `NOT_A_LEADER`). Scale the number of workers
+horizontally based on merge throughput and `background_pool_size` per worker: one worker is elected scheduler leader per
+table, and all workers claim and execute assignments concurrently from `T/merges/queue`.
+
+**Adding or removing a worker.**
+
+* **Add a worker:** start a new `clickhouse-server` with `<merge_worker>1</merge_worker>`, the same Keeper and disk
+  configuration, `interserver_http_port`, and unique `replica` macro. Once it joins the `Replicated` database (via
+  `ON CLUSTER` or `startup_scripts`), it registers in Keeper (`R/nodes/<node_id>` with role `merge`), watches
+  `T/merges/queue`, and begins claiming assignments.
+* **Remove a worker:** stop the server cleanly (`SIGTERM`). It resigns any scheduler leadership (`T/leaders/scheduler`)
+  and finishes or releases in-flight work. If a worker terminates unexpectedly (`kill -9`), its heartbeat in
+  `R/nodes/<node_id>` expires after `shared_catalog.gc.blobset_owner_timeout_ms` (measured against the GC clock in
+  Keeper), and the scheduler leader reassigns its claimed assignments to other live workers.
+
+**Checking merges on the workers.**
+
+```sql
+-- Active nodes and their roles (`merge` vs `query`):
+SELECT name, value FROM system.zookeeper WHERE path = '/clickhouse/scmt/nodes';
+
+-- Scheduler leader candidates for a table:
+SELECT name, value FROM system.zookeeper
+WHERE path = concat('/clickhouse/scmt/tables/', (SELECT toString(uuid) FROM system.tables WHERE database = 'demo' AND name = 'events'), '/leaders/scheduler');
+
+-- Queued and claimed merge assignments (shows `owner`, `owner_attempt`, `blobset`, `source_parts`, `priority`):
+SELECT name, value FROM system.zookeeper
+WHERE path = concat('/clickhouse/scmt/tables/', (SELECT toString(uuid) FROM system.tables WHERE database = 'demo' AND name = 'events'), '/merges/queue');
+
+-- On a merge worker (via its introspection port): currently running and completed merges:
+SELECT database, table, result_part_name, elapsed, progress FROM system.merges;
+SELECT event_time, part_name, merged_from FROM system.part_log
+WHERE database = 'demo' AND table = 'events' AND event_type = 'MergeParts' ORDER BY event_time DESC LIMIT 10;
+
+-- On a query node: verify it executes no merges (returns 0):
+SELECT count() FROM system.part_log WHERE database = 'demo' AND table = 'events' AND event_type = 'MergeParts';
+```
+
 ## Server setting and `SYSTEM` statements
 
-`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker. It does not listen on client ports, needs `interserver_http_port` or `interserver_https_port`, and reads without the filesystem cache. It joins `Replicated` databases through `ON CLUSTER` DDL, in the replica group `merge_workers` by default. It does not merge `SharedCatalogMergeTree` tables yet. Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table in-process merge scheduler leadership.
+`<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker (see
+[Deploying merge workers](#deploying-merge-workers)). Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table merge scheduler leadership.
 
 | Statement | Effect |
 |-----------|--------|
@@ -337,7 +457,7 @@ The [previous section](#server-setting-and-system-statements) describes these st
 
 ## Known limits
 
-* In-process merges run on the per-table elected scheduler leader among query nodes rather than on dedicated `merge_worker` nodes (planned in `P2.1`–`P2.4`), and the catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
+* The catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `BACKUP` of the data of a `SharedCatalogMergeTree` table fails with `NOT_IMPLEMENTED` (backups are planned in `P5.5`); this includes `BACKUP DATABASE` of a database that has such a table. Only a backup with `structure_only = 1` is allowed, and it saves just the table definition.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
