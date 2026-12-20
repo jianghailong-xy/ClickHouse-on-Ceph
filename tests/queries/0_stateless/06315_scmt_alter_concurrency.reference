@@ -44,7 +44,7 @@ x
 x
 h
 -- concurrent ALTERs, inserts and merges on both nodes
-34	170	170	34	68
+33	165	165	33	66
 10	2
 10	1
 the same columns on both nodes
