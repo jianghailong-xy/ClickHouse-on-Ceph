@@ -1,0 +1,76 @@
+-- part types
+scmt_mut_compact	Compact	2
+scmt_mut_wide	Wide	2
+-- UPDATE and DELETE
+17	187	887	374	1
+wide is MergeTree	1
+compact is MergeTree	1
+-- the parts keep their block range and level, and their data version is the version of the last mutation
+scmt_mut_wide	2	0	0	1	1	1	1
+-- IN PARTITION changes the parts of that partition alone
+0	0
+1	1
+wide is MergeTree	1
+0	0
+1	1
+-- MATERIALIZE
+325
+wide is MergeTree	1
+scmt_mut_compact	0
+scmt_mut_wide	0
+scmt_mut_compact	1
+scmt_mut_wide	1
+6	39
+-- lightweight DELETE
+16	182	0
+16	182	0
+13	164
+scmt_mut_compact	0	8	1
+scmt_mut_compact	1	9	1
+scmt_mut_wide	0	8	0
+scmt_mut_wide	1	9	1
+scmt_mut_compact	0	1
+scmt_mut_compact	1	1
+scmt_mut_wide	0	1
+scmt_mut_wide	0	1
+scmt_mut_wide	1	1
+0	252
+0x	15
+1	259
+1x	10
+2	150
+0	252
+0x	15
+1	259
+1x	10
+2	150
+15
+0	8	0	0
+1	7	1	0
+15	175
+-- a mutation that deletes every row of a part
+0	5
+101	1	2	new	202
+-- the parts are the same after a restart of the table, which builds them from the catalog
+15	175	579	315	1
+1
+-- apply_mutations_on_fly, and the pending mutation in system.mutations
+0	12	2000
+1	10	0
+0	11	2009
+1	9	90
+(UPDATE a = a + 1 WHERE 1)	2	2	0	0		['']	1
+(UPDATE a = a * 10 IN PARTITION ID \'1\' WHERE 1)	1	1	0	0		['1']	1
+(UPDATE _row_exists = 0 WHERE k = 9)	2	2	0	0		['']	1
+0	11	2064
+1	9	135
+4	1	0	0
+-- a mutation is validated before it is committed
+4
+-- MATERIALIZE TTL
+10
+6	39
+-- part_log
+MutatePart	0	1	4	4
+MutatePartStart	0	1	4	4
+-- catalog invariant check

@@ -1,0 +1,28 @@
+-- 1. a failing mutation is shown in system.mutations, and a query that waits for it throws its error
+UNFINISHED
+0	0	2	1	1	1	FUNCTION_THROW_IF_VALUE_IS_NON_ZERO
+attempted again: 1
+20	0
+-- 2. KILL MUTATION: the assignments are cancelled, and the parts can be mutated again
+waiting
+assignments: 0
+1	1	0
+20	20
+finished
+-- 3. killing a mutation while it is executed: its result is not committed, and the waiting query throws
+1	1
+waiting
+was killed
+assignments: 0
+0	10	10
+1	10	10
+1	1
+-- 4. killing one of several pending mutations leaves the others
+waiting
+done: 1
+0	10	120
+1	10	120
+-- 5. DROP PARTITION ends the mutations of its parts
+done: 1
+assignments: 0
+10	120

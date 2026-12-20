@@ -1,0 +1,13 @@
+-- ALTER ... UPDATE / DELETE and DELETE FROM
+DDL entries: 0, rows: 10 10
+DDL entries: 0, rows: 9 14
+DDL entries: 0, rows: 8 12
+DDL entries: 0, rows: 8 20
+-- KILL MUTATION
+DDL entries: 0, rows: 8 20
+DDL entries: 0, rows: 8 20
+DDL entries: 0, rows: 8 28
+7	1	1
+-- an ALTER that also changes the metadata is refused as a whole
+QUERY_IS_PROHIBITED
+8	28

@@ -1,0 +1,25 @@
+-- the outcome of M-MUTATION is unknown
+triggered: 1
+20	1	1
+1	1
+triggered: 1
+20	2	2
+2	1
+-- the outcome of the commit of a mutated part is unknown
+triggered: 1
+20	3	3
+3	1
+triggered: 1
+20	4	4
+4	1
+-- the outcome of M-KILL-MUTATION is unknown
+waiting
+triggered: 1
+waiting
+triggered: 1
+6	2	1
+-- concurrent mutations with random Keeper faults
+0	10	20	20
+1	10	20	20
+2	6	1	1
+22	2	1

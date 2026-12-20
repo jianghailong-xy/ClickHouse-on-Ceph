@@ -1,0 +1,14 @@
+-- the insert writes one blobset
+C1+
+-- a mutation of one column: the result refers to its own blobset and to that of the source
+C1+ C1+
+column b is not written again: 1
+1000	499500	500500	100000
+-- a second and a third mutation, one of them a lightweight DELETE: the references go on to the new parts
+C1+ -0 C1+ C1+
+999	499500	501498	99900
+-- the same after a restart of the table, which reads the manifests again
+999	499500	501498	99900
+-- a merge writes every file: GC deletes the blobsets of the mutated part
+-0 -0 -0 -0 C1+
+999	499500	501498	99900
