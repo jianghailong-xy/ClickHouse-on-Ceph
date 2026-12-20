@@ -6,7 +6,8 @@
 #
 # P2.8: a lightweight update is computed at a catalog position `P` and committed only if nothing it depends on was committed
 # after `P` (design section 9.3, protocol section 7.11): a mutation, a range drop and another update of the same partitions
-# make it compute again, and an insert, a merge and an update of another partition do not. `a = a + 1` and `a = a * 10` do
+# make it compute again, and an insert, a merge and an update of another partition do not. The update reads at `P`: rows
+# inserted after `P` are not updated. `a = a + 1` and `a = a * 10` do
 # not commute, so a lost or misplaced change shows in the values.
 
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -18,10 +19,13 @@ disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_lwc_blobs/
 disk_definition="disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${disk_path}')"
 rm -rf "$disk_path"
 
-failpoint="scmt_patch_between_p_and_q"
+# Before the update reads, and after it computed and wrote the patch parts.
+before_read="scmt_patch_after_basis"
+before_commit="scmt_patch_between_p_and_q"
 cleanup()
 {
-    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${failpoint}" >/dev/null 2>&1 || true
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${before_read}" >/dev/null 2>&1 || true
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${before_commit}" >/dev/null 2>&1 || true
     wait
     $CLICKHOUSE_CLIENT -q "DROP TABLE IF EXISTS scmt_lwc SYNC" >/dev/null 2>&1 || true
     rm -rf "$disk_path"
@@ -44,11 +48,12 @@ function create_table()
     q "INSERT INTO scmt_lwc SELECT number, 1, 1 FROM numbers(10)"
 }
 
-# Commits the query `$2` between `P` and `Q` of `UPDATE a = a + 1 $3`.
+# Commits the query `$2` between `P` and `Q` of `UPDATE a = a + 1 $3`, at the failpoint `$4`.
 function commit_in_between()
 {
     echo "-- $1"
     create_table
+    local failpoint="${4:-$before_commit}"
     local query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}_${RANDOM}"
     q "SYSTEM ENABLE FAILPOINT ${failpoint}"
     $CLICKHOUSE_CLIENT $SETTINGS --query_id "$query_id" -q "UPDATE scmt_lwc SET a = a + 1 $3" &
@@ -76,6 +81,13 @@ commit_in_between "an insert and a merge do not conflict" "
     OPTIMIZE TABLE scmt_lwc PARTITION 0 FINAL;
 " "WHERE 1"
 q "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_lwc' AND active AND partition_id = '0'"
+
+# A merge applies a patch part to every row it holds, of whichever insert.
+commit_in_between "rows inserted after P are not updated" "INSERT INTO scmt_lwc SELECT number, 0, 5 FROM numbers(10)" "WHERE p = 0" "$before_read"
+q "OPTIMIZE TABLE scmt_lwc PARTITION 0 FINAL"
+q "SELECT p, a, count() FROM scmt_lwc GROUP BY p, a ORDER BY p, a"
+commit_in_between "a subquery does not see rows inserted after P" "INSERT INTO scmt_lwc SELECT number, 0, 5 FROM numbers(10)" \
+    "WHERE p = 1 AND (SELECT count() FROM scmt_lwc) = 20" "$before_read"
 
 echo "-- concurrent updates, mutations and merges: every one of them is applied once"
 for mode in sync auto async; do

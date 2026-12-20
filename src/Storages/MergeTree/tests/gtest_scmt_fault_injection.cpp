@@ -198,6 +198,7 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
         {"scmt_insert_dedup_conflict", FailPointInjection::FailPointType::Regular},
         {"scmt_m_insert_late", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_m_merge_leader_lost", FailPointInjection::FailPointType::PauseableOnce},
+        {"scmt_patch_after_basis", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_patch_between_p_and_q", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_gc_after_listing_readers", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_gc_between_deleting_and_object_delete", FailPointInjection::FailPointType::PauseableOnce},

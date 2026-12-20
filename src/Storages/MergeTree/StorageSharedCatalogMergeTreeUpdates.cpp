@@ -5,6 +5,7 @@
 
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -21,6 +22,8 @@
 #include <Storages/MergeTree/SharedCatalog/PatchCommit.h>
 #include <Storages/MergeTree/SharedCatalogMergeTreeSinkPatch.h>
 #include <Storages/MutationCommands.h>
+
+#include <base/scope_guard.h>
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +44,11 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
+}
+
+namespace FailPoints
+{
+    extern const char scmt_patch_after_basis[];
 }
 
 namespace Setting
@@ -170,8 +178,14 @@ String StorageSharedCatalogMergeTree::tryUpdateLightweight(const MutationCommand
     /// `utils/lightweight_updates_stress.py` reads the number from the arguments of the message.
     LOG_DEBUG(log, "Allocated block number {} of a lightweight update", patchVersionAt(basis.position));
 
-    /// Every read of the table in this attempt, those in subqueries included, is at `P`.
-    context_copy->setPinnedStorageSnapshot(getStorageID().uuid, std::move(snapshot));
+    /// Every read of the table in this attempt, those in subqueries included, is at `P`: the patch would otherwise update
+    /// rows inserted after its version. The reads run in copies of `context_copy`, which keep only its query context, so the
+    /// snapshot is pinned there.
+    const auto pinned_context = query_context->getQueryContext();
+    const UUID table_uuid = getStorageID().uuid;
+    pinned_context->setPinnedStorageSnapshot(table_uuid, std::move(snapshot));
+    SCOPE_EXIT({ pinned_context->setPinnedStorageSnapshot(table_uuid, nullptr); });
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_patch_after_basis);
 
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy);
     if (!pipeline.pulling())

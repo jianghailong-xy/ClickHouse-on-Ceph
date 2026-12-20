@@ -33,6 +33,19 @@ conflicts	0
 1	2	10
 conflicts	0
 1
+-- rows inserted after P are not updated
+0	2	10
+0	5	10
+1	1	10
+conflicts	0
+0	2	10
+0	5	10
+1	1	10
+-- a subquery does not see rows inserted after P
+0	1	10
+0	5	10
+1	2	10
+conflicts	0
 -- concurrent updates, mutations and merges: every one of them is applied once
 sync: 20	321	321
 sync: 20	1321	1321
