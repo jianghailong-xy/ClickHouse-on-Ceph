@@ -94,7 +94,7 @@ keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connectio
 # The test configuration enables Keeper authentication at random (`zookeeper_auth.xml`). The probe runs without
 # `CLICKHOUSE_KEEPER_IDENTITY`, which `clickhouse-test` exports from the server config and `keeper-client` uses.
 keeper_identity=""
-env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
 keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
 [ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 
