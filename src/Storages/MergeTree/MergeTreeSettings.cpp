@@ -3289,6 +3289,20 @@ them claims and executes assignments, while the other servers neither select nor
 merge to the merge service and waits for a worker to finish it).
 )", 0, \
         {"26.12", "local", "local", "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, max_merge_attempts, 5, R"(
+Only for the `SharedCatalogMergeTree` family. After this many failed attempts of one merge assignment the scheduler cancels it
+(`M-CANCEL`) and excludes the partition from further selection until the partition's active parts change. 0 means no limit.
+)", 0, \
+        {"26.12", 5, 5, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, merge_failure_backoff_initial_ms, 1000, R"(
+Only for the `SharedCatalogMergeTree` family. The delay before a merge assignment may be claimed again after its first failed attempt.
+Each later failure doubles the delay, up to `merge_failure_backoff_max_ms`.
+)", 0, \
+        {"26.12", 1000, 1000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, merge_failure_backoff_max_ms, 60000, R"(
+Only for the `SharedCatalogMergeTree` family. The longest delay before a failed merge assignment may be claimed again.
+)", 0, \
+        {"26.12", 60000, 60000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
 
 #define MAKE_OBSOLETE_MERGE_TREE_SETTING(M, TYPE, NAME, DEFAULT, ...) \
     M(TYPE, NAME, DEFAULT, "Obsolete setting, does nothing.", SettingsTierType::OBSOLETE __VA_OPT__(,) __VA_ARGS__)

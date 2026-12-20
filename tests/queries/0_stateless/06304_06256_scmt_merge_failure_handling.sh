@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Tags: no-ordinary-database, no-fasttest, no-parallel
+# no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
+# no-fasttest: needs Keeper.
+# no-parallel: arms the server-global failpoint `scmt_merge_execute_fail`.
+#
+# P2.4: failure handling and signals (design sections 5.13, 8.4, 8.5). A failed merge is released with exponential
+# backoff, `system.merge_assignments` shows the last exception, the assignment is cancelled after `max_merge_attempts`,
+# the partition is excluded until its parts change, and `MergeQueueDepth` tracks the queue.
+
+CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CURDIR"/../shell_config.sh
+
+disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_fail"
+disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fail_blobs/"
+disk_definition="disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${disk_path}')"
+rm -rf "$disk_path"
+
+cleanup()
+{
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_merge_execute_fail" >/dev/null 2>&1 || true
+    $CLICKHOUSE_CLIENT -q "DROP TABLE IF EXISTS scmt_fail SYNC" >/dev/null 2>&1 || true
+    rm -rf "$disk_path"
+}
+trap cleanup EXIT
+
+# Pin the failure-handling settings: randomized MergeTree settings must not change the attempt limit or the backoff
+# this test waits for. Single-part inserts, no random Keeper faults.
+SETTINGS="--async_insert=0 --insert_deduplicate=1 --max_insert_threads=1 --optimize_on_insert=0 --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0"
+
+function q()
+{
+    $CLICKHOUSE_CLIENT $SETTINGS -q "$1"
+}
+
+function wait_for()
+{
+    local query=$1 expected=$2 result=""
+    for _ in $(seq 1 600); do
+        result=$(eval "$query")
+        [ "$result" == "$expected" ] && break
+        sleep 0.1
+    done
+    echo "$result"
+}
+
+$CLICKHOUSE_CLIENT -q "
+    DROP TABLE IF EXISTS scmt_fail SYNC;
+    CREATE TABLE scmt_fail (k UInt64, p UInt8) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k
+    SETTINGS ${disk_definition}, merges_executor = 'local',
+        max_merge_attempts = 2,
+        merge_failure_backoff_initial_ms = 200,
+        merge_failure_backoff_max_ms = 400;
+" || exit 1
+
+echo "-- 1. a failed merge is released with backoff and shows in system.merge_assignments"
+q "SYSTEM STOP MERGES scmt_fail"
+for k in 1 2 3 4 5 6; do
+    q "INSERT INTO scmt_fail VALUES (${k}, 1)"
+done
+q "SYSTEM ENABLE FAILPOINT scmt_merge_execute_fail"
+q "SYSTEM START MERGES scmt_fail"
+
+echo "attempts at least 1: $(wait_for "q \"SELECT max(attempts) >= 1 FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail'\"" 1)"
+q "SELECT last_exception LIKE '%Injected failure of a SharedCatalog merge%', attempts >= 1, not_before > toDateTime64(0, 3) FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail'"
+echo "MergeQueueDepth while queued: $(q "SELECT value > 0 FROM system.metrics WHERE metric = 'MergeQueueDepth'")"
+
+echo "-- 2. after max_merge_attempts the assignment is cancelled and the partition stays unmerged"
+echo "queue empty: $(wait_for "q \"SELECT count() FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail'\"" 0)"
+q "SELECT count(), max(level) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_fail' AND active AND partition = '1'"
+q "SELECT count(), sum(k) FROM scmt_fail WHERE p = 1"
+echo "MergeQueueDepth after cancel: $(q "SELECT value FROM system.metrics WHERE metric = 'MergeQueueDepth'")"
+
+echo "-- 3. a new part lifts the exclusion; without the failpoint the merge commits"
+q "SYSTEM DISABLE FAILPOINT scmt_merge_execute_fail"
+q "INSERT INTO scmt_fail VALUES (7, 1)"
+echo "merged: $(wait_for "q \"SELECT max(level) > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_fail' AND active AND partition = '1'\"" 1)"
+q "SELECT count(), sum(k) FROM scmt_fail WHERE p = 1"
+q "SYSTEM CHECK SCMT CATALOG scmt_fail"

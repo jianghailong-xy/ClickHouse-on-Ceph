@@ -232,6 +232,9 @@ public:
         return activated.load(std::memory_order_acquire) ? tailer.get() : nullptr;
     }
 
+    /// Records this table's contribution to `CurrentMetrics::MergeQueueDepth` (work item `P2.4`).
+    void updateMergeQueueDepth(size_t queued) const;
+
 private:
     friend class SharedCatalogMergeTreeSink;
     friend class MergeSharedCatalogTask;
@@ -458,6 +461,8 @@ private:
     SetWithMemoryTracking<UUID> currently_merging_parts;
 
     std::atomic<bool> shutting_down{false};
+    /// Assignments of this table counted in `CurrentMetrics::MergeQueueDepth`.
+    mutable std::atomic<Int64> merge_queue_depth_contribution{0};
 
     /// Activation (work item `P1.19`). `activateUnlocked` sets the members above and then `activated` (release); a query
     /// reads them only after it saw `activated` (acquire, `getTailer`), and they do not change until the table is

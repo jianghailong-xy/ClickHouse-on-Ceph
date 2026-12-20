@@ -106,6 +106,13 @@ struct MergeAssignment
     bool isOwnedBy(const NodeOwner & process) const;
 };
 
+/// Exponential backoff after a failed merge attempt (work item `P2.4`, design section 8.4). `attempts` is the count
+/// after `M-RELEASE` (`attempts + 1`). Attempt 1 waits `initial_ms`, each later attempt doubles, capped at `max_ms`.
+UInt64 mergeFailureBackoffMs(UInt64 attempts, UInt64 initial_ms, UInt64 max_ms);
+
+/// `now_ms + mergeFailureBackoffMs(...)`, the `not before` time written by `M-RELEASE`.
+UInt64 mergeFailureNotBeforeMs(UInt64 attempts, UInt64 now_ms, UInt64 initial_ms, UInt64 max_ms);
+
 /// An assignment read from the queue: its name `assignment-<seq>`, its Keeper data version, and its data.
 struct QueuedMergeAssignment
 {

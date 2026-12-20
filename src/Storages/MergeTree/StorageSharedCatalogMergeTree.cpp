@@ -86,6 +86,7 @@ namespace ProfileEvents
 namespace CurrentMetrics
 {
     extern const Metric BackgroundMergesAndMutationsPoolTask;
+    extern const Metric MergeQueueDepth;
 }
 
 namespace DB
@@ -139,7 +140,10 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+    extern const MergeTreeSettingsUInt64 max_merge_attempts;
     extern const MergeTreeSettingsUInt64 max_replicated_merges_in_queue;
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_initial_ms;
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_max_ms;
     extern const MergeTreeSettingsString merges_executor;
     extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
@@ -786,6 +790,7 @@ void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
         tailer->stop();
     if (working_set_task)
         working_set_task->deactivate();
+    updateMergeQueueDepth(0);
 }
 
 void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
@@ -1892,8 +1897,21 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
     if (auto executor = getContext()->getMergeMutateExecutor(); executor && mergeExecutionRole().executes_as_leader)
         max_queue_size = std::min(max_queue_size, executor->getMaxTasksCount());
 
-    return merge_scheduler->runRound(
-        *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs());
+    auto round = merge_scheduler->runRound(
+        *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
+        (*getSettings())[MergeTreeSetting::max_merge_attempts]);
+    updateMergeQueueDepth(round.queued);
+    return round;
+}
+
+void StorageSharedCatalogMergeTree::updateMergeQueueDepth(size_t queued) const
+{
+    const Int64 next = static_cast<Int64>(queued);
+    const Int64 previous = merge_queue_depth_contribution.exchange(next, std::memory_order_acq_rel);
+    if (next > previous)
+        CurrentMetrics::add(CurrentMetrics::MergeQueueDepth, next - previous);
+    else if (previous > next)
+        CurrentMetrics::sub(CurrentMetrics::MergeQueueDepth, previous - next);
 }
 
 SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
@@ -1907,6 +1925,9 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
     const MergeAssignment & assignment = queued.assignment;
     /// `MUTATE` assignments are executed by the mutations of work item `P2.6`.
     if (assignment.owner || assignment.type == MergeAssignmentType::Mutate)
+        return nullptr;
+    if (const UInt64 max_attempts = (*getSettings())[MergeTreeSetting::max_merge_attempts];
+        max_attempts > 0 && assignment.attempts >= max_attempts)
         return nullptr;
     if (merger_mutator.merges_blocker.isCancelledForPartition(assignment.partition_id))
         return nullptr;
@@ -2038,9 +2059,15 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         const String message = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
         try
         {
+            const UInt64 now_ms = static_cast<UInt64>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+            const UInt64 not_before_ms = SharedCatalog::mergeFailureNotBeforeMs(
+                claim->assignment.attempts + 1, now_ms,
+                (*getSettings())[MergeTreeSetting::merge_failure_backoff_initial_ms],
+                (*getSettings())[MergeTreeSetting::merge_failure_backoff_max_ms]);
             releaseMergeClaimWithRetries(
                 get_zookeeper, catalog_node->root(), *catalog_paths, claim->name, *claim->assignment.owner, claim->assignment.blobset,
-                message, /*not_before_ms=*/ 0, max_retries, log.load());
+                message, not_before_ms, max_retries, log.load());
         }
         catch (...)
         {
@@ -2134,6 +2161,7 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             /// A round without an applied position lists nothing.
             queue_listed = !round.lagging || !round.queue.empty();
             queue = std::move(round.queue);
+            updateMergeQueueDepth(queue.size());
         }
         catch (...)
         {
@@ -2161,6 +2189,7 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
         {
             auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeWorker")();
             queue = listMergeQueue(*zookeeper, *catalog_paths);
+            updateMergeQueueDepth(queue.size());
         }
         merge_entry = claimNextMergeAssignment(queue, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {});
     }

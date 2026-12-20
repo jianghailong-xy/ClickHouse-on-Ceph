@@ -373,6 +373,17 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     EXPECT_FALSE(parseAssignmentSequence("candidate-0000000001").has_value());
 }
 
+/// Exponential backoff of a failed assignment (work item `P2.4`, design section 8.4).
+TEST(SharedCatalogMergeScheduler, FailureBackoff)
+{
+    EXPECT_EQ(mergeFailureBackoffMs(1, 1000, 60000), 1000u);
+    EXPECT_EQ(mergeFailureBackoffMs(2, 1000, 60000), 2000u);
+    EXPECT_EQ(mergeFailureBackoffMs(3, 1000, 60000), 4000u);
+    EXPECT_EQ(mergeFailureBackoffMs(10, 1000, 60000), 60000u);
+    EXPECT_EQ(mergeFailureBackoffMs(1, 0, 60000), 0u);
+    EXPECT_EQ(mergeFailureNotBeforeMs(2, 5000, 1000, 60000), 7000u);
+}
+
 /// `M-ASSIGN` by the leader (design section 8.2): the selectors over the applied state, and the basis of the assignment
 /// (position, range fence, `table_fence`, layout version) from the applied state at that position.
 TEST(SharedCatalogMergeScheduler, AssignsWithBasisFromAppliedState)
@@ -416,6 +427,54 @@ TEST(SharedCatalogMergeScheduler, AssignsWithBasisFromAppliedState)
     env.insertPart("c2", "3");
     EXPECT_EQ(env.round(/*max_queue=*/ 2).assigned, 0u);
     EXPECT_EQ(env.round(/*max_queue=*/ 3).assigned, 1u);
+    env.assertCleanCatalog();
+}
+
+/// After `max_merge_attempts` failed attempts the scheduler cancels the assignment and excludes the partition until
+/// its active parts change (work item `P2.4`, design section 8.4, protocol section 11.5 `M-CANCEL`).
+TEST(SharedCatalogMergeScheduler, CancelsAfterMaxMergeAttempts)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    env.round();
+    ASSERT_EQ(env.queue().size(), 1u);
+
+    auto fail_once = [&]
+    {
+        auto queued = env.queue().at(0);
+        auto claim = env.claim(*env.registry, queued);
+        ASSERT_TRUE(claim.has_value());
+        auto session = env.zk();
+        EXPECT_EQ(releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset->id(), "boom", 0),
+            MergeReleaseResult::Released);
+        claim.reset();
+    };
+    fail_once();
+    fail_once();
+    EXPECT_EQ(env.queue().at(0).assignment.attempts, 2u);
+    EXPECT_EQ(env.queue().at(0).assignment.last_exception, "boom");
+
+    EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    const auto cancelled = env.scheduler.runRound(
+        *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max(), /*max_merge_attempts=*/ 2);
+    EXPECT_EQ(cancelled.cancelled, 1u);
+    EXPECT_TRUE(env.queue().empty());
+
+    /// The same parts are not assigned again while the partition is excluded.
+    const auto skipped = env.scheduler.runRound(
+        *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max(), /*max_merge_attempts=*/ 2);
+    EXPECT_EQ(skipped.assigned, 0u);
+    EXPECT_TRUE(env.queue().empty());
+
+    /// A new part of the partition lifts the exclusion.
+    env.insertPart("a3", "1");
+    const auto again = env.scheduler.runRound(
+        *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max(), /*max_merge_attempts=*/ 2);
+    EXPECT_EQ(again.assigned, 1u);
     env.assertCleanCatalog();
 }
 

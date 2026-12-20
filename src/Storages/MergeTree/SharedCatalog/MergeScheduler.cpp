@@ -10,6 +10,8 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+
 
 namespace DB::ErrorCodes
 {
@@ -62,6 +64,34 @@ SetWithMemoryTracking<UUID> MergeScheduler::queuedSources(const QueuedMergeAssig
     return result;
 }
 
+void MergeScheduler::refreshPoisonedPartitions(const CatalogState & state)
+{
+    for (auto it = poisoned_partitions.begin(); it != poisoned_partitions.end();)
+    {
+        SetWithMemoryTracking<UUID> current;
+        for (const auto & [uuid, record] : state.activeParts())
+        {
+            if (record.partition_id == it->first)
+                current.insert(uuid);
+        }
+        if (current != it->second)
+            it = poisoned_partitions.erase(it);
+        else
+            ++it;
+    }
+}
+
+void MergeScheduler::poisonPartition(const CatalogState & state, const String & partition_id)
+{
+    SetWithMemoryTracking<UUID> parts;
+    for (const auto & [uuid, record] : state.activeParts())
+    {
+        if (record.partition_id == partition_id)
+            parts.insert(uuid);
+    }
+    poisoned_partitions[partition_id] = std::move(parts);
+}
+
 MergeSchedulerRoundResult MergeScheduler::runRound(
     ZooKeeperWithFaultInjection & zk,
     const CatalogState & state,
@@ -69,10 +99,12 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     const Selector & selector,
     size_t max_queue_size,
     size_t max_new_per_round,
-    Int64 owner_timeout_ms)
+    Int64 owner_timeout_ms,
+    UInt64 max_merge_attempts)
 {
     std::lock_guard lock(round_mutex);
     MergeSchedulerRoundResult result;
+    refreshPoisonedPartitions(state);
 
     if (!state.hasPosition())
     {
@@ -123,6 +155,13 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
                 }
             }
         }
+        if (!cancel_reason && !queued.assignment.isClaimed() && max_merge_attempts > 0
+            && queued.assignment.attempts >= max_merge_attempts)
+        {
+            cancel_reason = fmt::format(
+                "failed {} times (max_merge_attempts {}); last exception: {}",
+                queued.assignment.attempts, max_merge_attempts, queued.assignment.last_exception);
+        }
 
         if (cancel_reason)
         {
@@ -130,6 +169,8 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
             {
                 ++result.cancelled;
                 LOG_INFO(log, "Cancelled merge assignment {} (M-CANCEL): {}", queued.name, *cancel_reason);
+                if (max_merge_attempts > 0 && queued.assignment.attempts >= max_merge_attempts)
+                    poisonPartition(state, queued.assignment.partition_id);
                 continue;
             }
             /// Changed or removed meanwhile (a commit, a claim): the next round reads it again.
@@ -162,11 +203,16 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         kept.push_back(std::move(queued));
     }
 
-    /// 4. The selectors over the applied state, with the basis from the same state.
+    /// 4. The selectors over the applied state, with the basis from the same state. Parts of a partition excluded
+    /// after `max_merge_attempts` are treated as already queued until the partition's active parts change.
+    SetWithMemoryTracking<UUID> excluded = kept_sources;
+    for (const auto & [partition_id, parts] : poisoned_partitions)
+        excluded.insert(parts.begin(), parts.end());
+
     VectorWithMemoryTracking<MergeAssignment> new_assignments;
     while (kept.size() + new_assignments.size() < max_queue_size && new_assignments.size() < max_new_per_round)
     {
-        auto selected = selector(state, kept_sources);
+        auto selected = selector(state, excluded);
         if (!selected)
             break;
         if (selected->source_parts.empty())
@@ -175,9 +221,10 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         {
             if (!state.findActivePart(source))
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is not active at the basis", DB::toString(source));
-            if (!kept_sources.insert(source).second)
+            if (!excluded.insert(source).second)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is in another assignment", DB::toString(source));
         }
+        kept_sources.insert(selected->source_parts.begin(), selected->source_parts.end());
         selected->setBasis(state);
         new_assignments.push_back(std::move(*selected));
     }

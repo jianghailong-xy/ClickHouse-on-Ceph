@@ -1432,6 +1432,12 @@ work and decides nothing about safety.
 - Poison assignments: exponential backoff per assignment; `system.merge_assignments` shows the last exception; the
   partition is excluded after `max_merge_attempts`.
 
+`P2.4`: after `M-RELEASE` the assignment's `not before` is `now + min(max, initial · 2^(attempts-1))` from
+`merge_failure_backoff_initial_ms` and `merge_failure_backoff_max_ms`. A worker does not claim it before that time.
+The next scheduler round `M-CANCEL`s an unclaimed assignment whose `attempts` reached `max_merge_attempts` and
+excludes the partition from selection until its active part set changes. `system.merge_assignments` lists the queue
+of every activated table; `CurrentMetrics::MergeQueueDepth` is the number of those assignments on this node.
+
 ### 8.5 Scheduling and scaling
 
 - Small merges first per partition (they reduce part count fastest); large merges limited by per-worker memory and
@@ -1605,6 +1611,16 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.4` (failure handling and signals, 2026-12-20)
+
+- **Backoff and `max_merge_attempts`.** A failed merge writes `M-RELEASE` with an exponential `not before` time.
+  After `max_merge_attempts` the scheduler cancels the assignment and excludes the partition until its parts change.
+  Settings: `max_merge_attempts`, `merge_failure_backoff_initial_ms`, `merge_failure_backoff_max_ms`. Section 8.4.
+- **Signals.** `system.merge_assignments` (section 5.13) and `CurrentMetrics::MergeQueueDepth` (section 8.5).
+- **Verification.** Gtests `SharedCatalogMergeScheduler.FailureBackoff` and
+  `SharedCatalogMergeScheduler.CancelsAfterMaxMergeAttempts`; the stateless test
+  `06256_scmt_merge_failure_handling` with the failpoint `scmt_merge_execute_fail`.
 
 ### Changes in the `P0.9` follow-up (default of the reader position update interval, 2026-12-20)
 

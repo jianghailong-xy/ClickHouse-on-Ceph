@@ -1,0 +1,12 @@
+-- 1. a failed merge is released with backoff and shows in system.merge_assignments
+attempts at least 1: 1
+1	1	1
+MergeQueueDepth while queued: 1
+-- 2. after max_merge_attempts the assignment is cancelled and the partition stays unmerged
+queue empty: 0
+6	0
+6	21
+MergeQueueDepth after cancel: 0
+-- 3. a new part lifts the exclusion; without the failpoint the merge commits
+merged: 1
+7	28

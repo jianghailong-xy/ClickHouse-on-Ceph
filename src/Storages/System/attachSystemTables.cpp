@@ -88,6 +88,7 @@
 #include <Storages/System/StorageSystemScmtCatalog.h>
 #include <Storages/System/StorageSystemScmtCatalogFormatCheck.h>
 #include <Storages/System/StorageSystemScmtGc.h>
+#include <Storages/System/StorageSystemMergeAssignments.h>
 #include <Storages/System/StorageSystemBucketMap.h>
 #include <Storages/System/StorageSystemStoragePolicies.h>
 #include <Storages/System/StorageSystemZeros.h>
@@ -4247,6 +4248,13 @@ or `deleting`), its owner, its table, and the number of references of its `refs`
 .description
 The garbage collection state of the shared catalog: whether the fail-closed latch is set, whether this node is the
 GC leader, and the counters of the last GC round of this process.
+)DOCS_MD");
+
+    attach<StorageSystemMergeAssignments>(context, system_database, "merge_assignments", R"DOCS_MD(
+.description
+The merge assignments of the `SharedCatalogMergeTree` tables of this node: one row per assignment in
+`T/merges/queue`, with its sources, owner, attempt count, last exception, and the time before which it is not
+claimed again after a failure. Tables that are not activated have no row.
 )DOCS_MD");
 
     if (context->hasWasmModuleManager())

@@ -679,6 +679,7 @@
     M(MergeTreeSnapshotCommitThreads, "Number of threads used to commit snapshot") \
     M(MergeTreeSnapshotCommitThreadsActive, "Number of active threads used to commit snapshot") \
     M(MergeTreeSnapshotCommitThreadsScheduled, "Number of scheduled threads used to commit snapshot") \
+    M(MergeQueueDepth, "Number of merge assignments in `T/merges/queue` of the `SharedCatalogMergeTree` tables of this node. The autoscaling signal of merge nodes (design section 8.5).") \
 
 
 #ifdef APPLY_FOR_EXTERNAL_METRICS

@@ -22,10 +22,12 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
+#include <chrono>
 #include <ctime>
 
 namespace DB
@@ -41,6 +43,13 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char scmt_merge_after_claim[];
+    extern const char scmt_merge_execute_fail[];
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_initial_ms;
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_max_ms;
 }
 
 namespace Setting
@@ -181,6 +190,9 @@ bool MergeSharedCatalogTask::executeStep()
                     return true;
                 }
                 checkLease();
+                fiu_do_on(FailPoints::scmt_merge_execute_fail, {
+                    throw Exception(ErrorCodes::ABORTED, "Injected failure of a SharedCatalog merge");
+                });
                 if (merge_task->execute())
                     return true;
 
@@ -579,9 +591,16 @@ void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) no
             /// `M-RELEASE` (protocol section 11.5), once: if it fails, the claim stays with this process untracked, and
             /// the self-cleanup that the unknown outcome triggers releases it (protocol section 8.3).
             auto zk = zk_getter();
+            const UInt64 now_ms = static_cast<UInt64>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+            const auto settings = storage.getSettings();
+            const UInt64 not_before_ms = SharedCatalog::mergeFailureNotBeforeMs(
+                claim.assignment.attempts + 1, now_ms,
+                (*settings)[MergeTreeSetting::merge_failure_backoff_initial_ms],
+                (*settings)[MergeTreeSetting::merge_failure_backoff_max_ms]);
             SharedCatalog::releaseMergeClaim(
                 *zk, storage.catalog_node->root(), *storage.catalog_paths, claim.name, *claim.assignment.owner,
-                claim.assignment.blobset, exception, /*not_before_ms=*/ 0);
+                claim.assignment.blobset, exception, not_before_ms);
             released = true;
             LOG_INFO(log, "Released merge assignment {} (M-RELEASE): {}", claim.name, exception);
 

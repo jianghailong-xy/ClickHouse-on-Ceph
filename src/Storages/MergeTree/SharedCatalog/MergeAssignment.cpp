@@ -303,6 +303,27 @@ bool MergeAssignment::isOwnedBy(const NodeOwner & process) const
     return owner && owner->node == process.node && owner->incarnation == process.incarnation && owner->process == process.process;
 }
 
+UInt64 mergeFailureBackoffMs(UInt64 attempts, UInt64 initial_ms, UInt64 max_ms)
+{
+    if (initial_ms == 0 || max_ms == 0)
+        return 0;
+    if (attempts == 0)
+        attempts = 1;
+    UInt64 delay = initial_ms;
+    for (UInt64 i = 1; i < attempts; ++i)
+    {
+        if (delay >= max_ms / 2)
+            return max_ms;
+        delay *= 2;
+    }
+    return std::min(delay, max_ms);
+}
+
+UInt64 mergeFailureNotBeforeMs(UInt64 attempts, UInt64 now_ms, UInt64 initial_ms, UInt64 max_ms)
+{
+    return now_ms + mergeFailureBackoffMs(attempts, initial_ms, max_ms);
+}
+
 std::optional<UInt64> parseAssignmentSequence(std::string_view name)
 {
     if (!name.starts_with(ASSIGNMENT_PREFIX))

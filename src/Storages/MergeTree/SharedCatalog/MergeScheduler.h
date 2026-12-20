@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 
 #include <Common/Logger.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
@@ -42,9 +43,10 @@ struct MergeSchedulerRoundResult
 ///     (the leader catches up with the log first);
 ///  2. `M-CANCEL` of every assignment whose commit would fail definitively at the applied state (protocol section 7.2):
 ///     a source is no longer active (consumed by another commit, dropped, detached), or the range fence of its base
-///     partition, `table_fence`, or `layout_version` moved since its basis; and of every unclaimed assignment that
+///     partition, `table_fence`, or `layout_version` moved since its basis; of every unclaimed assignment that
 ///     shares a source with an earlier one (a duplicate left by an unknown outcome of `M-ASSIGN`, protocol section
-///     3.7);
+///     3.7); and of every unclaimed assignment that failed `max_merge_attempts` times (work item `P2.4`, design
+///     section 8.4). After that cancel the partition is excluded from selection until its active part set changes;
 ///  3. `M-REASSIGN` of every claimed assignment whose owner is dead (protocol section 8.4): its node record is gone or
 ///     names another incarnation or process, or its heartbeat (the `mtime` of `R/nodes/<n>`) is older than
 ///     `owner_timeout_ms` against the Keeper time of the last GC round (the `mtime` of `R/gc/clock`, read once per
@@ -77,7 +79,8 @@ public:
         const Selector & selector,
         size_t max_queue_size,
         size_t max_new_per_round,
-        Int64 owner_timeout_ms);
+        Int64 owner_timeout_ms,
+        UInt64 max_merge_attempts = 0);
 
     /// Why the commit of `assignment` would fail definitively at the applied state `state`, or nullopt if it can still
     /// commit. Requires `state` at or after the assignment's basis.
@@ -87,10 +90,18 @@ public:
     static SetWithMemoryTracking<UUID> queuedSources(const QueuedMergeAssignments & queue);
 
 private:
+    /// Drops a poisoned partition whose active part set at `state` is no longer the set recorded when it was excluded.
+    void refreshPoisonedPartitions(const CatalogState & state);
+
+    /// Records the active parts of `partition_id` so the selector skips the partition until that set changes.
+    void poisonPartition(const CatalogState & state, const String & partition_id);
+
     const String root;
     const CatalogTablePaths paths;
     const LoggerPtr log;
     std::mutex round_mutex;
+    /// Partition id → the active part UUIDs at the time the partition was excluded after `max_merge_attempts`.
+    MapWithMemoryTracking<String, SetWithMemoryTracking<UUID>> poisoned_partitions;
 };
 
 }
