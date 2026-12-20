@@ -6,6 +6,12 @@ guard of `P1.26`, and the final comparison of `P6.6` (plan section 3, design sec
 - Result set: [`results/2026-12-06-gcp-n2-standard-16-nvme/`](results/2026-12-06-gcp-n2-standard-16-nvme/), with the
   summary tables in [`summary.md`](results/2026-12-06-gcp-n2-standard-16-nvme/summary.md) and every raw file next to
   it. All phases are measured, on both configurations, on the project's fixed benchmark machine.
+- Insert latency with `async_insert = 0` (`P0.12`, `2026-12-20`):
+  [`results/2026-12-20-gcp-n2-standard-16-nvme-insert/`](results/2026-12-20-gcp-n2-standard-16-nvme-insert/summary.md),
+  same machine and binary. `async_insert` is on by default, so the `sync_*` workloads below were batched by the server
+  and their latency includes the wait in the async insert queue; `strictsync_*` are the unbatched ones. Reproduce with
+  `INSERT_ONLY="sync_10rows strictsync_10rows strictsync_1000rows"`, phases `env start`, then
+  `CREATE DATABASE mt_local` and `rmt_s3`, then `insert`. The targets derived from both sets are in plan section 7.
 - An earlier, partial result set from a shared Orbit Cloud sandbox is kept in
   [`results/2026-12-05-orbit-sandbox-4c16g/`](results/2026-12-05-orbit-sandbox-4c16g/); it is a different machine
   class, so its absolute numbers are not comparable with the GCP set (see [Gaps](#gaps)).
