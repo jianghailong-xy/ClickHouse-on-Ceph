@@ -195,6 +195,7 @@ tests. Each point is one line of an `APPLY_FOR_FAILPOINTS` entry; the list is th
   everywhere), Keeper restored from an older snapshot (4.5, 3.3), node restart during an attempt (X in 3.1), GC list
   before reader registration (3.3), zombie owner of an operation (3.4), vanished reader node (3.5), mutation between a
   lightweight update's `P` and `Q` (`scmt_m_patch_*` with a mutation committed at `scmt_patch_between_p_and_q` (P)),
+  an insert between `P` and the read of a lightweight update (`scmt_patch_after_basis`, P),
   operation's owner session blip (3.4), starting node older than `gc_horizon` (`scmt_node_start_before_snapshot_read`,
   P), GC truncating during node registration (3.3, 3.5), zombie GC or scheduler leader (3.3, 3.5).
 - The model (`P0.2`–`P0.4`) uses the same classes: B is "no effect", A is "effect with lost response", L is "delayed
