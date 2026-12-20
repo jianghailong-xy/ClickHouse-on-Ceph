@@ -158,7 +158,8 @@ def insert(out):
         return
     print("### Insert throughput {#insert-throughput}\n")
     print("`clickhouse-benchmark` with a file of distinct `INSERT ... VALUES` statements; latency percentiles are "
-          "server-side `query_duration_ms`. Median over the repetitions, with min-max of rows/s.\n")
+          "server-side `query_duration_ms`. `sync_*` workloads are batched by the server (`async_insert` is on by default), "
+          "`strictsync_*` run with `async_insert = 0`. Median over the repetitions, with min-max of rows/s.\n")
     print("| Configuration | Workload | Reps | INSERTs/s | Rows/s (median) | Rows/s (min-max) | Spread % | p50 ms | p95 ms | p99 ms | Failed |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
     groups = defaultdict(list)

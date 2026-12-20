@@ -39,8 +39,8 @@ Reading the numbers:
   `s3` through RGW" holds on this machine. Single-column scans that read few large objects (`SELECT URL`) are equal:
   there the OSD, not the access path, is the limit.
 - **Merge** is 5% faster on `rados` (cold, same part layout).
-- **Small inserts** are 5% slower on `rados` (p50 190 ms against 180 ms; p99 equal). Both are dominated by the part
-  commit of ClickHouse itself (the local-disk `MergeTree` of `P0.11` has p50 170 ms on the same machine type); the
+- **Small inserts** are 5% slower on `rados` (p50 190 ms against 180 ms; p99 equal). Both are dominated by the wait in
+  the async insert queue, which is on by default (`P0.12`), not by storage (the local-disk `MergeTree` of `P0.11` has p50 170 ms on the same machine type); the
   storage requests per `INSERT` are the same (about 3.4 synchronous, 0.9 asynchronous).
 - **Bulk load** was 24% slower on `rados` in the `2026-12-07` run (`665,560` against `873,622` rows/s): see
   [Bulk load](#bulk-load-finding). After moving write completion (`WriteBufferFromRados::preFinalize`) onto `VFSWrite`,

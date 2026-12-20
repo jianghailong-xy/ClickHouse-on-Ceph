@@ -13,7 +13,7 @@
 #   load      create the tables of both configurations and load hits and TPC-H (bulk insert timings)
 #   queries   ClickBench and TPC-H: per query one cold run and $RUNS hot runs per configuration
 #   perfpy    ClickBench through tests/performance/scripts/perf.py (TSV comparable with compare_perf_tsv.py)
-#   insert    insert throughput, sync and async, with clickhouse-benchmark
+#   insert    insert throughput, batched and unbatched, with clickhouse-benchmark
 #   merge     merge throughput: OPTIMIZE FINAL of $MERGE_PARTS parts, $REPS times
 #   startup   server startup time with $STARTUP_PARTS parts per configuration, cold and warm cache
 #
@@ -30,6 +30,7 @@
 #   S3_CACHE_SIZE filesystem cache size [2Gi]
 #   MAX_SERVER_MEMORY max_server_memory_usage in bytes [5000000000]
 #   MERGE_PARTS   parts merged by the merge measurement [10]
+#   INSERT_ONLY  names of the insert workloads to run [all]
 #   INSERT_DIVISOR divide the INSERT counts of the insert workloads (for dry runs) [1]
 set -euo pipefail
 
@@ -351,14 +352,25 @@ INSERT_WORKLOADS=(
     "sync_1000rows 1000 4 1000"
     "sync_10rows 10 4 1000"
     "async_10rows 10 16 10000 --async_insert=1 --wait_for_async_insert=1"
+    # `async_insert` is enabled by default, so the `sync_*` workloads above are batched by the server too and their
+    # latency includes the wait of the async insert queue. These two write one part per INSERT (`P0.12`).
+    "strictsync_1000rows 1000 4 1000 --async_insert=0"
+    "strictsync_10rows 10 4 1000 --async_insert=0"
 )
+
+# INSERT_ONLY="name name ..." restricts the insert phase to those workloads.
+insert_selected() { [ -z "${INSERT_ONLY:-}" ] || [[ " $INSERT_ONLY " == *" $1 "* ]]; }
 
 phase_insert() {
     local db w name rows conc count extra rep prefix start end
     mkdir -p "$WORK/insert"
+    # Where an INSERT spends its time: per-query Keeper and S3 counters (for batched inserts they belong to the
+    # flush, not to the INSERT, so those columns are near zero there).
+    echo -e "config\tworkload\trep\tqueries\tasync_inserts\tkeeper_requests_mean\tkeeper_multi_mean\tkeeper_wait_p50_ms\tkeeper_wait_p99_ms\ts3_write_requests_mean\ts3_write_p50_ms\ts3_write_p99_ms" > "$OUT/insert_events.tsv"
     echo -e "config\tworkload\trep\tinserts\trows\tseconds\tinserts_per_second\trows_per_second\tp50_ms\tp95_ms\tp99_ms\tparts_after\tfailed" > "$OUT/insert.tsv"
     for w in "${INSERT_WORKLOADS[@]}"; do
         read -r name rows conc count extra <<< "$w"
+        insert_selected "$name" || continue
         count=$((count / INSERT_DIVISOR))
         # Distinct random rows per INSERT, so that no block is deduplicated.
         python3 - "$rows" "$count" > "$WORK/insert/$name.sql" <<'PY'
@@ -376,6 +388,7 @@ PY
         client -q "CREATE TABLE IF NOT EXISTS $db.ins (ts DateTime, k UInt64, s String, x Float64) $(engine_for "$db") ORDER BY (k, ts) $(join_settings "$(settings_for "$db")" "parts_to_throw_insert = 100000" "parts_to_delay_insert = 100000")"
         for w in "${INSERT_WORKLOADS[@]}"; do
             read -r name rows conc count extra <<< "$w"
+            insert_selected "$name" || continue
             count=$((count / INSERT_DIVISOR))
             for ((rep = 1; rep <= REPS; rep++)); do
                 client -q "TRUNCATE TABLE $db.ins SYNC"
@@ -393,6 +406,14 @@ PY
                                   countIf(type != 'QueryFinish')
                            FROM system.query_log WHERE query_id LIKE '$prefix%' AND type != 'QueryStart'" >> "$OUT/insert.tsv"
                 tail -1 "$OUT/insert.tsv" >&2
+                client -q "SELECT '$db', '$name', $rep, count(), sum(ProfileEvents['AsyncInsertQuery']),
+                                  avg(ProfileEvents['ZooKeeperTransactions']), avg(ProfileEvents['ZooKeeperMulti']),
+                                  quantileExact(0.5)(ProfileEvents['ZooKeeperWaitMicroseconds']) / 1000,
+                                  quantileExact(0.99)(ProfileEvents['ZooKeeperWaitMicroseconds']) / 1000,
+                                  avg(ProfileEvents['S3WriteRequestsCount']),
+                                  quantileExact(0.5)(ProfileEvents['S3WriteMicroseconds']) / 1000,
+                                  quantileExact(0.99)(ProfileEvents['S3WriteMicroseconds']) / 1000
+                           FROM system.query_log WHERE query_id LIKE '$prefix%' AND type = 'QueryFinish'" >> "$OUT/insert_events.tsv"
             done
         done
     done
