@@ -657,6 +657,12 @@ std::optional<UInt64> CatalogLogTailer::appliedPosition() const
     return state.position();
 }
 
+UInt64 CatalogLogTailer::metadataVersion() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.metadataVersion();
+}
+
 CatalogLogTailer::Mutations CatalogLogTailer::mutations() const
 {
     std::lock_guard lock(state_mutex);

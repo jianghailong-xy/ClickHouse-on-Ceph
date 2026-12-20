@@ -165,6 +165,14 @@ String CatalogTableMetadataText::serialize() const
     return res;
 }
 
+String CatalogTableMetadataText::serializeRecord(const String & text)
+{
+    WriteBufferFromOwnString out;
+    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
+    writeStringBinary(text, out);
+    return out.str();
+}
+
 CatalogTableMetadataText CatalogTableMetadataText::parse(const String & text)
 {
     const auto columns_pos = text.find(COLUMNS_MARKER);

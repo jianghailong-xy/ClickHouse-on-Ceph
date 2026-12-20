@@ -156,6 +156,8 @@ public:
     size_t activePartsCount() const;
     std::pair<size_t, size_t> maxActivePartsCountAndSizeForPartition() const;
     std::optional<UInt64> appliedPosition() const;
+    /// The metadata version of the applied state, 0 before the first `ALTER_METADATA` group.
+    UInt64 metadataVersion() const;
     UInt64 nextExpectedSequence() const;
     CatalogTailerStatus status() const;
     std::optional<CatalogSnapshotPointer> latestSnapshot() const;
