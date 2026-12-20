@@ -116,6 +116,7 @@ private:
     void checkLease();
     /// Throws `ABORTED` once one of the mutations it executes was killed, as far as this node applied the catalog.
     void checkMutationsNotKilled() const;
+    std::optional<UInt64> findKilledMutation() const;
     void finish();
     /// The commit of a whole-part TTL drop, and of a TTL merge whose result has no rows (work item `P5.2`): `M-PART-DROP`
     /// of the sources with the removal of the assignment, kind `ttl` (protocol section 7.3). Returns the position.

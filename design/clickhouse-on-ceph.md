@@ -1641,7 +1641,9 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Mutations.** `M-MUTATION` and `M-KILL-MUTATION` (`SharedCatalog::MutationCommit`), `MUTATE` assignments in the
   scheduler, `MutateTask` in `MergeSharedCatalogTask`, lightweight `DELETE`, `apply_mutations_on_fly`,
   `system.mutations`, `KILL MUTATION`. Sections 8.2 and 9.1 say how; new are the unlimited attempts of a failed
-  mutation, the meaning of `mutations_sync`, and that finished mutations are kept in memory only.
+  mutation, the meaning of `mutations_sync`, and that finished mutations are kept in memory only. A mutation that waits
+  for a failing earlier one of the same part reports its failure in `system.mutations` and to `mutations_sync`, until the
+  failing one is killed.
 - **Reused files.** `DataPartStorageFromManifest` implements `createHardLinkFrom` and `copyFileFrom` by a reference in
   the manifest to the blob of the source part, and the record of the result lists the blobsets of these blobs
   (`{b} ∪ R`, protocol section 7.2). The commit raises an exception if one is not in the record of the source, whose

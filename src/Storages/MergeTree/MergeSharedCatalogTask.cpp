@@ -383,20 +383,26 @@ void MergeSharedCatalogTask::checkLease()
             "The merge of {} lost its lease on assignment {}: {}", future_part->name, claim.name, *lost);
 }
 
-void MergeSharedCatalogTask::checkMutationsNotKilled() const
+std::optional<UInt64> MergeSharedCatalogTask::findKilledMutation() const
 {
-    using namespace SharedCatalog;
     if (merge_entry->mutation_versions.empty())
-        return;
+        return std::nullopt;
     /// The source is older than the mutations, so they stay pending while it is active, unless they are killed. If it is no
     /// longer active, the commit fails anyway.
     const auto mutations = storage.getTailer().mutations();
     for (const UInt64 version : merge_entry->mutation_versions)
     {
         if (!mutations.pending.contains(version))
-            throw Exception(ErrorCodes::ABORTED, "Mutation {} of part {} is no longer pending: it was killed, or the part was dropped",
-                MergeTreeMutationEntry::versionToFileName(version), future_part->parts.front()->name);
+            return version;
     }
+    return std::nullopt;
+}
+
+void MergeSharedCatalogTask::checkMutationsNotKilled() const
+{
+    if (const auto version = findKilledMutation())
+        throw Exception(ErrorCodes::ABORTED, "Mutation {} of part {} is no longer pending: it was killed, or the part was dropped",
+            MergeTreeMutationEntry::versionToFileName(*version), future_part->parts.front()->name);
 }
 
 void MergeSharedCatalogTask::finish()
@@ -652,6 +658,12 @@ void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) no
 
         if (zk_getter && storage.catalog_node)
         {
+            /// The error may be the one of the killed mutation. The other mutations of the assignment, and later ones of the part,
+            /// must not report it as theirs (`StorageSharedCatalogMergeTree::getMutationsStatus`). The log has the error.
+            if (const auto killed = findKilledMutation())
+                exception = getExceptionMessage(Exception(ErrorCodes::ABORTED, "Mutation {} was killed during the attempt, or the part was dropped",
+                    MergeTreeMutationEntry::versionToFileName(*killed)), /*with_stacktrace=*/ false);
+
             /// `M-RELEASE` (protocol section 11.5), once: if it fails, the claim stays with this process untracked, and
             /// the self-cleanup that the unknown outcome triggers releases it (protocol section 8.3).
             auto zk = zk_getter();

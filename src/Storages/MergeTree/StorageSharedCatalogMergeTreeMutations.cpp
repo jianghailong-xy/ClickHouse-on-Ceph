@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <limits>
 #include <ranges>
+#include <set>
 
 namespace DB
 {
@@ -355,7 +356,8 @@ void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String
         if (process_list_element)
             process_list_element->checkTimeLimit(OverflowMode::THROW);
 
-        for (auto & status : getMutationsStatus())
+        auto statuses = getMutationsStatus();
+        for (auto & status : statuses)
         {
             if (status.id != mutation_id)
                 continue;
@@ -364,8 +366,16 @@ void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String
             const String & error = status.latest_fail_error_code_name;
             if (error.empty() || error == ErrorCodes::getName(ErrorCodes::ABORTED))
                 continue;
+            /// Name every mutation with this failure: the one to kill may be an earlier one, which holds up the awaited one.
+            std::set<String> mutation_ids;
+            for (const auto & other : statuses)
+            {
+                if (!other.is_done && other.latest_failed_part == status.latest_failed_part
+                    && other.latest_fail_reason == status.latest_fail_reason)
+                    mutation_ids.insert(other.id);
+            }
             std::optional<MergeTreeMutationStatus> checked(std::move(status));
-            checkMutationStatus(checked, {mutation_id});
+            checkMutationStatus(checked, mutation_ids);
             break;
         }
     }
@@ -480,6 +490,20 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
     const CatalogState state = catalog_tailer->stateSnapshot();
     const auto settings = getSettings();
 
+    /// A killed mutation may have been the cause: its assignment is not cancelled yet, or the assignment has other mutations too
+    /// and was not attempted since. The failure then says nothing about the pending mutations, the next attempt does.
+    const auto may_be_failure_of_killed_mutation = [&](const MergeAssignment & assignment, const CatalogPartRecord & source, time_t fail_time)
+    {
+        if (!mutations.pending.contains(assignment.mutation_version))
+            return true;
+        return std::ranges::any_of(mutations.finished, [&](const auto & kv)
+        {
+            const auto & finished = kv.second;
+            return finished.is_killed && finished.mutation.version <= assignment.mutation_version
+                && mutationAppliesTo(finished.mutation, source) && static_cast<time_t>(finished.finish_time_sec) >= fail_time;
+        });
+    };
+
     for (const auto & [version, mutation] : mutations.pending)
     {
         MergeTreeMutationStatus status;
@@ -493,15 +517,17 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
         for (const auto & queued : queue)
         {
             const auto & assignment = queued.assignment;
-            if (assignment.type != MergeAssignmentType::Mutate || assignment.mutation_version < version || assignment.source_parts.empty())
+            if (assignment.type != MergeAssignmentType::Mutate || assignment.source_parts.empty())
                 continue;
             const CatalogPartRecord * source = state.findActivePart(assignment.source_parts.front());
             if (!source || !mutationAppliesTo(mutation, *source))
                 continue;
 
             const String part_name = catalogPartInfoFromRecord(*source).getPartNameV1();
-            if (assignment.isClaimed())
+            if (assignment.isClaimed() && assignment.mutation_version >= version)
                 status.parts_in_progress_names.push_back(part_name);
+            /// A failed assignment of an earlier mutation counts too: it is attempted again without a limit, and no later mutation
+            /// of the part is assigned before it is done or killed. As in `MergeTree`, the later mutation has the same failure.
             if (assignment.attempts == 0 || assignment.last_exception.empty())
                 continue;
 
@@ -511,6 +537,8 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
                 (*settings)[MergeTreeSetting::merge_failure_backoff_max_ms]);
             const time_t fail_time = assignment.not_before_ms > backoff_ms ? static_cast<time_t>((assignment.not_before_ms - backoff_ms) / 1000) : 0;
             if (!status.latest_fail_reason.empty() && fail_time <= status.latest_fail_time)
+                continue;
+            if (may_be_failure_of_killed_mutation(assignment, *source, fail_time))
                 continue;
             status.latest_failed_part = part_name;
             status.latest_fail_time = fail_time;

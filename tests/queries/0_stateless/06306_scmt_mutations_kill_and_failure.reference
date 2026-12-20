@@ -26,3 +26,14 @@ done: 1
 done: 1
 assignments: 0
 10	120
+-- 6. a mutation waits for an earlier mutation of the part that fails, and reports its failure until it is killed
+1
+UNFINISHED
+names both: 1
+0	1
+waiting
+10	260
+-- 7. the same if both mutations are in one assignment
+1
+waiting
+10	540

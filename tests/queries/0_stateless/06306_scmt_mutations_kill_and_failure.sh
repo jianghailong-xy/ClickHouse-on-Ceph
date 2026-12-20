@@ -117,4 +117,30 @@ echo "done: $(wait_for "SELECT is_done FROM system.mutations WHERE database = cu
 echo "assignments: $(wait_for "SELECT count() FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_kill'" 0)"
 q "SELECT count(), sum(a) FROM scmt_kill"
 
+echo "-- 6. a mutation waits for an earlier mutation of the part that fails, and reports its failure until it is killed"
+q "ALTER TABLE scmt_kill UPDATE a = throwIf(1, 'scmt mutation failed') WHERE 1 SETTINGS mutations_sync = 0"
+failing=$(last_mutation)
+wait_for "SELECT max(attempts) > 0 FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_kill'" 1
+q "ALTER TABLE scmt_kill UPDATE a = a + 1 WHERE 1 SETTINGS mutations_sync = 1" > "$out_file" 2>&1
+waiting=$(last_mutation)
+grep -o -m1 "UNFINISHED" "$out_file"
+echo "names both: $(grep -c -m1 -F "execution of mutations '${failing}, ${waiting}'" "$out_file")"
+q "SELECT is_done, latest_fail_reason LIKE '%scmt mutation failed%' FROM system.mutations WHERE database = currentDatabase() AND table = 'scmt_kill' AND mutation_id = '${waiting}'"
+q "KILL MUTATION WHERE database = currentDatabase() AND table = 'scmt_kill' AND mutation_id = '${failing}'" | cut -f 1
+# The failure of the killed mutation is not the one of this mutation.
+q "ALTER TABLE scmt_kill UPDATE a = a * 2 WHERE 1 SETTINGS mutations_sync = 1"
+q "SELECT count(), sum(a) FROM scmt_kill"
+
+echo "-- 7. the same if both mutations are in one assignment"
+# No mutation is selected, so that both are selected together.
+q "SYSTEM STOP MERGES scmt_kill"
+q "ALTER TABLE scmt_kill UPDATE a = throwIf(1, 'scmt mutation failed') WHERE 1 SETTINGS mutations_sync = 0"
+failing=$(last_mutation)
+q "ALTER TABLE scmt_kill UPDATE a = a + 1 WHERE 1 SETTINGS mutations_sync = 0"
+q "SYSTEM START MERGES scmt_kill"
+wait_for "SELECT max(attempts) > 0 FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_kill'" 1
+q "KILL MUTATION WHERE database = currentDatabase() AND table = 'scmt_kill' AND mutation_id = '${failing}'" | cut -f 1
+q "ALTER TABLE scmt_kill UPDATE a = a * 2 WHERE 1 SETTINGS mutations_sync = 1"
+q "SELECT count(), sum(a) FROM scmt_kill"
+
 q "SYSTEM CHECK SCMT CATALOG scmt_kill"
