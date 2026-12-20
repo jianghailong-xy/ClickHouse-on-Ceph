@@ -85,7 +85,7 @@ function blobset_states()
 function gc_until_states()
 {
     local expected=$1 result=""
-    for _ in $(seq 1 300); do
+    for _ in $(seq 1 100); do
         $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
         result=$(blobset_states)
         [ "$result" == "$expected" ] && break
