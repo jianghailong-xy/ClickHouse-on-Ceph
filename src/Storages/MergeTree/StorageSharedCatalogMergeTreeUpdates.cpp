@@ -167,7 +167,8 @@ String StorageSharedCatalogMergeTree::tryUpdateLightweight(const MutationCommand
 
     auto basis = state->commitBasis();
     state.reset();
-    LOG_DEBUG(log, "Allocated block number {} of the lightweight update at catalog position {}", patchVersionAt(basis.position), basis.position);
+    /// `utils/lightweight_updates_stress.py` reads the number from the arguments of the message.
+    LOG_DEBUG(log, "Allocated block number {} of a lightweight update", patchVersionAt(basis.position));
 
     /// Every read of the table in this attempt, those in subqueries included, is at `P`.
     context_copy->setPinnedStorageSnapshot(getStorageID().uuid, std::move(snapshot));

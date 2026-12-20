@@ -28,10 +28,14 @@ storage_rmt = """
     SETTINGS {}
 """.format(common_settings)
 
+# The disk is one of `tests/config`.
+storage_scmt = "SharedCatalogMergeTree ORDER BY id SETTINGS {}, disk = 'local_disk_2'".format(common_settings)
+
 engines = {
     "MergeTree": storage_mt,
     "SharedMergeTree": storage_smt,
     "ReplicatedMergeTree": storage_rmt,
+    "SharedCatalogMergeTree": storage_scmt,
 }
 
 parser = ArgumentParser()
