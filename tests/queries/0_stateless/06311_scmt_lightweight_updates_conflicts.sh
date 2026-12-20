@@ -82,10 +82,12 @@ commit_in_between "an insert and a merge do not conflict" "
 " "WHERE 1"
 q "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_lwc' AND active AND partition_id = '0'"
 
-# A merge applies a patch part to every row it holds, of whichever insert.
-commit_in_between "rows inserted after P are not updated" "INSERT INTO scmt_lwc SELECT number, 0, 5 FROM numbers(10)" "WHERE p = 0" "$before_read"
-q "OPTIMIZE TABLE scmt_lwc PARTITION 0 FINAL"
-q "SELECT p, a, count() FROM scmt_lwc GROUP BY p, a ORDER BY p, a"
+# The merged part has the rows of both inserts and the data version of the first one, which is below the version of the update:
+# the patch part is applied to it, and must not have the rows of the second insert.
+commit_in_between "rows inserted after P are not updated" "
+    INSERT INTO scmt_lwc SELECT number, 0, 5 FROM numbers(10);
+    OPTIMIZE TABLE scmt_lwc PARTITION 0 FINAL;
+" "WHERE p = 0" "$before_read"
 commit_in_between "a subquery does not see rows inserted after P" "INSERT INTO scmt_lwc SELECT number, 0, 5 FROM numbers(10)" \
     "WHERE p = 1 AND (SELECT count() FROM scmt_lwc) = 20" "$before_read"
 

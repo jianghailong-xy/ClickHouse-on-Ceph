@@ -38,9 +38,6 @@ conflicts	0
 0	5	10
 1	1	10
 conflicts	0
-0	2	10
-0	5	10
-1	1	10
 -- a subquery does not see rows inserted after P
 0	1	10
 0	5	10
