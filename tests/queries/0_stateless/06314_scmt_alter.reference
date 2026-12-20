@@ -1,0 +1,56 @@
+0	0	0
+-- metadata-only: comments, safe settings, TTL without materialization, new indexes, projections, statistics and constraints
+9	0	0
+the table
+the column
+merge_with_ttl_timeout = 100	0	TTL d + toIntervalYear(1) SETTINGS
+idx_key
+idx_s
+by_key
+by_s
+-- an ALTER that changes nothing commits nothing
+9	0	0
+-- changes of the layout without a conversion of the parts
+10	1	1
+11	2	2
+12	3	3
+0
+0
+14	105	46
+k, o	k
+-- conversions: the same group is also a mutation with twice its position as the version
+0
+13	4	4
+16	7	7
+(MODIFY COLUMN `a` String)	1
+(DROP INDEX idx_s)	1
+(DROP PROJECTION by_s)	1
+(RENAME COLUMN s TO renamed)	1
+(DROP COLUMN n)	1
+k	UInt64
+a	String
+renamed	String
+d	Date
+o	UInt64
+0
+0
+a	String
+renamed	String
+-- a column dropped and added again has none of the old values
+fresh
+-- an index dropped and added again with another expression does not use the old files
+14
+-- CLEAR COLUMN, MODIFY TTL with materialization, REMOVE TTL
+0	0
+1	7
+9	5
+0
+-- refused, with nothing committed
+0
+-- the table has the new metadata after DETACH and ATTACH
+k	UInt64		
+a	String		the column
+d	Date	\'2100-01-01\'	
+o	UInt64		
+renamed	String	\'fresh\'	
+100	text	2100-01-01	0	fresh
