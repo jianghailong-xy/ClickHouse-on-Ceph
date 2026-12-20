@@ -56,3 +56,10 @@ SELECT 'SELECT max_log_ptr';
 SET distributed_ddl_output_mode='throw';
 CREATE TABLE db_2.test_table (n Int64) ENGINE=MergeTree ORDER BY n;
 SELECT database, max_log_ptr FROM system.database_replicas WHERE database LIKE 'db_%' AND max_log_ptr > 1;
+
+-- Other tests depend on which `Replicated` databases the server has.
+DROP DATABASE db_2 SYNC;
+DROP DATABASE db_3 SYNC;
+DROP DATABASE db_4 SYNC;
+DROP DATABASE db_5 SYNC;
+DROP DATABASE db_6 SYNC;
