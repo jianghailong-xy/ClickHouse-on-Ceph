@@ -72,8 +72,17 @@ q "SELECT count(), max(level) FROM system.parts WHERE database = currentDatabase
 q "SELECT count(), sum(k) FROM scmt_fail WHERE p = 1"
 echo "MergeQueueDepth after cancel: $(q "SELECT value FROM system.metrics WHERE metric = 'MergeQueueDepth'")"
 
-echo "-- 3. a new part lifts the exclusion; without the failpoint the merge commits"
+echo "-- 3. with the failpoint off the excluded partition stays unmerged"
 q "SYSTEM DISABLE FAILPOINT scmt_merge_execute_fail"
+still_unmerged=""
+for _ in $(seq 1 50); do
+    still_unmerged=$(q "SELECT count(), max(level), (SELECT count() FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail') FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_fail' AND active AND partition = '1'")
+    [ "$still_unmerged" == $'6\t0\t0' ] || break
+    sleep 0.1
+done
+echo "still unmerged: ${still_unmerged}"
+
+echo "-- 4. a new part lifts the exclusion; the merge commits"
 q "INSERT INTO scmt_fail VALUES (7, 1)"
 echo "merged: $(wait_for "q \"SELECT max(level) > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_fail' AND active AND partition = '1'\"" 1)"
 q "SELECT count(), sum(k) FROM scmt_fail WHERE p = 1"

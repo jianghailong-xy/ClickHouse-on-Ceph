@@ -7,6 +7,8 @@ queue empty: 0
 6	0
 6	21
 MergeQueueDepth after cancel: 0
--- 3. a new part lifts the exclusion; without the failpoint the merge commits
+-- 3. with the failpoint off the excluded partition stays unmerged
+still unmerged: 6	0	0
+-- 4. a new part lifts the exclusion; the merge commits
 merged: 1
 7	28

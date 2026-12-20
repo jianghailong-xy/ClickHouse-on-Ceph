@@ -1620,7 +1620,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Signals.** `system.merge_assignments` (section 5.13) and `CurrentMetrics::MergeQueueDepth` (section 8.5).
 - **Verification.** Gtests `SharedCatalogMergeScheduler.FailureBackoff` and
   `SharedCatalogMergeScheduler.CancelsAfterMaxMergeAttempts`; the stateless test
-  `06256_scmt_merge_failure_handling` with the failpoint `scmt_merge_execute_fail`.
+  `06304_06256_scmt_merge_failure_handling` with the failpoint `scmt_merge_execute_fail`.
 
 ### Changes in the `P0.9` follow-up (default of the reader position update interval, 2026-12-20)
 
