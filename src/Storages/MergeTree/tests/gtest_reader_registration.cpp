@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -113,6 +114,9 @@ struct TableNode
     std::unique_ptr<CatalogLogTailer> tailer;
     ReaderRegistrationPtr registration;
     std::function<UInt64()> epoch_hook;
+    /// `AppliedLimitGetter`: the limit while the metadata of the applied position is not in use.
+    std::atomic<UInt64> applied_limit{NO_LIMIT};
+    static constexpr UInt64 NO_LIMIT = std::numeric_limits<UInt64>::max();
 
     TableNode(SharedKeeperHarness & harness_, const ReferenceLog * reference_, const String & node_id,
         CatalogState initial_state = {}, ReaderRegistrationSettings settings = {})
@@ -138,7 +142,12 @@ struct TableNode
             *tailer,
             [this](const CatalogSnapshotPointer & pointer) { return reference->load(pointer); },
             settings,
-            [this] { return epoch_hook ? epoch_hook() : 0; });
+            [this] { return epoch_hook ? epoch_hook() : 0; },
+            [this]
+            {
+                const UInt64 limit = applied_limit.load();
+                return limit == NO_LIMIT ? std::nullopt : std::optional<UInt64>(limit);
+            });
         *registration_slot = registration;
     }
 
@@ -695,6 +704,43 @@ TEST(ReaderRegistry, BatchedChangeFilteredPositionUpdates)
 /// Query pins taken and dropped by many threads while the flusher computes positions, upkeep runs and the tailer applies
 /// new commits: rule 3 of protocol 10.4.1 (a computed `pinned` never exceeds a running query's pin), values only grow,
 /// and no deadlock when a query drops the last reference to its pin while the flusher looks at it.
+/// P2.7: a reader publishes a position above the one whose table metadata it uses only when the metadata is in use, because
+/// `ALTER` with `alter_sync = 2` waits for that. The cap never makes the position go back, and `pinned`, which the GC horizon
+/// is computed from, does not depend on it.
+TEST(ReaderRegistration, AppliedWaitsForTheMetadataInUse)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 in_use = reference.add(harness, "g1");
+    const UInt64 with_new_metadata = reference.add(harness, "g2");
+
+    TableNode table(harness, &reference, "node");
+    table.applied_limit = in_use;
+    ASSERT_EQ(table.tailer->pollOnce(), CatalogTailerStatus::Running);
+    ASSERT_EQ(table.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    ASSERT_TRUE(table.registration->checkServingGate());
+    EXPECT_EQ(table.readerNode().positions.applied, in_use);
+    EXPECT_EQ(table.readerNode().positions.pinned, with_new_metadata);
+
+    ReaderRegistry registry([&] { return wrap(table.session()); }, {});
+    registry.add(table.registration);
+    const UInt64 tip = reference.add(harness, "g3");
+    ASSERT_EQ(table.tailer->pollOnce(), CatalogTailerStatus::Running);
+    registry.flush();
+    EXPECT_EQ(table.readerNode().positions.applied, in_use);
+    EXPECT_EQ(table.readerNode().positions.pinned, tip);
+
+    table.applied_limit = TableNode::NO_LIMIT;
+    registry.flushUrgent(*table.registration);
+    EXPECT_EQ(table.readerNode().positions.applied, tip);
+
+    /// The next `ALTER`: what was published stays.
+    table.applied_limit = in_use;
+    registry.flush();
+    EXPECT_EQ(table.readerNode().positions.applied, tip);
+}
+
 TEST(ReaderRegistration, ConcurrentQueryPinsAndFlushes)
 {
     SharedKeeperHarness harness;
