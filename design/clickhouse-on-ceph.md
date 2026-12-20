@@ -1748,7 +1748,7 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   and `'service'` share `MergeScheduler`, `MergeAssignment`, and `MergeSharedCatalogTask`. Section 8.1.
 - **Documentation.** Updated `MergeTreeSettings.cpp` (`merges_executor`) and `README.md` (added "Deploying merge
   workers" and updated Architecture, Status, and Known limits).
-- **Verification.** Stateless test `06301_scmt_merges_executor_optimize` (and updated `06255_scmt_merge_worker_leases`)
+- **Verification.** Stateless test `06303_scmt_merges_executor_optimize` (and updated `06255_scmt_merge_worker_leases`)
   and `test_merge_worker_executes_scmt_merges` (including `OPTIMIZE TABLE ... FINAL`) in
   `tests/integration/test_scmt_replicated_database`. No commit check, fence, `refs` rule (R1), or GC horizon rule
   changed.
