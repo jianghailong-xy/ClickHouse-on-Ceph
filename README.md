@@ -398,7 +398,7 @@ SELECT count() FROM system.part_log WHERE database = 'demo' AND table = 'events'
 ## Server setting and `SYSTEM` statements
 
 `<merge_worker>1</merge_worker>` in the server configuration makes the server a merge worker (see
-[Deploying merge workers](#deploying-merge-workers)). Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table merge scheduler leadership.
+[Deploying merge workers](#deploying-merge-workers)). Setting `<shared_catalog><scheduler_eligible>0</scheduler_eligible></shared_catalog>` (default `1` on servers, `0` on `clickhouse-local`) opts a server out of participating in per-table merge scheduler leadership — for query nodes under `merges_executor = 'local'`, or for a `merge_worker` under `'service'` (which still claims and executes merges).
 
 | Statement | Effect |
 |-----------|--------|

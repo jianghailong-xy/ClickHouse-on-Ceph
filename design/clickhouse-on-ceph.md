@@ -1213,7 +1213,10 @@ Mechanism: each eligible node creates an ephemeral sequential `candidate-<seq>`;
 leader; every other candidate watches its predecessor. **Fencing:** every Keeper `multi` issued in a leader role
 includes a `check` that the leader's own candidate node exists; the GC leader's also check the current round's
 `gc_generation` version and the absence of `gc/latch` (section 5.6). After a session loss the node is gone, so a zombie
-leader's Keeper writes fail. This includes the merge commits of the P1 interim path, which the scheduler leader
+leader's Keeper writes fail. In `merges_executor = 'service'` (`P2.5`), a query node executing `OPTIMIZE` also writes
+`M-ASSIGN` with `SCHED-FENCE` against the current `merge_worker` scheduler leader's candidate to ensure a live
+merge-worker leader exists; any concurrent overlapping assignment is cancelled by `MergeScheduler` (`M-CANCEL`) or
+rejected by `M-MERGE` (`remove T/parts/<uuid> v0`). This includes the merge commits of the P1 interim path, which the scheduler leader
 issues in its role. A zombie GC leader's non-Keeper actions are harmless by construction: it deletes objects only of
 blobsets whose `deleting` / `abandoned` transition already committed (idempotent deletes), the orphan scan's
 second-phase re-check is a fenced Keeper `multi` per batch, and `gc_generation` can only be raised (section 5.15).
@@ -1379,7 +1382,9 @@ backoff. Query nodes neither run the election nor claim. With `'local'` only
 the nodes that are not merge nodes take part, as before. `P2.5` routes `OPTIMIZE` of a table with `'service'` to the
 merge service: the query node verifies a merge-worker scheduler leader exists, writes `M-ASSIGN` to `T/merges/queue`
 with `SCHED-FENCE` on that leader's candidate (waking workers via `MergeQueueWatch`), and waits on Keeper for the
-assignment to disappear before syncing its working set to the catalog tip.
+assignment to disappear before syncing its working set to the catalog tip. If the leader concurrently writes an
+overlapping `M-ASSIGN`, `MergeScheduler::runRound` cancels the later unclaimed duplicate (`M-CANCEL`), and even if
+both are claimed before the next round, `M-MERGE` removes each source part at version 0 so at most one commits.
 
 ### 8.2 Scheduler
 
