@@ -177,6 +177,10 @@ public:
     /// Loads the validated snapshot the pointer names and returns the state at `pointer.position` (`P1.17`).
     using SnapshotLoader = std::function<CatalogState(const CatalogSnapshotPointer & pointer)>;
     using BucketMapEpochGetter = std::function<UInt64()>;
+    /// The highest position the node may publish as `applied` now, or nullopt for no limit (work item `P2.7`): the table
+    /// limits it while the metadata of the applied state is not in use on the node yet, so that `alter_sync = 2` waits for
+    /// that. A published position below the applied one is always safe (rule 1 of protocol section 10.4.1).
+    using AppliedLimitGetter = std::function<std::optional<UInt64>()>;
 
     ReaderRegistration(
         CatalogTablePaths paths_,
@@ -186,7 +190,8 @@ public:
         CatalogLogTailer & tailer_,
         SnapshotLoader snapshot_loader_,
         ReaderRegistrationSettings settings_ = {},
-        BucketMapEpochGetter bucket_map_epoch_ = {});
+        BucketMapEpochGetter bucket_map_epoch_ = {},
+        AppliedLimitGetter applied_limit_ = {});
 
     ~ReaderRegistration();
 
@@ -281,6 +286,9 @@ private:
         std::chrono::steady_clock::time_point cancel_at;
     };
 
+    /// `position`, which the caller read from the tailer before, or the limit of `applied_limit` if that is lower.
+    UInt64 publishableApplied(UInt64 position) const;
+
     void releasePin(UInt64 pin_id);
     /// Moves the registration to `Lost` (requires `mutex`); returns whether it changed.
     bool markLostLocked(const char * reason);
@@ -304,6 +312,7 @@ private:
     const SnapshotLoader snapshot_loader;
     const ReaderRegistrationSettings settings;
     const BucketMapEpochGetter bucket_map_epoch;
+    const AppliedLimitGetter applied_limit;
     LoggerPtr log;
 
     std::mutex attempt_mutex;
