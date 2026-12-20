@@ -52,7 +52,7 @@
 #include <Parsers/parseQuery.h>
 #include <Processors/Sinks/EmptySink.h>
 #include <Storages/AlterCommands.h>
-#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/PartitionCommands.h>
@@ -1897,8 +1897,10 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
 
         UUID local_replicated_id = UUIDHelpers::Nil;
         if (existing_tables_it->table()->supportsReplication()
-            || castStorage<StorageKeeperMap>(resolveStorageProxyLoading(existing_tables_it->table()), DeferredTable::Skip)
-            || castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(existing_tables_it->table()), DeferredTable::Skip))
+            /// Checked before the next one, which loads a deferred table: the definition of this one may not be known on the
+            /// node, and the recovery does not need it.
+            || isSharedCatalogTable(existing_tables_it->table())
+            || castStorage<StorageKeeperMap>(resolveStorageProxyLoading(existing_tables_it->table()), DeferredTable::Skip))
         {
             /// Check if replicated tables have the same UUID
             local_replicated_id = existing_tables_it->table()->getStorageID().uuid;
@@ -2043,8 +2045,7 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         /// A `SharedCatalogMergeTree` table keeps nothing of its own on this replica: its parts are in the shared catalog,
         /// which a drop here leaves alone (only a `DROP TABLE` entry of the DDL log marks it dropped, `InterpreterDropQuery`).
         /// Moving it to the `Ordinary` database would discard the UUID that names its catalog.
-        const bool is_shared_catalog_table
-            = castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip) != nullptr;
+        const bool is_shared_catalog_table = isSharedCatalogTable(table);
         if (drop_broken_tables || !table->storesDataOnDisk() || is_shared_catalog_table)
         {
             LOG_DEBUG(log, "Will DROP TABLE {}, because it does not store data on disk and can be safely dropped", backQuoteIfNeed(table_name));
@@ -3312,7 +3313,7 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
         auto table_id = query_context->resolveStorageID(ast, Context::ResolveOrdinary);
         StoragePtr table = DatabaseCatalog::instance().getTable(table_id, query_context);
 
-        return castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip) != nullptr;
+        return isSharedCatalogTable(table);
     };
 
     const auto is_replicated_table = [&](const ASTPtr & ast)

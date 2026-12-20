@@ -425,7 +425,8 @@ std::optional<String> extractZooKeeperPathFromReplicatedTableDef(const ASTCreate
 /// A table of the `SharedCatalogMergeTree` family without columns: the stub of a `Replicated` database, or a `CREATE`
 /// that attaches a table to an existing catalog (work item `P1.19`, design section 5.12). The table UUID names the
 /// catalog, which keeps the definition of the table: the table is created from the stub with that definition, read
-/// from the node's metadata cache, or from the catalog, which needs Keeper.
+/// from the node's metadata cache, or from the catalog, which needs Keeper. The startup of the server does not come here:
+/// it loads a stub without a cached definition in the background (`StorageSharedCatalogTableStub`).
 static StoragePtr createSharedCatalogTableFromStub(const StorageFactory::Arguments & args)
 {
     if (args.table_id.uuid == UUIDHelpers::Nil)

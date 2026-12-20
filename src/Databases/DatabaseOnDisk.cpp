@@ -33,6 +33,7 @@
 #include <Parsers/parseQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageProxy.h>
@@ -227,6 +228,10 @@ void expandSharedCatalogTableStub(ASTCreateQuery & create, const StoragePtr & ta
 {
     if (!SharedCatalog::TableDefinition::isStub(create))
         return;
+    /// A table whose definition is not known on the node yet is loaded, or the query fails at once while Keeper is not
+    /// available, instead of asking Keeper again for every table.
+    if (const auto * table_stub = dynamic_cast<const StorageSharedCatalogTableStub *>(table.get()))
+        table_stub->getNested();
     /// A table that is not loaded yet has the definition in the cache: it was written when the table was last loaded.
     if (const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Skip);
         shared_catalog_table && shared_catalog_table->getStorageID().uuid == create.uuid)

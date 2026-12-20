@@ -168,11 +168,6 @@ constexpr UInt64 OPTIMIZE_WAIT_RECHECK_MS = 500;
 /// Attempts of `M-READER-REGISTER` at startup; the registry thread retries after that.
 constexpr size_t STARTUP_REGISTER_ATTEMPTS = 10;
 
-/// The delays between the attempts of the background activation of a table attached while Keeper is not available
-/// (work item `P1.19`): doubled after each failure, up to the maximum.
-constexpr UInt64 ACTIVATION_RETRY_MIN_MS = 500;
-constexpr UInt64 ACTIVATION_RETRY_MAX_MS = 10'000;
-
 /// The catalog of a table is named when the table is constructed, by the root of the configuration; the catalog node
 /// of the server must use the same root (the configuration may have been reloaded meanwhile).
 void checkCatalogRoot(const SharedCatalog::CatalogNode & node, const SharedCatalog::CatalogTablePaths & paths, const StorageID & table_id)
@@ -1481,15 +1476,7 @@ void StorageSharedCatalogMergeTree::syncWorkingSetToCatalogTip()
 std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(
     const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const
 {
-    auto faulty_zookeeper = node->getZooKeeperWithFaultInjection(
-        query_context ? query_context : getContext(), name, log.load(), /*is_insert=*/ false);
-    return [faulty_zookeeper, node]
-    {
-        /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
-        if (faulty_zookeeper->expired())
-            faulty_zookeeper->setKeeper(node->getZooKeeper());
-        return faulty_zookeeper;
-    };
+    return SharedCatalog::makeCatalogZooKeeperGetter(node, query_context ? query_context : getContext(), name, log.load());
 }
 
 void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)

@@ -172,6 +172,14 @@ private:
         const QualifiedTableName & name,
         const ASTPtr & ast,
         LoadingStrictnessLevel mode);
+    /// A `SharedCatalog*MergeTree` table that only its catalog has the definition of: the node has the stub of it alone.
+    /// Attaches a stand-in that reads the definition and creates the table in the background, so that the load does not
+    /// need Keeper (design section 5.12, "Startup without Keeper").
+    void loadSharedCatalogTableFromStub(
+        ContextMutablePtr local_context,
+        const QualifiedTableName & name,
+        const ASTPtr & ast,
+        LoadingStrictnessLevel mode);
 
     void convertMergeTreeToReplicatedIfNeeded(ASTPtr ast, const QualifiedTableName & qualified_name, const String & file_name);
     void restoreMetadataAfterConvertingToReplicated(StoragePtr table, const QualifiedTableName & name);

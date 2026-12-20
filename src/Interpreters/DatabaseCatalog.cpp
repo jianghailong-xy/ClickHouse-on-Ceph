@@ -22,6 +22,7 @@
 #include <Storages/MemorySettings.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageMemory.h>
@@ -1866,8 +1867,10 @@ void DatabaseCatalog::undropTable(StorageID table_id, std::function<void()> thro
         /// `P1.15`), under the lock, so that the local drop does not finish meanwhile. It fails once GC started to
         /// purge the catalog: the table then stays in the queue, dropped. The other order could attach a table whose
         /// catalog GC purges.
-        if (auto * shared_catalog_table = dynamic_cast<StorageSharedCatalogMergeTree *>(dropped_table.table.get()))
+        if (const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(dropped_table.table, DeferredTable::Skip))
             shared_catalog_table->undropInCatalog();
+        else if (const auto * stub = dynamic_cast<const StorageSharedCatalogTableStub *>(dropped_table.table.get()))
+            stub->undropInCatalog();
 
         latest_metadata_dropped_path = it_dropped_table->metadata_path;
         String table_metadata_path = getPathForMetadata(it_dropped_table->table_id);

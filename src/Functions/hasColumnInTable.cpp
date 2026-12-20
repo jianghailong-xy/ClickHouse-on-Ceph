@@ -8,6 +8,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Storages/IStorage.h>
 #include <Storages/StorageAlias.h>
+#include <Storages/StorageProxy.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 
@@ -123,6 +124,9 @@ ColumnPtr FunctionHasColumnInTable::executeImpl(const ColumnsWithTypeAndName & a
                         StorageID{database_name, table_name}.getNameForLogs());
 
     auto table_metadata = table->getInMemoryMetadataPtr(getContext(), false);
+    /// The stand-in of a table whose definition is not read yet knows no columns: read it, or fail.
+    if (table_metadata->getColumns().empty())
+        table_metadata = resolveStorageProxyLoading(table)->getInMemoryMetadataPtr(getContext(), false);
     bool has_column = table_metadata->getColumns().hasPhysical(column_name);
     bool has_alias_column = table_metadata->getColumns().hasAlias(column_name);
 

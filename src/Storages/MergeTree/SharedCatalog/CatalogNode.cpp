@@ -427,4 +427,17 @@ void CatalogNode::heartbeat()
     heartbeat_task->scheduleAfter(HEARTBEAT_INTERVAL_MS);
 }
 
+CatalogNode::ZooKeeperGetter makeCatalogZooKeeperGetter(
+    const std::shared_ptr<CatalogNode> & node, const ContextPtr & context, const String & name, const LoggerPtr & log)
+{
+    auto faulty_zookeeper = node->getZooKeeperWithFaultInjection(context, name, log, /*is_insert=*/ false);
+    return [faulty_zookeeper, node]
+    {
+        /// A fault, injected or real, drops the session of the wrapper: continue with the current one of the server.
+        if (faulty_zookeeper->expired())
+            faulty_zookeeper->setKeeper(node->getZooKeeper());
+        return faulty_zookeeper;
+    };
+}
+
 }

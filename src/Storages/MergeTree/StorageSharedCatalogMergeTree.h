@@ -95,6 +95,12 @@ struct DropCommitRequest;
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
 public:
+    /// The delays between the attempts of the background activation of a table attached while Keeper is not available
+    /// (work item `P1.19`), and of loading its definition (`StorageSharedCatalogTableStub`): doubled after each failure,
+    /// up to the maximum.
+    static constexpr UInt64 ACTIVATION_RETRY_MIN_MS = 500;
+    static constexpr UInt64 ACTIVATION_RETRY_MAX_MS = 10'000;
+
     StorageSharedCatalogMergeTree(
         const StorageID & table_id_,
         const String & relative_data_path_,

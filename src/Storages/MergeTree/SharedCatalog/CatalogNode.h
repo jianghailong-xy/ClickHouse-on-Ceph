@@ -169,4 +169,9 @@ private:
 
 using CatalogNodePtr = std::shared_ptr<CatalogNode>;
 
+/// A Keeper connection for a catalog write outside of a query, with fault injection configured from `context`, and
+/// replaced by the current session of the server when a fault drops it.
+CatalogNode::ZooKeeperGetter makeCatalogZooKeeperGetter(
+    const std::shared_ptr<CatalogNode> & node, const ContextPtr & context, const String & name, const LoggerPtr & log);
+
 }

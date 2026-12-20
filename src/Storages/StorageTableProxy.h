@@ -14,7 +14,7 @@ namespace DB
 
 /// Lazily creates underlying storage for tables in databases with `lazy_load_tables` setting.
 /// Similar to `StorageTableFunctionProxy`, but for real on-disk tables.
-class StorageTableProxy final : public StorageProxy
+class StorageTableProxy : public StorageProxy
 {
 public:
     StorageTableProxy(const StorageID & table_id_, std::function<StoragePtr()> get_nested_, ColumnsDescription cached_columns)
@@ -270,6 +270,26 @@ public:
         if (nested)
             return nested->lifetimeBytes();
         return std::nullopt;
+    }
+
+protected:
+    /// For a stand-in that does not know the columns of the table yet, and creates the real storage itself.
+    explicit StorageTableProxy(const StorageID & table_id_)
+        : StorageProxy(table_id_)
+        , log(getLogger("StorageTableProxy (" + table_id_.getFullTableName() + ")"))
+    {
+    }
+
+    /// For a stand-in that creates the real storage itself, without `nested_mutex`: installs the storage, with the current
+    /// name of the table. Called once.
+    void setLoadedTable(const StoragePtr & loaded) const
+    {
+        std::lock_guard lock{nested_mutex};
+        chassert(!nested);
+        loaded->renameInMemory(getStorageID());
+        nested = loaded;
+        get_nested = {};
+        is_loaded.store(true, std::memory_order_release);
     }
 
 private:

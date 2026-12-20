@@ -36,6 +36,7 @@
 #include <Parsers/isDiskFunction.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
@@ -466,15 +467,15 @@ void DatabaseOrdinary::loadTablesMetadata(ContextPtr local_context, ParsedTables
                 /// The stub of a `SharedCatalog*MergeTree` table that a `Replicated` database stores (work item `P1.19`,
                 /// design section 5.12): the table is loaded with the definition in the node's metadata cache, without
                 /// Keeper, and its loading and referential dependencies are those of the definition. A node without the
-                /// definition in its cache leaves the stub: the table reads the definition from its catalog when it loads
-                /// (which fails while Keeper is unreachable, for this table alone), and has no dependencies before that.
+                /// definition in its cache leaves the stub: the table is loaded later, in the background, with the definition
+                /// in its catalog (`loadSharedCatalogTableFromStub`), and has no dependencies before that.
                 if (SharedCatalog::TableDefinition::isStub(*create_query))
                 {
                     if (const auto definition = SharedCatalog::MetadataCache::read(create_query->uuid))
                         SharedCatalog::TableDefinition::expandStub(*create_query, *definition);
                     else
-                        LOG_WARNING(log, "The node has no definition of table {} ({}) in its metadata cache: the table reads it "
-                            "from its catalog when it loads, and its dependencies are not known before that",
+                        LOG_WARNING(log, "The node has no definition of table {} ({}) in its metadata cache: the table is loaded "
+                            "in the background with the definition in its catalog, and its dependencies are not known before that",
                             qualified_name.getFullName(), create_query->uuid);
                 }
 
@@ -585,6 +586,12 @@ void DatabaseOrdinary::loadTableFromMetadata(
 {
     chassert(name.database == TSA_SUPPRESS_WARNING_FOR_READ(database_name));
     const auto & query = ast->as<const ASTCreateQuery &>();
+
+    if (isLoadingFromExistingMetadata(mode) && query.uuid != UUIDHelpers::Nil && SharedCatalog::TableDefinition::isStub(query))
+    {
+        loadSharedCatalogTableFromStub(local_context, name, ast, mode);
+        return;
+    }
 
     if (shouldLazyLoad(query, name, mode))
     {
@@ -746,6 +753,44 @@ void DatabaseOrdinary::loadTableLazy(
         table_id, std::move(get_nested), std::move(columns));
 
     attachTable(local_context, query.getTable(), proxy, table_data_path);
+}
+
+void DatabaseOrdinary::loadSharedCatalogTableFromStub(
+    ContextMutablePtr local_context,
+    const QualifiedTableName & name,
+    const ASTPtr & ast,
+    LoadingStrictnessLevel mode)
+{
+    const auto & stub = ast->as<const ASTCreateQuery &>();
+    LOG_TRACE(log, "Loading table {} in the background: its definition is in its catalog alone", name.getFullName());
+
+    String table_data_path = getTableDataPath(stub);
+
+    /// Uses nothing of the database: it runs in the background, or in the query that needs the table first.
+    auto create_table = [ast, table_data_path, local_context, mode](const StorageID & table_id, const String & definition) -> StoragePtr
+    {
+        auto load_context = Context::createCopy(local_context);
+        const ASTPtr full_ast = SharedCatalog::TableDefinition::compose(ast->as<const ASTCreateQuery &>(), definition);
+        auto & create_query = full_ast->as<ASTCreateQuery &>();
+        /// The table may have been renamed meanwhile.
+        create_query.setDatabase(table_id.database_name);
+        create_query.setTable(table_id.table_name);
+        auto table = createTableFromAST(create_query, table_id.database_name, table_data_path, load_context, mode).second;
+
+        /// As `TablesLoader` does for the tables whose definition is known at startup.
+        const auto global_context = load_context->getGlobalContext();
+        const auto table_name = table_id.getQualifiedName();
+        const auto referential_dependencies = getDependenciesFromCreateQuery(
+            global_context, table_name, full_ast, global_context->getCurrentDatabase(), /*can_throw=*/ false, /*validate_current_database=*/ false);
+        const auto loading_dependencies = getLoadingDependenciesFromCreateQuery(global_context, table_name, full_ast);
+        DatabaseCatalog::instance().addDependencies(
+            table_name, referential_dependencies.dependencies, loading_dependencies, /*new_view_dependencies=*/ TableNamesSet{});
+        return table;
+    };
+
+    auto table = std::make_shared<StorageSharedCatalogTableStub>(
+        StorageID(name.database, stub.getTable(), stub.uuid), stub.storage->engine->name, std::move(create_table), local_context);
+    attachTable(local_context, stub.getTable(), table, table_data_path);
 }
 
 LoadTaskPtr DatabaseOrdinary::loadTableFromMetadataAsync(

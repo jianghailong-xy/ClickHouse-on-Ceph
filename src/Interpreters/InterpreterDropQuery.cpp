@@ -14,6 +14,7 @@
 #include <Parsers/ASTDropQuery.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageTableFunction.h>
@@ -97,10 +98,9 @@ static DatabasePtr tryGetDatabase(const String & database_name, bool if_exists)
 /// database) and leaves the catalog alone, as does the recovery of a lost replica, which does not come here.
 static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatabase & database, const ContextPtr & context)
 {
-    /// `resolveStorageProxyLoading` loads lazy on-disk tables (`StorageTableProxy`) without triggering
-    /// external table functions wrapped in `StorageTableFunctionProxy` during `DROP`.
-    const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip);
-    if (!shared_catalog_table)
+    /// A lazy on-disk table (`StorageTableProxy`) is loaded, without triggering external table functions wrapped in
+    /// `StorageTableFunctionProxy` during `DROP`.
+    if (!isSharedCatalogTable(table))
         return;
 
     String entry;
@@ -116,7 +116,12 @@ static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatab
         }
         entry = fs::path(txn->getTaskZooKeeperPath()).filename().string();
     }
-    shared_catalog_table->markDroppedInCatalog(entry);
+
+    if (const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Skip))
+        shared_catalog_table->markDroppedInCatalog(entry);
+    else
+        /// The definition of the table is not known on this node: the drop does not need it.
+        dynamic_cast<const StorageSharedCatalogTableStub &>(*table).markDroppedInCatalog(entry);
 }
 
 
