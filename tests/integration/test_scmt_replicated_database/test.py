@@ -5,7 +5,9 @@
 # - a lost replica that recovers: it matches the table by UUID, and its drop of a table that left the database is local
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
 # - a server that starts while Keeper is unreachable: the table loads from the stub and the node's metadata cache
-#   without a Keeper call, its columns and definition are shown, and reads fail retryably until Keeper is back.
+#   without a Keeper call, its columns and definition are shown, and reads fail retryably until Keeper is back;
+# - the same when the metadata cache has no definition of the table: the server starts, and the table is loaded with the
+#   definition of its catalog once Keeper is back.
 # P2.1: a merge worker (`<merge_worker>1</merge_worker>`, design section 8.1) is a replica of the databases without
 # serving client queries:
 # - it listens on no client port, answers health checks on the interserver port, and its introspection port refuses DDL
@@ -284,6 +286,111 @@ def test_start_without_keeper(started_cluster):
     )
     node1.query("DROP TABLE no_keeper.t SYNC")
     node1.query("DROP DATABASE no_keeper SYNC")
+
+
+@pytest.mark.parametrize("async_load_databases", ["true", "false"])
+def test_start_without_keeper_and_cached_definition(started_cluster, async_load_databases):
+    # The node has only the stub of the table: the definition is in the catalog alone, which the server cannot read when
+    # it starts. With `async_load_databases = false` the server waits for the load of every table before it serves.
+    database = f"no_definition_{async_load_databases}"
+    config = "/etc/clickhouse-server/config.d/async_load_databases.xml"
+    create_database(node1, database, "r1")
+    node1.query(
+        f"CREATE DICTIONARY {database}.d (k UInt64, v String) PRIMARY KEY k "
+        "SOURCE(CLICKHOUSE(QUERY 'SELECT number AS k, toString(number) AS v FROM numbers(10)')) "
+        "LIFETIME(0) LAYOUT(FLAT())"
+    )
+    node1.query(
+        f"CREATE TABLE {database}.t (k UInt64, v String DEFAULT dictGet('{database}.d', 'v', k)) "
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3' COMMENT 'a table of the shared catalog'"
+    )
+    node1.query(f"INSERT INTO {database}.t (k) SELECT number FROM numbers(10)")
+    show_create = node1.query(f"SHOW CREATE TABLE {database}.t")
+    node1.query(
+        f"CREATE TABLE {database}.purged (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    purged_uuid = table_uuid(node1, database, "purged")
+    cache = "/var/lib/clickhouse/shared_catalog/metadata_cache"
+    cached_definition = f"{cache}/{table_uuid(node1, database, 't')}.sql"
+
+    try:
+        node1.replace_config(
+            config, f"<clickhouse><async_load_databases>{async_load_databases}</async_load_databases></clickhouse>"
+        )
+        with PartitionManager() as pm:
+            pm.drop_instance_zk_connections(node1, action="REJECT --reject-with tcp-reset")
+            node1.stop_clickhouse()
+            node1.exec_in_container(["rm", cached_definition, f"{cache}/{purged_uuid}.sql"])
+            # GC purged the catalog of the other table meanwhile: its definition does not exist any more.
+            cluster.get_kazoo_client("zoo1").delete(f"{CATALOG_ROOT}/tables/{purged_uuid}", recursive=True)
+            node1.start_clickhouse(wait_start=False)
+            started = node1.query_with_retry(
+                "SELECT 1", retry_count=60, sleep_time=1, check_callback=lambda answer: answer == "1\n", ignore_error=True
+            )
+            assert started == "1\n", "the server does not start"
+
+            observed = {
+                name: node1.query_and_get_answer_with_error(query)
+                for name, query in {
+                    "tables": f"SELECT engine FROM system.tables WHERE database = '{database}' AND name = 't'",
+                    "columns": f"SELECT count() FROM system.columns WHERE database = '{database}' AND table = 't'",
+                    "read": f"SELECT k FROM {database}.t",
+                    "describe": f"DESCRIBE TABLE {database}.t",
+                    "has_column": f"SELECT hasColumnInTable('{database}', 't', 'k')",
+                    "write": f"INSERT INTO {database}.t (k) VALUES (100)",
+                    "show_create": f"SHOW CREATE TABLE {database}.t",
+                }.items()
+            }
+
+        # The table is loaded without a restart.
+        served = node1.query_with_retry(
+            f"SELECT count(), sum(k), max(v) FROM {database}.t",
+            retry_count=60,
+            sleep_time=1,
+            check_callback=lambda answer: answer == "10\t45\t9\n",
+            ignore_error=True,
+        )
+        assert served == "10\t45\t9\n", "the table is not available after Keeper is reachable again"
+
+        # It is the table of the catalog, with the dependencies of its definition.
+        assert node1.query(f"SHOW CREATE TABLE {database}.t") == show_create
+        assert (
+            node1.query(
+                f"SELECT loading_dependencies_table FROM system.tables WHERE database = '{database}' AND name = 't'"
+            )
+            == "['d']\n"
+        )
+        # DDL waits for the database, which stays read-only until it has connected to Keeper again.
+        assert_eq_with_retry(
+            node1,
+            f"SELECT is_readonly FROM system.database_replicas WHERE database = '{database}'",
+            "0\n",
+            retry_count=120,
+            sleep_time=0.5,
+        )
+        assert "HAVE_DEPENDENT_OBJECTS" in node1.query_and_get_error(
+            f"DROP DICTIONARY {database}.d",
+            settings={"check_table_dependencies": 1, "check_referential_table_dependencies": 1},
+        )
+        # The next start has the definition in the cache.
+        assert "dictGet" in node1.exec_in_container(["cat", cached_definition])
+
+        # While Keeper was unreachable, the table was listed, without a structure, and not a guessed one.
+        assert observed["tables"] == ("SharedCatalogMergeTree\n", "")
+        assert observed["columns"] == ("0\n", "")
+        for name in ["read", "describe", "has_column", "write", "show_create"]:
+            answer, error = observed[name]
+            assert answer == "" and "SCMT_TABLE_NOT_SERVED" in error, (name, answer, error)
+
+        # A table whose definition cannot be read is not served, and can be dropped.
+        assert "SCMT_TABLE_NOT_SERVED" in node1.query_and_get_error(f"SELECT k FROM {database}.purged")
+        node1.query(f"DROP TABLE {database}.purged SYNC")
+        assert node1.query(f"SELECT name FROM system.tables WHERE database = '{database}' AND name = 'purged'") == ""
+    finally:
+        node1.exec_in_container(["rm", "-f", config])
+
+    node1.query(f"DROP TABLE {database}.t SYNC")
+    node1.query(f"DROP DATABASE {database} SYNC")
 
 
 def port_is_open(node, port):
