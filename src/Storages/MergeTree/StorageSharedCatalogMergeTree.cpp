@@ -2413,8 +2413,6 @@ bool StorageSharedCatalogMergeTree::merge(
                 if (!wait_for_queued_assignment(*zookeeper, names.at(0)))
                     return false;
                 syncWorkingSetToCatalogTip();
-                if (final)
-                    continue;
                 return true;
             }
 
