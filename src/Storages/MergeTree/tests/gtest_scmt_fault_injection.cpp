@@ -34,12 +34,20 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Core/ServerUUID.h>
 #include <Core/UUID.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Cached/CachedObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <IO/BoundedReadBuffer.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadHelpers.h>
+#include <IO/ReadPipeline.h>
+#include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/FileCache/FileCache.h>
+#include <Interpreters/FileCache/FileCacheFactory.h>
+#include <Interpreters/FileCache/FileCacheSettings.h>
 #include <base/scope_guard.h>
 
 #include <filesystem>
@@ -52,7 +60,18 @@ namespace DB::ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int SCMT_BLOB_MISSING;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace DB::FileCacheSetting
+{
+    extern const FileCacheSettingsString path;
+    extern const FileCacheSettingsUInt64 max_size;
+    extern const FileCacheSettingsUInt64 max_elements;
+    extern const FileCacheSettingsUInt64 max_file_segment_size;
+    extern const FileCacheSettingsUInt64 boundary_alignment;
+    extern const FileCacheSettingsUInt64 background_download_threads;
 }
 
 namespace
@@ -633,4 +652,133 @@ TEST(ScmtFaultInjection, ObjectStorageFaultPaths)
         faulty->removeObjectIfExists(StoredObject("recent_dir/obj1"));
         EXPECT_FALSE(local->exists(StoredObject("recent_dir/obj1")));
     }
+}
+
+TEST(ScmtFaultInjection, PrepareReadPreservesCachingSettingsAndFaults)
+{
+    namespace fs = std::filesystem;
+    ServerUUID::setRandomForUnitTests();
+    TempDirGuard dir("scmt_prepare_read_cache");
+    const auto data_dir = dir.path / "data";
+    const auto cache_dir = dir.path / "cache";
+    fs::create_directories(data_dir);
+    fs::create_directories(cache_dir);
+
+    FileCacheSettings cache_settings;
+    cache_settings[FileCacheSetting::path] = cache_dir / "";
+    cache_settings[FileCacheSetting::max_size] = 1024 * 1024;
+    cache_settings[FileCacheSetting::max_elements] = 100;
+    cache_settings[FileCacheSetting::max_file_segment_size] = 1024 * 1024;
+    cache_settings[FileCacheSetting::boundary_alignment] = 0;
+    cache_settings[FileCacheSetting::background_download_threads] = 0;
+
+    const String cache_name = "scmt_prepare_read_test_cache";
+    auto cache = FileCacheFactory::instance().getOrCreate(cache_name, cache_settings, "");
+    cache->initialize();
+
+    SCOPE_EXIT({
+        FailPointInjection::disableAllFailPoints();
+        FileCacheFactory::instance().clear();
+    });
+
+    auto local = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("local_pr", data_dir.string(), false));
+    auto cached = std::make_shared<CachedObjectStorage>(local, cache, cache_settings, cache_name);
+    auto faulty = std::make_shared<FaultInjectingObjectStorage>(cached);
+    auto meta_store = createPlainCatalogMetaStore(faulty, "scmt/");
+    auto manifest_store = std::make_shared<PartManifestStorePlain>(meta_store);
+
+    scmt_test::SharedKeeperHarness harness;
+    auto raw_zk = harness.newSession().first;
+    auto getter = [&]() { return std::make_shared<ZooKeeperWithFaultInjection>(raw_zk); };
+    const String root = "/scmt_prepare_read";
+    const UUID table_uuid = scmt_test::makeUUID("table-prepare-read");
+    CatalogNode::bootstrap(getter, root);
+    NodeRegistry registry(root, "node-pr", "proc-pr", "host", "query");
+    registry.start(getter);
+
+    const String payload = "cached-manifest-blob-payload-0123456789";
+    const UUID part_uuid = UUIDHelpers::generateV4();
+    String manifest_key;
+    String blob_key;
+    {
+        auto bs = Blobset::create(*getter(), root, registry, table_uuid, "insert", "local", "");
+        BlobsetJournal journal(bs, meta_store);
+        DataPartStorageFromManifest writer("data", "part_pr", manifest_store, journal, part_uuid, faulty);
+        WriteSettings ws;
+        ws.enable_filesystem_cache_on_write_operations = false;
+        auto out = writer.writeFile("data.bin", DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, ws);
+        out->write(payload.data(), payload.size());
+        out->finalize();
+        writer.commitTransaction();
+        manifest_key = bs.manifestKey(part_uuid);
+        blob_key = manifest_store->read(manifest_key).files.at("data.bin").blob_key;
+    }
+
+    /// `FaultInjectingObjectStorage::patchSettings` forwards inner storage settings tweaks
+    /// (e.g. `LocalObjectStorage` forcing `pread` and disabling O_DIRECT).
+    ReadSettings base_settings;
+    base_settings.local_fs_settings.direct_io_threshold = 1;
+    const auto patched = faulty->patchSettings(base_settings);
+    EXPECT_EQ(patched.local_fs_settings.method, LocalFSReadMethod::pread);
+    EXPECT_EQ(patched.local_fs_settings.direct_io_threshold, 0u);
+
+    /// Reading through `DataPartStorageFromManifest::prepareRead` uses `CachedObjectStorage` to
+    /// populate the filesystem cache and still forwards bounds/offsets through `MissingBlobCheckingReadBuffer`.
+    ReadSettings cached_read_settings;
+    cached_read_settings.enable_filesystem_cache = true;
+    cached_read_settings.remote_fs_settings.method = RemoteFSReadMethod::read;
+    cached_read_settings.remote_fs_settings.large_buffer_size = 1024 * 1024;
+    cached_read_settings.filesystem_cache_settings.read_if_exists_otherwise_bypass = false;
+
+    DataPartStorageFromManifest reader("data", "part_pr", manifest_store, manifest_key, faulty);
+    EXPECT_EQ(cache->getUsedCacheSize(), 0u);
+    {
+        ReadPipeline pipeline;
+        reader.prepareRead("data.bin", cached_read_settings, std::nullopt, pipeline);
+        auto buf = pipeline.build();
+        String actual;
+        readStringUntilEOF(actual, *buf);
+        EXPECT_EQ(actual, payload);
+    }
+    EXPECT_GT(cache->getUsedCacheSize(), 0u);
+
+    /// `BoundedReadBuffer` over `FaultInjectingObjectStorage::readObject` verifies `MissingBlobCheckingReadBuffer::getFileOffsetOfBufferEnd`.
+    {
+        auto bounded = std::make_unique<BoundedReadBuffer>(
+            faulty->readObject(StoredObject(blob_key, "data.bin", payload.size()), patched));
+        bounded->setReadUntilPosition(6);
+        char prefix[16]{};
+        const size_t n = bounded->read(prefix, sizeof(prefix));
+        EXPECT_EQ(String(prefix, n), "cached");
+        EXPECT_EQ(bounded->getFileOffsetOfBufferEnd(), 6u);
+    }
+
+    /// Cold-cache `prepareRead` still surfaces `FaultInjectingObjectStorage` failpoints and missing blobs.
+    cache->removeAllReleasable(FileCache::getCommonOrigin().user_id);
+    ASSERT_EQ(cache->getUsedCacheSize(), 0u);
+
+    FailPointInjection::enableFailPoint("scmt_object_storage_read_error");
+    EXPECT_EQ(
+        scmt_test::errorCodeOf([&]
+        {
+            ReadPipeline pipeline;
+            reader.prepareRead("data.bin", cached_read_settings, std::nullopt, pipeline);
+            auto buf = pipeline.build();
+            String actual;
+            readStringUntilEOF(actual, *buf);
+        }),
+        ErrorCodes::ABORTED);
+    FailPointInjection::disableFailPoint("scmt_object_storage_read_error");
+
+    local->removeObjectIfExists(StoredObject(blob_key));
+    EXPECT_EQ(
+        scmt_test::errorCodeOf([&]
+        {
+            ReadPipeline pipeline;
+            reader.prepareRead("data.bin", cached_read_settings, std::nullopt, pipeline);
+            auto buf = pipeline.build();
+            String actual;
+            readStringUntilEOF(actual, *buf);
+        }),
+        ErrorCodes::SCMT_BLOB_MISSING);
 }

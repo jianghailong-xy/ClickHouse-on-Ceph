@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/InsertDeduplication.h>
+#include <Interpreters/PartLog.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
@@ -19,6 +20,9 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
+#include <Common/ProfileEventsScope.h>
+#include <Common/Stopwatch.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <base/scope_guard.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -27,6 +31,12 @@
 #include <Common/typeid_cast.h>
 
 #include <ctime>
+
+namespace ProfileEvents
+{
+    extern const Event DuplicatedInsertedBlocks;
+    extern const Event DuplicatedAsyncInserts;
+}
 
 namespace DB
 {
@@ -47,11 +57,13 @@ namespace FailPoints
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
 }
 
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int INSERT_WAS_DEDUPLICATED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
@@ -73,6 +85,7 @@ struct WrittenPart
 {
     MergeTreeTemporaryPartPtr temp_part;
     SharedCatalog::InsertCommitPart commit_part;
+    bool is_async_insert = false;
 };
 
 }
@@ -133,9 +146,9 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
     IColumn::Selector partition_selector;
     auto part_blocks = MergeTreeDataWriter::splitBlockIntoParts(std::move(block), max_parts_per_block, metadata_snapshot, context, &partition_selector);
 
-    /// Deduplication is on for every insert, as in `ReplicatedMergeTree`; `insert_deduplicate = 0` disables the info.
-    const bool deduplicate = true;
-    if (!deduplication_info->isDisabled())
+    /// Deduplication is on unless `replicated_deduplication_window = 0` (`insert_deduplicate = 0` or `deduplicate_insert = 'disable'` disables the info).
+    const bool deduplicate = (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window] != 0;
+    if (deduplicate && !deduplication_info->isDisabled())
         deduplication_info->prewarmDataHashes();
 
     VectorWithMemoryTracking<PendingPart> pending;
@@ -220,10 +233,27 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
         /// Pauseable point right after `M-INTENT` (P0.8 section 3.1: zombie writer abandoned by GC before commit).
         FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_after_intent);
 
+        Stopwatch watch;
+        ProfileEvents::Counters batch_counters;
+        auto profile_events_scope = std::make_unique<ProfileEventsScope>(&batch_counters);
+
         VectorWithMemoryTracking<WrittenPart> written;
         bool committed = false;
         try
         {
+            auto record_duplicated = [&](const WrittenPart & written_entry, UInt64 elapsed_ns, const std::shared_ptr<ProfileEvents::Counters::Snapshot> & counters_snapshot)
+            {
+                ProfileEvents::increment(
+                    written_entry.is_async_insert ? ProfileEvents::DuplicatedAsyncInserts : ProfileEvents::DuplicatedInsertedBlocks,
+                    written_entry.commit_part.dedup_hashes.size());
+                Strings block_ids(written_entry.commit_part.dedup_hashes.begin(), written_entry.commit_part.dedup_hashes.end());
+                PartLog::addNewPart(
+                    storage.getContext(),
+                    PartLog::PartLogEntry(written_entry.temp_part->part, elapsed_ns, counters_snapshot),
+                    std::move(block_ids),
+                    ExecutionStatus(ErrorCodes::INSERT_WAS_DEDUPLICATED, "The part was deduplicated"));
+            };
+
             MergeTreeDataWriter writer(storage);
             for (size_t i = begin; i < end; ++i)
             {
@@ -256,6 +286,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 record.bucket = 0;
                 record.kind = CatalogPartKind::Regular;
                 record.has_explicit_range = false;
+                record.level = part->info.level;
                 record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
                 record.layout_version = basis->layout_version;
                 record.rows = part->rows_count;
@@ -281,6 +312,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                         entry.commit_part.dedup_hashes.size(), storage.getName());
 
                 entry.temp_part = std::move(temp_part);
+                entry.is_async_insert = current.deduplication_info->isAsyncInsert();
                 written.push_back(std::move(entry));
             }
 
@@ -311,6 +343,11 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
             if (!result.position)
             {
+                profile_events_scope.reset();
+                const UInt64 elapsed_ns = watch.elapsed();
+                auto counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(batch_counters.getPartiallyAtomicSnapshot());
+                for (const auto & entry : written)
+                    record_duplicated(entry, elapsed_ns, counters_snapshot);
                 LOG_INFO(log, "Every part of blobset {} is a duplicate, the block is deduplicated", blobset.id());
                 continue;
             }
@@ -339,6 +376,38 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             /// committed parts are loaded from their manifests like the parts of any other node, and the insert is
             /// acknowledged once they are in the working set.
             storage.syncWorkingSet();
+
+            profile_events_scope.reset();
+            const UInt64 elapsed_ns = watch.elapsed();
+            auto counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(batch_counters.getPartiallyAtomicSnapshot());
+
+            /// Prewarm caches under the active working-set part's key (`temp_part->part` keeps `tmp_insert_...` so its
+            /// destruction does not evict `active_part`'s cache entries) and record the new parts in `system.part_log`.
+            for (size_t i = 0; i < written.size(); ++i)
+            {
+                if (result.parts[i].outcome != InsertCommitPartOutcome::Committed)
+                {
+                    record_duplicated(written[i], elapsed_ns, counters_snapshot);
+                    continue;
+                }
+                const auto & part = written[i].temp_part->part;
+                const MergeTreePartInfo committed_info(
+                    part->info.getPartitionId(),
+                    static_cast<Int64>(result.parts[i].block_number),
+                    static_cast<Int64>(result.parts[i].block_number),
+                    part->info.level);
+                auto active_part = storage.getActiveContainingPart(committed_info.getPartNameV1());
+                const bool matched_active = active_part && active_part->uuid == part->uuid;
+                if (matched_active)
+                    written[i].temp_part->prewarmCachesForPart(*active_part);
+                auto log_part = matched_active ? std::const_pointer_cast<IMergeTreeDataPart>(active_part) : part;
+                Strings block_ids(written[i].commit_part.dedup_hashes.begin(), written[i].commit_part.dedup_hashes.end());
+                PartLog::addNewPart(
+                    storage.getContext(),
+                    PartLog::PartLogEntry(log_part, elapsed_ns, counters_snapshot),
+                    std::move(block_ids));
+                StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(log_part->getType());
+            }
         }
         catch (...)
         {

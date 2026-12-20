@@ -1591,6 +1591,123 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 13. Changes
 
+### Changes in `P1.23` (stateless suite on `SharedCatalogMergeTree`, 2026-12-19)
+
+- **Engine-replacement enforcement.** Added session setting `scmt_forbid_non_replaced_merge_tree`, throwing
+  `SCMT_ENGINE_NOT_REPLACED` (`Code: 1515`) whenever a non-replaced `*MergeTree` table is created while enabled;
+  extended `tests/clickhouse-test` to rewrite multi-line engine definitions, `TABLE ENGINE ON` grants, and sourced
+  `.lib`/`.data`/`.sql`/`.python` helpers, preserve SQL literal lines in reference files, skip rewriting
+  `clickhouse-local`-only scripts, handle `.gen` allow-list/blacklist lookups, and run a post-test `system.tables`
+  backstop that fails the run if any non-replaced `*MergeTree` table slips through (catching `0` tests across all
+  10 shards; negative control caught `1` test). Added a pre-sequential `SYSTEM SCMT GC` flush in
+  `tests/clickhouse-test` when running `SharedCatalogMergeTree` with both parallel and sequential phases.
+- **Fail-closed allow-list.** Added `tests/scmt_allowlist.txt` (`2,873` entries, validated fail-closed by
+  `load_scmt_allowlist` with `--scmt-allowlist-mode=skip|check` and startup burn-down counts printed per phase and
+  feature): `871` `non-goal` entries plus `2,002` scheduled phase items (`P1.10`: `36`, `P2.6`: `424`, `P2.7`: `991`,
+  `P2.8`: `145`, `P4`: `87`, `P5.1`: `19`, `P5.2`: `18`, `P5.3`: `61`, `P5.4`: `66`, `P5.5`: `112`, `P5.6`: `43`;
+  `23` entries added for new upstream tests from the `f5392dc` sync in `ee0b1b037428`, `3` `non-goal`
+  transaction tests, `1` `P4` parallel-replicas test, and `04411_ttl_drop_not_vertical` under `P5.2` after merging
+  `P5.2`). Zero `*scmt*` entries are allow-listed.
+- **CI jobs and test configs.** Added 6 `JobConfigs.functional_tests_scmt_jobs` entries (`amd_release` and
+  `amd_asan_ubsan`, `parallel 1/2`, `2/2`, and `sequential` over `s3` storage) in `ci/defs/job_configs.py`, wired in
+  `ci/workflows/master.py` (`master_test_jobs`), `ci/workflows/master_tests.py` (`.github/workflows/master_tests.yml`
+  after merging `ee0b1b037428`), `ci/jobs/functional_tests.py` (`"SCMT": "--scmt"`), and
+  `ci/jobs/scripts/workflow_hooks/filter_job.py` (`tests/scmt_allowlist.txt`), plus `tests/config/users.d/scmt.xml`,
+  `tests/config/config.d/scmt_local_storage_policy_by_default.xml`, and `tests/config/install.sh` support.
+- **Catalog format version rationale (Point 1).** `CATALOG_FORMAT_VERSION` remains `1` even though
+  `CatalogPartRecord::serialize` and `CatalogPartRecord::parse` now store `level` when `has_explicit_range` is `0`
+  (growing the sample part node in `05965_scmt_catalog_format_check` from `122` to `123` bytes), because the engine is
+  unreleased on this private fork with no persisted catalogs in the pre-`bed5202d8f7f` encoding and every catalog in
+  CI and tests is created fresh. `design/clickhouse-on-ceph-protocol.md` section 5.2 and appendix A match this layout.
+- **Burn-down fixes in `src/` (one line each; no safety rules weakened).**
+  - `src/Common/ErrorCodes.cpp`, `src/Core/Settings.cpp`, `src/Storages/MergeTree/registerStorageMergeTree.cpp`:
+    add `scmt_forbid_non_replaced_merge_tree` and `SCMT_ENGINE_NOT_REPLACED` (`1515`) to reject non-replaced
+    `*MergeTree` tables outside `system` during engine-replacement runs.
+  - `src/Core/SettingsEnums.h`, `src/Storages/TimeSeries/normalizeTimeSeriesDefinitionImpl.cpp`:
+    add `DefaultTableEngine::SharedCatalogMergeTree` and `SharedCatalogReplacingMergeTree` and skip non-`MergeTree`
+    inner engines (such as `Memory`) so `TimeSeries` resolves `SharedCatalog*` inner engines under
+    `default_table_engine`.
+  - `src/Common/FailPoint.cpp`:
+    change `scmt_catalog_tailer_pause_background_apply` from `PAUSEABLE_ONCE` to `PAUSEABLE` so idle `tpch`
+    `SharedCatalogMergeTree` tailers cannot consume the single pause slot before `06000_scmt_gc_horizon_above_node`'s
+    target table.
+  - `src/Databases/DatabaseReplicated.cpp`, `src/Interpreters/InterpreterDropQuery.cpp`:
+    use `resolveStorageProxyLoading` with `DeferredTable::Skip` so `DROP` and `recoverLostReplica` unwrap lazy
+    `StorageTableProxy` tables without executing inaccessible external `StorageTableFunctionProxy` endpoints.
+  - `src/Interpreters/IInterpreter.cpp`:
+    check `storage->isMergeTree` in `checkStorageSupportsTransactionsIfNeeded` so `INSERT` inside `BEGIN TRANSACTION`
+    on `SharedCatalogMergeTree` is refused even when `throw_on_unsupported_query_inside_transaction = 0` (matching
+    `MergeTree` and `ReplicatedMergeTree`).
+  - `src/Disks/DiskObjectStorage/ObjectStorages/Cached/CachedObjectStorage.cpp`:
+    preserve an outer `storage` decorator (such as `FaultInjectingObjectStorage`) across
+    `CachedObjectStorage::prepareRead` and guard null `global_context` so unit tests and `SCMT_BLOB_MISSING`
+    translation work beneath the filesystem cache.
+  - `src/Storages/ColumnsDescription.cpp`:
+    parenthesize aliased `DEFAULT` and `TTL` expressions (`need_parens = true` for `ASTWithAlias` with a non-empty
+    alias) in `ColumnDescription::writeText` so `ColumnsDescription::parse` round-trips during metadata checks.
+  - `src/Storages/MergeTree/DataPartStorageFromManifest.{h,cpp}`, `src/Storages/MergeTree/IDataPartStorage.h`,
+    `src/Storages/MergeTree/IMergeTreeDataPart.{h,cpp}` (`getSyntheticProjection`, `PartDirIntent::Synthetic`):
+    return a read-only non-persisted handle for synthetic projections (`EXPLAIN WHATIF`) without invoking
+    `requireWritable` on loaded manifests.
+  - `src/Storages/MergeTree/DataPartStorageFromManifest.cpp` (`prepareRead`):
+    delegate reads through `object_storage->prepareRead` with `needGather`, `needLongConnectionLimit`,
+    `needMemoryCache`, `needAsyncPrefetch`, and cache-friendly buffer sizing to match `DiskObjectStorage::prepareRead`.
+  - `src/Storages/MergeTree/MergeTreeDataPartWriterOnDisk.cpp`:
+    disable `skp_idx.packed` packing on `MergeTreeDataPartStorageType::FromManifest` parts because manifest storage
+    already packs part files into blobsets without `DataPartStorageOnDiskBase`'s `skp_idx.packed` overlay.
+  - `src/Storages/MergeTree/MergeTreeDataWriter.{h,cpp}`, `src/Storages/MergeTree/IMergeTreeDataPart.{h,cpp}`
+    (`prewarmCachesForPart`, `moveIndexToCacheForPart`):
+    prewarm marks, index marks, primary index, and statistics under the catalog-loaded active part's cache keys
+    instead of the temporary `tmp_insert_...` part.
+  - `src/Storages/MergeTree/MergeSharedCatalogTask.cpp`:
+    mark committed merge result parts (and their projections) `is_duplicate = true` so their destruction does not
+    evict the active part's caches, and prewarm caches into the active working-set part after `syncWorkingSet`.
+  - `src/Storages/MergeTree/MergeTreeData.cpp` (`grabOldParts`),
+    `src/Storages/MergeTree/StorageSharedCatalogMergeTree.cpp` (`syncWorkingSet`):
+    skip `VersionMetadata::canBeRemoved` when `!removesPartsFromDisks` (explicit transactions are refused and
+    `removePartsFromWorkingSet` writes no on-disk removal TIDs) and call `removeOldPartsFromMemory(/*force=*/ true)`
+    after `syncWorkingSet` removals so `TRUNCATE`, `DROP`, and merges evict outdated parts and caches immediately.
+  - `src/Storages/MergeTree/StorageSharedCatalogMergeTree.cpp` (`checkCatalogTableMetadata`):
+    short-circuit `ColumnsDescription::parse` when `text.columns == metadata_snapshot->getColumns().toString(true)` to
+    avoid re-parsing verbatim-equal column metadata.
+  - `src/Storages/MergeTree/SharedCatalog/CatalogLogEntry.cpp`,
+    `src/Storages/MergeTree/SharedCatalog/CatalogState.cpp`:
+    serialize and parse `level` for non-explicit-range records and pass `resolved.level` in `ADD_PARTS` and
+    `DROP_RANGE` groups (`optimize_on_insert = 1` and replacement parts).
+  - `src/Storages/MergeTree/SharedCatalog/CatalogNode.cpp`,
+    `src/Storages/MergeTree/StorageSharedCatalogMergeTree.cpp`:
+    refuse encrypted object-storage disks (`SUPPORT_IS_DISABLED` at `CREATE`, `BAD_ARGUMENTS` in GC
+    `resolve_storage`) and pass `unwrapUnderlyingObjectStorage` to `createPlainCatalogMetaStore` so `scmt/` manifests
+    and journals bypass `CachedObjectStorage` and delete directly on the backing object storage.
+  - `src/Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.{h,cpp}`:
+    forward `use_external_buffer`/`supportsExternalBufferMode`, `prepareRead`, `patchSettings`,
+    `getFileOffsetOfBufferEnd`, `setReadUntilPosition`/`setReadUntilEnd`, and cache/seek probes on
+    `MissingBlobCheckingReadBuffer`; walk `getUnderlying` on removal so deletes reach the backing store; and expose
+    `unwrapUnderlyingObjectStorage`.
+  - `src/Storages/MergeTree/SharedCatalogMergeTreeSink.cpp`:
+    honor `replicated_deduplication_window = 0`, set `record.level = part->info.level`, emit `PartLog::addNewPart`
+    (for committed and `INSERT_WAS_DEDUPLICATED` parts), increment `DuplicatedInsertedBlocks`,
+    `DuplicatedAsyncInserts`, and inserted-part profile events, and call `prewarmCachesForPart`.
+  - `src/Storages/MergeTree/MergeTreeDataPartTTLInfo.cpp`:
+    parse signed `time_t` `min`/`max` bounds with `JSON::getInt` instead of `JSON::getUInt` in
+    `MergeTreeDataPartTTLInfos::read` so pre-1970 `Date32`/`DateTime64` TTL timestamps round-trip when
+    `loadPartFromCatalog` loads `ttl.txt` from catalog records.
+- **Test fixes (no GC error suppression).** Filtered probabilistic `zookeeper.*` `CLIENT` spans in
+  `02417_opentelemetry_insert_on_distributed_table.sh` (`328ba1806922`, emitted by
+  `ZooKeeper::sampleForOpenTelemetryTracing`), unblocked `06000_scmt_gc_horizon_above_node.sh` directly via
+  `SYSTEM DISABLE FAILPOINT` (`e1fb93733949`), kept `clickhouse-local` alive with an interruptible `sleepEachRow`
+  loop in `05991_scmt_read_path_pin_and_missing_blob.sh` (`2f33913ec9ac`), reverted `--send_logs_level=fatal` on
+  `SYSTEM SCMT GC` in `06008_scmt_catalog_check.sh` and `06213_scmt_catalog_check_merges.sh`, and added
+  `06302_scmt_transactions_refused` (renumbered from `06300` after merging `P5.2`'s `06300_scmt_ttl`) and `06301_scmt_encrypted_disk_refused`.
+- **Verification.** Verified on the final merged HEAD (with `system.build_options` `GIT_HASH` matching `HEAD`) by the
+  full 10-shard randomized MinIO stateless suite under `--replace-merge-tree-engine SharedCatalogMergeTree`,
+  SharedCatalog and module `unit_tests_dbms` gtests (including `CatalogPartRecord.NonExplicitRangeNonZeroLevelRoundTrip`
+  and `CatalogState.PreservesNonZeroLevelWithoutExplicitRange`), `*scmt*` and settings-history stateless tests with
+  `--test-runs 3 --long-test-runs-ratio 1` both with and without `zookeeper_auth.xml`, `local_blob_storage` SCMT
+  tests, and style/CI/allow-list/negative controls (`A1`, `A2`, `B`, `C`). Exact job IDs, counts, and the
+  fix-to-test matrix are attached in the `P1.23` completion evidence. RADOS and ASan suite execution remain open for
+  `P3.3`, and scheduled allow-list burn-down remains open for `P1.10`, `P2.11`, and `P5.7`.
+
 ### Changes in `P5.2` (TTL, 2026-12-19)
 
 - **TTL infos in the catalog record.** A part node of a table with a TTL carries the part's full TTL infos (the text of
@@ -2695,7 +2812,7 @@ Gaps found while writing the project plan:
 | MinIO honours `If-None-Match` on `PutObject` | 5.15 | P1 |
 | `quay.io/ceph/demo` maintenance status | 10 | done in `P1R.2`: not maintained (last tags 2024-12-10), not used |
 | Keeper memory and operations per second at the target part count | 6 | P0 (synthetic), P1 |
-| What the existing test tags exclude | 3 | P1 |
+| What the existing test tags exclude | 3 | done in `P1.2` / `P1.23`: `no-scmt` excludes incompatible tests, `shared_merge_tree` / `no-shared-or-replicated-merge-tree` remain unchanged, and `tests/scmt_allowlist.txt` tracks `2,873` categorized entries (`871` `non-goal`, `2,002` scheduled) |
 
 ### Open items for P0
 

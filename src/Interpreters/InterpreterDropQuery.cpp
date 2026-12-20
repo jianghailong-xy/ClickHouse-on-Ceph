@@ -97,7 +97,9 @@ static DatabasePtr tryGetDatabase(const String & database_name, bool if_exists)
 /// database) and leaves the catalog alone, as does the recovery of a lost replica, which does not come here.
 static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatabase & database, const ContextPtr & context)
 {
-    const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load);
+    /// `resolveStorageProxyLoading` loads lazy on-disk tables (`StorageTableProxy`) without triggering
+    /// external table functions wrapped in `StorageTableFunctionProxy` during `DROP`.
+    const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip);
     if (!shared_catalog_table)
         return;
 

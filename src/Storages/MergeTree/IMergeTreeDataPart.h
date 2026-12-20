@@ -566,6 +566,8 @@ public:
     IndexPtr getIndex() const;
     IndexPtr loadIndexToCache(PrimaryIndexCache & index_cache) const;
     void moveIndexToCache(PrimaryIndexCache & index_cache);
+    /// Moves `this->index` (and projections) into `index_cache` keyed by `target_part`'s disk and active path.
+    void moveIndexToCacheForPart(const IMergeTreeDataPart & target_part, PrimaryIndexCache & index_cache);
     void removeIndexFromCache(PrimaryIndexCache * index_cache) const;
 
     /// Returns nullptr if pk isn't loaded

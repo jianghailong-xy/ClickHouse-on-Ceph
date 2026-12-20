@@ -502,15 +502,20 @@ void MergeTreeTemporaryPart::finalize()
 /// because a correct path is required for the keys of caches.
 void MergeTreeTemporaryPart::prewarmCaches()
 {
+    prewarmCachesForPart(*part);
+}
+
+void MergeTreeTemporaryPart::prewarmCachesForPart(const IMergeTreeDataPart & target_part)
+{
     auto prewarm_caches = part->storage.getCachesToPrewarm(part->getBytesUncompressedOnDisk());
 
     /// `streams` also holds the streams written for this part's projections.
-    auto marksOwner = [this](const String & projection_name) -> const IMergeTreeDataPart *
+    auto marksOwner = [&target_part](const String & projection_name) -> const IMergeTreeDataPart *
     {
         if (projection_name.empty())
-            return part.get();
+            return &target_part;
 
-        const auto & projections = part->getProjectionParts();
+        const auto & projections = target_part.getProjectionParts();
         auto it = projections.find(projection_name);
         return it == projections.end() ? nullptr : it->second.get();
     };
@@ -545,12 +550,12 @@ void MergeTreeTemporaryPart::prewarmCaches()
 
     if (prewarm_caches.primary_index_cache)
     {
-        /// Index was already set during writing. Now move it to cache.
-        part->moveIndexToCache(*prewarm_caches.primary_index_cache);
+        /// Index was already set during writing. Now move it to cache under `target_part`'s key.
+        part->moveIndexToCacheForPart(target_part, *prewarm_caches.primary_index_cache);
     }
 
     if (prewarm_caches.statistics_cache)
-        part->loadStatisticsToCache(*prewarm_caches.statistics_cache);
+        target_part.loadStatisticsToCache(*prewarm_caches.statistics_cache);
 }
 
 BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(

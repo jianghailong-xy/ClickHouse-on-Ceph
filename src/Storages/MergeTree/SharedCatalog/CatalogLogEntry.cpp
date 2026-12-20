@@ -443,6 +443,10 @@ String CatalogPartRecord::serialize() const
         putVarUint(out, level);
         putVarUint(out, data_version);
     }
+    else
+    {
+        putVarUint(out, level);
+    }
     putVarUint(out, metadata_version);
     putVarUint(out, layout_version);
     putVarUint(out, rows);
@@ -491,6 +495,10 @@ CatalogPartRecord CatalogPartRecord::parse(std::string_view data)
         record.max_block = reader.varUint();
         record.level = reader.varU32();
         record.data_version = reader.varUint();
+    }
+    else
+    {
+        record.level = reader.varU32();
     }
     record.metadata_version = reader.varUint();
     record.layout_version = reader.varUint();

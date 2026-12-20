@@ -10120,6 +10120,10 @@ Possible values:
 - 1 — The parts of all buckets.
 )", 0, \
         {"26.12", false, false, "New setting to show the parts of all buckets of `SharedCatalogMergeTree` tables in `system.parts`."}) \
+    DECLARE(Bool, scmt_forbid_non_replaced_merge_tree, false, R"(
+Refuse creating non-`SharedCatalog*` `MergeTree` tables outside the `system` database. Used by `clickhouse-test --replace-merge-tree-engine=SharedCatalogMergeTree` to catch tests whose engine clause was not rewritten.
+)", 0, \
+        {"27.1", false, false, "New setting to reject non-replaced `*MergeTree` tables when running the stateless suite on `SharedCatalogMergeTree`."}) \
     DECLARE(Bool, force_aggregation_in_order, false, R"(
 The setting is used by the server itself to support distributed queries. Do not change it manually, because it will break normal operations. (Forces use of aggregation in order on remote nodes during distributed aggregation).
 )", IMPORTANT) \

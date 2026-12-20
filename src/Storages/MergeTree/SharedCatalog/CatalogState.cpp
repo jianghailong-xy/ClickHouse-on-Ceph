@@ -779,7 +779,7 @@ void CatalogState::applyGroup(
             for (size_t i = 0; i < part_nodes.size(); ++i)
             {
                 CatalogPartRecord resolved = part_nodes[i];
-                resolved.deriveFromSequence(header_sequence + 1 + i, 0);
+                resolved.deriveFromSequence(header_sequence + 1 + i, resolved.level);
                 resolved.has_explicit_range = true;
                 staged_known_uuids.insert(resolved.part_uuid);
                 staged_new_parts.emplace(resolved.part_uuid, std::move(resolved));
@@ -863,7 +863,7 @@ void CatalogState::applyGroup(
             for (size_t i = 0; i < part_nodes.size(); ++i)
             {
                 CatalogPartRecord resolved = part_nodes[i];
-                const UInt32 src_level = resolved.has_explicit_range ? resolved.level : 0;
+                const UInt32 src_level = resolved.level;
                 resolved.deriveFromSequence(header_sequence + 1 + i, src_level);
                 resolved.has_explicit_range = true;
                 staged_known_uuids.insert(resolved.part_uuid);

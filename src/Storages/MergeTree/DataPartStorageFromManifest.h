@@ -52,6 +52,7 @@ public:
     /// `name` is the projection directory name, `<projection>.proj`.
     MutableDataPartStoragePtr getProjection(const std::string & name, bool use_parent_transaction = true) override; // NOLINT
     MutableDataPartStoragePtr getProjectionNoInitialize(const std::string & name, bool use_parent_transaction = true) override; // NOLINT
+    MutableDataPartStoragePtr getSyntheticProjection(const std::string & name, bool use_parent_transaction = true) override; // NOLINT
     DataPartStoragePtr getProjection(const std::string & name) const override;
 
     bool exists() const override;
@@ -195,7 +196,10 @@ public:
 
 private:
     struct State;
+    struct SyntheticTag {};
     DataPartStorageFromManifest(const DataPartStorageFromManifest & parent, String projection_, bool is_tmp_projection_ = false);
+    DataPartStorageFromManifest(SyntheticTag, const DataPartStorageFromManifest & parent, String projection_, bool is_tmp_projection_);
+    std::pair<String, bool> parseProjectionName(const std::string & name) const;
     void requireWritable() const;
     void requireNoPendingWrites() const;
     void renameFile(const String & from, const String & to, bool replace);
