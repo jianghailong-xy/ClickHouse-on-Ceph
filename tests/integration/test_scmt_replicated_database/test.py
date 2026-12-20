@@ -15,6 +15,7 @@
 # - it reads the sources of merges without the filesystem cache.
 # P2.3: with `merges_executor = 'service'` the worker schedules and executes the merges of a `SharedCatalogMergeTree`
 # table, reading its sources without the filesystem cache; the query node takes no part.
+# P2.6: a mutation is committed once to the shared catalog, by the replica that runs the query, and executed by the worker.
 
 import pytest
 
@@ -505,3 +506,67 @@ def test_merge_worker_executes_scmt_merges(started_cluster):
 
     node1.query("DROP TABLE mw_scmt.t SYNC")
     node1.query("DROP DATABASE mw_scmt ON CLUSTER query_and_merge SYNC")
+
+
+def test_mutations_are_applied_once(started_cluster):
+    # P2.6: in the DDL log of the database, every replica would commit the mutation to the shared catalog again, and
+    # `UPDATE a = a + 1` would be applied once per replica (design section 5.12). Two query nodes and the worker, which
+    # executes the mutations, share the table.
+    node1.query(
+        "CREATE DATABASE mut ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/mut', 's1', '{replica}')"
+    )
+    create_database(node2, "mut", "r2")
+    node1.query(
+        "CREATE TABLE mut.t (k UInt64, a UInt64, b String) ENGINE = SharedCatalogMergeTree ORDER BY k "
+        "SETTINGS disk = 's3', merges_executor = 'service', min_bytes_for_wide_part = 0"
+    )
+    for node in [node2, worker]:
+        node.query("SYSTEM SYNC DATABASE REPLICA mut")
+    node1.query("INSERT INTO mut.t SELECT number, 0, 'x' FROM numbers(10)")
+
+    sync = {"mutations_sync": 2, "lightweight_deletes_sync": 2}
+    node1.query("ALTER TABLE mut.t UPDATE a = a + 1 WHERE 1", settings=sync)
+    node2.query("ALTER TABLE mut.t UPDATE a = a + 1 WHERE 1", settings=sync)
+    node2.query("DELETE FROM mut.t WHERE k = 9", settings=sync)
+    for node in [node1, node2]:
+        assert_eq_with_retry(
+            node,
+            "SELECT count(), min(a), max(a), any(b) FROM mut.t",
+            "9\t2\t2\tx\n",
+            retry_count=120,
+            sleep_time=0.5,
+        )
+        # Every node shows the mutations of all nodes.
+        assert (
+            node.query(
+                "SELECT count(), min(is_done) FROM system.mutations WHERE database = 'mut' AND table = 't'"
+            )
+            == "3\t1\n"
+        )
+
+    # The worker executed them, a query node did not.
+    mutated_parts = (
+        "SELECT count() FROM system.part_log WHERE database = 'mut' AND table = 't' AND event_type = 'MutatePart'"
+    )
+    for node, expected in [(worker, "3\n"), (node1, "0\n"), (node2, "0\n")]:
+        # The entry is written after the commit that ends the wait of the query.
+        assert_eq_with_retry(
+            node,
+            f"SYSTEM FLUSH LOGS part_log; {mutated_parts}",
+            expected,
+            retry_count=120,
+            sleep_time=0.5,
+        )
+
+    # A mutation that fails on the worker is seen, and killed, on another node.
+    assert "mutation failed on the worker" in node1.query_and_get_error(
+        "ALTER TABLE mut.t UPDATE a = throwIf(1, 'mutation failed on the worker') WHERE 1", settings=sync
+    )
+    node2.query("KILL MUTATION WHERE database = 'mut' AND table = 't' AND NOT is_done")
+    node1.query("ALTER TABLE mut.t UPDATE a = a + 1 WHERE 1", settings=sync)
+    assert node1.query("SELECT count(), min(a), max(a) FROM mut.t") == "9\t3\t3\n"
+
+    node2.query("DROP DATABASE mut SYNC")
+    node1.query("DROP TABLE mut.t SYNC")
+    node1.query("DROP DATABASE mut ON CLUSTER query_and_merge SYNC")

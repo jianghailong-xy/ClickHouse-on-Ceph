@@ -54,6 +54,8 @@
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
+#include <Storages/MutationCommands.h>
+#include <Storages/PartitionCommands.h>
 #include <Storages/StorageKeeperMap.h>
 #include <Storages/StorageProxy.h>
 #include <base/chrono_io.h>
@@ -3342,6 +3344,18 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
         if (is_keeper_map_table(query_ptr) && !alter->isSettingsOrCommentAlter())
             return false;
 
+        /// A mutation of a `SharedCatalogMergeTree` table is one group in its shared catalog, committed by the replica that
+        /// runs the query, for the parts of every replica and shard (`M-MUTATION`, work item `P2.6`). Executed by each replica,
+        /// `UPDATE c = c + 1` would be applied as many times as there are replicas. A statement that also has commands which
+        /// change the metadata goes through the database.
+        if (is_shared_catalog_table(query_ptr))
+            return !std::ranges::all_of(alter->command_list->children, [](const ASTPtr & child)
+            {
+                const auto * command = child->as<ASTAlterCommand>();
+                return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command)
+                    && MutationCommand::parse(*command);
+            });
+
         if (has_many_shards() || !is_replicated_table(query_ptr))
             return true;
 
@@ -3378,7 +3392,8 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
 
     if (query_ptr->as<const ASTDeleteQuery>() || query_ptr->as<const ASTUpdateQuery>())
     {
-        if (is_keeper_map_table(query_ptr))
+        /// As for the mutations above. `DELETE` is rewritten to one, and asks again for the rewritten `ALTER`.
+        if (is_keeper_map_table(query_ptr) || is_shared_catalog_table(query_ptr))
             return false;
 
         return has_many_shards() || !is_replicated_table(query_ptr);
