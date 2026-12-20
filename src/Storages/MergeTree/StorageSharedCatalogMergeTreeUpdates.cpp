@@ -14,6 +14,7 @@
 #include <Core/SettingsEnums.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
+#include <Interpreters/QueryMetadataCache.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -159,6 +160,10 @@ String StorageSharedCatalogMergeTree::tryUpdateLightweight(const MutationCommand
     /// A snapshot that the query took before would be at an older position, and with other settings.
     discardSharedStorageSnapshot(context_copy);
 
+    /// The metadata of the tip of the log, not the one that the query or an attempt before a concurrent `ALTER` used.
+    syncWorkingSet();
+    if (auto metadata_cache = context_copy->getQueryMetadataCache())
+        metadata_cache->clear();
     const auto metadata_snapshot = getInMemoryMetadataPtr(context_copy, /*bypass_metadata_cache=*/ false);
     std::optional<CatalogState> state;
     auto snapshot = createPinnedStorageSnapshot(metadata_snapshot, context_copy, &state);
@@ -175,6 +180,10 @@ String StorageSharedCatalogMergeTree::tryUpdateLightweight(const MutationCommand
 
     auto basis = state->commitBasis();
     state.reset();
+    /// The commit checks the layout version of the basis, so the patch must be written with the metadata of it. The metadata of
+    /// `P` is in use now.
+    if (const UInt64 layout = layoutVersionOf(*metadata_snapshot); layout != basis.layout_version)
+        return fmt::format("an `ALTER` changed the layout version of the table from {} to {}", layout, basis.layout_version);
     /// `utils/lightweight_updates_stress.py` reads the number from the arguments of the message.
     LOG_DEBUG(log, "Allocated block number {} of a lightweight update", patchVersionAt(basis.position));
 

@@ -32,7 +32,9 @@ class IPartManifestStore;
 class CatalogState;
 class ReaderRegistration;
 class ReaderQueryPin;
+struct AlterPlan;
 struct CatalogPartRecord;
+struct CatalogTableMetadataText;
 struct DropCommitRequest;
 }
 
@@ -93,6 +95,13 @@ struct DropCommitRequest;
   * soon as Keeper is available, or for the first query that uses the table. Until then the table has its structure,
   * and every query that reads or writes data gets the retryable `SCMT_TABLE_NOT_SERVED`. A table that a query creates or
   * attaches needs Keeper in the query, and is activated in `startup`.
+  *
+  * Work item `P2.7` is the catalog-authoritative `ALTER` (design section 9.2), in `StorageSharedCatalogMergeTreeAlter.cpp`. The
+  * node that runs an `ALTER` commits an `ALTER_METADATA` group with the full new metadata (`M-ALTER`), and every node, also that
+  * one, changes the metadata of its table only when it applies the group, together with the working set
+  * (`bringWorkingSetTo`): first the conversion commands of the group, then the settings and the metadata, then the parts.
+  * A part is committed only with the layout version of the metadata it was written with. The local metadata cache, the
+  * statement of the database and the dependencies of the table follow in the background (`runMetadataTask`).
   */
 class StorageSharedCatalogMergeTree final : public MergeTreeData
 {
@@ -174,7 +183,20 @@ public:
     /// The parts are loaded from the catalog and removed by garbage collection (design sections 5.3, 5.6).
     bool removesPartsFromDisks() const override { return false; }
 
+    /// `M-ALTER` (work item `P2.7`): commits the new metadata to the catalog, and returns once this node uses it. With
+    /// `alter_sync >= 1` it waits for the conversion of the parts, if the `ALTER` needs one, with `alter_sync >= 2` also until
+    /// every node that serves the table uses the new metadata.
     void alter(const AlterCommands & commands, ContextPtr context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
+    /// Also refuses to change the settings that are part of the identity of the table (`bucket_count`, `disk`, ...).
+    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
+
+    /// Applies the log to its tip, so that an `ALTER` is validated against the metadata and the mutations of the catalog, which
+    /// another node may have changed.
+    void syncMetadataForAlter();
+
+    /// Takes the metadata of the applied state into use before a query takes a metadata snapshot, if the working set is behind
+    /// it. Without requests to Keeper.
+    void updateExternalDynamicMetadataIfExists(ContextPtr query_context) override;
 
     /// `TRUNCATE` is a table-wide range drop (`M-DROP-RANGE`, work item `P1.14`): one `DROP_RANGE` group that bumps
     /// `table_fence` and covers every part committed before it.
@@ -247,7 +269,7 @@ public:
 
     /// The definition of the table in its catalog (work item `P1.19`), from which the full statement of a stub is
     /// composed (`SHOW CREATE TABLE`, the statement a columnless `CREATE` stores in a database without stubs).
-    const String & getCatalogDefinition() const { return catalog_definition; }
+    String getCatalogDefinition() const;
 
     /// The catalog log applier of an already activated table, or nullptr (`system.scmt_catalog`, work item
     /// `P1.22`): unlike `getTailer`, it never activates the table. The members activation sets do not change
@@ -350,9 +372,47 @@ private:
     /// The bucket of a catalog record; a bucket outside the table's `bucket_count` is corruption (fail closed).
     UInt64 checkedBucket(const SharedCatalog::CatalogPartRecord & record) const;
 
-    /// Checks the table metadata of the catalog against the table, at the first build of the working set: the data
-    /// format version, kept there instead of in `format_version.txt` (design section 5.3).
+    /// Checks the table metadata of the catalog against the table, at the first build of the working set of a table whose
+    /// metadata was never altered: the data format version, kept there instead of in `format_version.txt` (design section 5.3).
     void checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const;
+
+    /// What an `ALTER` changes, computed against `state` (work item `P2.7`). Returns nullopt if the table already uses newer
+    /// metadata.
+    std::optional<SharedCatalog::AlterPlan> planAlter(
+        const AlterCommands & commands, const SharedCatalog::CatalogState & state, const ContextPtr & query_context);
+    SharedCatalog::AlterPlan planAlterOfMetadata(
+        const AlterCommands & commands, const SharedCatalog::CatalogState & state, const StorageMetadataPtr & metadata_snapshot,
+        const ContextPtr & query_context);
+
+    /// The metadata of the table from the text in the catalog, as any node builds it.
+    StorageInMemoryMetadata buildMetadataFromCatalog(
+        const SharedCatalog::CatalogTableMetadataText & text, UInt64 metadata_version, const StorageInMemoryMetadata & old_metadata) const;
+
+    /// Whether the metadata of `state` has to be taken into use, or checked, before its parts; under `working_set_mutex`.
+    bool needsCatalogMetadata(const SharedCatalog::CatalogState & state) const;
+    /// Takes the metadata and the settings of `state` into use; under `working_set_mutex`. The catalog always wins.
+    void installCatalogMetadata(const SharedCatalog::CatalogState & state);
+
+    /// The layout version of the metadata version of `metadata`. Metadata that did not come from the catalog (a table attached
+    /// from an older statement) counts as the oldest layout (fail closed).
+    UInt64 layoutVersionOf(const StorageInMemoryMetadata & metadata) const;
+    /// Throws the retryable `SCMT_TABLE_NOT_SERVED` if the parts of a state with `last_conversion_layout` may be converted to a
+    /// layout newer than that of `metadata`, which a query took before.
+    void checkLayoutOfSnapshot(const StorageInMemoryMetadata & metadata, UInt64 last_conversion_layout) const;
+
+    /// The last position whose metadata is in use, while that of the applied state is not (`ReaderRegistration`).
+    std::optional<UInt64> appliedPositionLimit() const;
+
+    /// Rewrites the copies of the definition on the disk of the node, the local metadata cache and the statement of the
+    /// database, and registers the dependencies of the table again (design section 5.12). The caller holds the DDL guard of the
+    /// table.
+    void persistCatalogMetadata();
+    bool isCatalogMetadataPersisted() const;
+    /// Publishes the applied position after a change of the metadata (`ReaderRegistry::flushUrgent`), and `persistCatalogMetadata`.
+    void runMetadataTask();
+
+    /// `alter_sync = 2`: until the `applied` position of every reader of the table is at least `position`.
+    void waitForReadersToApply(UInt64 position, const ContextPtr & query_context);
 
     std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
 
@@ -436,6 +496,8 @@ private:
     PendingMutationsPtr getPendingMutations() const;
     /// Parses the mutations pending in `state`, taking those parsed already from `getPendingMutations`.
     PendingMutationsPtr parsePendingMutations(const SharedCatalog::CatalogState & state) const;
+    /// `mutations` and those pending now.
+    PendingMutationsPtr withCurrentPendingMutations(const PendingMutationsPtr & mutations) const;
     MutationCommandsConstPtr parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const;
 
     /// One attempt of a lightweight update at the applied position. Returns why it has to be computed again, or an empty
@@ -451,11 +513,13 @@ private:
 
     /// The worker (work items `P2.2`, `P2.3`): claims the assignment `queued` (`M-CLAIM`) and prepares its merge. A
     /// non-empty `candidate_path` is the local executor's leader role, whose commit carries `SCHED-FENCE`; a worker of the
-    /// merge service passes an empty one. Returns nullptr, with nothing claimed, if the assignment cannot be executed now (a source executes on this
+    /// merge service passes an empty one. The merge writes its result with `metadata_snapshot`, which must have the layout of
+    /// the assignment. Returns nullptr, with nothing claimed, if the assignment cannot be executed now (a source executes on this
     /// node already, the applied state is behind its basis or lost a source, or another worker claimed it first). The
     /// sources are tagged as merging before the claim and untagged when the entry is finalized.
     SharedCatalogMergeEntryPtr claimMergeAssignment(
         const SharedCatalog::QueuedMergeAssignment & queued,
+        const StorageMetadataPtr & metadata_snapshot,
         const String & candidate_path,
         const ContextPtr & query_context,
         bool cancel_on_failure);
@@ -465,6 +529,7 @@ private:
     /// `OPTIMIZE` claims no mutations (`with_mutations`).
     SharedCatalogMergeEntryPtr claimNextMergeAssignment(
         const SharedCatalog::QueuedMergeAssignments & queue,
+        const StorageMetadataPtr & metadata_snapshot,
         const String & candidate_path,
         const ContextPtr & query_context,
         const String & partition_id,
@@ -500,8 +565,24 @@ private:
     /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
     [[noreturn]] void throwNotImplemented(const char * operation) const;
 
+    /// The metadata of the catalog in use (work item `P2.7`). Changed under `working_set_mutex` and this mutex, by
+    /// `installCatalogMetadata`.
+    mutable std::mutex catalog_metadata_mutex;
     /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
-    const String catalog_definition;
+    String catalog_definition;
+    /// The metadata of `catalog_definition`; empty until metadata is taken from the catalog.
+    StorageMetadataPtr catalog_metadata;
+    /// The layout version of every metadata version the table used since it was loaded.
+    MapWithMemoryTracking<UInt64, UInt64> layout_by_metadata_version;
+    UInt64 installed_metadata_position = 0;
+    std::atomic<UInt64> installed_metadata_version{0};
+
+    /// Serializes `persistCatalogMetadata`. Taken after the DDL guard of the table.
+    mutable std::mutex metadata_persist_mutex;
+    /// The definition that the copies on the disk of the node have.
+    String persisted_definition;
+    /// Used by `metadata_task` alone.
+    UInt64 published_metadata_position = 0;
 
     /// Set by the constructor when it creates the table, otherwise by `activate`; read by queries only once `activated`.
     std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
@@ -513,6 +594,8 @@ private:
     MergeTreeDataMergerMutator merger_mutator;
     /// Declared before `tailer`: the applier schedules the task until it is stopped.
     BackgroundSchedulePoolTaskHolder working_set_task;
+    /// `runMetadataTask`, scheduled when the metadata changed.
+    BackgroundSchedulePoolTaskHolder metadata_task;
     /// Serializes `syncWorkingSet`; guards `working_set_position`.
     mutable std::mutex working_set_mutex;
     /// The applied position the working set was built at; empty before the first build.
@@ -521,6 +604,8 @@ private:
     /// 1 for a served bucket): the working set has the active parts of these buckets only (work item `P4.5`).
     UInt64 working_set_epoch = 0;
     VectorWithMemoryTracking<UInt8> working_set_buckets;
+    /// The layout version of the last `ALTER` with a conversion of the parts at the position of the working set.
+    UInt64 working_set_conversion_layout = 0;
     /// False while a change of the working set is incomplete (after a failed load), until a sync completes.
     bool working_set_consistent = true;
     /// Changed under `working_set_mutex` and `pending_mutations_mutex`; read under either.

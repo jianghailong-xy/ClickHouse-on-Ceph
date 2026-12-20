@@ -222,6 +222,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
           false, /// require_part_metadata
           mode)
     , catalog_definition(std::move(catalog_definition_))
+    , persisted_definition(catalog_definition)
     , merger_mutator(*this)
 {
     if (catalog_definition.empty())
@@ -354,9 +355,6 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
     WriteBufferFromOwnString table_record;
     writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), table_record);
     writeVarUInt(CATALOG_FORMAT_VERSION, table_record);
-    WriteBufferFromOwnString metadata_record;
-    writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), metadata_record);
-    writeStringBinary(table_metadata, metadata_record);
 
     CatalogLogHeader create_header;
     create_header.type = CatalogLogGroupType::CreateTable;
@@ -375,7 +373,7 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
         ops.emplace_back(zkutil::makeCreateRequest(path, data, mode));
     };
     create(paths.root, table_record.str());
-    create(paths.metadata(), metadata_record.str());
+    create(paths.metadata(), CatalogTableMetadataText::serializeRecord(table_metadata));
     create(paths.layoutVersion(), "");
     create(paths.mutationFence(), "");
     create(paths.tableFence(), "");
@@ -578,6 +576,7 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
         reader_registration.reset();
         tailer.reset();
         working_set_task = {};
+        metadata_task = {};
         throw;
     }
 
@@ -594,6 +593,10 @@ void StorageSharedCatalogMergeTree::startServing()
     /// A new task is active: the applied callback would run it once per group of the replay below, concurrently with
     /// the startup that builds the working set at the tip anyway. It starts after that build.
     working_set_task->deactivate();
+    metadata_task = getContext()->getSchedulePool()->createTask(
+        getStorageID(), getStorageID().getFullTableName() + " (SharedCatalog metadata)", [this] { runMetadataTask(); });
+    /// It uses the registration, which is created below.
+    metadata_task->deactivate();
 
     /// The applier starts from an empty state at entry 0 of the log. A table whose log is truncated
     /// (`truncated_below > 0`) needs its snapshot (design section 5.8): the applier reports `Truncated`, the table
@@ -656,7 +659,8 @@ void StorageSharedCatalogMergeTree::startServing()
         *tailer,
         ReaderRegistration::SnapshotLoader{},
         registration_settings,
-        [holder = bucket_map]() { return holder->oldestEpochInUse(); });
+        [holder = bucket_map]() { return holder->oldestEpochInUse(); },
+        [this]() { return appliedPositionLimit(); });
     /// A new epoch of the bucket map is published at once (rule 4 of protocol section 10.4.1), and the working set
     /// follows the buckets the new map assigns to the node (work item `P4.5`). The task may be deactivated by then.
     bucket_map_listener_id = bucket_map->addEpochListener(
@@ -698,6 +702,7 @@ void StorageSharedCatalogMergeTree::startServing()
 
     tailer->start();
     working_set_task->activateAndSchedule();
+    metadata_task->activateAndSchedule();
 
     /// Register before the table is used, so that the first query is served. If Keeper is not available, the
     /// registry thread keeps trying, and queries get the retryable `SCMT_TABLE_NOT_SERVED` until it succeeds.
@@ -771,6 +776,9 @@ void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
             }
         }
     }
+    /// The task uses the registration. The working set task and queries may still schedule it, which does nothing then.
+    if (metadata_task)
+        metadata_task->deactivate();
     /// The registration refers to the applier: the registry must not use it any more when the applier stops.
     stopReaderRegistration();
     /// The applier schedules the task, and the task uses the applier: stop the applier first, then the task.
@@ -832,8 +840,8 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
     /// The table metadata of the `CREATE_TABLE` group, or of the last `ALTER_METADATA` group (protocol section 5.1),
     /// followed by the columns, as `createCatalogIfNotExists` writes it. Every node writes parts by its own definition
     /// of the table, so a node whose sorting key, granularity, indices or columns differ from the catalog's would commit
-    /// parts that the other nodes read wrong: it must not use the table. `ALTER` is not implemented yet, so the local
-    /// definition must equal the catalog's.
+    /// parts that the other nodes read wrong: it must not use the table. No `ALTER` was committed, so the local definition must
+    /// equal the catalog's. Once one is, the table takes its metadata from the catalog (`installCatalogMetadata`).
     /// The definition of the table that follows (work item `P1.19`) is not compared: it is the statement the table
     /// metadata and the columns were computed from.
     SharedCatalog::CatalogTableMetadataText text;
@@ -986,13 +994,9 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
             return;
 
         const SharedCatalog::CatalogState state = catalog_tailer.stateSnapshot();
-        if (!working_set_position)
-        {
-            /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
-            if (state.metadata().empty())
-                return;
-            checkCatalogTableMetadata(state);
-        }
+        /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
+        if (!working_set_position && state.metadata().empty())
+            return;
         had_removals = bringWorkingSetTo(state, *map);
     }
 
@@ -1011,6 +1015,20 @@ void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
 bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map)
 {
     auto served = map.servedBuckets(catalog_node->registry().nodeId());
+
+    /// Throws, like the metadata and the loading of the parts below, before the set of parts is changed.
+    auto mutations = parsePendingMutations(state);
+    if (needsCatalogMetadata(state))
+    {
+        {
+            /// Before the metadata: whoever uses the new metadata sees the conversion of the parts that still have the old layout.
+            /// The mutations that finished since stay until the end, for the parts of the old position.
+            auto all_mutations = withCurrentPendingMutations(mutations);
+            std::lock_guard mutations_lock(pending_mutations_mutex);
+            pending_mutations = std::move(all_mutations);
+        }
+        installCatalogMetadata(state);
+    }
 
     const auto & active_records = state.activeParts();
 
@@ -1051,9 +1069,6 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
                 it->second->name, part_uuid, getStorageID().getNameForLogs());
     }
 
-    /// Throws, like the loading above, before anything is changed.
-    auto mutations = parsePendingMutations(state);
-
     const bool had_removals = !to_remove.empty();
     if (!to_add.empty() || had_removals)
     {
@@ -1076,6 +1091,7 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
     working_set_position = state.position();
     working_set_epoch = map.epoch;
     working_set_buckets = std::move(served);
+    working_set_conversion_layout = state.lastConversionLayout();
     LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
         "{} active, of which {} in buckets the node does not serve",
         *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
@@ -1299,6 +1315,7 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
         if (!working_set_consistent)
             throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
                 "The working set of table {} failed to follow its catalog; retry the query", getStorageID().getNameForLogs());
+        checkLayoutOfSnapshot(*metadata_snapshot, working_set_conversion_layout);
         held_buckets = working_set_buckets;
         snapshot = createStorageSnapshot(metadata_snapshot, query_context, /*without_data=*/ false);
     }
@@ -1312,7 +1329,9 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
     RangesInDataPartsPtr parts = base.parts;
     if (std::find(held_buckets.begin(), held_buckets.end(), 0) != held_buckets.end())
     {
-        auto cold_parts = loadActivePartsOutsideBuckets(snapshot_state ? **snapshot_state : catalog_tailer.stateSnapshot(), held_buckets);
+        const CatalogState cold_state = snapshot_state ? **snapshot_state : catalog_tailer.stateSnapshot();
+        checkLayoutOfSnapshot(*metadata_snapshot, cold_state.lastConversionLayout());
+        auto cold_parts = loadActivePartsOutsideBuckets(cold_state, held_buckets);
 
         /// The patch parts of these buckets are not read by themselves: they join those of the working set (`P2.8`).
         DataPartsVector cold_patches;
@@ -1352,6 +1371,14 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
     data->pin = std::move(pin);
     data->bucket_map_lease = std::move(bucket_map_lease);
     return snapshot->clone(std::move(data));
+}
+
+void StorageSharedCatalogMergeTree::checkLayoutOfSnapshot(const StorageInMemoryMetadata & metadata, UInt64 last_conversion_layout) const
+{
+    if (const UInt64 layout = layoutVersionOf(metadata); last_conversion_layout > layout)
+        throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+            "An `ALTER` of table {} that converts the parts (layout version {}) was applied after the query took the metadata of the table "
+            "(layout version {}); retry the query", getStorageID().getNameForLogs(), last_conversion_layout, layout);
 }
 
 SharedCatalog::CatalogLogTailer & StorageSharedCatalogMergeTree::getTailer() const
@@ -1452,12 +1479,6 @@ void StorageSharedCatalogMergeTree::backupData(BackupEntriesCollector &, const S
         "Backup of the data of {} is not implemented yet (work item P5.5): it would save only the table definition. "
         "Use the `structure_only` setting to back up the definition alone",
         getStorageID().getNameForLogs());
-}
-
-void StorageSharedCatalogMergeTree::alter(const AlterCommands &, ContextPtr, AlterLockHolder &, DDLGuardPtr &)
-{
-    /// The catalog log is authoritative for the metadata of the table (design section 9.2).
-    throwNotImplemented("`ALTER`");
 }
 
 Pipe StorageSharedCatalogMergeTree::alterPartition(
@@ -2021,6 +2042,7 @@ void StorageSharedCatalogMergeTree::updateMergeQueueDepth(size_t queued) const
 
 SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
     const SharedCatalog::QueuedMergeAssignment & queued,
+    const StorageMetadataPtr & metadata_snapshot,
     const String & candidate_path,
     const ContextPtr & query_context,
     bool cancel_on_failure)
@@ -2085,6 +2107,14 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
     if (auto reason = MergeScheduler::staleReason(assignment, state))
     {
         LOG_DEBUG(log, "Not claiming merge assignment {}: {}", queued.name, *reason);
+        return nullptr;
+    }
+    /// The commit checks that the layout version is still that of the assignment, so the result must be written with the
+    /// metadata of it. The applied state can be ahead of the metadata in use: the change of the metadata wakes the executor.
+    if (const UInt64 layout = layoutVersionOf(*metadata_snapshot); layout != assignment.layout_version)
+    {
+        LOG_DEBUG(log, "Not claiming merge assignment {} yet: it has layout version {}, the metadata of the table in use has {}",
+            queued.name, assignment.layout_version, layout);
         return nullptr;
     }
     if (assignment.dropsExpiredParts())
@@ -2232,6 +2262,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
 
 SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimNextMergeAssignment(
     const SharedCatalog::QueuedMergeAssignments & queue,
+    const StorageMetadataPtr & metadata_snapshot,
     const String & candidate_path,
     const ContextPtr & query_context,
     const String & partition_id,
@@ -2244,7 +2275,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimNextMergeAssignme
     {
         if (!with_mutations && queued->assignment.type == SharedCatalog::MergeAssignmentType::Mutate)
             continue;
-        if (auto entry = claimMergeAssignment(*queued, candidate_path, query_context, /*cancel_on_failure=*/ false))
+        if (auto entry = claimMergeAssignment(*queued, metadata_snapshot, candidate_path, query_context, /*cancel_on_failure=*/ false))
             return entry;
     }
     return nullptr;
@@ -2344,7 +2375,8 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             queue = listMergeQueue(*zookeeper, *catalog_paths);
             updateMergeQueueDepth(queue.size());
         }
-        merge_entry = claimNextMergeAssignment(queue, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {}, /*with_mutations=*/ true);
+        merge_entry = claimNextMergeAssignment(
+            queue, metadata_snapshot, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {}, /*with_mutations=*/ true);
     }
     catch (...)
     {
@@ -2485,7 +2517,9 @@ bool StorageSharedCatalogMergeTree::merge(
         auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, local_context, "StorageSharedCatalogMergeTree::merge")();
         int32_t queue_version = 0;
         const QueuedMergeAssignments queue = listMergeQueue(*zookeeper, *catalog_paths, &queue_version);
-        auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, false);
+        /// The metadata in effect now, not when the query started: a merge with an older layout cannot be claimed.
+        syncWorkingSet();
+        auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, /*bypass_metadata_cache=*/ true);
         StorageMetadataPtr metadata_snapshot = metadata_snapshot_handle;
 
         if (is_service)
@@ -2514,7 +2548,7 @@ bool StorageSharedCatalogMergeTree::merge(
         /// The assignments already in the queue for the partition first: their sources are not selectable otherwise.
         SharedCatalogMergeEntryPtr merge_entry = is_service
             ? nullptr
-            : claimNextMergeAssignment(queue, *candidate, local_context, partition_id, /*with_mutations=*/ false);
+            : claimNextMergeAssignment(queue, metadata_snapshot, *candidate, local_context, partition_id, /*with_mutations=*/ false);
         const bool executes_queued = merge_entry != nullptr;
 
         if (!merge_entry)
@@ -2622,7 +2656,7 @@ bool StorageSharedCatalogMergeTree::merge(
             if (!names)
                 continue;
             const QueuedMergeAssignment queued{.name = names->at(0), .version = 0, .assignment = std::move(*selected)};
-            merge_entry = claimMergeAssignment(queued, *candidate, local_context, /*cancel_on_failure=*/ true);
+            merge_entry = claimMergeAssignment(queued, metadata_snapshot, *candidate, local_context, /*cancel_on_failure=*/ true);
             /// The background executor claimed it first: the next round waits for it (`FINAL`) or selects again.
             if (!merge_entry)
                 continue;

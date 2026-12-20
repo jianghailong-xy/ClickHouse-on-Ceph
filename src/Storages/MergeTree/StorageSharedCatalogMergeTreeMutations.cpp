@@ -216,6 +216,18 @@ StorageSharedCatalogMergeTree::parsePendingMutations(const SharedCatalog::Catalo
     return result;
 }
 
+StorageSharedCatalogMergeTree::PendingMutationsPtr
+StorageSharedCatalogMergeTree::withCurrentPendingMutations(const PendingMutationsPtr & mutations) const
+{
+    auto result = std::make_shared<PendingMutations>(*mutations);
+    for (const auto & [version, entry] : getPendingMutations()->by_version)
+    {
+        if (result->by_version.emplace(version, entry).second)
+            incrementMutationsCounters(result->counters, *entry.commands);
+    }
+    return result;
+}
+
 void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
     using namespace SharedCatalog;
