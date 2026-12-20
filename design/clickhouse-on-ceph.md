@@ -1067,8 +1067,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   - **Local metadata cache.** Each node keeps a non-authoritative copy of the definition of every table it has, keyed
     by the table UUID: `shared_catalog/metadata_cache/<uuid>.sql` on the database disk, replaced atomically whenever
     the table is constructed (before the database stores the stub) and removed when the table is dropped on the
-    node. `P2.7` rewrites it after every applied `ALTER_METADATA`. The catalog always wins: the table checks its
-    structure against `T/metadata` when it loads its parts.
+    node, and after every applied `ALTER_METADATA` (`P2.7`). The catalog always wins. Before its first `ALTER`
+    (metadata version 0) a table compares its structure with `T/metadata` when it loads its parts, and fails with
+    `METADATA_MISMATCH`; after it, the table takes the metadata of the catalog, whatever definition the node had.
   - **Loading order and dependencies.** `TablesLoader` and the databases compute loading order and referential
     dependencies from stored statements (`getLoadingDependenciesFromCreateQuery`). A stub has no `DEFAULT`, `TTL`, or
     index expressions, so a table using `dictGet` could load before its dictionary, and `DROP DICTIONARY` dependency
@@ -1078,7 +1079,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     catalog (below), which registers them. Until then `DROP DICTIONARY` does not see the table. A columnless `CREATE`
     and `recoverLostReplica` register the dependencies of the composed statement. After every applied
     `ALTER_METADATA`, the engine re-registers its loading and referential dependencies in `DatabaseCatalog` from the
-    catalog metadata (`P2.7`).
+    catalog metadata (`P2.7`). In a database that is not `Replicated` it also rewrites the stored statement.
+    The query that runs the `ALTER` does both under its DDL guard; on the other nodes a background task does, which
+    retries until it gets the guard.
   - **Startup without Keeper.** A table loaded from the server's metadata (`FORCE_ATTACH` at startup, `FORCE_RESTORE`
     by `UNDROP`) is constructed with the structure from the local metadata cache, and nothing on that path contacts
     Keeper, so dependent views, `Distributed` tables, `system.columns`, and `SHOW CREATE TABLE` work. The table is
@@ -1508,17 +1511,33 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   The engine is added to these exemptions for **all** `ALTER` kinds: an `ALTER` of a `SharedCatalogMergeTree` table
   is executed locally on the receiving node and replicated only through the catalog log. The database's stored
   statement is a stub that `ALTER` never touches (section 5.12).
-- `ALTER ... ON CLUSTER` on such a table is rejected with an exception that explains the `ALTER` is already
-  cluster-wide.
-- `ALTER` returns after the local commit; other nodes apply it with their log lag. With `alter_sync = 2`, the query
-  waits until the applied position in every `readers/*` node of the table is at least the `ALTER`'s position (with a
-  timeout).
+- `ON CLUSTER` on such a table is rejected for `ALTER` of every kind (also mutations and drops), `DELETE` and `UPDATE`,
+  with an exception that explains the change is already cluster-wide. The initiator rejects it, and so does a host that
+  executes the query of an initiator without the table.
+- `ALTER` returns when the local node uses the new metadata; other nodes apply it with their log lag. `alter_sync = 1`
+  also waits for the conversion of the parts. With `alter_sync = 2`, the query waits until the applied position in every
+  `readers/*` node of the table is at least the `ALTER`'s position (with the timeout
+  `replication_wait_for_inactive_replica_timeout`, then `UNFINISHED`: the `ALTER` stays in effect). A node publishes a
+  position only when it uses the metadata of that position (protocol section 10.4.1), so the wait covers the use of
+  the metadata, not only its receipt. A node without a registration, for example one that is down, is not waited for: it
+  takes the metadata of the catalog when it is activated.
+- **Taking metadata into use.** A node installs the metadata of the newest applied position together with its parts, in this
+  order: the pending mutations of the old and the new state, the settings, the metadata with its version, the parts, the
+  pending mutations of the new state alone. So no query sees a part that its metadata, or the conversions it knows, do
+  not cover. A query, an insert, a merge claim, or an update whose metadata has another layout version than the state
+  it works on fails with a retryable error, or is repeated with the new metadata.
+- **Planning.** An `ALTER` is validated and planned on the applied state of each basis, also after a conflict. The plan
+  fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
+  table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
+  `session_loss_query_grace` is read at activation, so a change is in effect from the next start of a node.
 - Layout-changing `ALTER`s bump `layout_version` (versioned `set`, new version recorded in the header) and
   `mutation_fence` (section 9.3) in the same `multi`.
 - **Fail-closed classification.** Only an explicit allow-list of `ALTER` kinds is metadata-only: `COMMENT`,
   `MODIFY COMMENT`, `MODIFY SETTING` of settings marked safe, `MODIFY TTL` without materialization,
-  `ADD INDEX` / `ADD PROJECTION` / `ADD STATISTICS` without materialization, `DROP INDEX` / `DROP PROJECTION`,
-  `ADD CONSTRAINT` / `DROP CONSTRAINT`.
+  `ADD INDEX` / `ADD PROJECTION` / `ADD STATISTICS` without materialization, `ADD CONSTRAINT` / `DROP CONSTRAINT`.
+  `DROP INDEX`, `DROP PROJECTION` and `DROP STATISTICS` are not on it: they remove files of the parts, so they carry a
+  conversion. Otherwise an index added later with the same name and another expression would read the old files.
+  (`AlterCommands::isMetadataOnly`; the safe settings are listed in `StorageSharedCatalogMergeTreeAlter.cpp`.)
   Every other kind — including `ADD COLUMN`, `DROP COLUMN`, `MODIFY COLUMN`, `RENAME COLUMN`, `MODIFY ORDER BY`,
   `MODIFY SAMPLE BY`, and any kind added in the future — bumps `layout_version`, and those that need data
   conversion carry the conversion commands in the same `ALTER_METADATA` group, which is then also a mutation with
@@ -1664,6 +1683,34 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.7` (catalog-authoritative `ALTER`, 2026-12-21)
+
+- **`ALTER`.** `M-ALTER` (`SharedCatalog::AlterCommit`), the planning on each basis, and the installation of the catalog's
+  metadata on every node. Section 9.2 says how. The strict comparison of `P1.8` stays for tables that were never altered.
+- **Allow-list.** `DROP INDEX`, `DROP PROJECTION` (which the design had on the list) and `DROP STATISTICS` change the layout,
+  because they convert the parts. A setting that is not marked safe changes the layout.
+- **Metadata-only `M-ALTER` checks `T/mutation_fence`** (protocol section 7.10). Its header records the version of the
+  fence, which the applier checks, so without the `check` a mutation committed after the basis of the `ALTER` made every
+  applier skip the group while `T/metadata` had the new metadata. A metadata-only `ALTER` therefore retries after a
+  concurrent mutation; inserts and merges still do not disturb it.
+- **`alter_sync = 2`** waits until the metadata is in use, not only applied to the log state: the published `applied` of a
+  reader stays below an `ALTER_METADATA` that the table does not use yet (protocol section 10.4.1, rule 4). `pinned`, which
+  the GC horizon is computed from, does not depend on it.
+- **Mutations after a concurrent `ALTER`** are validated again on the metadata of the new basis (protocol section 7.8).
+  `P2.6` refused them with `CANNOT_ASSIGN_ALTER`, which was not reachable before `ALTER` existed. A pending mutation runs
+  with the metadata that is in effect when the part is mutated, as with `MergeTree`.
+- **`ON CLUSTER`** is rejected also for mutations, drops, lightweight `DELETE` and `UPDATE`.
+- **`Replicated` databases.** No `ALTER` of such a table enters the DDL log, so one `ALTER` may change settings, the comment
+  and columns together. Metadata commands and mutations in one statement stay refused.
+- **After a restart.** Until a table is activated, a node that missed an `ALTER` shows its old definition, and a query can
+  fail once with the retryable `SCMT_TABLE_NOT_SERVED`.
+- **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before; the
+  layout version is now also checked before work that would fail on it at the commit.
+- **Verification.** Gtests `SharedCatalogAlterCommit.*` and `ReaderRegistration.AppliedWaitsForTheMetadataInUse`; the stateless
+  tests `06314_scmt_alter`, `06315_scmt_alter_concurrency`, `06316_scmt_alter_keeper_faults`,
+  `06317_scmt_alter_replicated_database`; `test_alter` and `test_alter_on_cluster_is_refused_by_hosts` in
+  `test_scmt_replicated_database`. The model of `M-ALTER` is `P2.9`.
 
 ### Changes in `P2.8` (lightweight updates, 2026-12-20)
 

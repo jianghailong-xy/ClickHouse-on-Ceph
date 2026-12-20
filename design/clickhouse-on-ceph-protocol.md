@@ -823,7 +823,12 @@ metadata of the basis and classified by the fail-closed allow-list (design §9.2
 Operations, metadata-only `ALTER`:
 
 1. `set T/metadata v<m> {full new metadata}`.
-2. `GROUP(ALTER_METADATA {metadata, metadata version: m + 1, layout version: l};)`.
+2. `check T/mutation_fence v<f>`.
+3. `GROUP(ALTER_METADATA {metadata, metadata version: m + 1, layout version: l, mutation fence: f};)`.
+
+The header records `f`, and the applier skips a metadata-only group whose fence version is not that of its state, so the
+`check` is needed: without it, a mutation committed after the basis leaves an `ALTER` that is in `T/metadata` and never
+applied (`P2.7`).
 
 Operations, layout-changing `ALTER`:
 
@@ -837,7 +842,7 @@ If the `ALTER` needs data conversion, the conversion commands are part of the sa
 mutation with version `2 · s`. It is one group, not an `ALTER_METADATA` group followed by a `MUTATION` group: a node
 must never apply the new layout without its conversion (section 13).
 
-On failure: `ZBADVERSION` on any operation: a concurrent `ALTER` or mutation. Re-apply, re-validate (the `ALTER` may
+On failure: `ZBADVERSION` on any operation: a concurrent `ALTER` or mutation (also for a metadata-only `ALTER`). Re-apply, re-validate (the `ALTER` may
 no longer be valid), retry. Unknown outcome: the guard is operation 1.
 
 `alter_sync = 2` then waits until `applied` in every `T/readers/*` node is at least the group end (reads only).
@@ -1458,6 +1463,8 @@ Rules:
    log entry of `ALTER_METADATA`, or the bucket map reaches a new epoch (design §5.10 rebalancing), it writes that
    table's `applied` and `bucket_map_epoch` at once, as a single `set` (outside the tick). `alter_sync = 2` and the
    bucket-map wait of a rebalance therefore see the value within one Keeper round trip, not one interval.
+   While the table does not use the metadata of an applied `ALTER_METADATA` yet, the written `applied` is at most the
+   position of the metadata in use (rule 1: a lower value is safe), and never below `truncated_below - 1`.
 5. **Shutdown and session loss.** Unregistration (`M-READER-UNREGISTER`) needs no final update. After re-registration
    the new reader node starts with the current values and a fresh "last written" state.
 
