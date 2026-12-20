@@ -610,6 +610,9 @@ std::pair<size_t, size_t> CatalogLogTailer::maxActivePartsCountAndSizeForPartiti
         std::lock_guard lock(state_mutex);
         for (const auto & [_, record] : state.activeParts())
         {
+            /// As in `MergeTreeData`: patch parts do not delay inserts.
+            if (record.kind != CatalogPartKind::Regular)
+                continue;
             auto & entry = by_partition[record.partition_id];
             ++entry.count;
             entry.bytes += record.bytes;

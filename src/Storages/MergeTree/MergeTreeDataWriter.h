@@ -139,6 +139,15 @@ public:
         ContextPtr context,
         bool may_have_leftover = true);
 
+    /// A patch part of `SharedCatalogMergeTree` (work item `P2.8`), written as by `writeTempPartToStorage`.
+    MergeTreeTemporaryPartPtr writeTempPatchPartToStorage(
+        BlockWithPartition & block,
+        StorageMetadataPtr metadata_snapshot,
+        String partition_id,
+        PatchPartIndex patch_part_index,
+        ContextPtr context,
+        const PartStorageFactory & make_part_storage);
+
     [[nodiscard]] MergeTreeData::MergingParams::Mode getMergingMode() const
     {
         return data.merging_params.mode;

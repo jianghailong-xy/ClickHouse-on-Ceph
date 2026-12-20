@@ -872,6 +872,19 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPart(
     return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), data.insert_increment.get(), may_have_leftover, /*defer_fsync=*/ false);
 }
 
+MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPartToStorage(
+    BlockWithPartition & block,
+    StorageMetadataPtr metadata_snapshot,
+    String partition_id,
+    PatchPartIndex patch_part_index,
+    ContextPtr context,
+    const PartStorageFactory & make_part_storage)
+{
+    return writeTempPartImpl(
+        block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), /*block_number=*/ 0,
+        /*may_have_leftover=*/ false, /*defer_fsync=*/ false, /*txn=*/ nullptr, &make_part_storage);
+}
+
 MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
     BlockWithPartition & block_with_partition,
     StorageMetadataPtr metadata_snapshot,

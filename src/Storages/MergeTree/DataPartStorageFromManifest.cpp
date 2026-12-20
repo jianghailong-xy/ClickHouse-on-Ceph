@@ -38,6 +38,8 @@ namespace FailPoints
     extern const char scmt_insert_after_manifest_write[];
     extern const char scmt_merge_after_blob_write[];
     extern const char scmt_merge_after_manifest_write[];
+    extern const char scmt_patch_after_blob_write[];
+    extern const char scmt_patch_after_manifest_write[];
 }
 
 struct DataPartStorageFromManifest::State
@@ -689,9 +691,13 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
             {
                 fiu_do_on(FailPoints::scmt_insert_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write"); });
             }
-            else
+            else if (shared->write_kind == WriteKind::Merge)
             {
                 fiu_do_on(FailPoints::scmt_merge_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge blob write"); });
+            }
+            else
+            {
+                fiu_do_on(FailPoints::scmt_patch_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch blob write"); });
             }
             auto & entries = proj.empty()
                 ? shared->manifest.files
@@ -885,9 +891,13 @@ void DataPartStorageFromManifest::commitTransaction()
     {
         fiu_do_on(FailPoints::scmt_insert_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write"); });
     }
-    else
+    else if (state->write_kind == WriteKind::Merge)
     {
         fiu_do_on(FailPoints::scmt_merge_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge manifest write"); });
+    }
+    else
+    {
+        fiu_do_on(FailPoints::scmt_patch_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch manifest write"); });
     }
 }
 

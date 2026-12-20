@@ -34,6 +34,8 @@ public:
         Insert,
         /// A merge or a mutation.
         Merge,
+        /// A lightweight update.
+        Patch,
     };
 
     DataPartStorageFromManifest(

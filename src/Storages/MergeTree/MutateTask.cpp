@@ -5535,10 +5535,16 @@ bool MutateTask::prepare()
         .max_mutation_versions = std::move(max_partition_blocks),
         .need_data_mutations = false,
         .need_alter_mutations = true,
-        .need_patch_parts = true,
+        /// A part that is not in a directory of a disk is mutated with the patch parts of `future_part`.
+        .need_patch_parts = !ctx->part_storage_factory,
     };
 
     auto mutations_snapshot = ctx->data->getMutationsSnapshot(params);
+    if (ctx->part_storage_factory && !ctx->future_part->patch_parts.empty())
+    {
+        LOG_DEBUG(ctx->log, "Will apply {} patches up to version {}", ctx->future_part->patch_parts.size(), ctx->future_part->part_info.getMutationVersion());
+        const_cast<MergeTreeData::IMutationsSnapshot &>(*mutations_snapshot).addPatches(ctx->future_part->patch_parts);
+    }
     auto alter_conversions = MergeTreeData::getAlterConversionsForPart(ctx->source_part, mutations_snapshot, ctx->context
 #if CLICKHOUSE_CLOUD
         , nullptr

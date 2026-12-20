@@ -369,7 +369,8 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 if (outcome.outcome != InsertCommitPartOutcome::Committed)
                     LOG_INFO(log, "Part {} in partition {} is a duplicate", part->uuid, part->info.getPartitionId());
                 else
-                    LOG_DEBUG(log, "Committed part {} of blobset {} at block {}, position {}", part->uuid, blobset.id(), outcome.block_number, *result.position);
+                    LOG_DEBUG(log, "Allocated block number {} in partition {} for part {} of blobset {}, committed at position {}",
+                        outcome.block_number, part->info.getPartitionId(), part->uuid, blobset.id(), *result.position);
             }
 
             /// The working set is built from the applied catalog state, never from the sink (work item `P1.8`): the

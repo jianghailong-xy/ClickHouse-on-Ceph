@@ -381,6 +381,7 @@
     M(MutationsAppliedOnFlyInAllReadTasks, "Total number of applied mutations on-fly among all read tasks", ValueType::Number) \
     M(PatchesAcquireLockTries, "Total number of tries to acquire lock for executing lightweight updates", ValueType::Number) \
     M(PatchesAcquireLockBadVersionRetries, "Total number of retries while acquiring the lock for lightweight updates caused by a concurrent update committing first", ValueType::Number) \
+    M(SharedCatalogLightweightUpdateConflicts, "Number of times a lightweight update of a SharedCatalogMergeTree table was computed again, because another update, a range drop or a mutation of the updated partitions was committed to the catalog after the update took its snapshot.", ValueType::Number) \
     M(PatchesAcquireLockMicroseconds, "Total number of microseconds spent to acquire lock for executing lightweight updates", ValueType::Number) \
     \
     \
