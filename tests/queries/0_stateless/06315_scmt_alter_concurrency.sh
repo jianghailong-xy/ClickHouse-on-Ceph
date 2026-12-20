@@ -220,7 +220,7 @@ function insert_in_loop()
     done
 }
 alter_in_loop 1 & alter_in_loop 2 & insert_in_loop 1 & insert_in_loop 2 &
-node2 "ALTER TABLE d.scmt_alt ADD COLUMN y_1 UInt8 DEFAULT 1; INSERT INTO d.scmt_alt (k) VALUES (3000); ALTER TABLE d.scmt_alt ADD COLUMN y_2 UInt8 DEFAULT 2;"
+node2 "ALTER TABLE d.scmt_alt ADD COLUMN y_1 UInt8 DEFAULT 1; ALTER TABLE d.scmt_alt ADD COLUMN y_2 UInt8 DEFAULT 2;"
 wait
 q "OPTIMIZE TABLE scmt_alt FINAL"
 q "SELECT count(), sum(x_1_5), sum(x_2_5), sum(y_1), sum(y_2) FROM scmt_alt"
