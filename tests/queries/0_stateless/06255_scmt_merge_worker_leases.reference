@@ -23,5 +23,5 @@ merges of partition 1 in part_log: failed with a lost lease	1	committed	1
 scheduler candidates	0
 assignments	0
 6	21
-NOT_IMPLEMENTED
+NOT_A_LEADER
 BAD_ARGUMENTS

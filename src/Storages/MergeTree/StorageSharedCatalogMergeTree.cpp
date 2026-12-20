@@ -66,6 +66,8 @@
 #include <Parsers/ASTPartition.h>
 #include <Storages/PartitionCommands.h>
 
+#include <Poco/Event.h>
+
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -2203,7 +2205,8 @@ bool StorageSharedCatalogMergeTree::merge(
 {
     using namespace SharedCatalog;
 
-    auto merge_mutate_executor = getContext()->getMergeMutateExecutor();
+    const bool is_service = (merges_executor == MergesExecutor::Service);
+    auto merge_mutate_executor = is_service ? nullptr : getContext()->getMergeMutateExecutor();
     size_t reserved_merge_slot = 0;
     SCOPE_EXIT({
         if (reserved_merge_slot)
@@ -2214,14 +2217,72 @@ bool StorageSharedCatalogMergeTree::merge(
         (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations].totalMilliseconds());
     Stopwatch waiting;
 
+    const auto find_service_scheduler_leader = [&](ZooKeeperWithFaultInjection & zookeeper) -> std::optional<String>
+    {
+        const String dir = catalog_paths->root + "/leaders/scheduler";
+        Strings children;
+        if (zookeeper.tryGetChildren(dir, children) != Coordination::Error::ZOK)
+            return std::nullopt;
+
+        std::optional<std::pair<UInt64, String>> best;
+        for (const String & child : children)
+        {
+            const auto seq = CatalogPaths::tryParseSequentialName("candidate-", child);
+            if (!seq)
+                continue;
+            if (!best || *seq < best->first)
+                best.emplace(*seq, child);
+        }
+        if (!best)
+            return std::nullopt;
+        return dir + "/" + best->second;
+    };
+
+    const auto wait_for_queued_assignment = [&](ZooKeeperWithFaultInjection & zookeeper, const String & assignment_name) -> bool
+    {
+        const String assignment_path = catalog_paths->mergeQueue() + "/" + assignment_name;
+        auto event = std::make_shared<Poco::Event>();
+        while (true)
+        {
+            if (shutting_down.load(std::memory_order_acquire) || merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
+                throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
+
+            const UInt64 elapsed_ms = waiting.elapsedMilliseconds();
+            if (elapsed_ms >= static_cast<UInt64>(timeout.count()))
+            {
+                String last_error;
+                if (const auto current = readMergeAssignment(zookeeper, *catalog_paths, assignment_name);
+                    current && !current->assignment.last_exception.empty())
+                {
+                    last_error = fmt::format(" (last worker error: {})", current->assignment.last_exception);
+                }
+                out_disable_reason = PreformattedMessage::create(
+                    "Timeout ({} ms) while waiting for merge service to finish assignment {}{}.",
+                    timeout.count(), assignment_name, last_error);
+                return false;
+            }
+
+            event->reset();
+            if (!zookeeper.existsWatch(assignment_path, /*stat=*/nullptr, event))
+                return true;
+
+            const UInt64 remaining_ms = static_cast<UInt64>(timeout.count()) - elapsed_ms;
+            event->tryWait(std::min<UInt64>(remaining_ms, OPTIMIZE_WAIT_RECHECK_MS));
+        }
+    };
+
     while (true)
     {
-        auto candidate = ensureSchedulerLeadership(local_context);
-        if (!candidate)
+        std::optional<String> candidate;
+        if (!is_service)
         {
-            throw Exception(ErrorCodes::NOT_A_LEADER,
-                "OPTIMIZE cannot be done on this node because it is not the scheduler leader of table {}",
-                getStorageID().getNameForLogs());
+            candidate = ensureSchedulerLeadership(local_context);
+            if (!candidate)
+            {
+                throw Exception(ErrorCodes::NOT_A_LEADER,
+                    "OPTIMIZE cannot be done on this node because it is not the scheduler leader of table {}",
+                    getStorageID().getNameForLogs());
+            }
         }
         if (shutting_down.load(std::memory_order_acquire) || merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
             throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
@@ -2236,13 +2297,41 @@ bool StorageSharedCatalogMergeTree::merge(
                 throw Exception(ErrorCodes::ABORTED, "Cannot OPTIMIZE because merge executor is shutting down");
         }
 
+        if (is_service)
+            syncWorkingSetToCatalogTip();
+
         auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, local_context, "StorageSharedCatalogMergeTree::merge")();
         const QueuedMergeAssignments queue = listMergeQueue(*zookeeper, *catalog_paths);
         auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, false);
         StorageMetadataPtr metadata_snapshot = metadata_snapshot_handle;
 
+        if (is_service)
+        {
+            /// Drain any assignment already queued for this partition before selecting a new one.
+            const QueuedMergeAssignment * existing = nullptr;
+            for (const auto & queued : queue)
+            {
+                if (partition_id.empty() || queued.assignment.partition_id == partition_id)
+                {
+                    existing = &queued;
+                    break;
+                }
+            }
+            if (existing)
+            {
+                if (!wait_for_queued_assignment(*zookeeper, existing->name))
+                    return false;
+                syncWorkingSetToCatalogTip();
+                if (final)
+                    continue;
+                return true;
+            }
+        }
+
         /// The assignments already in the queue for the partition first: their sources are not selectable otherwise.
-        SharedCatalogMergeEntryPtr merge_entry = claimNextMergeAssignment(queue, *candidate, local_context, partition_id);
+        SharedCatalogMergeEntryPtr merge_entry = is_service
+            ? nullptr
+            : claimNextMergeAssignment(queue, *candidate, local_context, partition_id);
         const bool executes_queued = merge_entry != nullptr;
 
         if (!merge_entry)
@@ -2298,6 +2387,34 @@ bool StorageSharedCatalogMergeTree::merge(
             selected->cleanup = cleanup;
             selected->setBasis(state);
             lock.unlock();
+
+            if (is_service)
+            {
+                auto leader_candidate = find_service_scheduler_leader(*zookeeper);
+                if (!leader_candidate)
+                {
+                    throw Exception(ErrorCodes::NOT_A_LEADER,
+                        "OPTIMIZE cannot be done on table {} with `merges_executor = 'service'` because no merge worker is currently the scheduler leader",
+                        getStorageID().getNameForLogs());
+                }
+
+                Strings names;
+                try
+                {
+                    names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*leader_candidate, -1), {*selected});
+                }
+                catch (const Exception & e)
+                {
+                    if (e.code() == ErrorCodes::ABORTED && waiting.elapsedMilliseconds() < static_cast<UInt64>(timeout.count()))
+                        continue;
+                    throw;
+                }
+
+                if (!wait_for_queued_assignment(*zookeeper, names.at(0)))
+                    return false;
+                syncWorkingSetToCatalogTip();
+                return true;
+            }
 
             /// `M-ASSIGN` in the leader role, then the claim of the new assignment.
             const auto names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*candidate, -1), {*selected});
@@ -2371,14 +2488,7 @@ bool StorageSharedCatalogMergeTree::optimize(
         local_context->getCurrentQueryId(),
         local_context->getSettingsRef()[Setting::lock_acquire_timeout]);
 
-    /// `OPTIMIZE` executes its merge on the node of the query, which needs the local executor. Routing it to the merge
-    /// service is work item `P2.5`.
-    if (merges_executor == SharedCatalog::MergesExecutor::Service)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "OPTIMIZE of table {} with `merges_executor = 'service'` is not supported yet: the merge service merges it in the background",
-            getStorageID().getNameForLogs());
-
-    if (!ensureSchedulerLeadership(local_context))
+    if (merges_executor == SharedCatalog::MergesExecutor::Local && !ensureSchedulerLeadership(local_context))
     {
         throw Exception(ErrorCodes::NOT_A_LEADER,
             "OPTIMIZE cannot be done on this node because it is not the scheduler leader of table {}",

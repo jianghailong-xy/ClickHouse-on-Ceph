@@ -861,6 +861,85 @@ TEST(SharedCatalogMergeWorker, CommitWithoutLeaderFenceAndLeaseLoss)
     env.assertCleanCatalog();
 }
 
+/// Concurrent `M-ASSIGN` from the scheduler leader and `OPTIMIZE` from a query node with `merges_executor = 'service'`
+/// (work item `P2.5`, design sections 5.16, 8.1, protocol section 11.5):
+/// 1. When both assign overlapping sources before the next scheduler round, `MergeScheduler::runRound` cancels the later
+///    unclaimed duplicate (`M-CANCEL`).
+/// 2. Even if two workers claim both overlapping assignments before the next round, `M-MERGE` removes every source part
+///    at version 0, so at most one commit succeeds and the loser abandons its blobset.
+TEST(SharedCatalogMergeWorker, ConcurrentOptimizeAndSchedulerAssign)
+{
+    /// Case 1: Unclaimed overlapping assignment is cancelled by `MergeScheduler::runRound`.
+    {
+        SchedulerEnv env;
+        const UUID p1 = env.insertPart("a1", "1");
+        const UUID p2 = env.insertPart("a2", "1");
+        const CatalogState state = env.tailer->stateSnapshot();
+
+        /// Leader schedules first.
+        EXPECT_EQ(env.round().assigned, 1u);
+
+        /// Concurrently, a query node's `OPTIMIZE` assigns an overlapping merge with `SCHED-FENCE` on the worker leader.
+        MergeAssignment opt;
+        opt.type = MergeAssignmentType::Merge;
+        opt.merge_type = MergeType::Regular;
+        opt.partition_id = "1";
+        opt.base_partition_id = "1";
+        opt.result_part_name = "1_1_2_1";
+        opt.source_parts = {p1, p2};
+        opt.setBasis(state);
+        const auto leader_path = env.election->candidatePath();
+        ASSERT_TRUE(leader_path.has_value());
+        assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*leader_path, -1), {opt});
+        EXPECT_EQ(env.queue().size(), 2u);
+
+        /// The next scheduler round cancels the later unclaimed duplicate (`M-CANCEL`).
+        const auto cleanup_round = env.round();
+        EXPECT_EQ(cleanup_round.cancelled, 1u);
+        EXPECT_EQ(env.queue().size(), 1u);
+    }
+
+    /// Case 2: Both overlapping assignments are claimed before `runRound`; only one `M-MERGE` commits.
+    {
+        SchedulerEnv env;
+        const UUID p1 = env.insertPart("a1", "1");
+        const UUID p2 = env.insertPart("a2", "1");
+        const CatalogState state = env.tailer->stateSnapshot();
+
+        EXPECT_EQ(env.round().assigned, 1u);
+        MergeAssignment opt;
+        opt.type = MergeAssignmentType::Merge;
+        opt.merge_type = MergeType::Regular;
+        opt.partition_id = "1";
+        opt.base_partition_id = "1";
+        opt.result_part_name = "1_1_2_1";
+        opt.source_parts = {p1, p2};
+        opt.setBasis(state);
+        assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*env.election->candidatePath(), -1), {opt});
+
+        const auto queue = env.queue();
+        ASSERT_EQ(queue.size(), 2u);
+
+        NodeRegistry worker1(env.root, "worker-1", "proc-1", "host", "merge");
+        NodeRegistry worker2(env.root, "worker-2", "proc-2", "host", "merge");
+        worker1.start(env.getter());
+        worker2.start(env.getter());
+
+        auto claim1 = env.claim(worker1, queue[0]);
+        auto claim2 = env.claim(worker2, queue[1]);
+        ASSERT_TRUE(claim1.has_value());
+        ASSERT_TRUE(claim2.has_value());
+
+        /// First commit removes `T/parts/<p1> v0` and `T/parts/<p2> v0`; second commit fails and abandons its blobset.
+        env.commitClaim(*claim1, std::nullopt, &worker1);
+        EXPECT_NE(errorCodeOf([&] { env.commitClaim(*claim2, std::nullopt, &worker2); }), 0);
+        EXPECT_EQ(env.blobsetState(claim1->blobset->id()), "C");
+        EXPECT_EQ(env.blobsetState(claim2->blobset->id()), "A");
+        EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 1u);
+        env.assertCleanCatalog();
+    }
+}
+
 /// A worker that does not lead the scheduler is woken by a change of the queue (an `M-ASSIGN` of the leader), once per
 /// arming however often it is armed, and never after `stop`.
 TEST(SharedCatalogMergeWorker, QueueWatch)

@@ -141,7 +141,7 @@ Exit:
 - [ ] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
       exception; `alter_sync = 2` waits on applied positions.
 - [ ] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list).
-- [ ] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
+- [x] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
 - [ ] Any protocol deviation from P0 is reflected in the model and re-checked.
 
 ### P3 — Catalog on RADOS (11 ew)

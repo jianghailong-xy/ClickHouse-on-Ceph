@@ -1628,10 +1628,14 @@ range fence state of the partition, `table_fence` version, layout version, mutat
 estimated size, `owner` (none, or node ID, incarnation, process ID, attempt), `blobset`, attempt count, last
 exception, not-before time. Its data version is the lease version `x`.
 
-`M-ASSIGN`, by the scheduler:
+`M-ASSIGN`, by the scheduler (and in `merges_executor = 'service'`, by a query node executing `OPTIMIZE`, checking the
+current `merge_worker` scheduler leader's candidate):
 
 1. `SCHED-FENCE`.
 2. `create-seq T/merges/queue/assignment- {...}`, possibly several.
+
+If the scheduler leader and a query node's `OPTIMIZE` concurrently assign overlapping sources, `MergeScheduler` cancels
+the later unclaimed duplicate (`M-CANCEL`), and `M-MERGE`'s `remove T/parts/<uuid> v0` ensures at most one commits.
 
 `M-CLAIM`, by a worker:
 
