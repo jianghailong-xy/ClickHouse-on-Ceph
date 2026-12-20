@@ -34,11 +34,12 @@ ColumnsDescription StorageSystemMergeAssignments::getColumnsDescription()
         {"table", make_intrusive<DataTypeString>(), "Name of the table."},
         {"uuid", make_intrusive<DataTypeUUID>(), "UUID of the table."},
         {"assignment", make_intrusive<DataTypeString>(), "Name of the assignment in `T/merges/queue` (`assignment-<seq>`)."},
-        {"type", make_intrusive<DataTypeString>(), "Assignment type: `MERGE`, `MUTATE`, or `TTL`."},
+        {"type", make_intrusive<DataTypeString>(), "Assignment type: `MERGE`, `MUTATE`, `TTL`, or `DROP_PATCHES`."},
         {"partition_id", make_intrusive<DataTypeString>(), "Partition of the source parts."},
         {"bucket", make_intrusive<DataTypeUInt32>(), "Bucket of the source parts."},
         {"result_part_name", make_intrusive<DataTypeString>(), "Planned name of the result part."},
         {"source_parts", make_intrusive<DataTypeArray>(make_intrusive<DataTypeUUID>()), "UUIDs of the source parts."},
+        {"applied_patches", make_intrusive<DataTypeArray>(make_intrusive<DataTypeUUID>()), "UUIDs of the patch parts of lightweight updates that the merge applies to its source parts."},
         {"basis_position", make_intrusive<DataTypeUInt64>(), "Catalog position of the assignment's basis."},
         {"claimed", make_intrusive<DataTypeUInt8>(), "1 if a worker currently owns the assignment."},
         {"owner_node", make_intrusive<DataTypeString>(), "Node ID of the owner, empty if unclaimed."},
@@ -107,6 +108,11 @@ void StorageSystemMergeAssignments::fillData(MutableColumns & res_columns, Conte
                 for (const auto & source : assignment.source_parts)
                     sources.push_back(source);
                 res_columns[i++]->insert(sources);
+                Array patches;
+                patches.reserve(assignment.applied_patches.size());
+                for (const auto & patch : assignment.applied_patches)
+                    patches.push_back(patch);
+                res_columns[i++]->insert(patches);
                 res_columns[i++]->insert(assignment.basis_position);
                 res_columns[i++]->insert(static_cast<UInt8>(assignment.isClaimed()));
                 if (assignment.owner)

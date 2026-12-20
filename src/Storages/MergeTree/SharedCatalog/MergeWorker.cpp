@@ -55,7 +55,7 @@ VectorWithMemoryTracking<const QueuedMergeAssignment *> MergeWorker::claimable(
         const auto & assignment = queued.assignment;
         if (assignment.owner || assignment.not_before_ms > now_ms)
             continue;
-        if (!partition_id.empty() && assignment.partition_id != partition_id)
+        if (!partition_id.empty() && !assignment.isInPartition(partition_id))
             continue;
         result.push_back(&queued);
     }

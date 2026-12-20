@@ -70,10 +70,11 @@ struct DropCommitRequest
     /// `Parts`: the parts to drop, by UUID; they must be active at the basis.
     VectorWithMemoryTracking<UUID> parts;
 
-    /// `Parts` for a claimed `TTL` assignment that drops whole parts (work item `P5.2`, protocol section 7.3): the
-    /// assignment's name, removed by the commit; its basis, which is fixed (a failure is definitive, and the scheduler
-    /// decides again); the base partitions of its parts, whose fences are checked; and the group kind `ttl`. The local
-    /// executor of `merges_executor = 'local'` also sets `scheduler_candidate_path` (`SCHED-FENCE`), as for `M-MERGE`.
+    /// `Parts` for a claimed assignment that drops whole parts (protocol section 7.3), a `TTL` assignment (work item `P5.2`)
+    /// or a `DROP_PATCHES` assignment (work item `P2.8`): the assignment's name, removed by the commit; its basis, which is
+    /// fixed (a failure is definitive, and the scheduler decides again); the base partitions of its parts, whose fences are
+    /// checked; and the group kind `ttl` or `drop_part`. The local executor of `merges_executor = 'local'` also sets
+    /// `scheduler_candidate_path` (`SCHED-FENCE`), as for `M-MERGE`.
     std::optional<String> assignment_name;
     std::optional<CatalogCommitBasis> assignment_basis;
     VectorWithMemoryTracking<String> assignment_partitions;

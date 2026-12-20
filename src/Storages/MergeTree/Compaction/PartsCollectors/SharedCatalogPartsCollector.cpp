@@ -123,7 +123,8 @@ PartProperties SharedCatalogPartsCollector::buildPartPropertiesFromCatalogRecord
     MergeTreePartInfo info = partInfoFromCatalogRecord(record);
     std::set<std::string> projection_names(record.projections.begin(), record.projections.end());
 
-    const bool has_ttl_in_schema = metadata_snapshot && metadata_snapshot->hasAnyTTL();
+    /// A patch part has no TTL: its rows go away with the rows they update.
+    const bool has_ttl_in_schema = record.kind == SharedCatalog::CatalogPartKind::Regular && metadata_snapshot && metadata_snapshot->hasAnyTTL();
     bool all_ttl_calculated_if_any = !has_ttl_in_schema || record.has_ttl || record.rows == 0;
 
     std::optional<PartProperties::GeneralTTLInfo> general_ttl_info;

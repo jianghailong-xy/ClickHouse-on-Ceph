@@ -18,6 +18,7 @@
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
+#include <Storages/MergeTree/SharedCatalog/PatchCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
 #include <Storages/StorageInMemoryMetadata.h>
 
@@ -164,12 +165,12 @@ struct SchedulerEnv
     /// excluded, if there are at least two.
     static MergeScheduler::Selector allPartsOfOnePartition()
     {
-        return [](const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded) -> std::optional<MergeAssignment>
+        return [](const CatalogState & state, const MergeQueueUsage & usage) -> std::optional<MergeAssignment>
         {
             MapWithMemoryTracking<String, VectorWithMemoryTracking<const CatalogPartRecord *>> by_partition;
             for (const auto & [uuid, record] : state.activeParts())
             {
-                if (!excluded.contains(uuid))
+                if (!usage.sources.contains(uuid) && !usage.applied_patches.contains(uuid) && !usage.skipped.contains(uuid))
                     by_partition[record.partition_id].push_back(&record);
             }
             for (auto & [partition, records] : by_partition)
@@ -222,6 +223,13 @@ struct SchedulerEnv
         return listMergeQueue(*session, paths);
     }
 
+    int32_t queueVersion() const
+    {
+        int32_t version = -1;
+        listMergeQueue(*zk(), paths, &version);
+        return version;
+    }
+
     void assertCleanCatalog() const
     {
         auto session = harness.newSession().first;
@@ -247,9 +255,10 @@ struct SchedulerEnv
         CatalogPartRecord res;
         res.part_uuid = UUIDHelpers::generateV4();
         res.partition_id = a.partition_id;
-        res.kind = CatalogPartKind::Regular;
-        res.has_explicit_range = true;
         const auto state = tailer->stateSnapshot();
+        const auto * first_source = state.findActivePart(a.source_parts.at(0));
+        res.kind = first_source ? first_source->kind : CatalogPartKind::Regular;
+        res.has_explicit_range = true;
         res.min_block = std::numeric_limits<UInt64>::max();
         for (const auto & source : a.source_parts)
         {
@@ -262,7 +271,7 @@ struct SchedulerEnv
         if (res.min_block == std::numeric_limits<UInt64>::max())
             res.min_block = 0;
         res.level = 1;
-        res.data_version = res.min_block;
+        res.data_version = res.kind == CatalogPartKind::Patch ? res.max_block : std::max(res.min_block, a.result_data_version);
         res.blobsets.push_back(claim.blobset->id());
         const bool is_mutation = a.type == MergeAssignmentType::Mutate;
         if (is_mutation)
@@ -288,6 +297,7 @@ struct SchedulerEnv
             .basis = a.commitBasis(),
             .commit_id = UUIDHelpers::generateV4(),
             .source_parts = a.source_parts,
+            .applied_patches = a.applied_patches,
             .base_partition_id = a.base_partition_id,
             .result_part = std::move(res),
             .replace_kind = is_mutation ? CatalogReplaceKind::Mutate : CatalogReplaceKind::Merge,
@@ -326,10 +336,93 @@ struct SchedulerEnv
         EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
     }
 
+    static String patchPartition(const String & partition_id)
+    {
+        return "patch-0123456789abcdef0123456789abcdef-" + partition_id;
+    }
+
+    /// `M-PATCH` of one patch part per partition, computed at `basis`.
+    PatchCommitResult patch(const String & seed, const Strings & partitions, const CatalogCommitBasis & basis, UUID * blobset_id = nullptr)
+    {
+        auto session = zk();
+        auto bs = Blobset::create(*session, root, *registry, harness.table_uuid, "patch", "local", "");
+        if (blobset_id)
+            *blobset_id = bs.id();
+        PatchCommitRequest request{
+            .root = root,
+            .paths = paths,
+            .blobset = bs,
+            .owner_node = registry->nodeId(),
+            .owner_incarnation = registry->incarnation(),
+            .basis = basis,
+            .commit_id = UUIDHelpers::generateV4(),
+            .parts = {},
+        };
+        for (const auto & partition : partitions)
+        {
+            CatalogPartRecord record;
+            record.part_uuid = scmt_test::makeUUID(seed + "-" + partition);
+            record.partition_id = patchPartition(partition);
+            record.kind = CatalogPartKind::Patch;
+            record.has_explicit_range = true;
+            record.min_block = record.max_block = record.data_version = patchVersionAt(basis.position);
+            record.storage_type = CatalogPartStorageType::PlainObject;
+            record.manifest_blobset = bs.id();
+            record.blobsets.push_back(bs.id());
+            record.rows = 1;
+            record.bytes = 10;
+            record.creation_time_sec = 1000;
+            request.parts.push_back(std::move(record));
+        }
+        auto result = PatchCommit(std::move(request), getter(), *tailer, /*max_retries=*/ 5).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return result;
+    }
+
+    /// The same at the applied position; returns the UUID of the patch part of `partition`.
+    UUID patchNow(const String & seed, const String & partition)
+    {
+        EXPECT_TRUE(patch(seed, {partition}, tailer->stateSnapshot().commitBasis()).position.has_value());
+        return scmt_test::makeUUID(seed + "-" + partition);
+    }
+
+    /// `M-DROP-RANGE` of `partitions`, or of the whole table if there are none.
+    void dropRange(const VectorWithMemoryTracking<String> & partitions)
+    {
+        DropCommitRequest range;
+        range.kind = DropCommitRequest::Kind::Range;
+        range.root = root;
+        range.table_root = paths.root;
+        range.issuer_node = registry->nodeId();
+        range.issuer_incarnation = registry->incarnation();
+        range.commit_id = UUIDHelpers::generateV4();
+        range.table_wide = partitions.empty();
+        range.partitions = partitions;
+        DropCommit(std::move(range), getter(), *tailer, 5).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    }
+
+    /// `M-PART-DROP` of one part, without an assignment.
+    void dropPart(const UUID & part)
+    {
+        DropCommitRequest request;
+        request.kind = DropCommitRequest::Kind::Parts;
+        request.root = root;
+        request.table_root = paths.root;
+        request.issuer_node = registry->nodeId();
+        request.issuer_incarnation = registry->incarnation();
+        request.commit_id = UUIDHelpers::generateV4();
+        request.parts = {part};
+        DropCommit(std::move(request), getter(), *tailer, 5).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    }
+
+    size_t logEntries() const { return harness.writer_zk->getChildren(paths.log()).size(); }
+
     /// The first active part below the version of the last pending mutation, mutated to that version.
     static MergeScheduler::Selector partsToMutate()
     {
-        return [](const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded) -> std::optional<MergeAssignment>
+        return [](const CatalogState & state, const MergeQueueUsage & usage) -> std::optional<MergeAssignment>
         {
             if (state.pendingMutations().empty())
                 return std::nullopt;
@@ -337,7 +430,7 @@ struct SchedulerEnv
             const CatalogPartRecord * source = nullptr;
             for (const auto & [uuid, record] : state.activeParts())
             {
-                if (!excluded.contains(uuid) && record.data_version < mutation.version && (!source || record.min_block < source->min_block))
+                if (!usage.sources.contains(uuid) && record.data_version < mutation.version && (!source || record.min_block < source->min_block))
                     source = &record;
             }
             if (!source)
@@ -381,6 +474,8 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     a.bucket = 3;
     a.result_part_name = "202401_1_5_1";
     a.source_parts = {scmt_test::makeUUID("s1"), scmt_test::makeUUID("s2")};
+    a.applied_patches = {scmt_test::makeUUID("x1"), scmt_test::makeUUID("x2")};
+    a.result_data_version = 41;
     a.basis_position = 42;
     a.metadata_version = 2;
     a.range_fence_version = 7;
@@ -401,11 +496,14 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     a.not_before_ms = 1700000000000;
 
     const String data = a.serialize();
-    EXPECT_TRUE(data.starts_with("format version: 1\ntype: TTL\n"));
+    EXPECT_TRUE(data.starts_with("format version: 2\ntype: TTL\n"));
     EXPECT_NE(data.find("\nrange fence: 7\n"), String::npos);
     EXPECT_NE(data.find("\nlayout version: 3\n"), String::npos);
     const auto parsed = MergeAssignment::parse(data);
     EXPECT_EQ(parsed.serialize(), data);
+    EXPECT_EQ(parsed.source_parts, a.source_parts);
+    EXPECT_EQ(parsed.applied_patches, a.applied_patches);
+    EXPECT_EQ(parsed.result_data_version, 41u);
     EXPECT_EQ(parsed.deduplicate_by_columns, a.deduplicate_by_columns);
     EXPECT_EQ(parsed.last_exception, a.last_exception);
     ASSERT_TRUE(parsed.owner.has_value());
@@ -432,7 +530,7 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     EXPECT_FALSE(parsed_unclaimed.commitBasis().rangeFenceVersion("202401").has_value());
 
     String other_version = data;
-    other_version.replace(0, String("format version: 1").size(), "format version: 2");
+    other_version.replace(0, String("format version: 2").size(), "format version: 1");
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(other_version); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data + "x"); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data.substr(0, data.size() / 2)); }), ErrorCodes::CORRUPTED_DATA);
@@ -593,7 +691,7 @@ TEST(SharedCatalogMergeScheduler, CancelsStaleAndDuplicateAssignments)
     {
         auto session = env.zk();
         auto duplicate = queue[0].assignment;
-        assignMerges(*session, env.paths, env.election->fence(), {duplicate});
+        ASSERT_TRUE(assignMerges(*session, env.paths, env.election->fence(), env.queueVersion(), {duplicate}).has_value());
     }
     ASSERT_EQ(env.queue().size(), 2u);
 
@@ -628,8 +726,9 @@ TEST(SharedCatalogMergeScheduler, CancelsStaleAndDuplicateAssignments)
         MergeAssignment other = queue[0].assignment;
         other.source_parts.resize(1);
         other.setBasis(env.tailer->stateSnapshot());
-        const Strings names = assignMerges(*session, env.paths, env.election->fence(), {other});
-        const auto claim = env.claim(*env.registry, *readMergeAssignment(*session, env.paths, names.at(0)));
+        const auto names = assignMerges(*session, env.paths, env.election->fence(), env.queueVersion(), {other});
+        ASSERT_TRUE(names.has_value());
+        const auto claim = env.claim(*env.registry, *readMergeAssignment(*session, env.paths, names->at(0)));
         ASSERT_TRUE(claim.has_value());
         ASSERT_EQ(claim->assignment.source_parts, VectorWithMemoryTracking<UUID>{b1});
         env.commitClaim(*claim, std::nullopt);
@@ -658,7 +757,7 @@ TEST(SharedCatalogMergeScheduler, ZombieSchedulerWritesNothing)
     /// The candidate disappears (session loss, design section 5.16); a new leader may exist.
     env.harness.writer_zk->remove(*env.election->candidatePath());
     auto session = env.zk();
-    EXPECT_EQ(errorCodeOf([&] { assignMerges(*session, env.paths, fence, {queued.assignment}); }), ErrorCodes::ABORTED);
+    EXPECT_EQ(errorCodeOf([&] { assignMerges(*session, env.paths, fence, env.queueVersion(), {queued.assignment}); }), ErrorCodes::ABORTED);
     EXPECT_EQ(errorCodeOf([&] { cancelMergeAssignment(*session, env.paths, fence, queued); }), ErrorCodes::ABORTED);
     env.insertPart("b1", "2");
     env.insertPart("b2", "2");
@@ -1022,7 +1121,7 @@ TEST(SharedCatalogMergeWorker, ConcurrentOptimizeAndSchedulerAssign)
         opt.setBasis(state);
         const auto leader_path = env.election->candidatePath();
         ASSERT_TRUE(leader_path.has_value());
-        assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*leader_path, -1), {opt});
+        ASSERT_TRUE(assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*leader_path, -1), env.queueVersion(), {opt}).has_value());
         EXPECT_EQ(env.queue().size(), 2u);
 
         /// The next scheduler round cancels the later unclaimed duplicate (`M-CANCEL`).
@@ -1047,7 +1146,7 @@ TEST(SharedCatalogMergeWorker, ConcurrentOptimizeAndSchedulerAssign)
         opt.result_part_name = "1_1_2_1";
         opt.source_parts = {p1, p2};
         opt.setBasis(state);
-        assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*env.election->candidatePath(), -1), {opt});
+        ASSERT_TRUE(assignMerges(*env.zk(), env.paths, zkutil::makeCheckRequest(*env.election->candidatePath(), -1), env.queueVersion(), {opt}).has_value());
 
         const auto queue = env.queue();
         ASSERT_EQ(queue.size(), 2u);
@@ -1170,7 +1269,7 @@ TEST(SharedCatalogMergeScheduler, PredicateForPendingMutationVersions)
     ASSERT_EQ(p1.data_version, 4u);
     ASSERT_EQ(q2.data_version, 18u);
 
-    auto predicate = std::make_shared<SharedCatalogMergePredicate>(state, SetWithMemoryTracking<UUID>{}, nullptr);
+    auto predicate = std::make_shared<SharedCatalogMergePredicate>(state, MergeQueueUsage{}, nullptr);
     const auto version = [&](const CatalogPartRecord & r) { return predicate->getCurrentMutationVersion(r.data_version, r.partition_id); };
 
     /// Partition 1: only the table-wide mutation applies; `p1` and `p2` straddle the version of the mutation of
@@ -1224,7 +1323,7 @@ TEST(SharedCatalogMergeScheduler, PredicateForPendingMutationVersions)
     ASSERT_EQ(x1.data_version, 9u);
     ASSERT_EQ(x2.data_version, 11u);
 
-    const auto patch_predicate = std::make_shared<SharedCatalogMergePredicate>(state, SetWithMemoryTracking<UUID>{}, nullptr);
+    const auto patch_predicate = std::make_shared<SharedCatalogMergePredicate>(state, MergeQueueUsage{}, nullptr);
     const auto patch_prop = [](const CatalogPartRecord & r)
     {
         const auto info = catalogPartInfoFromRecord(r);
@@ -1294,9 +1393,9 @@ namespace
 /// A selector that proposes a whole-part TTL drop of every unexcluded active part of the first partition.
 MergeScheduler::Selector wholePartTTLDropOfOnePartition()
 {
-    return [](const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded) -> std::optional<MergeAssignment>
+    return [](const CatalogState & state, const MergeQueueUsage & usage) -> std::optional<MergeAssignment>
     {
-        auto assignment = SchedulerEnv::allPartsOfOnePartition()(state, excluded);
+        auto assignment = SchedulerEnv::allPartsOfOnePartition()(state, usage);
         if (assignment)
         {
             assignment->type = MergeAssignmentType::Ttl;
@@ -1314,8 +1413,9 @@ MergeSchedulerRoundResult ttlRound(SchedulerEnv & env)
         std::numeric_limits<Int64>::max());
 }
 
-/// `M-PART-DROP` of a claimed whole-part TTL drop, as `MergeSharedCatalogTask::commitTTLDrop` issues it.
-DropCommitResult commitTTLDrop(SchedulerEnv & env, const MergeClaim & claim, std::optional<String> candidate)
+/// `M-PART-DROP` of a claimed whole-part TTL drop, as `MergeSharedCatalogTask::commitPartsDrop` issues it.
+DropCommitResult commitTTLDrop(
+    SchedulerEnv & env, const MergeClaim & claim, std::optional<String> candidate, CatalogReplaceKind replace_kind = CatalogReplaceKind::Ttl)
 {
     DropCommitRequest request;
     request.kind = DropCommitRequest::Kind::Parts;
@@ -1329,7 +1429,7 @@ DropCommitResult commitTTLDrop(SchedulerEnv & env, const MergeClaim & claim, std
     request.assignment_basis = claim.assignment.commitBasis();
     request.assignment_partitions = {claim.assignment.base_partition_id};
     request.scheduler_candidate_path = std::move(candidate);
-    request.replace_kind = CatalogReplaceKind::Ttl;
+    request.replace_kind = replace_kind;
     auto result = DropCommit(std::move(request), env.getter(), *env.tailer, /*max_retries=*/ 5).run();
     EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
     return result;
@@ -1826,4 +1926,469 @@ TEST(SharedCatalogMergeMutations, KillAndRetry)
     for (const auto & queued : env.queue())
         EXPECT_NE(queued.assignment.type, MergeAssignmentType::Mutate);
     env.assertCleanCatalog();
+}
+
+/// `M-PATCH` (protocol section 7.11, work item `P2.8`): the parts get the version `2P + 1`, every touched partition gets a
+/// new patch fence, and nothing that does not change the updated rows conflicts.
+TEST(SharedCatalogPatchCommit, CommitsAtTheVersionOfItsBasis)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    env.insertPart("b1", "2");
+    const auto basis = env.tailer->stateSnapshot().commitBasis();
+
+    /// After `P`: an insert and a merge of the updated partition, and a drop and an update of partitions that are not updated.
+    env.insertPart("a3", "1");
+    ASSERT_EQ(env.round().assigned, 1u);
+    {
+        const auto claim = env.claim(*env.registry, env.queue().at(0));
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+    env.insertPart("c1", "3");
+    env.dropRange({"3"});
+    env.patchNow("other", "4");
+
+    UUID blobset;
+    const auto result = env.patch("x", {"1", "2"}, basis, &blobset);
+    ASSERT_TRUE(result.position.has_value()) << result.conflict;
+    EXPECT_EQ(result.attempts, 1u);
+    EXPECT_EQ(*result.position, *env.tailer->stateSnapshot().position());
+    EXPECT_EQ(env.blobsetState(blobset), "C");
+
+    const auto state = env.tailer->stateSnapshot();
+    for (const String partition : {"1", "2"})
+    {
+        const auto * part = state.findActivePart(scmt_test::makeUUID("x-" + partition));
+        ASSERT_TRUE(part);
+        EXPECT_EQ(part->kind, CatalogPartKind::Patch);
+        EXPECT_EQ(part->min_block, 2 * basis.position + 1);
+        EXPECT_EQ(part->max_block, 2 * basis.position + 1);
+        EXPECT_EQ(part->data_version, 2 * basis.position + 1);
+        EXPECT_EQ(state.commitBasis().patchFenceVersion(partition), std::optional<UInt64>(1));
+    }
+    EXPECT_EQ(state.skippedGroupsCount(), 0u);
+
+    env.patchNow("y", "1");
+    EXPECT_EQ(env.tailer->stateSnapshot().commitBasis().patchFenceVersion("1"), std::optional<UInt64>(2));
+    EXPECT_EQ(env.tailer->stateSnapshot().commitBasis().patchFenceVersion("2"), std::optional<UInt64>(1));
+    env.assertCleanCatalog();
+}
+
+/// What conflicts with a patch computed at `P`: another patch, a range drop and a mutation committed after it. The attempt
+/// commits nothing, its blobset is abandoned, and the update succeeds at a new `P`.
+TEST(SharedCatalogPatchCommit, ConflictsAreRecomputed)
+{
+    struct Case
+    {
+        String name;
+        std::function<void(SchedulerEnv &)> change;
+        String conflict;
+    };
+    const std::vector<Case> cases{
+        {"patch", [](SchedulerEnv & env) { env.patchNow("winner", "2"); }, "another lightweight update"},
+        {"range drop", [](SchedulerEnv & env) { env.dropRange({"1"}); }, "a range drop"},
+        {"table-wide drop", [](SchedulerEnv & env) { env.dropRange({}); }, "a range drop"},
+        {"mutation", [](SchedulerEnv & env) { env.mutate(); }, "a mutation"},
+        {"mutation of another partition", [](SchedulerEnv & env) { env.mutate("DELETE WHERE 1", "7"); }, "a mutation"},
+    };
+    /// With fences that do not exist at the basis, and with ones that do.
+    for (const bool fences_exist : {false, true})
+    {
+        for (const auto & test_case : cases)
+        {
+            SCOPED_TRACE(test_case.name + (fences_exist ? ", fences exist" : ", no fences"));
+            SchedulerEnv env;
+            env.insertPart("a0", "1");
+            if (fences_exist)
+            {
+                env.dropRange({"1"});
+                env.dropRange({"2"});
+                env.patchNow("older", "1");
+                env.patchNow("older", "2");
+            }
+            env.insertPart("a1", "1");
+            env.insertPart("b1", "2");
+
+            const auto basis = env.tailer->stateSnapshot().commitBasis();
+            test_case.change(env);
+            const size_t entries = env.logEntries();
+
+            UUID blobset;
+            const auto conflicted = env.patch("x", {"1", "2"}, basis, &blobset);
+            EXPECT_FALSE(conflicted.position.has_value());
+            EXPECT_TRUE(conflicted.conflict.starts_with(test_case.conflict)) << conflicted.conflict;
+            EXPECT_EQ(env.logEntries(), entries);
+            EXPECT_EQ(env.blobsetState(blobset), "A");
+            EXPECT_FALSE(env.tailer->stateSnapshot().findActivePart(scmt_test::makeUUID("x-1")));
+            EXPECT_FALSE(env.harness.writer_zk->exists(env.paths.part(scmt_test::makeUUID("x-1"))));
+
+            const auto retried = env.patch("y", {"1", "2"}, env.tailer->stateSnapshot().commitBasis());
+            EXPECT_TRUE(retried.position.has_value()) << retried.conflict;
+            EXPECT_EQ(env.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+            env.assertCleanCatalog();
+        }
+    }
+}
+
+/// The outcome of `M-PATCH` after a lost request, a lost response, and a request that Keeper applies late: one group.
+TEST(SharedCatalogPatchCommit, UnknownOutcome)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+
+    for (const String failpoint : {"scmt_m_patch_before", "scmt_m_patch_after", "scmt_m_patch_late"})
+    {
+        SCOPED_TRACE(failpoint);
+        const size_t entries = env.logEntries();
+        FailPointInjection::enableFailPoint(failpoint);
+        UUID blobset;
+        const auto result = env.patch(failpoint, {"1"}, env.tailer->stateSnapshot().commitBasis(), &blobset);
+        ASSERT_TRUE(result.position.has_value()) << result.conflict;
+        EXPECT_EQ(result.unknown_outcomes, 1u);
+        EXPECT_EQ(result.attempts, failpoint == "scmt_m_patch_after" ? 1u : 2u);
+        EXPECT_EQ(env.logEntries(), entries + 2);
+        EXPECT_EQ(*result.position, *env.tailer->stateSnapshot().position());
+        EXPECT_EQ(env.blobsetState(blobset), "C");
+        EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(scmt_test::makeUUID(failpoint + "-1")));
+    }
+    EXPECT_EQ(env.tailer->stateSnapshot().commitBasis().patchFenceVersion("1"), std::optional<UInt64>(3));
+    env.assertCleanCatalog();
+}
+
+/// A range drop covers the patch parts of the dropped partition, and only those.
+TEST(SharedCatalogPatchCommit, RangeDropCoversPatches)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto b1 = env.insertPart("b1", "2");
+    const auto x1 = env.patchNow("x", "1");
+    const auto x2 = env.patchNow("x", "2");
+
+    env.dropRange({"1"});
+    auto state = env.tailer->stateSnapshot();
+    EXPECT_FALSE(state.findActivePart(a1));
+    EXPECT_FALSE(state.findActivePart(x1));
+    EXPECT_TRUE(state.findActivePart(b1));
+    EXPECT_TRUE(state.findActivePart(x2));
+
+    env.dropRange({});
+    EXPECT_TRUE(env.tailer->stateSnapshot().activeParts().empty());
+    env.assertCleanCatalog();
+}
+
+/// `M-MERGE` of a merge that applies a patch part (protocol section 7.2): it fails if the patch part is not active any more,
+/// the patch part stays when it succeeds, and the scheduler cancels an assignment whose patch part is gone.
+TEST(SharedCatalogPatchMerges, AppliedPatchMustBeActive)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto a2 = env.insertPart("a2", "1");
+    const auto x = env.patchNow("x", "1");
+    const UInt64 patch_version = env.tailer->stateSnapshot().findActivePart(x)->data_version;
+
+    const MergeScheduler::Selector merge_with_patch = [&](const CatalogState & state, const MergeQueueUsage & usage) -> std::optional<MergeAssignment>
+    {
+        if (usage.sources.contains(a1) || !state.findActivePart(a1) || !state.findActivePart(x))
+            return std::nullopt;
+        MergeAssignment assignment;
+        assignment.partition_id = "1";
+        assignment.base_partition_id = "1";
+        assignment.result_part_name = "merged";
+        assignment.source_parts = {a1, a2};
+        assignment.applied_patches = {x};
+        assignment.result_data_version = patch_version;
+        return assignment;
+    };
+    const auto round = [&]
+    {
+        return env.scheduler.runRound(
+            *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), merge_with_patch, 10, 4, std::numeric_limits<Int64>::max());
+    };
+
+    ASSERT_EQ(round().assigned, 1u);
+    EXPECT_TRUE(MergeScheduler::usageOf(env.queue()).applied_patches.contains(x));
+    {
+        const auto claim = env.claim(*env.registry, env.queue().at(0));
+        ASSERT_TRUE(claim.has_value());
+        env.dropPart(x);
+        EXPECT_EQ(errorCodeOf([&] { env.commitClaim(*claim, env.election->candidatePath()); }), ErrorCodes::ABORTED);
+        EXPECT_EQ(env.blobsetState(claim->blobset->id()), "A");
+    }
+    EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(a1));
+    EXPECT_TRUE(MergeScheduler::staleReason(env.queue().at(0).assignment, env.tailer->stateSnapshot()).has_value());
+    EXPECT_EQ(round().cancelled, 1u);
+    EXPECT_TRUE(env.queue().empty());
+    env.assertCleanCatalog();
+}
+
+TEST(SharedCatalogPatchMerges, AppliedPatchStays)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto x = env.patchNow("x", "1");
+    const auto state = env.tailer->stateSnapshot();
+
+    MergeAssignment assignment;
+    assignment.partition_id = "1";
+    assignment.base_partition_id = "1";
+    assignment.result_part_name = "merged";
+    assignment.source_parts = {a1};
+    assignment.applied_patches = {x};
+    assignment.result_data_version = state.findActivePart(x)->data_version;
+    assignment.setBasis(state);
+    ASSERT_TRUE(assignMerges(*env.zk(), env.paths, env.election->fence(), env.queueVersion(), {assignment}).has_value());
+
+    const auto claim = env.claim(*env.registry, env.queue().at(0));
+    ASSERT_TRUE(claim.has_value());
+    env.commitClaim(*claim, env.election->candidatePath());
+    const auto merged = env.tailer->stateSnapshot();
+    EXPECT_FALSE(merged.findActivePart(a1));
+    EXPECT_TRUE(merged.findActivePart(x));
+    ASSERT_EQ(merged.activeParts().size(), 2u);
+    for (const auto & [uuid, record] : merged.activeParts())
+        EXPECT_EQ(record.data_version, assignment.result_data_version);
+    env.assertCleanCatalog();
+}
+
+/// A planner that listed the queue before another one assigned has to plan again (protocol section 11.5): nothing but the
+/// version of `T/merges/queue` tells it that its plan may conflict with the new assignment.
+TEST(SharedCatalogPatchMerges, AssignRequiresTheListedQueue)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    env.insertPart("b1", "2");
+    env.insertPart("b2", "2");
+    env.patchNow("x", "1");
+    const int32_t listed = env.queueVersion();
+
+    MergeAssignment assignment;
+    assignment.partition_id = "2";
+    assignment.base_partition_id = "2";
+    assignment.result_part_name = "optimize";
+    assignment.source_parts = {scmt_test::makeUUID("b1"), scmt_test::makeUUID("b2")};
+    assignment.setBasis(env.tailer->stateSnapshot());
+
+    /// `OPTIMIZE` assigns after the round listed the queue: the round assigns nothing.
+    const auto interrupted = env.scheduler.runRound(
+        *env.leader_zk, env.tailer->stateSnapshot(), env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max(), 0, {}, 0,
+        [&]
+        {
+            EXPECT_TRUE(assignMerges(*env.zk(), env.paths, env.election->fence(), listed, {assignment}).has_value());
+            return env.tailer->stateSnapshot();
+        });
+    EXPECT_EQ(interrupted.assigned, 0u);
+    ASSERT_EQ(env.queue().size(), 1u);
+    EXPECT_EQ(env.queue().at(0).assignment.result_part_name, "optimize");
+
+    EXPECT_FALSE(assignMerges(*env.zk(), env.paths, env.election->fence(), listed, {assignment}).has_value());
+    EXPECT_EQ(env.queue().size(), 1u);
+
+    EXPECT_EQ(env.round().assigned, 1u);
+    EXPECT_EQ(env.queue().size(), 2u);
+    env.assertCleanCatalog();
+}
+
+/// With patch parts in the table a round plans on the state at the tip after it listed the queue: a merge that left the
+/// queue before the listing has its result in that state.
+TEST(SharedCatalogPatchMerges, PlansOnTheStateAtTheTip)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    const auto without_patches = env.tailer->stateSnapshot();
+    env.patchNow("x", "1");
+    const auto with_patches = env.tailer->stateSnapshot();
+    EXPECT_FALSE(MergeScheduler::needsStateAtTip(without_patches));
+    EXPECT_TRUE(MergeScheduler::needsStateAtTip(with_patches));
+
+    ASSERT_EQ(env.round().assigned, 1u);
+    {
+        const auto claim = env.claim(*env.registry, env.queue().at(0));
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+    ASSERT_TRUE(env.queue().empty());
+
+    /// The round starts with the state before the merge: its sources are still active there.
+    size_t refreshes = 0;
+    const auto round = env.scheduler.runRound(
+        *env.leader_zk, with_patches, env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+        std::numeric_limits<Int64>::max(), 0, {}, 0, [&] { ++refreshes; return env.tailer->stateSnapshot(); });
+    EXPECT_EQ(refreshes, 1u);
+    EXPECT_EQ(round.assigned, 0u);
+    env.assertCleanCatalog();
+}
+
+/// A `DROP_PATCHES` assignment: claimed without a blobset, committed as `M-PART-DROP` of kind `drop_part`.
+TEST(SharedCatalogPatchMerges, DropPatchesAssignment)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto x = env.patchNow("x", "1");
+    const auto state = env.tailer->stateSnapshot();
+
+    MergeAssignment assignment;
+    assignment.type = MergeAssignmentType::DropPatches;
+    assignment.partition_id = SchedulerEnv::patchPartition("1");
+    assignment.base_partition_id = "1";
+    assignment.source_parts = {x};
+    assignment.setBasis(state);
+    EXPECT_TRUE(assignment.writesNoData());
+    EXPECT_FALSE(assignment.dropsExpiredParts());
+    EXPECT_TRUE(assignment.isInPartition("1"));
+    EXPECT_TRUE(assignment.isInPartition(SchedulerEnv::patchPartition("1")));
+    EXPECT_FALSE(assignment.isInPartition("2"));
+    ASSERT_TRUE(assignMerges(*env.zk(), env.paths, env.election->fence(), env.queueVersion(), {assignment}).has_value());
+
+    const auto queue = env.queue();
+    ASSERT_EQ(queue.size(), 1u);
+    EXPECT_EQ(queue[0].assignment.type, MergeAssignmentType::DropPatches);
+    const auto claim = env.claim(*env.registry, queue[0]);
+    ASSERT_TRUE(claim.has_value());
+    EXPECT_FALSE(claim->blobset.has_value());
+    commitTTLDrop(env, *claim, env.election->candidatePath(), CatalogReplaceKind::DropPart);
+
+    EXPECT_FALSE(env.tailer->stateSnapshot().findActivePart(x));
+    EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(a1));
+    EXPECT_TRUE(env.queue().empty());
+    const auto header = lastHeader(env);
+    EXPECT_EQ(header.replace_kind, CatalogReplaceKind::DropPart);
+    EXPECT_EQ(header.assignment, claim->name);
+    env.assertCleanCatalog();
+}
+
+/// Which patch parts a merge applies, and which merges the patch parts forbid (design section 9.3, protocol section 7.2).
+TEST(SharedCatalogPatchMerges, Predicate)
+{
+    CatalogState state;
+    CatalogLogHeader create = scmt_test::makeHeader(CatalogLogGroupType::CreateTable, "create");
+    create.metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k";
+    create.catalog_format = CATALOG_FORMAT_VERSION;
+    state.applyGroup(0, create, {});
+
+    const String columns_a = "patch-0123456789abcdef0123456789abcdef-1";
+    const String columns_b = "patch-fedcba9876543210fedcba9876543210-1";
+    const auto add = [&](UInt64 header_seq, const String & seed)
+    {
+        CatalogLogHeader header = scmt_test::makeHeader(CatalogLogGroupType::AddParts, "add-" + seed);
+        header.committing_blobset = scmt_test::makeUUID("bs-" + seed);
+        header.part_count = 1;
+        state.applyGroup(header_seq, header, std::array{scmt_test::makePart(seed, "1", 0, 10)});
+        return *state.findActivePart(scmt_test::makeUUID(seed));
+    };
+    UInt64 patch_fence = 0;
+    const auto add_patch = [&](UInt64 header_seq, const String & seed, const String & partition)
+    {
+        CatalogLogHeader header = scmt_test::makeHeader(CatalogLogGroupType::Patch, "patch-" + seed);
+        header.part_count = 1;
+        header.patch_position = header_seq - 1;
+        header.fence_versions = {{"1", ++patch_fence}};
+        auto part = scmt_test::makePart(seed, partition);
+        part.kind = CatalogPartKind::Patch;
+        state.applyGroup(header_seq, header, std::array{part});
+        return *state.findActivePart(part.part_uuid);
+    };
+    const auto replace = [&](UInt64 header_seq, const std::vector<CatalogPartRecord> & sources, const String & seed, UInt64 data_version)
+    {
+        CatalogLogHeader header = scmt_test::makeHeader(CatalogLogGroupType::ReplaceParts, "replace-" + seed);
+        header.replace_kind = CatalogReplaceKind::Merge;
+        header.part_count = 1;
+        auto part = scmt_test::makePart(seed, sources.front().partition_id);
+        part.kind = sources.front().kind;
+        part.has_explicit_range = true;
+        part.min_block = sources.front().min_block;
+        part.max_block = sources.back().max_block;
+        part.level = 1;
+        part.data_version = data_version;
+        for (const auto & source : sources)
+            header.source_parts.push_back(source.part_uuid);
+        state.applyGroup(header_seq, header, std::array{part});
+        return *state.findActivePart(part.part_uuid);
+    };
+    const auto prop = [](const CatalogPartRecord & r)
+    {
+        const auto info = catalogPartInfoFromRecord(r);
+        return PartProperties{.name = info.getPartNameV1(), .info = info};
+    };
+    const auto applied_to = [&](const SharedCatalogMergePredicate & predicate, const std::vector<CatalogPartRecord> & sources)
+    {
+        PartsRange range;
+        for (const auto & source : sources)
+            range.push_back(prop(source));
+        std::vector<Int64> versions;
+        for (const auto & patch : predicate.getPatchesToApplyOnMerge(range))
+            versions.push_back(patch.info.getDataVersion());
+        std::ranges::sort(versions);
+        return versions;
+    };
+    using Versions = std::vector<Int64>;
+
+    const auto p1 = add(1, "p1");                          /// data version 4
+    const auto p2 = add(3, "p2");                          /// data version 8
+    const auto x1 = add_patch(5, "x1", columns_a);         /// data version 9
+    const auto y = add_patch(7, "y", columns_b);           /// data version 13
+    const auto x2 = add_patch(9, "x2", columns_a);         /// data version 17
+    ASSERT_EQ(p2.data_version, 8u);
+    ASSERT_EQ(x1.data_version, 9u);
+    ASSERT_EQ(y.data_version, 13u);
+    ASSERT_EQ(x2.data_version, 17u);
+    ASSERT_EQ(state.skippedGroupsCount(), 0u);
+
+    /// Nothing is being merged: a merge applies every patch part, unless it is told not to apply any.
+    EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, {}), {p1, p2}), (Versions{9, 13, 17}));
+    EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, {}, nullptr, /*apply_patches_on_merge=*/ false), {p1, p2}), Versions{});
+    EXPECT_TRUE(SharedCatalogMergePredicate(state, {}).canMergeParts(prop(x1), prop(x2)).has_value());
+
+    /// A patch part that a queued merge applies is not merged; other merges still apply it.
+    {
+        MergeQueueUsage usage;
+        usage.applied_patches.insert(x1.part_uuid);
+        const SharedCatalogMergePredicate predicate(state, usage);
+        EXPECT_FALSE(predicate.canUsePartInMerges(x1).has_value());
+        EXPECT_TRUE(predicate.canUsePartInMerges(x2).has_value());
+        EXPECT_EQ(applied_to(predicate, {p1, p2}), (Versions{9, 13, 17}));
+    }
+
+    /// A patch part that is being merged is not applied, and neither is a later one: the result would claim its version.
+    {
+        MergeQueueUsage usage;
+        usage.sources.insert(y.part_uuid);
+        EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, usage), {p1, p2}), Versions{9});
+    }
+
+    /// A merge of patch parts does not span a data version that the result of a queued assignment is going to have.
+    {
+        MergeQueueUsage usage;
+        usage.result_data_versions["1"].insert(13);
+        EXPECT_FALSE(SharedCatalogMergePredicate(state, usage).canMergeParts(prop(x1), prop(x2)).has_value());
+    }
+
+    /// `p1` was merged with `x1` and `y` applied. Parts on different sides of a patch version are merged only if the merge can
+    /// apply the patch part to the lower one.
+    const auto p1_patched = replace(11, {p1}, "p1-patched", 13);
+    ASSERT_EQ(state.skippedGroupsCount(), 0u);
+    EXPECT_TRUE(SharedCatalogMergePredicate(state, {}).canMergeParts(prop(p1_patched), prop(p2)).has_value());
+    EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, {}), {p1_patched, p2}), (Versions{9, 13, 17}));
+    {
+        MergeQueueUsage usage;
+        usage.sources.insert(y.part_uuid);
+        EXPECT_FALSE(SharedCatalogMergePredicate(state, usage).canMergeParts(prop(p1_patched), prop(p2)).has_value());
+    }
+    EXPECT_FALSE(SharedCatalogMergePredicate(state, {}).canMergeParts(prop(x1), prop(x2)).has_value());
+
+    /// A patch part with the updates 9 and 17 cannot be applied without update 13, which is being merged.
+    const auto x = replace(13, {x1, x2}, "x", 17);
+    ASSERT_EQ(state.skippedGroupsCount(), 0u);
+    ASSERT_EQ(x.min_block, 9u);
+    EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, {}), {p2}), (Versions{13, 17}));
+    {
+        MergeQueueUsage usage;
+        usage.sources.insert(y.part_uuid);
+        EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, usage), {p2}), Versions{});
+    }
 }

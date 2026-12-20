@@ -30,7 +30,8 @@ namespace DB::SharedCatalog
 namespace
 {
 
-constexpr UInt64 ASSIGNMENT_FORMAT_VERSION = 1;
+/// 2: `patches`, `result data version`, and the type `DROP_PATCHES` (work item `P2.8`).
+constexpr UInt64 ASSIGNMENT_FORMAT_VERSION = 2;
 constexpr std::string_view ASSIGNMENT_PREFIX = "assignment-";
 /// Bounds the re-reads of `releaseMergeClaim` when the records keep changing under it (each change is a commit, a
 /// reassignment, a cancellation, or GC, so a few rounds always suffice).
@@ -44,6 +45,8 @@ MergeAssignmentType parseType(const String & value)
         return MergeAssignmentType::Mutate;
     if (value == "TTL")
         return MergeAssignmentType::Ttl;
+    if (value == "DROP_PATCHES")
+        return MergeAssignmentType::DropPatches;
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown merge assignment type `{}`", value);
 }
 
@@ -139,6 +142,7 @@ std::string_view toString(MergeAssignmentType type)
         case MergeAssignmentType::Merge: return "MERGE";
         case MergeAssignmentType::Mutate: return "MUTATE";
         case MergeAssignmentType::Ttl: return "TTL";
+        case MergeAssignmentType::DropPatches: return "DROP_PATCHES";
     }
 }
 
@@ -155,6 +159,10 @@ String MergeAssignment::serialize() const
     writeField(out, "sources", source_parts.size());
     for (const auto & source : source_parts)
         writeField(out, "source", DB::toString(source));
+    writeField(out, "patches", applied_patches.size());
+    for (const auto & patch : applied_patches)
+        writeField(out, "patch", DB::toString(patch));
+    writeField(out, "result data version", result_data_version);
     writeField(out, "basis position", basis_position);
     writeField(out, "metadata version", metadata_version);
     writeField(out, "range fence", range_fence_version ? DB::toString(*range_fence_version) : String(NONE));
@@ -212,6 +220,13 @@ MergeAssignment MergeAssignment::parse(std::string_view data)
         result.source_parts.reserve(sources);
         for (UInt64 i = 0; i < sources; ++i)
             result.source_parts.push_back(readUUIDField(in, "source"));
+        const UInt64 patches = readUInt(in, "patches");
+        if (patches > data.size())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Malformed number of patches {} of a merge assignment", patches);
+        result.applied_patches.reserve(patches);
+        for (UInt64 i = 0; i < patches; ++i)
+            result.applied_patches.push_back(readUUIDField(in, "patch"));
+        result.result_data_version = readUInt(in, "result data version");
         result.basis_position = readUInt(in, "basis position");
         result.metadata_version = readUInt(in, "metadata version");
         if (const String fence = readField(in, "range fence"); fence != NONE)
@@ -253,7 +268,7 @@ MergeAssignment MergeAssignment::parse(std::string_view data)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Malformed blobset `{}` of a merge assignment", blobset);
             result.blobset = uuid;
         }
-        /// A claim has a blobset unless the assignment writes no data (a whole-part TTL drop, work item `P5.2`).
+        /// A claim has a blobset unless the assignment writes no data (`writesNoData`).
         if (result.blobset && (!result.owner || result.writesNoData()))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "A merge assignment has a blobset without an owner, or one for an assignment that writes no data");
         if (result.owner && !result.blobset && !result.writesNoData())
@@ -345,11 +360,23 @@ UInt64 QueuedMergeAssignment::sequence() const
     return *parsed;
 }
 
-QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
+void MergeQueueUsage::add(const MergeAssignment & assignment)
+{
+    sources.insert(assignment.source_parts.begin(), assignment.source_parts.end());
+    applied_patches.insert(assignment.applied_patches.begin(), assignment.applied_patches.end());
+    if (assignment.result_data_version)
+        result_data_versions[assignment.base_partition_id].insert(assignment.result_data_version);
+}
+
+QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, int32_t * queue_version)
 {
     const String queue = paths.mergeQueue();
     zk.sync(queue);
-    Strings names = zk.getChildren(queue);
+    /// The children and the version of the node are read at once.
+    Coordination::Stat queue_stat;
+    Strings names = zk.getChildren(queue, &queue_stat);
+    if (queue_version)
+        *queue_version = queue_stat.version;
 
     VectorWithMemoryTracking<std::pair<UInt64, String>> ordered;
     ordered.reserve(names.size());
@@ -386,18 +413,22 @@ std::optional<QueuedMergeAssignment> readMergeAssignment(ZooKeeperWithFaultInjec
     return QueuedMergeAssignment{.name = name, .version = stat.version, .assignment = MergeAssignment::parse(data)};
 }
 
-Strings assignMerges(
+std::optional<Strings> assignMerges(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
     const Coordination::RequestPtr & scheduler_fence,
+    int32_t queue_version,
     const VectorWithMemoryTracking<MergeAssignment> & assignments)
 {
     if (assignments.empty())
-        return {};
+        return Strings{};
 
-    /// Protocol section 11.5, `M-ASSIGN`: 1. `SCHED-FENCE`; 2. `create-seq T/merges/queue/assignment- {...}` for each.
+    /// Protocol section 11.5, `M-ASSIGN`: 1. `SCHED-FENCE`; 2. `set T/merges/queue v<q>`; 3. `create-seq
+    /// T/merges/queue/assignment- {...}` for each.
+    constexpr size_t num_guards = 2;
     Coordination::Requests ops;
     ops.push_back(checkedFence(scheduler_fence));
+    ops.push_back(zkutil::makeSetRequest(paths.mergeQueue(), "", queue_version));
     for (const auto & assignment : assignments)
     {
         if (assignment.owner || assignment.blobset || assignment.source_parts.empty())
@@ -414,12 +445,14 @@ Strings assignMerges(
         const size_t failed = zkutil::getFailedOpIndex(code, responses);
         if (failed == 0)
             throw Exception(ErrorCodes::ABORTED, "M-ASSIGN failed on `SCHED-FENCE` ({}): this node lost the scheduler leadership", ops[0]->getPath());
+        if (failed == 1 && code == Coordination::Error::ZBADVERSION)
+            return std::nullopt;
         throw zkutil::KeeperException::fromPath(responses[failed]->error, ops[failed]->getPath());
     }
 
     Strings names;
     names.reserve(assignments.size());
-    for (size_t i = 1; i < responses.size(); ++i)
+    for (size_t i = num_guards; i < responses.size(); ++i)
     {
         const auto & created = dynamic_cast<const Coordination::CreateResponse &>(*responses[i]).path_created;
         names.push_back(created.substr(created.rfind('/') + 1));
@@ -489,7 +522,7 @@ std::optional<MergeClaim> claimMergeAssignment(
     const String path = paths.mergeQueue() + "/" + queued.name;
 
     /// Tracked from before the claim is sent (protocol section 8.3): the claim, and the attempt of its blobset. An
-    /// assignment that writes no data (a whole-part TTL drop) is claimed without a blobset (protocol section 11.5).
+    /// assignment that writes no data (`writesNoData`) is claimed without a blobset (protocol section 11.5).
     auto claim_tracking = registry.ownRecords()->trackClaim(paths.root, queued.name);
     const bool writes_data = !queued.assignment.writesNoData();
     std::optional<Blobset::Intent> intent;

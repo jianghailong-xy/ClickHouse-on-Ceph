@@ -45,6 +45,11 @@ std::optional<String> MergeScheduler::staleReason(const MergeAssignment & assign
         if (!state.findActivePart(source))
             return fmt::format("source part {} is no longer active", DB::toString(source));
     }
+    for (const auto & patch : assignment.applied_patches)
+    {
+        if (!state.findActivePart(patch))
+            return fmt::format("patch part {} to apply is no longer active", DB::toString(patch));
+    }
     /// The checks of the commit (protocol section 7.2, operations 2 and 3) against the applied state: a version that
     /// moved since the basis fails the commit definitively.
     if (state.rangeFenceVersion(assignment.base_partition_id) != assignment.range_fence_version)
@@ -60,12 +65,17 @@ std::optional<String> MergeScheduler::staleReason(const MergeAssignment & assign
     return std::nullopt;
 }
 
-SetWithMemoryTracking<UUID> MergeScheduler::queuedSources(const QueuedMergeAssignments & queue)
+MergeQueueUsage MergeScheduler::usageOf(const QueuedMergeAssignments & queue)
 {
-    SetWithMemoryTracking<UUID> result;
+    MergeQueueUsage result;
     for (const auto & queued : queue)
-        result.insert(queued.assignment.source_parts.begin(), queued.assignment.source_parts.end());
+        result.add(queued.assignment);
     return result;
+}
+
+bool MergeScheduler::needsStateAtTip(const CatalogState & state)
+{
+    return std::ranges::any_of(state.activeParts(), [](const auto & kv) { return kv.second.kind == CatalogPartKind::Patch; });
 }
 
 void MergeScheduler::refreshPoisonedPartitions(const CatalogState & state)
@@ -98,7 +108,7 @@ void MergeScheduler::poisonPartition(const CatalogState & state, const String & 
 
 MergeSchedulerRoundResult MergeScheduler::runRound(
     ZooKeeperWithFaultInjection & zk,
-    const CatalogState & state,
+    const CatalogState & initial_state,
     const Coordination::RequestPtr & scheduler_fence,
     const Selector & selector,
     size_t max_queue_size,
@@ -106,21 +116,30 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     Int64 owner_timeout_ms,
     UInt64 max_merge_attempts,
     const Selector & mutation_selector,
-    size_t max_mutations_in_queue)
+    size_t max_mutations_in_queue,
+    const StateAtTip & state_at_tip)
 {
     std::lock_guard lock(round_mutex);
     MergeSchedulerRoundResult result;
-    refreshPoisonedPartitions(state);
 
-    if (!state.hasPosition())
+    if (!initial_state.hasPosition())
     {
         result.lagging = true;
         return result;
     }
-    const UInt64 position = *state.position();
 
     /// 1. The queue, ordered by sequence number.
-    QueuedMergeAssignments queue = listMergeQueue(zk, paths);
+    int32_t queue_version = 0;
+    QueuedMergeAssignments queue = listMergeQueue(zk, paths, &queue_version);
+
+    /// After the listing: an assignment that is not in the queue any more committed before the tip, or never will.
+    std::optional<CatalogState> refreshed_state;
+    if (state_at_tip && needsStateAtTip(initial_state))
+        refreshed_state.emplace(state_at_tip());
+    const CatalogState & state = refreshed_state ? *refreshed_state : initial_state;
+    const UInt64 position = *state.position();
+    refreshPoisonedPartitions(state);
+
     for (const auto & queued : queue)
     {
         if (queued.assignment.basis_position > position)
@@ -146,7 +165,8 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
 
     /// 2. and 3. `M-CANCEL` and `M-REASSIGN`.
     QueuedMergeAssignments kept;
-    SetWithMemoryTracking<UUID> kept_sources;
+    MergeQueueUsage usage;
+    SetWithMemoryTracking<UUID> & kept_sources = usage.sources;
     for (auto & queued : queue)
     {
         /// A failing mutation is retried until it succeeds or is killed, and its last exception stays in the queue, where
@@ -183,7 +203,9 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
                     poisonPartition(state, queued.assignment.partition_id);
                 continue;
             }
-            /// Changed or removed meanwhile (a commit, a claim): the next round reads it again.
+            /// Changed or removed meanwhile (a commit, a claim): the next round reads it again. If it committed, the state
+            /// does not have its result yet.
+            usage.add(queued.assignment);
             if (auto current = readMergeAssignment(zk, paths, queued.name))
                 queued = std::move(*current);
             else
@@ -203,13 +225,14 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
                     queued.name, queued.assignment.owner->node, queued.assignment.owner->incarnation, queued.assignment.owner->process,
                     owner_timeout_ms, keeper_clock());
             }
+            usage.add(queued.assignment);
             auto current = readMergeAssignment(zk, paths, queued.name);
             if (!current)
                 continue;
             queued = std::move(*current);
         }
 
-        kept_sources.insert(queued.assignment.source_parts.begin(), queued.assignment.source_parts.end());
+        usage.add(queued.assignment);
         kept.push_back(std::move(queued));
     }
 
@@ -225,9 +248,9 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         occupying += !queued.assignment.isMutationWaitingForRetry();
     }
 
-    const auto select_next = [&](const Selector & select, SetWithMemoryTracking<UUID> & excluded)
+    const auto select_next = [&](const Selector & select)
     {
-        auto selected = select(state, excluded);
+        auto selected = select(state, usage);
         if (!selected)
             return false;
         if (selected->source_parts.empty())
@@ -236,40 +259,50 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         {
             if (!state.findActivePart(source))
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is not active at the basis", DB::toString(source));
-            if (!excluded.insert(source).second)
+            if (usage.sources.contains(source) || usage.applied_patches.contains(source))
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is in another assignment", DB::toString(source));
         }
+        for (const auto & patch : selected->applied_patches)
+        {
+            const auto * record = state.findActivePart(patch);
+            if (!record || record->kind != CatalogPartKind::Patch || usage.sources.contains(patch))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector applies part {}, which is not an active patch part, or is in another assignment", DB::toString(patch));
+        }
+        usage.add(*selected);
         selected->setBasis(state);
         new_assignments.push_back(std::move(*selected));
         ++occupying;
         return true;
     };
 
-    SetWithMemoryTracking<UUID> excluded = kept_sources;
-
     /// Mutations first: merges of the remaining parts would otherwise keep postponing them.
     while (mutation_selector && mutations < max_mutations_in_queue && occupying < max_queue_size && new_assignments.size() < max_new_per_round
-        && select_next(mutation_selector, excluded))
+        && select_next(mutation_selector))
         ++mutations;
 
     /// Parts of a partition excluded after `max_merge_attempts` are treated as already queued until the partition's active
     /// parts change. They are still mutated.
     for (const auto & [partition_id, parts] : poisoned_partitions)
-        excluded.insert(parts.begin(), parts.end());
+        usage.skipped.insert(parts.begin(), parts.end());
 
-    while (occupying < max_queue_size && new_assignments.size() < max_new_per_round && select_next(selector, excluded))
+    while (occupying < max_queue_size && new_assignments.size() < max_new_per_round && select_next(selector))
     {
     }
 
     if (!new_assignments.empty())
     {
-        result.new_assignments = assignMerges(zk, paths, scheduler_fence, new_assignments);
+        auto names = assignMerges(zk, paths, scheduler_fence, queue_version, new_assignments);
+        if (!names)
+            LOG_DEBUG(log, "The merge queue got an assignment during the round: planning again in the next one");
+        else
+            result.new_assignments = std::move(*names);
         result.assigned = result.new_assignments.size();
-        for (size_t i = 0; i < new_assignments.size(); ++i)
+        for (size_t i = 0; i < result.new_assignments.size(); ++i)
         {
-            LOG_DEBUG(log, "Assigned {} {} of {} parts in partition {} as {} (M-ASSIGN, basis {})",
-                new_assignments[i].type == MergeAssignmentType::Mutate ? "mutation" : "merge",
-                new_assignments[i].result_part_name, new_assignments[i].source_parts.size(), new_assignments[i].partition_id,
+            LOG_DEBUG(log, "Assigned {} {} of {} parts in partition {}{} as {} (M-ASSIGN, basis {})",
+                toString(new_assignments[i].type), new_assignments[i].result_part_name, new_assignments[i].source_parts.size(),
+                new_assignments[i].partition_id,
+                new_assignments[i].applied_patches.empty() ? String{} : fmt::format(" with {} patch parts to apply", new_assignments[i].applied_patches.size()),
                 result.new_assignments[i], new_assignments[i].basis_position);
             /// The data version of a new node is 0.
             kept.push_back(QueuedMergeAssignment{.name = result.new_assignments[i], .version = 0, .assignment = std::move(new_assignments[i])});

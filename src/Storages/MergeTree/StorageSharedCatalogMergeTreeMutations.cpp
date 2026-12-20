@@ -79,8 +79,8 @@ struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSna
     using MutationsByVersion = MapWithMemoryTracking<UInt64, MutationCommandsConstPtr>;
 
     SharedCatalogMutationsSnapshot() = default;
-    SharedCatalogMutationsSnapshot(Params params_, MutationCounters counters_, MutationsByVersion mutations_by_version_)
-        : MutationsSnapshotBase(std::move(params_), std::move(counters_), /*patches_=*/ {})
+    SharedCatalogMutationsSnapshot(Params params_, MutationCounters counters_, MutationsByVersion mutations_by_version_, DataPartsVector patches_)
+        : MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_))
         , mutations_by_version(std::move(mutations_by_version_))
     {
     }
@@ -183,11 +183,6 @@ String getErrorCodeName(const String & exception_message)
 
 }
 
-std::expected<void, PreformattedMessage> StorageSharedCatalogMergeTree::supportsLightweightUpdate() const
-{
-    return std::unexpected(PreformattedMessage::create("Lightweight updates are not implemented yet for {} (work item P2.8)", getName()));
-}
-
 MutationCommandsConstPtr StorageSharedCatalogMergeTree::parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const
 {
     auto commands = std::make_shared<MutationCommands>();
@@ -286,6 +281,7 @@ void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, Co
     LOG_INFO(log, "Committed mutation {} at catalog position {} (basis {}, {} attempts, {} unknown outcomes, {} new bases{})",
         mutation_id, result.position, result.basis, result.attempts, result.unknown_outcomes, result.new_bases,
         result.resolved_by_log ? ", resolved by the log" : "");
+    LOG_DEBUG(log, "Allocated block number {} of the mutation", version);
 
     /// The query returns once this node applied the mutation, so that its next queries see it (`system.mutations`,
     /// `apply_mutations_on_fly`).
@@ -555,9 +551,12 @@ MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsS
     const auto pending = getPendingMutations();
     SharedCatalogMutationsSnapshot::MutationsByVersion mutations;
     MutationCounters counters;
+    DataPartsVector patch_parts;
+    if (params.need_patch_parts)
+        patch_parts = getPatchPartsVectorForInternalUsage();
 
     if (!params.need_data_mutations && !params.need_alter_mutations && pending->counters.num_metadata <= 0)
-        return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations));
+        return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations), std::move(patch_parts));
 
     UInt64 max_mutation_version = std::numeric_limits<UInt64>::max();
     if (params.max_mutation_versions && !params.max_mutation_versions->empty())
@@ -571,7 +570,7 @@ MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsS
             incrementMutationsCounters(counters, *entry.commands);
         }
     }
-    return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations));
+    return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations), std::move(patch_parts));
 }
 
 std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::selectMutationAssignment(
@@ -624,8 +623,20 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
         const auto parsed = getPendingMutations();
         const size_t max_ast_elements = getContext()->getSettingsRef()[Setting::max_expanded_ast_elements];
         size_t ast_elements = 0;
+        /// `MutateTask` applies the patch parts first and then the commands. An update between two mutations has to be applied
+        /// between their commands (work item `P2.8`), so the second one is left for the next assignment of the part.
+        const auto has_patch_between = [&](UInt64 from, UInt64 to)
+        {
+            return std::ranges::any_of(state.activeParts(), [&](const auto & kv)
+            {
+                return kv.second.kind == CatalogPartKind::Patch && from < kv.second.data_version && kv.second.data_version < to
+                    && basePartitionIdOf(kv.second) == basePartitionIdOf(*source);
+            });
+        };
         for (size_t i = 0; i < applicable.size(); ++i)
         {
+            if (i > 0 && has_patch_between(applicable[i - 1]->version, applicable[i]->version))
+                break;
             const auto it = parsed->by_version.find(applicable[i]->version);
             const auto commands = it != parsed->by_version.end() ? it->second.commands : parseMutationCommands(*applicable[i]);
             if (commands->containBarrierCommand() && i > 0)
@@ -658,6 +669,7 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     assignment.bucket = source->bucket;
     assignment.source_parts.push_back(source->part_uuid);
     assignment.mutation_version = mutation_version;
+    assignment.result_data_version = mutation_version;
     assignment.estimated_bytes = source->bytes;
     assignment.estimated_rows = source->rows;
     assignment.priority = source->bytes;

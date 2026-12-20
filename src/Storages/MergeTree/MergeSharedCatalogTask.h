@@ -43,6 +43,8 @@ struct SharedCatalogMergeEntry
     /// From the assignment: the basis of the scheduler's applied state (invariant `I-BASIS`).
     SharedCatalog::CatalogCommitBasis basis;
     VectorWithMemoryTracking<UUID> source_uuids;
+    /// The patch parts that a merge applies (work item `P2.8`): the commit checks that they are still active.
+    VectorWithMemoryTracking<UUID> applied_patches;
     String base_partition_id;
     UInt32 bucket = 0;
     /// The local executor's leader candidate (`SCHED-FENCE` on the commit); empty for a worker of the merge service.
@@ -83,6 +85,10 @@ using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 /// A whole-part TTL drop (a `TTL` assignment of merge type `TTLDrop`, claimed without a blobset) runs no `MergeTask`:
 /// it commits `M-PART-DROP` of its sources with the removal of the assignment (work item `P5.2`, protocol section 7.3).
 /// A TTL merge whose result has no rows commits the same way instead of adding an empty part, and abandons its blobset.
+/// A `DROP_PATCHES` assignment (work item `P2.8`) also commits `M-PART-DROP` of its sources, of kind `drop_part`.
+///
+/// A merge applies the patch parts of its assignment to its sources, and a mutation those below its version (work item
+/// `P2.8`). They stay active for the parts that have not applied them yet.
 class MergeSharedCatalogTask final : public IExecutableTask
 {
 public:
@@ -118,12 +124,14 @@ private:
     void checkMutationsNotKilled() const;
     std::optional<UInt64> findKilledMutation() const;
     void finish();
-    /// The commit of a whole-part TTL drop, and of a TTL merge whose result has no rows (work item `P5.2`): `M-PART-DROP`
-    /// of the sources with the removal of the assignment, kind `ttl` (protocol section 7.3). Returns the position.
-    UInt64 commitTTLDrop();
-    void finishTTLDrop();
+    /// The commit of a whole-part TTL drop, of a TTL merge whose result has no rows (work item `P5.2`), and of a drop of
+    /// patch parts (work item `P2.8`): `M-PART-DROP` of the sources with the removal of the assignment, kind `ttl` or
+    /// `drop_part` (protocol section 7.3). Returns the position.
+    UInt64 commitPartsDrop();
+    void finishPartsDrop();
     void releaseClaimIfUncommitted(const String & reason) noexcept;
-    /// Whether the claimed assignment is a whole-part TTL drop, which writes no data and runs no `MergeTask`.
+    /// Whether the claimed assignment is a whole-part TTL drop or a drop of patch parts, which writes no data and runs no
+    /// `MergeTask`.
     bool dropsWholeParts() const;
     bool mutates() const { return merge_entry && merge_entry->mutation_commands; }
     ContextMutablePtr createTaskContext() const;
@@ -165,7 +173,7 @@ private:
     size_t max_retries = 0;
     std::optional<SharedCatalog::Blobset> blobset;
     UUID result_part_uuid;
-    /// One of the two, or none for a whole-part TTL drop.
+    /// One of the two, or none if the assignment only drops parts.
     MergeTaskPtr merge_task;
     MutateTaskPtr mutate_task;
     MergeTreeData::MutableDataPartPtr new_part;

@@ -43,6 +43,7 @@
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
@@ -119,6 +120,7 @@ namespace ActionLocks
 
 namespace Setting
 {
+    extern const SettingsBool apply_patch_parts;
     extern const SettingsBool enable_shared_storage_snapshot_in_query;
     extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsUInt64 scmt_min_catalog_version;
@@ -134,6 +136,7 @@ namespace Setting
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
+    extern const MergeTreeSettingsBool apply_patches_on_merge;
     extern const MergeTreeSettingsUInt64 bucket_count;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
@@ -148,6 +151,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsString merges_executor;
     extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
+    extern const MergeTreeSettingsBool remove_unused_patch_parts;
     extern const MergeTreeSettingsSeconds session_loss_query_grace;
     extern const MergeTreeSettingsString shared_bucket_map;
 }
@@ -872,21 +876,13 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
 MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const
 {
     using namespace SharedCatalog;
-    if (record.kind != CatalogPartKind::Regular)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Part {} of table {} is a patch part, which is not implemented yet for {} (work item P2.8)",
-            record.part_uuid, getStorageID().getNameForLogs(), getName());
     if (record.storage_type != CatalogPartStorageType::PlainObject)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Part {} of table {} has a manifest in the omap layout, which is not implemented yet (work item P1R.13)",
             record.part_uuid, getStorageID().getNameForLogs());
 
     /// The name follows from the record (protocol section 3.1): the block range and level, and the data version as
     /// the mutation version when it is not the minimum block, as for any `MergeTree` part.
-    MergeTreePartInfo info(
-        record.partition_id,
-        static_cast<Int64>(record.min_block),
-        static_cast<Int64>(record.max_block),
-        record.level,
-        record.data_version == record.min_block ? 0 : static_cast<Int64>(record.data_version));
+    const MergeTreePartInfo info = catalogPartInfoFromRecord(record);
     const String name = info.getPartNameV1();
 
     /// Nothing in storage depends on the name: the part directory is the name only for the paths of the caches.
@@ -974,7 +970,6 @@ MergeTreeData::DataPartsVector StorageSharedCatalogMergeTree::loadActivePartsOfU
 
 void StorageSharedCatalogMergeTree::syncWorkingSet()
 {
-    using namespace SharedCatalog;
     bool had_removals = false;
     {
         std::lock_guard sync_lock(working_set_mutex);
@@ -989,9 +984,8 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
         const auto map = bucket_map->current();
         if (!applied || (applied == working_set_position && map->epoch == working_set_epoch))
             return;
-        auto served = map->servedBuckets(catalog_node->registry().nodeId());
 
-        const CatalogState state = catalog_tailer.stateSnapshot();
+        const SharedCatalog::CatalogState state = catalog_tailer.stateSnapshot();
         if (!working_set_position)
         {
             /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
@@ -999,83 +993,93 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
                 return;
             checkCatalogTableMetadata(state);
         }
-
-        const auto & active_records = state.activeParts();
-
-        MapWithMemoryTracking<UUID, DataPartPtr> current;
-        DataPartsVector to_remove;
-        for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
-        {
-            if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
-                    part->name, getStorageID().getNameForLogs(), part->uuid);
-            auto record_it = active_records.find(part->uuid);
-            /// A bucket the node no longer serves: its parts leave the working set. A query that reads them still holds
-            /// them, so they leave memory when the last query that uses the old map ends (design section 7.5, step 5).
-            if (record_it == active_records.end() || !served[checkedBucket(record_it->second)])
-                to_remove.push_back(part);
-        }
-
-        /// Loading reads the manifests, outside the parts lock.
-        MutableDataPartsVector to_add;
-        size_t unserved = 0;
-        for (const auto & [part_uuid, record] : active_records)
-        {
-            if (!served[checkedBucket(record)])
-            {
-                ++unserved;
-                continue;
-            }
-            auto it = current.find(part_uuid);
-            if (it == current.end())
-            {
-                to_add.push_back(loadPartFromCatalog(record));
-                continue;
-            }
-            /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
-            if (it->second->info.min_block != static_cast<Int64>(record.min_block) || it->second->info.max_block != static_cast<Int64>(record.max_block)
-                || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
-                    it->second->name, part_uuid, getStorageID().getNameForLogs());
-        }
-
-        /// Throws, like the loading above, before anything is changed.
-        auto mutations = parsePendingMutations(state);
-
-        had_removals = !to_remove.empty();
-        if (!to_add.empty() || had_removals)
-        {
-            /// Until the change is complete, the working set matches neither the old nor the new position and buckets: a
-            /// query must not capture it (`createPinnedStorageSnapshot`), it would miss the removed parts.
-            working_set_consistent = false;
-            auto parts_lock = lockParts();
-            /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
-            /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
-            /// the new ones again.
-            removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
-            addLoadedPartsToWorkingSet(to_add, parts_lock);
-        }
-        {
-            std::lock_guard mutations_lock(pending_mutations_mutex);
-            pending_mutations = std::move(mutations);
-        }
-        working_set_consistent = true;
-
-        working_set_position = state.position();
-        working_set_epoch = map->epoch;
-        working_set_buckets = std::move(served);
-        LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
-            "{} active, of which {} in buckets the node does not serve",
-            *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
+        had_removals = bringWorkingSetTo(state, *map);
     }
 
     if (had_removals)
+        removeOutdatedPartsAfterSync();
+}
+
+void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
+{
+    /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
+    removeOldPartsFromMemory(/*force=*/ true);
+    if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
+        working_set_task->scheduleAfter(1000);
+}
+
+bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map)
+{
+    auto served = map.servedBuckets(catalog_node->registry().nodeId());
+
+    const auto & active_records = state.activeParts();
+
+    MapWithMemoryTracking<UUID, DataPartPtr> current;
+    DataPartsVector to_remove;
+    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
     {
-        /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
-        removeOldPartsFromMemory(/*force=*/ true);
-        if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
-            working_set_task->scheduleAfter(1000);
+        if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
+                part->name, getStorageID().getNameForLogs(), part->uuid);
+        auto record_it = active_records.find(part->uuid);
+        /// A bucket the node no longer serves: its parts leave the working set. A query that reads them still holds
+        /// them, so they leave memory when the last query that uses the old map ends (design section 7.5, step 5).
+        if (record_it == active_records.end() || !served[checkedBucket(record_it->second)])
+            to_remove.push_back(part);
     }
+
+    /// Loading reads the manifests, outside the parts lock.
+    MutableDataPartsVector to_add;
+    size_t unserved = 0;
+    for (const auto & [part_uuid, record] : active_records)
+    {
+        if (!served[checkedBucket(record)])
+        {
+            ++unserved;
+            continue;
+        }
+        auto it = current.find(part_uuid);
+        if (it == current.end())
+        {
+            to_add.push_back(loadPartFromCatalog(record));
+            continue;
+        }
+        /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
+        if (it->second->info.min_block != static_cast<Int64>(record.min_block) || it->second->info.max_block != static_cast<Int64>(record.max_block)
+            || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
+                it->second->name, part_uuid, getStorageID().getNameForLogs());
+    }
+
+    /// Throws, like the loading above, before anything is changed.
+    auto mutations = parsePendingMutations(state);
+
+    const bool had_removals = !to_remove.empty();
+    if (!to_add.empty() || had_removals)
+    {
+        /// Until the change is complete, the working set matches neither the old nor the new position and buckets: a
+        /// query must not capture it (`createPinnedStorageSnapshot`), it would miss the removed parts.
+        working_set_consistent = false;
+        auto parts_lock = lockParts();
+        /// Removed first: the active parts of the state never intersect, but a new part may cover a removed one. If
+        /// adding fails, the removed parts stay outdated and the next sync, still behind the applied position, adds
+        /// the new ones again.
+        removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
+        addLoadedPartsToWorkingSet(to_add, parts_lock);
+    }
+    {
+        std::lock_guard mutations_lock(pending_mutations_mutex);
+        pending_mutations = std::move(mutations);
+    }
+    working_set_consistent = true;
+
+    working_set_position = state.position();
+    working_set_epoch = map.epoch;
+    working_set_buckets = std::move(served);
+    LOG_DEBUG(log, "The working set is at catalog position {} and bucket map epoch {}: {} parts loaded, {} parts outdated, "
+        "{} active, of which {} in buckets the node does not serve",
+        *working_set_position, working_set_epoch, to_add.size(), to_remove.size(), active_records.size(), unserved);
+    return had_removals;
 }
 
 void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()
@@ -1213,7 +1217,8 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::getStorageSnapshot(const Stora
     return cache->emplace(this, std::move(snapshot)).first->second;
 }
 
-StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
+StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
+    const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context, std::optional<SharedCatalog::CatalogState> * snapshot_state)
 {
     using namespace SharedCatalog;
     /// Every read takes its snapshot here; the first one may apply the log to its tip.
@@ -1276,8 +1281,17 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(co
     /// exactly once.
     StorageSnapshotPtr snapshot;
     VectorWithMemoryTracking<UInt8> held_buckets;
+    bool had_removals = false;
     {
         std::lock_guard sync_lock(working_set_mutex);
+        if (snapshot_state)
+        {
+            /// The snapshot is needed at one exact position: the working set is brought to the same state under the lock.
+            const auto map = bucket_map->current();
+            snapshot_state->emplace(catalog_tailer.stateSnapshot());
+            if ((*snapshot_state)->position() != working_set_position || map->epoch != working_set_epoch)
+                had_removals = bringWorkingSetTo(**snapshot_state, *map);
+        }
         if (!working_set_position || *working_set_position < pin->position())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The working set of table {} is at position {}, below the query's pin {}",
                 getStorageID().getNameForLogs(), working_set_position ? std::to_string(*working_set_position) : "none", pin->position());
@@ -1288,6 +1302,8 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(co
         held_buckets = working_set_buckets;
         snapshot = createStorageSnapshot(metadata_snapshot, query_context, /*without_data=*/ false);
     }
+    if (had_removals)
+        removeOutdatedPartsAfterSync();
     const auto & base = assert_cast<const SnapshotData &>(*snapshot->data);
 
     /// The buckets the node does not serve are read cold (design sections 5.10, 7.4): their active parts are loaded for
@@ -1296,7 +1312,25 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(co
     RangesInDataPartsPtr parts = base.parts;
     if (std::find(held_buckets.begin(), held_buckets.end(), 0) != held_buckets.end())
     {
-        auto cold_parts = loadActivePartsOutsideBuckets(catalog_tailer.stateSnapshot(), held_buckets);
+        auto cold_parts = loadActivePartsOutsideBuckets(snapshot_state ? **snapshot_state : catalog_tailer.stateSnapshot(), held_buckets);
+
+        /// The patch parts of these buckets are not read by themselves: they join those of the working set (`P2.8`).
+        DataPartsVector cold_patches;
+        std::erase_if(cold_parts, [&](const DataPartPtr & part)
+        {
+            if (part->info.isPatch())
+                cold_patches.push_back(part);
+            return part->info.isPatch();
+        });
+        if (!cold_patches.empty() && query_context->getSettingsRef()[Setting::apply_patch_parts])
+        {
+            auto & mutations = const_cast<IMutationsSnapshot &>(*base.mutations_snapshot);
+            for (const auto & [_, patches] : assert_cast<const MutationsSnapshotBase &>(mutations).patches_by_partition)
+                cold_patches.insert(cold_patches.end(), patches.begin(), patches.end());
+            /// Replaces the patch parts of the snapshot, which no one else uses yet.
+            mutations.addPatches(std::move(cold_patches));
+        }
+
         if (!cold_parts.empty())
         {
             DataPartsVector all_parts;
@@ -1611,7 +1645,13 @@ void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool
         /// The range covers every part of the partition committed before the drop, whatever this node has applied: the
         /// basis only provides the fence version. With one bucket, a user partition is one catalog partition; work item
         /// `P4.2` expands it to its bucket partitions (design section 7.1).
-        request.partitions.push_back(getPartitionIDFromQuery(partition, query_context));
+        const String partition_id = getPartitionIDFromQuery(partition, query_context);
+        if (isPatchPartitionId(partition_id))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Cannot drop partition '{}' of table {}: it holds the patch parts of lightweight updates, which are dropped with "
+                "partition '{}'. To apply the updates to its data, use `ALTER TABLE ... APPLY PATCHES`",
+                partition_id, getStorageID().getNameForLogs(), getOriginalPartitionIdOfPatch(partition_id));
+        request.partitions.push_back(partition_id);
     }
     commitDrop(std::move(request), query_context);
 }
@@ -1675,7 +1715,7 @@ std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(c
 std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedCatalogMergeTree::selectMergeAssignment(
     const StorageMetadataPtr & metadata_snapshot,
     const SharedCatalog::CatalogState & state,
-    const SetWithMemoryTracking<UUID> & excluded,
+    const SharedCatalog::MergeQueueUsage & usage,
     bool aggressive,
     const String & partition_id,
     bool final,
@@ -1704,9 +1744,10 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
             formatReadableSizeWithBinarySuffix(background_memory_tracker.getSoftLimit())));
     }
 
-    /// The parts collector and the predicate over the applied state; `excluded` are the parts that an assignment or a
-    /// merge of this node uses already.
-    auto merge_predicate = std::make_shared<SharedCatalogMergePredicate>(state, excluded, &merger_mutator.merges_blocker);
+    /// The parts collector and the predicate over the applied state; `usage` is what an assignment or a merge of this node
+    /// uses already.
+    auto merge_predicate = std::make_shared<SharedCatalogMergePredicate>(
+        state, usage, &merger_mutator.merges_blocker, (*getSettings())[MergeTreeSetting::apply_patches_on_merge]);
     auto parts_collector = std::make_shared<SharedCatalogPartsCollector>(state, merge_predicate);
 
     std::expected<MergeSelectorChoices, SelectMergeFailure> select_result;
@@ -1773,7 +1814,7 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
             rollback_ttl_merge_time();
             return cannot_select(PreformattedMessage::create("Selected part {} is absent in catalog snapshot", prop.name));
         }
-        if (excluded.contains(record->part_uuid))
+        if (usage.sources.contains(record->part_uuid) || usage.applied_patches.contains(record->part_uuid))
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Selected part {} ({}) that is assigned to a merge already. This is a bug.", prop.name, record->part_uuid);
 
         if (first)
@@ -1808,6 +1849,20 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
     /// result, if it has no rows, is committed as a drop as well.
     if (choice.merge_type == MergeType::TTLDrop && !(metadata_snapshot->hasOnlyRowsTTL() && all_rows_expired))
         assignment.merge_type = MergeType::TTLDelete;
+    if (!assignment.writesNoData())
+    {
+        for (const auto & prop : choice.range_patches)
+        {
+            const CatalogPartRecord * record = parts_collector->findRecord(prop.info);
+            if (!record)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Patch part {} to apply on merge is absent in the catalog snapshot", prop.name);
+            assignment.applied_patches.push_back(record->part_uuid);
+            assignment.estimated_bytes += record->bytes;
+            result_info.mutation = std::max(result_info.mutation, prop.info.getDataVersion());
+        }
+        if (!result_info.isPatch())
+            assignment.result_data_version = static_cast<UInt64>(result_info.getDataVersion());
+    }
     ++result_info.level;
     assignment.result_part_name = result_info.getPartNameV1();
     /// Small merges first (design section 8.5).
@@ -1824,6 +1879,62 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
     return assignment;
 }
 
+std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::selectObsoletePatches(
+    const SharedCatalog::CatalogState & state, const SharedCatalog::MergeQueueUsage & usage) const
+{
+    using namespace SharedCatalog;
+
+    if (!(*getSettings())[MergeTreeSetting::remove_unused_patch_parts] || shutting_down.load(std::memory_order_acquire))
+        return std::nullopt;
+
+    /// The first patch partition, by name, that has a patch part nothing needs, and all such patch parts of it.
+    MapWithMemoryTracking<String, UInt64> min_data_versions;
+    MapWithMemoryTracking<String, VectorWithMemoryTracking<const CatalogPartRecord *>> patches;
+    for (const auto & [part_uuid, record] : state.activeParts())
+    {
+        if (record.kind == CatalogPartKind::Regular)
+        {
+            auto & min_version = min_data_versions.emplace(record.partition_id, record.data_version).first->second;
+            min_version = std::min(min_version, record.data_version);
+        }
+        else if (!usage.sources.contains(part_uuid) && !usage.applied_patches.contains(part_uuid))
+        {
+            patches[record.partition_id].push_back(&record);
+        }
+    }
+
+    for (const auto & [partition_id, records] : patches)
+    {
+        if (merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
+            continue;
+        MergeAssignment assignment;
+        assignment.type = MergeAssignmentType::DropPatches;
+        for (const auto * record : records)
+        {
+            /// A part committed later has a higher data version than every patch part of this state, or is made of the parts
+            /// of this state: once every part has the update, every later one does.
+            const auto min_version = min_data_versions.find(basePartitionIdOf(*record));
+            if (min_version != min_data_versions.end() && min_version->second < record->data_version)
+                continue;
+            if (assignment.source_parts.empty())
+            {
+                assignment.partition_id = partition_id;
+                assignment.base_partition_id = basePartitionIdOf(*record);
+                assignment.bucket = record->bucket;
+                assignment.result_part_name = catalogPartInfoFromRecord(*record).getPartNameV1();
+            }
+            else if (assignment.bucket != record->bucket)
+                continue;
+            assignment.source_parts.push_back(record->part_uuid);
+            if (assignment.source_parts.size() >= (*getSettings())[MergeTreeSetting::max_parts_per_commit])
+                break;
+        }
+        if (!assignment.source_parts.empty())
+            return assignment;
+    }
+    return std::nullopt;
+}
+
 SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSchedulerRound(
     const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
 {
@@ -1838,13 +1949,16 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
     const CatalogState state = tailer->stateSnapshot();
     const auto scheduler_fence = zkutil::makeCheckRequest(candidate_path, -1);
 
-    const auto selector = [&](const CatalogState & selection_state, const SetWithMemoryTracking<UUID> & queued_sources) -> std::optional<MergeAssignment>
+    const auto selector = [&](const CatalogState & selection_state, const MergeQueueUsage & queue_usage) -> std::optional<MergeAssignment>
     {
         std::lock_guard lock(currently_merging_mutex);
-        SetWithMemoryTracking<UUID> excluded = queued_sources;
-        excluded.insert(currently_merging_parts.begin(), currently_merging_parts.end());
+        MergeQueueUsage usage = queue_usage;
+        usage.sources.insert(currently_merging_parts.begin(), currently_merging_parts.end());
+        /// The patch parts that nothing needs any more first: every query and merge of the partition loads them.
+        if (auto obsolete = selectObsoletePatches(selection_state, usage))
+            return obsolete;
         auto selected = selectMergeAssignment(
-            metadata_snapshot, selection_state, excluded, /*aggressive=*/ false, /*partition_id=*/ {}, /*final=*/ false,
+            metadata_snapshot, selection_state, usage, /*aggressive=*/ false, /*partition_id=*/ {}, /*final=*/ false,
             /*optimize_skip_merged_partitions=*/ false);
         if (!selected)
         {
@@ -1854,10 +1968,10 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         return std::move(*selected);
     };
 
-    const auto mutation_selector = [&](const CatalogState & selection_state, const SetWithMemoryTracking<UUID> & queued_sources)
+    const auto mutation_selector = [&](const CatalogState & selection_state, const MergeQueueUsage & queue_usage)
     {
         std::lock_guard lock(currently_merging_mutex);
-        SetWithMemoryTracking<UUID> excluded = queued_sources;
+        SetWithMemoryTracking<UUID> excluded = queue_usage.sources;
         excluded.insert(currently_merging_parts.begin(), currently_merging_parts.end());
         return selectMutationAssignment(selection_state, excluded);
     };
@@ -1874,9 +1988,20 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
 
     auto round = merge_scheduler->runRound(
         *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
-        (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, max_mutations_in_queue);
+        (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, max_mutations_in_queue,
+        [this] { return catalogStateAtTip(); });
     updateMergeQueueDepth(round.queued);
     return round;
+}
+
+SharedCatalog::CatalogState StorageSharedCatalogMergeTree::catalogStateAtTip() const
+{
+    auto & catalog_tailer = getTailer();
+    const auto status = catalog_tailer.syncAndApplyToTip();
+    if (status != SharedCatalog::CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {})",
+            getStorageID().getNameForLogs(), static_cast<int>(status));
+    return catalog_tailer.stateSnapshot();
 }
 
 void StorageSharedCatalogMergeTree::updateMergeQueueDepth(size_t queued) const
@@ -1957,7 +2082,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         LOG_DEBUG(log, "Not claiming merge assignment {}: {}", queued.name, *reason);
         return nullptr;
     }
-    if (assignment.writesNoData())
+    if (assignment.dropsExpiredParts())
     {
         /// A whole-part TTL drop removes rows without reading them: every source's rows TTL must have expired by the
         /// clock of this node too (the scheduler judged it by its own). Not yet: claim it later.
@@ -1985,23 +2110,27 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
 
     try
     {
+        /// From the working set, or cold (a bucket this node does not serve).
+        const auto get_part = [&](const UUID & part_uuid) -> DataPartPtr
+        {
+            const CatalogPartRecord * record = state.findActivePart(part_uuid);
+            if (!record)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of merge assignment {} is not active", part_uuid, queued.name);
+            DataPartPtr part = getPartIfExists(catalogPartInfoFromRecord(*record), {DataPartState::Active});
+            if (part && part->uuid == record->part_uuid)
+                return part;
+            auto cold_part = loadPartFromCatalog(*record);
+            cold_part->setState(DataPartState::Active);
+            return cold_part;
+        };
         DataPartsVector source_parts;
         source_parts.reserve(assignment.source_parts.size());
         for (const auto & source : assignment.source_parts)
-        {
-            const CatalogPartRecord * record = state.findActivePart(source);
-            if (!record)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Source part {} of merge assignment {} is not active", source, queued.name);
-            const auto info = catalogPartInfoFromRecord(*record);
-            DataPartPtr part = getPartIfExists(info, {DataPartState::Active});
-            if (!part || part->uuid != record->part_uuid)
-            {
-                auto cold_part = loadPartFromCatalog(*record);
-                cold_part->setState(DataPartState::Active);
-                part = std::move(cold_part);
-            }
-            source_parts.push_back(std::move(part));
-        }
+            source_parts.push_back(get_part(source));
+        DataPartsVector patch_parts;
+        patch_parts.reserve(assignment.applied_patches.size());
+        for (const auto & patch : assignment.applied_patches)
+            patch_parts.push_back(get_part(patch));
 
         auto future_part = std::make_shared<FutureMergedMutatedPart>();
         MutationCommandsConstPtr mutation_commands;
@@ -2016,19 +2145,33 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
             mutation_commands = getCommandsToMutate(state, source_record, assignment.mutation_version, mutation_versions);
             source_blobsets = source_record.blobsets;
 
+            /// The updates before the mutation, as of the same state as the commands (work item `P2.8`). No patch part spans
+            /// the version of a pending mutation.
+            for (const auto & [part_uuid, record] : state.activeParts())
+            {
+                if (record.kind == CatalogPartKind::Patch && basePartitionIdOf(record) == assignment.base_partition_id
+                    && record.data_version > source_record.data_version && record.data_version < assignment.mutation_version)
+                    patch_parts.push_back(get_part(part_uuid));
+            }
+
             const DataPartPtr & source = source_parts.front();
             future_part->part_info = source->info;
             future_part->part_info.mutation = static_cast<Int64>(assignment.mutation_version);
             future_part->name = source->getNewName(future_part->part_info);
             future_part->part_format = source->getFormat();
             future_part->parts = std::move(source_parts);
+            future_part->patch_parts = std::move(patch_parts);
         }
         else
         {
             future_part->merge_type = assignment.merge_type;
-            future_part->assign(std::move(source_parts), /*patch_parts_=*/ {}, ProjectionDescriptionRawPtr{nullptr});
+            future_part->assign(std::move(source_parts), std::move(patch_parts), ProjectionDescriptionRawPtr{nullptr});
             future_part->final = assignment.final;
         }
+        /// The scheduler planned merges of patch parts around this data version.
+        if (assignment.result_data_version && future_part->part_info.getDataVersion() != static_cast<Int64>(assignment.result_data_version))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The result {} of merge assignment {} has data version {}, planned {}",
+                future_part->name, queued.name, future_part->part_info.getDataVersion(), assignment.result_data_version);
         future_part->part_format.storage_type = MergeTreeDataPartStorageType::FromManifest;
         future_part->path = getRelativeDataPath() + "/" + future_part->name;
         future_part->uuid = UUIDHelpers::generateV4();
@@ -2044,6 +2187,7 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         entry->source_blobsets = std::move(source_blobsets);
         entry->basis = assignment.commitBasis();
         entry->source_uuids = assignment.source_parts;
+        entry->applied_patches = assignment.applied_patches;
         entry->base_partition_id = assignment.base_partition_id;
         entry->bucket = assignment.bucket;
         entry->scheduler_candidate_path = candidate_path;
@@ -2334,7 +2478,8 @@ bool StorageSharedCatalogMergeTree::merge(
             syncWorkingSetToCatalogTip();
 
         auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, local_context, "StorageSharedCatalogMergeTree::merge")();
-        const QueuedMergeAssignments queue = listMergeQueue(*zookeeper, *catalog_paths);
+        int32_t queue_version = 0;
+        const QueuedMergeAssignments queue = listMergeQueue(*zookeeper, *catalog_paths, &queue_version);
         auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, false);
         StorageMetadataPtr metadata_snapshot = metadata_snapshot_handle;
 
@@ -2344,7 +2489,7 @@ bool StorageSharedCatalogMergeTree::merge(
             const QueuedMergeAssignment * existing = nullptr;
             for (const auto & queued : queue)
             {
-                if ((partition_id.empty() || queued.assignment.partition_id == partition_id) && !queued.assignment.isMutationWaitingForRetry())
+                if ((partition_id.empty() || queued.assignment.isInPartition(partition_id)) && !queued.assignment.isMutationWaitingForRetry())
                 {
                     existing = &queued;
                     break;
@@ -2369,26 +2514,35 @@ bool StorageSharedCatalogMergeTree::merge(
 
         if (!merge_entry)
         {
+            /// After the queue was listed, as in a round of the scheduler (`MergeScheduler::needsStateAtTip`).
+            if (MergeScheduler::needsStateAtTip(getTailer().stateSnapshot()))
+                catalogStateAtTip();
             std::unique_lock lock(currently_merging_mutex);
             const CatalogState state = getTailer().stateSnapshot();
-            SetWithMemoryTracking<UUID> excluded = MergeScheduler::queuedSources(queue);
-            excluded.insert(currently_merging_parts.begin(), currently_merging_parts.end());
+            MergeQueueUsage usage = MergeScheduler::usageOf(queue);
+            usage.sources.insert(currently_merging_parts.begin(), currently_merging_parts.end());
+
+            bool partition_busy = false;
+            bool patches_busy = false;
+            for (const auto & queued : queue)
+                partition_busy |= queued.assignment.isInPartition(partition_id) && !queued.assignment.isMutationWaitingForRetry();
+            for (const auto & uuid : usage.sources)
+            {
+                const auto * record = state.findActivePart(uuid);
+                if (!record || basePartitionIdOf(*record) != partition_id)
+                    continue;
+                patches_busy |= record->kind == CatalogPartKind::Patch;
+                partition_busy |= currently_merging_parts.contains(uuid);
+            }
 
             auto selected = selectMergeAssignment(
-                metadata_snapshot, state, excluded, aggressive, partition_id, final, optimize_skip_merged_partitions);
-            if (!selected)
+                metadata_snapshot, state, usage, aggressive, partition_id, final, optimize_skip_merged_partitions);
+            /// A merge of the whole partition applies every update of it: it waits for the patch parts that are being merged.
+            const bool waits_for_patches = final && selected && patches_busy;
+            if (!selected || waits_for_patches)
             {
-                bool partition_busy = false;
-                for (const auto & queued : queue)
-                    partition_busy |= queued.assignment.partition_id == partition_id && !queued.assignment.isMutationWaitingForRetry();
-                for (const auto & uuid : currently_merging_parts)
-                {
-                    const auto * record = state.findActivePart(uuid);
-                    partition_busy |= record && record->partition_id == partition_id;
-                }
-
                 if (final && !partition_id.empty() && partition_busy
-                    && selected.error().reason != SelectMergeFailure::Reason::NOTHING_TO_MERGE)
+                    && (waits_for_patches || selected.error().reason != SelectMergeFailure::Reason::NOTHING_TO_MERGE))
                 {
                     /// Wait for the merges of the partition that run here or are claimed elsewhere, as `MergeTree` does.
                     if (waiting.elapsedMilliseconds() >= static_cast<UInt64>(timeout.count()))
@@ -2415,9 +2569,13 @@ bool StorageSharedCatalogMergeTree::merge(
                 return selected.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE;
             }
 
-            selected->deduplicate = deduplicate;
-            selected->deduplicate_by_columns = deduplicate_by_columns;
-            selected->cleanup = cleanup;
+            /// `DEDUPLICATE` and `CLEANUP` are about the rows of the table, not about those of patch parts.
+            if (!isPatchPartitionId(selected->partition_id))
+            {
+                selected->deduplicate = deduplicate;
+                selected->deduplicate_by_columns = deduplicate_by_columns;
+                selected->cleanup = cleanup;
+            }
             selected->setBasis(state);
             lock.unlock();
 
@@ -2431,10 +2589,10 @@ bool StorageSharedCatalogMergeTree::merge(
                         getStorageID().getNameForLogs());
                 }
 
-                Strings names;
+                std::optional<Strings> names;
                 try
                 {
-                    names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*leader_candidate, -1), {*selected});
+                    names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*leader_candidate, -1), queue_version, {*selected});
                 }
                 catch (const Exception & e)
                 {
@@ -2443,15 +2601,22 @@ bool StorageSharedCatalogMergeTree::merge(
                     throw;
                 }
 
-                if (!wait_for_queued_assignment(*zookeeper, names.at(0)))
+                /// Another assignment came in meanwhile: wait for it, or select again.
+                if (!names)
+                    continue;
+
+                if (!wait_for_queued_assignment(*zookeeper, names->at(0)))
                     return false;
                 syncWorkingSetToCatalogTip();
                 return true;
             }
 
             /// `M-ASSIGN` in the leader role, then the claim of the new assignment.
-            const auto names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*candidate, -1), {*selected});
-            const QueuedMergeAssignment queued{.name = names.at(0), .version = 0, .assignment = std::move(*selected)};
+            const auto names = assignMerges(*zookeeper, *catalog_paths, zkutil::makeCheckRequest(*candidate, -1), queue_version, {*selected});
+            /// Another assignment came in meanwhile: list the queue and select again.
+            if (!names)
+                continue;
+            const QueuedMergeAssignment queued{.name = names->at(0), .version = 0, .assignment = std::move(*selected)};
             merge_entry = claimMergeAssignment(queued, *candidate, local_context, /*cancel_on_failure=*/ true);
             /// The background executor claimed it first: the next round waits for it (`FINAL`) or selects again.
             if (!merge_entry)

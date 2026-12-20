@@ -312,8 +312,9 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     PartitionActionBlocker blocker;
     auto block_p2 = blocker.cancelForPartition("2");
 
-    SetWithMemoryTracking<UUID> merging{p3_merging.part_uuid};
-    auto pred = std::make_shared<SharedCatalogMergePredicate>(state, merging, &blocker);
+    MergeQueueUsage usage;
+    usage.sources.insert(p3_merging.part_uuid);
+    auto pred = std::make_shared<SharedCatalogMergePredicate>(state, usage, &blocker);
     SharedCatalogPartsCollector collector(state, pred);
 
     auto metadata = makeMetadata(/*with_rows_ttl=*/true);

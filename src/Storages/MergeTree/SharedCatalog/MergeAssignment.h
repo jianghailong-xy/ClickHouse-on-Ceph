@@ -8,6 +8,8 @@
 #include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
 
 #include <Common/Logger.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Core/Names.h>
@@ -27,6 +29,8 @@ enum class MergeAssignmentType : UInt8
     /// Mutates one part (work item `P2.6`).
     Mutate,
     Ttl,
+    /// Removes patch parts that are applied to every part of their base partition (work item `P2.8`); writes no data.
+    DropPatches,
 };
 
 std::string_view toString(MergeAssignmentType type);
@@ -53,6 +57,13 @@ struct MergeAssignment
     /// The name of the planned result part; informational (the worker derives the name from the sources again).
     String result_part_name;
     VectorWithMemoryTracking<UUID> source_parts;
+    /// For `MERGE` and `TTL` (work item `P2.8`): the patch parts that the merge applies to its sources. They stay active,
+    /// and the commit checks that they still are (protocol section 7.2). A mutation applies every patch below its version
+    /// that is active when it is claimed.
+    VectorWithMemoryTracking<UUID> applied_patches;
+    /// The data version of the result, and 0 for an assignment that writes no data or merges patch parts. The scheduler
+    /// plans no merge of patch parts that spans the data version a queued assignment is going to create.
+    UInt64 result_data_version = 0;
 
     /// The basis: the scheduler's applied position and the versions in its applied state at that position.
     UInt64 basis_position = 0;
@@ -102,10 +113,14 @@ struct MergeAssignment
     /// A mutation that failed and is not being executed. It may fail for a long time, so merges do not wait for it.
     bool isMutationWaitingForRetry() const { return type == MergeAssignmentType::Mutate && !isClaimed() && attempts > 0; }
 
-    /// A whole-part TTL drop (work item `P5.2`): a `TTL` assignment of merge type `TTLDrop`, which writes no data. Its
-    /// claim has no blobset (`M-CLAIM` without `M-INTENT`, protocol section 11.5), and its commit is `M-PART-DROP` with
-    /// the removal of the assignment (protocol section 7.3).
-    bool writesNoData() const { return type == MergeAssignmentType::Ttl && merge_type == MergeType::TTLDrop; }
+    /// Whether it changes the base partition `id`, or merges or drops patch parts of it (work item `P2.8`).
+    bool isInPartition(const String & id) const { return partition_id == id || base_partition_id == id; }
+    /// A whole-part TTL drop (work item `P5.2`): a `TTL` assignment of merge type `TTLDrop`.
+    bool dropsExpiredParts() const { return type == MergeAssignmentType::Ttl && merge_type == MergeType::TTLDrop; }
+    /// A whole-part TTL drop, or a drop of patch parts that nothing needs any more (work item `P2.8`). The claim has no
+    /// blobset (`M-CLAIM` without `M-INTENT`, protocol section 11.5), and the commit is `M-PART-DROP` with the removal of
+    /// the assignment (protocol section 7.3).
+    bool writesNoData() const { return dropsExpiredParts() || type == MergeAssignmentType::DropPatches; }
     bool isOwnedBy(const NodeOwner & process) const;
 };
 
@@ -129,24 +144,49 @@ struct QueuedMergeAssignment
 
 using QueuedMergeAssignments = VectorWithMemoryTracking<QueuedMergeAssignment>;
 
+/// What the assignments of the queue, and the merges executing on this node, use or are going to create (work item `P2.8`):
+/// the selection of a new assignment must not conflict with it.
+struct MergeQueueUsage
+{
+    /// The sources: no other assignment may use them, and a merge may not apply a patch part among them.
+    SetWithMemoryTracking<UUID> sources;
+    /// The patch parts that queued merges apply. Several merges may apply the same patch part, but it must be neither
+    /// merged nor dropped meanwhile.
+    SetWithMemoryTracking<UUID> applied_patches;
+    /// By base partition: the data versions that the results of queued assignments are going to have.
+    MapWithMemoryTracking<String, SetWithMemoryTracking<UInt64>> result_data_versions;
+    /// Parts that the scheduler does not merge for another reason (`max_merge_attempts`). A merge may apply them.
+    SetWithMemoryTracking<UUID> skipped;
+
+    void add(const MergeAssignment & assignment);
+};
+
 /// The sequence number of an assignment name, or nullopt for a name that is not `assignment-<digits>`.
 std::optional<UInt64> parseAssignmentSequence(std::string_view name);
 
 /// Lists `T/merges/queue` after `sync` and reads every assignment, ordered by sequence number. An assignment removed
-/// between the listing and its read is skipped. Throws `CORRUPTED_DATA` on a malformed name or record.
-QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
+/// between the listing and its read is skipped. Throws `CORRUPTED_DATA` on a malformed name or record. `queue_version`, if
+/// not null, receives the data version of `T/merges/queue` as of the listing, which `assignMerges` requires.
+QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, int32_t * queue_version = nullptr);
 
 /// Reads one assignment after `sync`; nullopt if it does not exist.
 std::optional<QueuedMergeAssignment> readMergeAssignment(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, const String & name);
 
 /// `M-ASSIGN` (protocol section 11.5), by the scheduler leader: `SCHED-FENCE` (`scheduler_fence`, a `check` of the
-/// leader's own candidate), then one `create-seq T/merges/queue/assignment-` per assignment, in one `multi`. Returns
-/// the names created. Throws `ABORTED` if the fence fails (the leadership is lost). An unknown outcome propagates: the
-/// next round lists the queue, and a duplicate assignment is harmless and cancelled (protocol section 3.7).
-Strings assignMerges(
+/// leader's own candidate), `set T/merges/queue v<queue_version>`, then one `create-seq T/merges/queue/assignment-` per
+/// assignment, in one `multi`. Returns the names created. Throws `ABORTED` if the fence fails (the leadership is lost). An
+/// unknown outcome propagates: the next round lists the queue, and a duplicate assignment is harmless and cancelled
+/// (protocol section 3.7).
+///
+/// `queue_version` is the version of the queue as of the listing (`listMergeQueue`) that the assignments were planned
+/// against (work item `P2.8`). If it moved, another planner (`OPTIMIZE`, a round) assigned meanwhile and the plans may
+/// conflict in a way that no check of their commits sees: a merge that applies a patch part, and a merge of that patch part
+/// with a later one. Nothing is assigned then and nullopt is returned; the caller lists the queue and plans again.
+std::optional<Strings> assignMerges(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
     const Coordination::RequestPtr & scheduler_fence,
+    int32_t queue_version,
     const VectorWithMemoryTracking<MergeAssignment> & assignments);
 
 /// `M-CANCEL` (protocol section 11.5), by the scheduler leader: `SCHED-FENCE`, `remove T/merges/queue/{a} v{x}`.

@@ -124,8 +124,9 @@ DropCommit::DropCommit(DropCommitRequest request_, ZooKeeperGetter get_zookeeper
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Only the local executor of an assignment drops parts in the scheduler's role");
         if (request.replace_kind != CatalogReplaceKind::DropPart && request.replace_kind != CatalogReplaceKind::Ttl)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop is of kind drop_part or ttl");
-        if ((request.replace_kind == CatalogReplaceKind::Ttl) != request.assignment_name.has_value())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop has kind ttl if and only if it executes an assignment");
+        /// An assignment of kind drop_part removes patch parts that nothing needs any more (work item `P2.8`).
+        if (request.replace_kind == CatalogReplaceKind::Ttl && !request.assignment_name)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A part-level drop of kind ttl executes an assignment");
         std::sort(request.assignment_partitions.begin(), request.assignment_partitions.end());
         request.assignment_partitions.erase(
             std::unique(request.assignment_partitions.begin(), request.assignment_partitions.end()), request.assignment_partitions.end());

@@ -215,7 +215,7 @@ bool MergeSharedCatalogTask::executeStep()
             try
             {
                 if (dropsWholeParts())
-                    finishTTLDrop();
+                    finishPartsDrop();
                 else
                     finish();
                 state = State::SUCCESS;
@@ -280,11 +280,11 @@ void MergeSharedCatalogTask::prepare()
 
     if (!merge_entry->claim)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge of {} has no claimed assignment", future_part->name);
-    /// A whole-part TTL drop writes nothing: no blobset, no `MergeTask` (work item `P5.2`).
+    /// A drop of whole parts writes nothing: no blobset, no `MergeTask` (work items `P5.2`, `P2.8`).
     if (dropsWholeParts())
     {
         if (merge_entry->claim->blobset)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The whole-part TTL drop {} was claimed with a blobset", merge_entry->claim->name);
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The part drop {} was claimed with a blobset", merge_entry->claim->name);
         return;
     }
 
@@ -421,7 +421,7 @@ void MergeSharedCatalogTask::finish()
         /// The TTL removed every row: drop the sources instead of adding an empty part (protocol section 7.3; upstream
         /// adds the empty part and removes it later, `clearEmptyParts`). The blobset holds only the empty part and is
         /// abandoned after the commit: no part refers to it (rule R1).
-        const UInt64 position = commitTTLDrop();
+        const UInt64 position = commitPartsDrop();
         LOG_DEBUG(log, "The TTL merge of {} removed every row: committed M-PART-DROP of its {} sources at catalog position {}",
             future_part->name, merge_entry->source_uuids.size(), position);
 
@@ -463,7 +463,7 @@ void MergeSharedCatalogTask::finish()
     record.part_uuid = result_part_uuid;
     record.partition_id = new_part->info.getPartitionId();
     record.bucket = merge_entry->bucket;
-    record.kind = CatalogPartKind::Regular;
+    record.kind = new_part->info.isPatch() ? CatalogPartKind::Patch : CatalogPartKind::Regular;
     record.has_explicit_range = true;
     record.min_block = static_cast<UInt64>(new_part->info.min_block);
     record.max_block = static_cast<UInt64>(new_part->info.max_block);
@@ -472,11 +472,14 @@ void MergeSharedCatalogTask::finish()
     /// `data_version == min_block`), whereas `max(source.data_version)` would synthesize a bogus mutation suffix.
     record.data_version = static_cast<UInt64>(new_part->info.getDataVersion());
     /// A mutation may keep files of the source as an older metadata version defines them, and then also keeps that version.
-    record.metadata_version = static_cast<UInt64>(mutate_task ? new_part->getMetadataVersion() : metadata_snapshot->getMetadataVersion());
+    /// A merged patch part has the version of its oldest source (`MergeTreeDataMergerMutator::mergePartsToTemporaryPart`).
+    const bool own_metadata_version = mutate_task || new_part->info.isPatch();
+    record.metadata_version = static_cast<UInt64>(own_metadata_version ? new_part->getMetadataVersion() : metadata_snapshot->getMetadataVersion());
     record.layout_version = merge_entry->basis.layout_version;
     record.rows = new_part->rows_count;
     record.bytes = new_part->getBytesOnDisk();
-    SharedCatalogPartsCollector::fillCatalogTTLFields(record, *new_part, *metadata_snapshot);
+    if (!new_part->info.isPatch())
+        SharedCatalogPartsCollector::fillCatalogTTLFields(record, *new_part, *metadata_snapshot);
     for (const auto & [projection_name, _] : new_part->getProjectionParts())
         record.projections.push_back(projection_name);
     record.storage_type = CatalogPartStorageType::PlainObject;
@@ -509,6 +512,7 @@ void MergeSharedCatalogTask::finish()
         .basis = merge_entry->basis,
         .commit_id = UUIDHelpers::generateV4(),
         .source_parts = merge_entry->source_uuids,
+        .applied_patches = merge_entry->applied_patches,
         .base_partition_id = merge_entry->base_partition_id,
         .result_part = std::move(record),
         .replace_kind = mutate_task ? CatalogReplaceKind::Mutate
@@ -587,7 +591,7 @@ bool MergeSharedCatalogTask::dropsWholeParts() const
     return merge_entry && merge_entry->claim && merge_entry->claim->assignment.writesNoData();
 }
 
-UInt64 MergeSharedCatalogTask::commitTTLDrop()
+UInt64 MergeSharedCatalogTask::commitPartsDrop()
 {
     using namespace SharedCatalog;
 
@@ -596,7 +600,8 @@ UInt64 MergeSharedCatalogTask::commitTTLDrop()
     auto & tailer = storage.getTailer();
 
     /// Protocol section 7.3 with the assignment: the parts' records removed at version 0, the fences of the
-    /// assignment's basis checked (not bumped), the assignment removed, `REPLACE_PARTS {kind: ttl}` without a result.
+    /// assignment's basis checked (not bumped), the assignment removed, `REPLACE_PARTS {kind: ttl}` without a result, or
+    /// `{kind: drop_part}` for patch parts.
     DropCommitRequest request;
     request.kind = DropCommitRequest::Kind::Parts;
     request.root = node.root();
@@ -610,7 +615,8 @@ UInt64 MergeSharedCatalogTask::commitTTLDrop()
     request.assignment_partitions = {merge_entry->base_partition_id};
     if (!merge_entry->scheduler_candidate_path.empty())
         request.scheduler_candidate_path = merge_entry->scheduler_candidate_path;
-    request.replace_kind = CatalogReplaceKind::Ttl;
+    request.replace_kind = merge_entry->claim->assignment.type == MergeAssignmentType::DropPatches
+        ? CatalogReplaceKind::DropPart : CatalogReplaceKind::Ttl;
 
     DropCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
     const auto result = commit.run();
@@ -621,17 +627,18 @@ UInt64 MergeSharedCatalogTask::commitTTLDrop()
     if (wait != CatalogWaitResult::Reached)
     {
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-            "The TTL drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            "The part drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
             storage.getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
     }
     storage.syncWorkingSet();
     return result.position;
 }
 
-void MergeSharedCatalogTask::finishTTLDrop()
+void MergeSharedCatalogTask::finishPartsDrop()
 {
-    const UInt64 position = commitTTLDrop();
-    LOG_DEBUG(log, "Committed the whole-part TTL drop of {} parts ({}) of table {} at catalog position {}",
+    const UInt64 position = commitPartsDrop();
+    LOG_DEBUG(log, "Committed the {} of {} parts ({}) of table {} at catalog position {}",
+        merge_entry->claim->assignment.type == SharedCatalog::MergeAssignmentType::DropPatches ? "drop" : "whole-part TTL drop",
         merge_entry->source_uuids.size(), future_part->name, storage.getStorageID().getNameForLogs(), position);
     if (!std::exchange(part_log_written, true))
         write_part_log({});

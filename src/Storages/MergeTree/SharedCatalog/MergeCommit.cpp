@@ -67,6 +67,11 @@ MergeCommit::MergeCommit(MergeCommitRequest request_, ZooKeeperGetter get_zookee
             if (src_uuid == UUIDHelpers::Nil || !seen.insert(src_uuid).second)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit has nil or duplicate source part {}", toString(src_uuid));
         }
+        for (const auto & patch_uuid : request.applied_patches)
+        {
+            if (patch_uuid == UUIDHelpers::Nil || !seen.insert(patch_uuid).second)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit has nil or duplicate applied patch part {}", toString(patch_uuid));
+        }
     }
     if (request.base_partition_id.empty() || isPatchPartitionId(request.base_partition_id))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit requires a non-empty base partition id, got '{}'", request.base_partition_id);
@@ -137,6 +142,8 @@ void MergeCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     /// 4. For each source part: `remove T/parts/{s_i} v0`.
     for (const auto & src_uuid : request.source_parts)
         add(zkutil::makeRemoveRequest(request.paths.part(src_uuid), 0), OpKind::SourcePartRemove);
+    for (const auto & patch_uuid : request.applied_patches)
+        add(zkutil::makeCheckRequest(request.paths.part(patch_uuid), 0), OpKind::AppliedPatchCheck);
 
     /// 5. With an assignment: `remove T/merges/queue/{a}`.
     if (request.assignment_name)
@@ -430,6 +437,13 @@ MergeCommitResult MergeCommit::run()
                 if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZBADVERSION)
                     return failDefinitively(ErrorCodes::ABORTED, fmt::format(
                         "Source part record `{}` is no longer active ({}): consumed, dropped, or detached after merge basis {}",
+                        failed_path, code, request.basis.position));
+                break;
+
+            case OpKind::AppliedPatchCheck:
+                if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZBADVERSION)
+                    return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                        "The applied patch part record `{}` is no longer active ({}): merged or dropped after merge basis {}",
                         failed_path, code, request.basis.position));
                 break;
 

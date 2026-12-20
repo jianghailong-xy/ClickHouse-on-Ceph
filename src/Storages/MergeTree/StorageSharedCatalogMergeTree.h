@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 
 
 namespace DB
@@ -21,6 +22,7 @@ namespace DB
 
 namespace SharedCatalog
 {
+struct BucketMap;
 class BucketMapHolder;
 class CatalogLeaderElection;
 class CatalogNode;
@@ -217,8 +219,12 @@ public:
     std::vector<MergeTreeMutationStatus> getMutationsStatus() const override;
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
 
-    /// Patch parts are work item `P2.8`.
-    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
+    /// A lightweight update (work item `P2.8`, design section 9.3), in `StorageSharedCatalogMergeTreeUpdates.cpp`. The update
+    /// is computed from the catalog at one position `P` and committed as patch parts of the version `2P + 1`, one per
+    /// partition, in one `multi` (`M-PATCH`), which fails if another update, a range drop or a mutation of the partitions
+    /// was committed after `P`: then the update is computed again at a new `P`. So it is executed here, until it is
+    /// committed, and the returned pipeline is empty.
+    QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
 
     CursorPromotersMap buildPromoters() override;
 
@@ -256,6 +262,7 @@ public:
 
 private:
     friend class SharedCatalogMergeTreeSink;
+    friend class SharedCatalogMergeTreeSinkPatch;
     friend class MergeSharedCatalogTask;
 
     /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
@@ -299,14 +306,27 @@ private:
     /// position and map.
     void syncWorkingSet();
 
+    /// The change that `syncWorkingSet` makes: brings the working set to `state`, at or after its position, and to `map`.
+    /// Returns whether parts were removed; the caller then calls `removeOutdatedPartsAfterSync` without the lock. Called
+    /// under `working_set_mutex`.
+    bool bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map);
+    void removeOutdatedPartsAfterSync();
+
+    /// The applied state after `sync` and applying the log to its tip. Throws `TABLE_IS_READ_ONLY` if the applier stopped.
+    SharedCatalog::CatalogState catalogStateAtTip() const;
+
     /// Builds the working set when it was never built (catching up with the log first), then brings it to the applied
     /// position. Throws `TABLE_IS_READ_ONLY` while the applier is not running (truncated log, purge, fail-closed stop).
     void syncWorkingSetForQuery();
 
     /// Waits until the node has applied `scmt_min_catalog_version`, pins the applied position for the query and brings
     /// the working set to at least that position, then captures the parts of the working set in a storage snapshot
-    /// that holds the pin and a bucket map lease.
-    StorageSnapshotPtr createPinnedStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
+    /// that holds the pin and a bucket map lease. With `snapshot_state`, the parts and the mutations of the snapshot are
+    /// those of exactly one applied state, which is returned there: a lightweight update (work item `P2.8`) commits against
+    /// the position its data was read at.
+    StorageSnapshotPtr createPinnedStorageSnapshot(
+        const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context,
+        std::optional<SharedCatalog::CatalogState> * snapshot_state = nullptr);
 
     /// Removes the registration from the node's registry, waiting until the registry thread no longer uses it, and
     /// removes the reader node (`M-READER-UNREGISTER`). Called by `shutdown` and the destructor.
@@ -365,19 +385,26 @@ private:
     std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context);
 
     /// The selectors of `src/Storages/MergeTree/Compaction/` over the applied catalog state `state` (work item `P2.2`,
-    /// design section 8.2): chooses one merge among the active parts not in `excluded` (the sources of the assignments in
-    /// the queue and of the merges executing on this node), with `SharedCatalogPartsCollector` and
-    /// `SharedCatalogMergePredicate`, which forbids merging across a pending mutation version. With an empty
+    /// design section 8.2): chooses one merge among the active parts that does not conflict with `usage` (of the assignments
+    /// in the queue and of the merges executing on this node), with `SharedCatalogPartsCollector` and
+    /// `SharedCatalogMergePredicate`, which forbids merging across a pending mutation version and chooses the patch parts
+    /// that the merge applies (`apply_patches_on_merge`). With an empty
     /// `partition_id`, the background selection; otherwise all parts of the partition (`OPTIMIZE`). The result has no
     /// basis yet. Called under `currently_merging_mutex`.
     std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> selectMergeAssignment(
         const StorageMetadataPtr & metadata_snapshot,
         const SharedCatalog::CatalogState & state,
-        const SetWithMemoryTracking<UUID> & excluded,
+        const SharedCatalog::MergeQueueUsage & usage,
         bool aggressive,
         const String & partition_id,
         bool final,
         bool optimize_skip_merged_partitions);
+
+    /// The patch parts of one patch partition that every part of the base partition has applied already, or whose base
+    /// partition has no parts (work item `P2.8`), as an assignment that drops them; nullopt if there are none, or if
+    /// `remove_unused_patch_parts` is off.
+    std::optional<SharedCatalog::MergeAssignment> selectObsoletePatches(
+        const SharedCatalog::CatalogState & state, const SharedCatalog::MergeQueueUsage & usage) const;
 
     /// Chooses one active part not in `excluded` with a pending mutation above its data version (work item `P2.6`), and the
     /// version to mutate it to: several pending mutations are executed at once by the rules of `MergeTree`. The result has
@@ -410,6 +437,10 @@ private:
     /// Parses the mutations pending in `state`, taking those parsed already from `getPendingMutations`.
     PendingMutationsPtr parsePendingMutations(const SharedCatalog::CatalogState & state) const;
     MutationCommandsConstPtr parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const;
+
+    /// One attempt of a lightweight update at the applied position. Returns why it has to be computed again, or an empty
+    /// string if it was committed or changes no rows.
+    String tryUpdateLightweight(const MutationCommands & commands, const ContextPtr & query_context);
 
     /// Until the mutation is done in the applied state and the working set has its result. Throws if it was killed or failed.
     void waitForMutation(UInt64 version, const String & mutation_id);
@@ -518,6 +549,9 @@ private:
     mutable std::mutex currently_merging_mutex;
     mutable std::condition_variable currently_merging_condition;
     SetWithMemoryTracking<UUID> currently_merging_parts;
+
+    /// Keeps the lightweight updates of this node from computing in vain (`updateLightweight`); never needed for correctness.
+    std::shared_timed_mutex lightweight_updates_mutex;
 
     std::atomic<bool> shutting_down{false};
     /// Assignments of this table counted in `CurrentMetrics::MergeQueueDepth`.

@@ -62,6 +62,10 @@ struct MergeSchedulerRoundResult
 ///     `max_mutations_in_queue` `MUTATE` assignments. A mutation between two attempts does not count against
 ///     `max_queue_size`, so a failing mutation cannot stop the merges of the table;
 ///
+/// With patch parts in the table (work item `P2.8`), step 4 plans on the state that `state_at_tip` returns after the queue
+/// was listed (`needsStateAtTip`), and `M-ASSIGN` fails if the queue got an assignment since the listing: then the round
+/// assigns nothing, and the next one plans again.
+///
 /// The selector is the storage's: the existing selectors of `src/Storages/MergeTree/Compaction/` over `PartProperties`
 /// built from the applied state, with `SharedCatalogPartsCollector` and `SharedCatalogMergePredicate`, which forbids
 /// merging parts across a pending mutation version.
@@ -70,9 +74,11 @@ struct MergeSchedulerRoundResult
 class MergeScheduler
 {
 public:
-    /// Chooses one merge among the active parts of `state` that are not in `excluded`, or nullopt. The returned
+    /// Chooses one merge among the active parts of `state` that does not conflict with `usage`, or nullopt. The returned
     /// assignment has its type, partitions, bucket, sources and estimates; the scheduler sets the basis.
-    using Selector = std::function<std::optional<MergeAssignment>(const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded)>;
+    using Selector = std::function<std::optional<MergeAssignment>(const CatalogState & state, const MergeQueueUsage & usage)>;
+    /// Returns the applied state at the tip of the log, after `sync`.
+    using StateAtTip = std::function<CatalogState()>;
 
     MergeScheduler(String root_, CatalogTablePaths paths_, LoggerPtr log_);
 
@@ -86,14 +92,21 @@ public:
         Int64 owner_timeout_ms,
         UInt64 max_merge_attempts = 0,
         const Selector & mutation_selector = {},
-        size_t max_mutations_in_queue = 0);
+        size_t max_mutations_in_queue = 0,
+        const StateAtTip & state_at_tip = {});
 
     /// Why the commit of `assignment` would fail definitively at the applied state `state`, or nullopt if it can still
     /// commit. Requires `state` at or after the assignment's basis.
     static std::optional<String> staleReason(const MergeAssignment & assignment, const CatalogState & state);
 
-    /// The sources of every assignment of `queue`.
-    static SetWithMemoryTracking<UUID> queuedSources(const QueuedMergeAssignments & queue);
+    /// What the assignments of `queue` use.
+    static MergeQueueUsage usageOf(const QueuedMergeAssignments & queue);
+
+    /// Whether new assignments have to be planned on the state at the tip of the log, applied after the queue was listed
+    /// (work item `P2.8`, protocol section 11.5): the table has patch parts. An assignment that is missing in the queue may
+    /// have committed, and the next plan has to see its result: a merge that applied a patch part gave its result the data
+    /// version of the patch, which a merge of patch parts must not span, and no check of the commits would notice.
+    static bool needsStateAtTip(const CatalogState & state);
 
 private:
     /// Drops a poisoned partition whose active part set at `state` is no longer the set recorded when it was excluded.

@@ -34,6 +34,8 @@ struct MergeCommitRequest
     CatalogCommitBasis basis;
     UUID commit_id;
     VectorWithMemoryTracking<UUID> source_parts;
+    /// The patch parts whose updates the result contains (work item `P2.8`): they must still be active.
+    VectorWithMemoryTracking<UUID> applied_patches = {};
     String base_partition_id;
     CatalogPartRecord result_part;
     CatalogReplaceKind replace_kind = CatalogReplaceKind::Merge;
@@ -57,7 +59,8 @@ struct MergeCommitResult
 ///  1. `COMMIT-BLOBSET(b)`: `set R/blobsets/{b} v0 {state: committed}`, `remove R/nodes/{n}/attempts/{b}`;
 ///  2. `FENCE-CHECK({q})`: `check-absent`/`check` of `T/fences/{q}` and `check T/table_fence v{t}`;
 ///  3. `LAYOUT-CHECK`: `check T/layout_version v{l}`;
-///  4. `remove T/parts/{s_i} v0` for each source part;
+///  4. `remove T/parts/{s_i} v0` for each source part; `check T/parts/{p_i} v0` for each applied patch part, so that a
+///     patch part that was dropped meanwhile (`DROP PART`) does not come back in the result;
 ///  5. (if `assignment_name` is set) `remove T/merges/queue/{a}`;
 ///  6. `ADD-PART(r, {b} ∪ R)`: `create T/parts/{r}` and `create R/blobsets/{bs}/refs/{r}`;
 ///  7. `GROUP(REPLACE_PARTS {sources, assignment, blobset: b, kind}; r)`.
@@ -84,6 +87,7 @@ private:
         TableFenceCheck,
         LayoutCheck,
         SourcePartRemove,
+        AppliedPatchCheck,
         AssignmentRemove,
         ResultPartRecord,
         ResultPartReference,
