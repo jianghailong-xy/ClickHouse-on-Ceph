@@ -1577,27 +1577,35 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
+All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1, D3, and D6 are provisional until their gates.
+Status and evidence of each: plan section 7, "Decision record".
+
 - D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
   ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
   the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
-- D2: a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
-- D3: buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
+- D2 (**accepted**): a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
+- D3 (**accepted, provisional until `P4.1`**): buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
   against logical key ranges (section 7).
-- D4: merge nodes as a `clickhouse-server` role (section 8.1).
-- D5: blob sharing tracked by blobset references with rules R1–R3 (section 5.6), instead of forbidding sharing
+- D4 (**accepted**): merge nodes as a `clickhouse-server` role (section 8.1).
+- D5 (**accepted**): blob sharing tracked by blobset references with rules R1–R3 (section 5.6), instead of forbidding sharing
   (which would make every mutation copy the whole part).
-- D6: on RADOS, part manifests and blobset journals use omap in the replicated meta pool (section 5.3), with a
+- D6 (**accepted, provisional until `P3.5`**): on RADOS, part manifests and blobset journals use omap in the replicated meta pool (section 5.3), with a
   plain-object manifest layout for S3; large small-files go to the manifest payload instead of omap values.
-- D7: default read consistency is a per-bucket snapshot; global snapshot reads are an option added in P5
+- D7 (**accepted**): default read consistency is a per-bucket snapshot; global snapshot reads are an option added in P5
   (section 5.10).
-- D8: `ALTER` of `SharedCatalogMergeTree` tables bypasses the `Replicated` database; the database stores a stub
+- D8 (**accepted**): `ALTER` of `SharedCatalogMergeTree` tables bypasses the `Replicated` database; the database stores a stub
   statement (sections 5.12, 9.2).
-- D9: the catalog requires ClickHouse Keeper (not Apache ZooKeeper), because it relies on its sequence-number and
+- D9 (**accepted**): the catalog requires ClickHouse Keeper (not Apache ZooKeeper), because it relies on its sequence-number and
   `multi` semantics (section 5.4).
-- D10: block numbers and mutation versions are `2 · seq`; odd numbers `2P + 1` are patch versions, known before
+- D10 (**accepted**): block numbers and mutation versions are `2 · seq`; odd numbers `2P + 1` are patch versions, known before
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P0.10` (decision record, 2026-12-20)
+
+- Section 12: D1-D10 are recorded as accepted, D1, D3, and D6 provisionally. No decision changes the design. The
+  record, with the evidence of each decision, is in plan section 7.
 
 ### Changes in `P0.12` (performance targets, 2026-12-20)
 

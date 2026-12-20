@@ -48,12 +48,14 @@ Exit:
       `gc_generation` bump loses data written after it (`restore_b`), which the runbook (`P6.3`) or `P1.16` closes.
 - [x] Model sources and the check configuration committed; the run is reproducible with one command.
       `utils/scmt-model/run.sh` (`P0.2`–`P0.4`).
-- [ ] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done.
+- [x] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done
+      (`P0.5`, [`max-block-number-audit.md`](max-block-number-audit.md)).
 - [ ] Keeper semantics confirmed by tests: consecutive sequence numbers in a `multi`, no numbers consumed by a
       failed `multi`, linearizable `sync`.
 - [ ] Fault-injection test plan (list of failpoints and `ZooKeeperWithFaultInjection` paths) reviewed.
 - [ ] Synthetic Keeper capacity estimate available (first data point for §6).
-- [ ] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan).
+- [x] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan):
+      [decision record](#decision-record) (`P0.10`).
 - [x] Performance baseline (`P0.11`) published ([`perf-baseline/README.md`](perf-baseline/README.md)) and performance
       targets (`P0.12`) recorded (section 7).
 
@@ -481,6 +483,43 @@ L = likelihood, I = impact (H / M / L).
 | D8 — `ALTER` bypasses the `Replicated` database; stub statement | P0 exit; confirmed after `P1.19` | Code reading of `DatabaseReplicated` digest and recovery paths; `P1.19` tests | Full statement mirrored from the catalog (R10) |
 | D9 — ClickHouse Keeper only | P0 exit | `P0.6` tests | None (the log numbering depends on it) |
 | D10 — block numbers `2 · seq`, patch versions `2P + 1` | P0 exit | `P0.5` audit result; model of the lightweight update rule with a mutation between `P` and `Q` | Alternative numbering (R11) |
+
+### Decision record (`P0.10`, signed off 2026-12-20) {#decision-record}
+
+The owner signed off D2 and D4-D10 and the provisional D3 on 2026-12-20; D1 is the owner's decision of 2026-12-04,
+confirmed in the same sign-off. "Accepted, provisional" means: accepted as the working design, with evidence of the
+gate table above still to come at the named gate, which can still change or reject it. No decision is rejected or
+changed.
+
+| Decision | Status | Evidence at sign-off | Still to come |
+|----------|--------|----------------------|---------------|
+| D1 | Accepted, provisional until the P1R exit | Owner decision of 2026-12-04: in-process C API, `rados` disk only in `-DUSE_MUSL=OFF` glibc builds, no sidecar. `P1R.1` on x86_64 (release and ASan) and the export list of a full binary ([load spike](clickhouse-on-ceph-load-spike.md)); `P1R.12` smoke tests on a release build | aarch64 run; ASan run of the RADOS tests (both open in section 2, P1R exit) |
+| D2 | Accepted | Specification reviewed (`P0.1`); model (`P0.4`): all 184 configurations as expected on 2026-12-03, adversary 5 only with the runbook rule (below) | Runbook rule in `P6.3`, or a defence in `P1.16` |
+| D3 | Accepted, provisional until `P4.1` | None of the gate evidence: the benchmark has not run. `bucket_count` = 16 is the engine default (`P1.1`) | `P4.1` report, with the decision rule fixed before the run (R6); fallback: logical ranges, `bucket_count = 1` |
+| D4 | Accepted | Review of design section 8.1; `P2.1` implemented the role | Revisit at the P2 exit with the memory footprint of an idle merge node |
+| D5 | Accepted | Model: `InvNoDeleteReachable`, `InvNoDeleteReadable`, `InvBlobsets`, `InvR1R2`, `InvNoCommitAfterAbandon` | - |
+| D6 | Accepted, provisional until `P3.5` | `P1R.4`: the omap symbols work on Reef 18.2.8 ([load spike](clickhouse-on-ceph-load-spike.md), section 8) | `P1R.13` conformance suite; omap bytes per part and read latency from `P3.5`; fallback: plain-object manifests (R8) |
+| D7 | Accepted | Review of the caveat of design section 5.10 by the owner, as the user of the system: one insert block or `REPLACE PARTITION` that spans several buckets can be partly visible | `P5.6` stays in P5 |
+| D8 | Accepted | Stub statement and recovery paths of `DatabaseReplicated`, implemented and tested in `P1.19` (`06002_scmt_replicated_database`, `test_scmt_replicated_database`; design section 13) | The `ALTER` path itself is `P2.7` |
+| D9 | Accepted | `P0.6`: `TestSequentialNumbersInMulti`, `TestFenceFeatureFlagsEnabledByDefault`, `TestSequentialNumbersAcrossCversionWrap`, `TestTryRemoveSemantics`, `TestLateRequestOfClosedSession` (10 of 10 passed on 2026-12-20) | - |
+| D10 | Accepted; the alternative numbering of R11 is not needed | [`P0.5` audit](max-block-number-audit.md), section 4: no reused path depends on consecutive or even block numbers. Model: `patch` (a mutation between `P` and `Q`), `InvBlockNumbers`, `InvRows` | - |
+
+For D2, D5 and D10, 27 model configurations were re-run on 2026-12-20 (`utils/scmt-model/run.sh`) and all gave the
+expected result; the long `updates` configuration was not among them.
+
+**Recorded with the decisions.**
+
+- Performance targets: the table below (`P0.12`).
+- Engine settings whose defaults the design did not fix (`P1.1`): `bucket_count` 16 (D3), `orphan_grace` 24 hours,
+  `blobset_owner_timeout` 10 minutes, `session_loss_query_grace` 30 seconds. `session_loss_query_grace` must stay well
+  below `old_parts_lifetime` (8 minutes by default; design section 5.9).
+- Risk R3: its early-warning signal fired for memory. `P0.9` measured 2,233 B of Keeper memory per part against the
+  trigger of 1.5 KB. `P1.25` confirms it on dedicated hardware, and the fallback of several Keeper clusters is decided
+  there.
+- `reader_position_update_interval`: by the rule of protocol specification 10.4.1, the `P0.9` numbers make the default
+  60 s instead of 30 s. **Not applied yet:** the server default is still 30 s, and the `P0.9` report and the document
+  updates (commit `d08bde85681d`, branch `p0.9-keeper-capacity`) are not on the project branch.
+- The `P0.9` throughput numbers come from a shared host and are not capacity limits.
 
 ### Performance targets (`P0.12`, recorded 2026-12-20)
 
