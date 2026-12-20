@@ -119,10 +119,15 @@ $CLICKHOUSE_CLIENT -q "DROP TABLE scmt_bg_merge SYNC"
 
 echo "-- 2. scheduler eligibility and leader election"
 # `max_bytes_to_merge_at_max_space_in_pool = 0` keeps background merges from racing explicit OPTIMIZE fault tests.
+# Pin P2.4 retry settings: randomized `max_merge_attempts` / backoff would either cancel the leftover
+# leader-lost assignment or delay its retry past the wait below, and the later races need an exact catalog `log_delta`.
 $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_merge_fi SYNC;
     CREATE TABLE scmt_merge_fi (k UInt64, p UInt8) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k
-    SETTINGS ${disk_definition}, max_bytes_to_merge_at_max_space_in_pool = 0;
+    SETTINGS ${disk_definition}, max_bytes_to_merge_at_max_space_in_pool = 0,
+        max_merge_attempts = 5,
+        merge_failure_backoff_initial_ms = 200,
+        merge_failure_backoff_max_ms = 400;
 "
 uuid=$(q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_merge_fi'")
 table_root="/clickhouse/scmt/tables/${uuid}"
@@ -293,6 +298,16 @@ echo "leader_lost: ${bg_result}, log_delta $(( $(log_entries) - entries )), rows
 assert_consumed scmt_m_merge_leader_lost
 # Re-win scheduler leadership synchronously.
 q "OPTIMIZE TABLE scmt_merge_fi PARTITION 0 FINAL"
+# The aborted partition-6 OPTIMIZE released its assignment; `M-CANCEL` needs the lost leadership, so the
+# assignment stays queued and is retried after the P2.4 backoff. Wait for that merge before the later
+# races, whose catalog `log_delta` is exact.
+p6_parts=""
+for _ in $(seq 1 600); do
+    p6_parts=$(q "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_merge_fi' AND active AND partition = '6'")
+    [ "$p6_parts" == "1" ] && break
+    sleep 0.1
+done
+[ "$p6_parts" == "1" ] || echo "FAIL: partition 6 still has ${p6_parts} parts after leader_lost retry"
 
 q "INSERT INTO scmt_merge_fi VALUES (700, 7)"
 q "INSERT INTO scmt_merge_fi VALUES (701, 7)"
