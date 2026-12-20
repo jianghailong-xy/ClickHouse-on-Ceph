@@ -156,7 +156,12 @@ echo "owner $(wait_for "field '$a1' 'owner node'" none), attempts $(field "$a1" 
 echo "the record of the owner names this process: $(node_record_names_owner)"
 
 echo "-- 4. the old owner resumes: its merge finds its lease lost and stops; the assignment is claimed again and committed once"
+# The heartbeat is written every 5 s. Until the next one lands, the scheduler still treats this node as dead and
+# reassigns a new claim of the same assignment. Wait until the node `mtime` moves, so the owner is back before the
+# paused merge resumes.
+heartbeat_mtime=$(q "SELECT mtime FROM system.zookeeper WHERE path = '/clickhouse/scmt/nodes' AND name = '${owner}'")
 q "SYSTEM DISABLE FAILPOINT scmt_node_heartbeat_skip"
+echo "heartbeat resumed: $(wait_for "q \"SELECT mtime FROM system.zookeeper WHERE path = '/clickhouse/scmt/nodes' AND name = '${owner}'\" | grep -c -v -x '${heartbeat_mtime}'" 1)"
 q "SYSTEM NOTIFY FAILPOINT scmt_merge_after_claim"
 echo "queue $(wait_for "assignments_of 1 | wc -l" 0), merged $(wait_for "parts_of 1 | cut -f 2" 1)"
 parts_of 1

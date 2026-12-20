@@ -12,6 +12,7 @@ blobset of the claim abandoned: 1
 owner none, attempts 1
 the record of the owner names this process: 1
 -- 4. the old owner resumes: its merge finds its lease lost and stops; the assignment is claimed again and committed once
+heartbeat resumed: 1
 queue 0, merged 1
 1	1
 6	21
