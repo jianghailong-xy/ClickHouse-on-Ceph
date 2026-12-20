@@ -28,6 +28,7 @@
 #include <Storages/MutationCommands.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 
 #include "config.h"
 #if CLICKHOUSE_CLOUD
@@ -99,6 +100,7 @@ BlockIO InterpreterDeleteQuery::execute()
 
     /// First check table storage for validations.
     StoragePtr table = DatabaseCatalog::instance().getTable(table_id, getContext());
+    rejectOnClusterForSharedCatalogTable(table, delete_query.cluster, getContext());
     checkStorageSupportsTransactionsIfNeeded(table, getContext());
     if (table->isStaticStorage())
         throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY, "Table is read-only");

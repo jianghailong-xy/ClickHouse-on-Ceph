@@ -62,6 +62,8 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/MergeTreeVirtualColumns.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
 #include <Functions/UserDefined/UserDefinedSQLFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedSQLFunctionVisitor.h>
@@ -510,7 +512,7 @@ void validateMutationsAllowed(const CommandSegments & segments, const DatabasePt
     }
 }
 
-void validateReplicatedDatabaseSegments(const CommandSegments & segments, const DatabasePtr & database)
+void validateReplicatedDatabaseSegments(const CommandSegments & segments, const DatabasePtr & database, const StoragePtr & table)
 {
     if (!typeid_cast<DatabaseReplicated *>(database.get()))
         return;
@@ -518,6 +520,10 @@ void validateReplicatedDatabaseSegments(const CommandSegments & segments, const 
     if (segments.size() != 1)
         throw Exception(ErrorCodes::QUERY_IS_PROHIBITED,
             "For Replicated databases it's not allowed to execute ALTERs of different types in single query");
+
+    /// The settings and the comment are in the shared catalog, like the rest of the metadata: one `ALTER` changes them together.
+    if (isSharedCatalogTable(table))
+        return;
 
     for (const auto & segment : segments)
         if (const auto * alter_commands = std::get_if<AlterCommands>(&segment))
@@ -636,6 +642,9 @@ BlockIO runCommandSegments(CommandSegments & segments, const StoragePtr & table,
                 ddl_guard = DatabaseCatalog::instance().getDDLGuardForStorage(table, settings[Setting::lock_acquire_timeout]);
             auto share_lock = table->lockForShare(context->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
             auto alter_lock = table->lockForAlter(settings[Setting::lock_acquire_timeout]);
+            /// Another node may have changed the metadata and committed mutations.
+            if (auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load))
+                shared_catalog_table->syncMetadataForAlter();
             /// Drop the query-scoped metadata cache, which may hold a snapshot pinned before this
             /// lock. The reads below (validate/prepare/checkAlterIsPossible and the storage's alter)
             /// then all repopulate from the metadata committed as of holding the lock.
@@ -670,6 +679,12 @@ BlockIO runCommandSegments(CommandSegments & segments, const StoragePtr & table,
             if (mutation_commands->hasNonEmptyMutationCommands())
             {
                 auto share_lock = table->lockForShare(context->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
+                if (auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load))
+                {
+                    shared_catalog_table->syncMetadataForAlter();
+                    if (auto metadata_cache = context->getQueryMetadataCache())
+                        metadata_cache->clear();
+                }
                 /// Before the snapshot: on a lazily loaded table this loads the nested storage, and only
                 /// then does the snapshot carry the sorting key, partition key and projections that
                 /// `MutationsInterpreter` validates against, instead of the stand-in's columns-only metadata.
@@ -818,6 +833,11 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
         }
         InterpreterCreateQuery::processSQLSecurityOption(getContext(), sql_security);
     }
+
+    /// Also when `ignore_on_cluster_for_replicated_database` would remove the clause. A user who can't alter the table is refused below,
+    /// so that the error does not tell its engine.
+    if (table && (skip_access_check || getContext()->getAccess()->isGranted(getRequiredAccess(table))))
+        rejectOnClusterForSharedCatalogTable(table, alter.cluster, getContext());
 
     if (!alter.cluster.empty() && !maybeRemoveOnCluster(query_ptr, getContext()))
     {
@@ -1007,7 +1027,7 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
     auto segments = parseAlterCommandSegments(alter, table, getContext());
     validateSegmentsCombination(segments);
     validateMutationsAllowed(segments, database, getContext());
-    validateReplicatedDatabaseSegments(segments, database);
+    validateReplicatedDatabaseSegments(segments, database, table);
 
     {
         auto table_lock = table->lockForShare(getContext()->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
