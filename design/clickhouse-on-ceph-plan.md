@@ -54,7 +54,8 @@ Exit:
 - [ ] Fault-injection test plan (list of failpoints and `ZooKeeperWithFaultInjection` paths) reviewed.
 - [ ] Synthetic Keeper capacity estimate available (first data point for §6).
 - [ ] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan).
-- [ ] Performance baseline (`P0.11`) published and performance targets (`P0.12`) recorded.
+- [x] Performance baseline (`P0.11`) published ([`perf-baseline/README.md`](perf-baseline/README.md)) and performance
+      targets (`P0.12`) recorded (section 7).
 
 ### P1 — `SharedCatalogMergeTree` on S3/MinIO and `local_blob_storage` (62 ew)
 
@@ -480,6 +481,44 @@ L = likelihood, I = impact (H / M / L).
 | D8 — `ALTER` bypasses the `Replicated` database; stub statement | P0 exit; confirmed after `P1.19` | Code reading of `DatabaseReplicated` digest and recovery paths; `P1.19` tests | Full statement mirrored from the catalog (R10) |
 | D9 — ClickHouse Keeper only | P0 exit | `P0.6` tests | None (the log numbering depends on it) |
 | D10 — block numbers `2 · seq`, patch versions `2P + 1` | P0 exit | `P0.5` audit result; model of the lightweight update rule with a mutation between `P` and `Q` | Alternative numbering (R11) |
+
+### Performance targets (`P0.12`, recorded 2026-12-20)
+
+`SCMT` is `SharedCatalogMergeTree`, `RMT` is `ReplicatedMergeTree`. `P6.6` reports pass or fail for every row.
+
+**How they are measured.** On `ch-ceph-bench` (`n2-standard-16`, local NVMe,
+[`perf-baseline/README.md`](perf-baseline/README.md#hardware)), Release builds, the server settings, data and
+workloads of `P0.11`. The reference is the pinned `P0.11` binary (`f13004719`, `RMT` on `s3` = MinIO behind a 2 GiB
+filesystem cache) unless the row says otherwise, re-run in the same session as the engine, so that the threshold is a
+ratio and machine drift cancels. At least 5 hot runs and 3 cold runs per query, at least 5 repetitions of insert,
+merge and load; report median and min-max. "Within the reference's spread" means that the engine's median is no worse
+than the worst repetition of the reference. The values in the last column are those of the recorded result sets
+(`python3 design/perf-baseline/scripts/targets.py` derives them from the raw files) and show the size of each bound.
+
+| ID | Target | Pass rule | Recorded reference, bound |
+|----|--------|-----------|---------------------------|
+| T1 | Warm-cache `SELECT` of `SCMT` on `s3` within 10% of `RMT` on `s3` | ClickBench (43 queries) and TPC-H SF1 (22), each: sum and geometric mean of the per-query hot medians <= 1.10 x reference. A query more than 25% and more than 10 ms slower is explained in the report | ClickBench 5.23 s, 41.0 ms: <= 5.75 s, <= 45.1 ms. TPC-H 2.99 s, 117.5 ms: <= 3.29 s, <= 129.2 ms |
+| T2 | Cold reads of `SCMT` on `rados` no slower than `SCMT` on `s3` through RGW of the same Ceph cluster | ClickBench, every cache dropped, BlueStore's included: sum and geometric mean of the per-query cold medians, `rados` / RGW <= 1.00 | `P1R.15`, plain `MergeTree`, one cold run: 0.81-0.82 |
+| T3 | Insert p99 of `SCMT` on `s3` no worse than `RMT` on `s3`, batched (server default) and with `async_insert = 0` | `sync_10rows`, `strictsync_10rows`, `strictsync_1000rows` (4 clients): median p99 within the reference's spread. With `async_insert = 0` and no conflict, one insert block makes 2 Keeper write requests (intent and commit), as `RMT` does | p99 227 (192-258) ms batched; 86 (78-90) and 82 (35-101) ms unbatched: <= 258, <= 90, <= 101 ms. `RMT` makes 2 `multi`s per `INSERT` |
+| T4 | Merge throughput on a merge node at least that of `RMT` | The 10-part, 5.0 M-row `hits` merge of `P0.11`, cold, run by a merge worker on its own machine of the same type: uncompressed MiB/s within the reference's spread or better | 120.3 (119.9-121.4) MiB/s: >= 119.9 |
+| T5 | Loading a table of 10,000 parts no slower than `RMT` on `s3` | Cold restart, table load time within the reference's spread or better | 14.47 (14.37-14.52) s: <= 14.52 s |
+| T6 | Rebalance moves no data and is no slower than a cold load | 2 -> 4 shards, 10,000 parts, `rebalance_warmup = 0`: from `SYSTEM REBALANCE` to the committed map within the T5 bound; no part data is written | <= 14.52 s |
+| T7 | No regression of `MergeTree` and `RMT` | Final fork against the pinned binary: `tests/performance` with the rule of the `P1.26` guard (median >= 10% slower, `p <= 0.01`, confirmed by a second run), and the `perf.py` ClickBench files of `P0.11` | [`perf-baseline/ci-guard.md`](perf-baseline/ci-guard.md#coverage-and-verdict) |
+
+**Changes to the default targets of section 3, and why.**
+
+- Insert: "one Keeper round trip plus the object write" is not reachable and is not what `RMT` does. The engine writes
+  its blobset intent before the first object (design section 5.6) and commits after the last, so it needs two Keeper
+  writes; `RMT` makes two as well. The bound is therefore the measured `RMT` p99, and the request count is fixed at 2.
+- Insert: `async_insert` is on by default, so the `sync_*` workloads of `P0.11` were batched by the server: their p50
+  of 170-210 ms is mostly the wait in the queue. Unbatched, p50 is 1 ms on `MergeTree` and 21 ms on `RMT`
+  ([`2026-12-20` result set](perf-baseline/results/2026-12-20-gcp-n2-standard-16-nvme-insert/summary.md)). Both modes
+  are targets; the batched one needs `P1.10`, without which `SCMT` rejects a flush with several sub-inserts.
+- T5 and T6 are added: `P0.11` measured startup with many parts, and `P6.6` reports the rebalance time of `P4.7`.
+- Keeper latency has no bound of its own: `ZooKeeperWaitMicroseconds` reads 0 for the `RMT` inserts, so the baseline
+  does not measure it. `P1.25` measures commit latency.
+
+A missed target is reported as a failure by `P6.6`; changing a threshold is a change of this table with its reason.
 
 ## 8. Open items of design §13
 

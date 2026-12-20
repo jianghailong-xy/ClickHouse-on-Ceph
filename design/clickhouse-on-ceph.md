@@ -1545,7 +1545,8 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 - **Performance.** A baseline before engine code lands (ClickBench, a TPC-H subset, insert, merge, and startup
   throughput on `MergeTree` and `ReplicatedMergeTree` on `s3`), targets for the new engine recorded against it, a CI
   comparison of `tests/performance` for the shared code the fork changes, new performance tests for the engine's
-  hot paths, and a final comparison before the soak (plan items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`).
+  hot paths, and a final comparison before the soak (plan items `P0.11`, `P0.12`, `P1.26`, `P1.27`, `P6.6`). The
+  targets are in plan section 7.
 - **Integration tests** (few, module-scoped clusters): multi-node correctness under kill -9, Keeper session loss,
   rebalancing under load, merge service failover. Ceph tests use a single-host cluster in one container, bootstrapped
   the way `cephadm` does for one host from the official `quay.io/ceph/ceph` image (`clickhouse/ceph-single-host`,
@@ -1590,6 +1591,14 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P0.12` (performance targets, 2026-12-20)
+
+- Plan section 7 records the targets T1-T7. The insert default "one Keeper round trip plus the object write" became
+  "p99 no worse than `ReplicatedMergeTree`, two Keeper writes per block": the blobset intent of section 5.6 is a
+  Keeper write of its own.
+- The `sync_*` insert workloads of `P0.11` were batched by the server (`async_insert` is on by default). An unbatched
+  baseline was measured on the same machine and binary.
 
 ### Changes in `P1.23` (stateless suite on `SharedCatalogMergeTree`, 2026-12-19)
 
