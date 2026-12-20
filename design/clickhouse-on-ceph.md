@@ -1594,7 +1594,8 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ### Changes in `P0.12` (performance targets, 2026-12-20)
 
-- Plan section 7 records the targets T1-T7. The insert default "one Keeper round trip plus the object write" became
+- Plan section 7 records the targets T1-T7. The measured system is the engine on a `rados` disk, the delivered
+  configuration; the engine on `s3` is a diagnostic, and RGW appears only in the cold-read comparison. The insert default "one Keeper round trip plus the object write" became
   "p99 no worse than `ReplicatedMergeTree`, two Keeper writes per block": the blobset intent of section 5.6 is a
   Keeper write of its own.
 - The `sync_*` insert workloads of `P0.11` were batched by the server (`async_insert` is on by default). An unbatched

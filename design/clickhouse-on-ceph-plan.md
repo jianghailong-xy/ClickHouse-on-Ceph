@@ -486,24 +486,54 @@ L = likelihood, I = impact (H / M / L).
 
 `SCMT` is `SharedCatalogMergeTree`, `RMT` is `ReplicatedMergeTree`. `P6.6` reports pass or fail for every row.
 
-**How they are measured.** On `ch-ceph-bench` (`n2-standard-16`, local NVMe,
-[`perf-baseline/README.md`](perf-baseline/README.md#hardware)), Release builds, the server settings, data and
-workloads of `P0.11`. The reference is the pinned `P0.11` binary (`f13004719`, `RMT` on `s3` = MinIO behind a 2 GiB
-filesystem cache) unless the row says otherwise, re-run in the same session as the engine, so that the threshold is a
-ratio and machine drift cancels. At least 5 hot runs and 3 cold runs per query, at least 5 repetitions of insert,
-merge and load; report median and min-max. "Within the reference's spread" means that the engine's median is no worse
-than the worst repetition of the reference. The values in the last column are those of the recorded result sets
-(`python3 design/perf-baseline/scripts/targets.py` derives them from the raw files) and show the size of each bound.
+**What is measured and against what.** The delivered system works without any S3 service (design goal G1, project
+acceptance criterion, `P6.7`), so T1 and T3-T6 measure `SCMT` on a `rados` disk. The reference is the pinned `P0.11`
+binary (`f13004719`): `RMT` on `s3` = MinIO behind a 2 GiB filesystem cache. The server of the measured system has no
+`s3` disk and no S3 endpoint.
+
+**How they are measured.** On `ch-ceph-bench` (`n2-standard-16`,
+[`perf-baseline/README.md`](perf-baseline/README.md#hardware)), with the data, workloads and server settings of
+`P0.11` on both sides (a setting that has to change, such as `max_server_memory_usage` for Ceph, changes on both and is
+recorded). Reference and engine run in the same session, so that the threshold is a ratio and machine drift cancels;
+while one side runs, the storage daemons of the other are stopped. At least 5 hot runs and 3 cold runs per query, at
+least 5 repetitions of insert, merge and load; report median and min-max. "Within the reference's spread" means that
+the engine's median is no worse than the worst repetition of the reference. "Cold" drops the ClickHouse caches, the
+filesystem cache, the OS page cache and, on Ceph, the BlueStore cache (`ceph tell osd.* cache drop`).
+
+**The Ceph setup**, as in `P1R.15` ([`rados-vs-rgw/README.md`](rados-vs-rgw/README.md#setup)), so that `P6.6`
+reproduces it with `run_rados_bench.sh ceph`:
+
+| Item | Value |
+|------|-------|
+| Cluster | single host, the benchmark machine itself, loopback; `ci/jobs/scripts/functional_tests/setup_ceph.sh` with native daemons: 1 monitor, 1 manager |
+| OSD | 1 BlueStore OSD on the second local NVMe (`/dev/nvme0n2`, ext4, 300 GB block file); `CEPH_MEMORY_LIMITED=0` (`osd_memory_target` 4 GiB, BlueStore cache autotuned) |
+| Release | Squid 19.2.3, Ubuntu packages (the plan's minimum is Reef 18.2); `P6.6` records its version |
+| Pools | replicated, size 1 (`min_size` 1), autoscaling off: data pool `clickhouse-data` 32 PGs, meta pool `clickhouse-meta` 8 PGs |
+| Disk | `rados`, `stripe_size` 4 MiB, `max_inflight_ops` 64, the cephx roles of design section 4.10, behind a 2 GiB filesystem cache (`cache` disk) |
+| Binary | the delivered Ceph-node build: Release, glibc (`-DUSE_MUSL=OFF -DENABLE_RADOS=1 -DENABLE_JEMALLOC=1`) |
+
+One OSD with one copy matches the reference, one MinIO process with one copy. Two differences remain and are part of
+every ratio: the OSD has an NVMe of its own while MinIO shares the one of the server, and the engine's binary is a
+glibc build while the pinned reference is a musl build.
+
+**Prerequisite.** The engine refuses a `rados` disk today (it accepts `s3` and `local_blob_storage`): `P3.1` puts the
+catalog on `rados`, so T1-T6 can be measured only after it.
+
+The values in the last column are those of the recorded result sets (`python3 design/perf-baseline/scripts/targets.py`
+derives them from the raw files) and show the size of each bound.
 
 | ID | Target | Pass rule | Recorded reference, bound |
 |----|--------|-----------|---------------------------|
-| T1 | Warm-cache `SELECT` of `SCMT` on `s3` within 10% of `RMT` on `s3` | ClickBench (43 queries) and TPC-H SF1 (22), each: sum and geometric mean of the per-query hot medians <= 1.10 x reference. A query more than 25% and more than 10 ms slower is explained in the report | ClickBench 5.23 s, 41.0 ms: <= 5.75 s, <= 45.1 ms. TPC-H 2.99 s, 117.5 ms: <= 3.29 s, <= 129.2 ms |
-| T2 | Cold reads of `SCMT` on `rados` no slower than `SCMT` on `s3` through RGW of the same Ceph cluster | ClickBench, every cache dropped, BlueStore's included: sum and geometric mean of the per-query cold medians, `rados` / RGW <= 1.00 | `P1R.15`, plain `MergeTree`, one cold run: 0.81-0.82 |
-| T3 | Insert p99 of `SCMT` on `s3` no worse than `RMT` on `s3`, batched (server default) and with `async_insert = 0` | `sync_10rows`, `strictsync_10rows`, `strictsync_1000rows` (4 clients): median p99 within the reference's spread. With `async_insert = 0` and no conflict, one insert block makes 2 Keeper write requests (intent and commit), as `RMT` does | p99 227 (192-258) ms batched; 86 (78-90) and 82 (35-101) ms unbatched: <= 258, <= 90, <= 101 ms. `RMT` makes 2 `multi`s per `INSERT` |
-| T4 | Merge throughput on a merge node at least that of `RMT` | The 10-part, 5.0 M-row `hits` merge of `P0.11`, cold, run by a merge worker on its own machine of the same type: uncompressed MiB/s within the reference's spread or better | 120.3 (119.9-121.4) MiB/s: >= 119.9 |
-| T5 | Loading a table of 10,000 parts no slower than `RMT` on `s3` | Cold restart, table load time within the reference's spread or better | 14.47 (14.37-14.52) s: <= 14.52 s |
-| T6 | Rebalance moves no data and is no slower than a cold load | 2 -> 4 shards, 10,000 parts, `rebalance_warmup = 0`: from `SYSTEM REBALANCE` to the committed map within the T5 bound; no part data is written | <= 14.52 s |
-| T7 | No regression of `MergeTree` and `RMT` | Final fork against the pinned binary: `tests/performance` with the rule of the `P1.26` guard (median >= 10% slower, `p <= 0.01`, confirmed by a second run), and the `perf.py` ClickBench files of `P0.11` | [`perf-baseline/ci-guard.md`](perf-baseline/ci-guard.md#coverage-and-verdict) |
+| T1 | Warm-cache `SELECT` of `SCMT` on `rados` within 10% of `RMT` on `s3`, both behind a 2 GiB filesystem cache | ClickBench (43 queries) and TPC-H SF1 (22), each: sum and geometric mean of the per-query hot medians <= 1.10 x reference. Cold runs are reported, not judged. A query more than 25% and more than 10 ms slower is explained in the report | ClickBench 5.23 s, 41.0 ms: <= 5.75 s, <= 45.1 ms. TPC-H 2.99 s, 117.5 ms: <= 3.29 s, <= 129.2 ms |
+| T2 | Cold reads of `SCMT` on `rados` no slower than `SCMT` on `s3` through RGW of the same Ceph cluster. A comparison of access paths: RGW runs only in this benchmark and is not part of the delivered system | ClickBench, no filesystem cache on either disk, every cache dropped: sum and geometric mean of the per-query cold medians, `rados` / RGW <= 1.00 | `P1R.15`, plain `MergeTree`, one cold run: 0.81-0.82 |
+| T3 | Insert p99 of `SCMT` on `rados` no worse than `RMT` on `s3`, batched (server default) and with `async_insert = 0` | `sync_10rows`, `strictsync_10rows`, `strictsync_1000rows` (4 clients): median p99 within the reference's spread. With `async_insert = 0` and no conflict, one insert block makes 2 Keeper write requests (intent and commit), as `RMT` does | p99 227 (192-258) ms batched; 86 (78-90) and 82 (35-101) ms unbatched: <= 258, <= 90, <= 101 ms. `RMT` makes 2 `multi`s per `INSERT` |
+| T4 | Merge throughput of `SCMT` on `rados` on a merge node at least that of `RMT` on `s3` | The 10-part, 5.0 M-row `hits` merge of `P0.11`, cold, run by a merge worker: a `clickhouse-server` process of its own on the benchmark machine: uncompressed MiB/s within the reference's spread or better | 120.3 (119.9-121.4) MiB/s: >= 119.9 |
+| T5 | Loading a table of 10,000 parts from `rados` no slower than `RMT` on `s3` | Cold restart, table load time within the reference's spread or better | 14.47 (14.37-14.52) s: <= 14.52 s |
+| T6 | Rebalance on `rados` moves no data and is no slower than a cold load | 2 -> 4 shards, 10,000 parts, `rebalance_warmup = 0`: from `SYSTEM REBALANCE` to the committed map within the T5 bound; no part data is written | <= 14.52 s |
+| T7 | No regression of `MergeTree` and `RMT` | Existing engines, on their `P0.11` storage (local disk and MinIO), final fork against the pinned binary: `tests/performance` with the rule of the `P1.26` guard (median >= 10% slower, `p <= 0.01`, confirmed by a second run), and the `perf.py` ClickBench files of `P0.11` | [`perf-baseline/ci-guard.md`](perf-baseline/ci-guard.md#coverage-and-verdict) |
+
+**Diagnostic, no pass or fail.** `P6.6` also runs the T1 and T3-T5 workloads with `SCMT` on `s3` (MinIO, the same
+cache), which separates the cost of the engine from the cost of the storage when a target is missed.
 
 **Changes to the default targets of section 3, and why.**
 
@@ -514,6 +544,16 @@ than the worst repetition of the reference. The values in the last column are th
   of 170-210 ms is mostly the wait in the queue. Unbatched, p50 is 1 ms on `MergeTree` and 21 ms on `RMT`
   ([`2026-12-20` result set](perf-baseline/results/2026-12-20-gcp-n2-standard-16-nvme-insert/summary.md)). Both modes
   are targets; the batched one needs `P1.10`, without which `SCMT` rejects a flush with several sub-inserts.
+- Measured system: the defaults compare "the new engine" with `RMT` on `s3` without naming its storage. It is `rados`,
+  the storage that is delivered; `SCMT` on `s3` is a diagnostic only. The reference stays `RMT` on `s3` of `P0.11`.
+- T1: "warm cache" means a 2 GiB filesystem cache on both sides, filled by the cold run. Without it the reference would
+  read from its cache and the engine from the OSD. Reads that miss the cache are judged by T2.
+- T1 and T3-T5 keep the default bounds on `rados`; none is relaxed. No `SCMT` or `RMT` number on `rados` exists yet. The
+  nearest evidence is plain `MergeTree` of `P1R.15` (glibc build, no filesystem cache): batched insert p99 219-226 ms
+  for `sync_10rows`, inside the T3 bound, and a cold merge of 119.5 (119.1-119.7) MiB/s, 0.3% under the T4 bound. T4 is
+  therefore the target most likely to be missed; unbatched inserts and part loading have not been measured on `rados`.
+- T4: the merge node is a second server process on the benchmark machine, not a second machine: there is one
+  benchmark machine, and Ceph on it is reached over loopback, as MinIO is by the reference.
 - T5 and T6 are added: `P0.11` measured startup with many parts, and `P6.6` reports the rebalance time of `P4.7`.
 - Keeper latency has no bound of its own: `ZooKeeperWaitMicroseconds` reads 0 for the `RMT` inserts, so the baseline
   does not measure it. `P1.25` measures commit latency.
