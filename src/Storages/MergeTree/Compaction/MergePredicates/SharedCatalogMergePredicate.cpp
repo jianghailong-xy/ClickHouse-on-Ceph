@@ -218,7 +218,6 @@ std::expected<void, PreformattedMessage> SharedCatalogMergePredicate::canMergePa
                 left.name, right.name, *spanned_version, original_partition_id));
         }
     }
-
     else if (auto it = patches_by_partition.find(left.info.getPartitionId()); it != patches_by_partition.end())
     {
         /// The result gets the highest mutation version of its sources. A source below a version that is not applied, merged

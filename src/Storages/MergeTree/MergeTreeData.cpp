@@ -5486,9 +5486,10 @@ void MergeTreeData::addLoadedPartsToWorkingSet(const MutableDataPartsVector & pa
     {
         const auto & part = parts[i];
         part->assertState({DataPartState::Temporary});
-        if (part->info.getPartitionId() != part->partition.getID(*this))
+        const String partition_id = part->info.isPatch() ? getPartitionIdForPatch(part->partition) : part->partition.getID(*this);
+        if (part->info.getPartitionId() != partition_id)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has partition ID {} in its name and {} in its data",
-                part->name, getStorageID().getNameForLogs(), part->info.getPartitionId(), part->partition.getID(*this));
+                part->name, getStorageID().getNameForLogs(), part->info.getPartitionId(), partition_id);
 
         const auto hierarchy = getPartHierarchy(part->info, DataPartState::Active, lock);
         if (hierarchy.duplicate_part || !hierarchy.covering_parts.empty() || !hierarchy.covered_parts.empty() || !hierarchy.intersected_parts.empty())

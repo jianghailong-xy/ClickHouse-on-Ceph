@@ -1004,7 +1004,7 @@ void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
 {
     /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
     removeOldPartsFromMemory(/*force=*/ true);
-    if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
+    if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}, {DataPartKind::Regular, DataPartKind::Patch}).empty())
         working_set_task->scheduleAfter(1000);
 }
 
@@ -1016,7 +1016,7 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
 
     MapWithMemoryTracking<UUID, DataPartPtr> current;
     DataPartsVector to_remove;
-    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
+    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular, DataPartKind::Patch}))
     {
         if (part->uuid == UUIDHelpers::Nil || !current.emplace(part->uuid, part).second)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of table {} has no UUID or a UUID of another part ({})",
@@ -1119,7 +1119,7 @@ void StorageSharedCatalogMergeTree::runWorkingSetTask()
     }
 
     /// A query still uses an outdated part: come back for it.
-    if (!getDataPartsVectorForInternalUsage({DataPartState::Outdated}).empty())
+    if (!getDataPartsVectorForInternalUsage({DataPartState::Outdated}, {DataPartKind::Regular, DataPartKind::Patch}).empty())
         working_set_task->scheduleAfter(1000);
 }
 
@@ -1903,10 +1903,15 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
         }
     }
 
-    for (const auto & [partition_id, records] : patches)
+    for (auto & [partition_id, records] : patches)
     {
         if (merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
             continue;
+        /// The state lists parts by UUID; the block range of the executed assignment is that of its first and last source.
+        std::sort(records.begin(), records.end(), [](const CatalogPartRecord * lhs, const CatalogPartRecord * rhs)
+        {
+            return catalogPartInfoFromRecord(*lhs) < catalogPartInfoFromRecord(*rhs);
+        });
         MergeAssignment assignment;
         assignment.type = MergeAssignmentType::DropPatches;
         for (const auto * record : records)
