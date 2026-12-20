@@ -69,8 +69,32 @@ struct CatalogPendingMutation
     String partition_filter;
     bool is_conversion = false;
     UInt64 layout_version = 0;
+    /// The wall time of the group that created it, as the issuer's clock had it: for `system.mutations` only.
+    UInt64 create_time_sec = 0;
 
     bool operator==(const CatalogPendingMutation &) const = default;
+};
+
+/// A mutation that is no longer pending (work item `P2.6`), kept for `system.mutations` and for queries waiting for it.
+struct CatalogFinishedMutation
+{
+    CatalogPendingMutation mutation;
+    /// The wall time of the group that finished it.
+    UInt64 finish_time_sec = 0;
+    /// Finished by a `KILL_MUTATION` group, not by the last part reaching its version.
+    bool is_killed = false;
+
+    bool operator==(const CatalogFinishedMutation &) const = default;
+};
+
+/// What the applied state knows about a mutation version.
+enum class CatalogMutationStatus : UInt8
+{
+    Pending,
+    Done,
+    Killed,
+    /// Neither pending nor among the finished mutations that are kept.
+    Unknown,
 };
 
 /// GC bookkeeping for a part removed from the catalog (`REPLACE_PARTS`, `DROP_RANGE`, `DROP_DETACHED`, or
@@ -198,6 +222,12 @@ public:
     const MapWithMemoryTracking<String, UInt64> & patchFences() const { return patch_fences; }
 
     const MapWithMemoryTracking<UInt64, CatalogPendingMutation> & pendingMutations() const { return pending_mutations; }
+    /// The last `MAX_FINISHED_MUTATIONS` mutations that finished while this node applied the log, by version. Diagnostic:
+    /// it is neither part of the shared state (protocol section 5.4) nor of a snapshot.
+    const MapWithMemoryTracking<UInt64, CatalogFinishedMutation> & finishedMutations() const { return finished_mutations; }
+    CatalogMutationStatus mutationStatus(UInt64 version) const;
+    static constexpr size_t MAX_FINISHED_MUTATIONS = 100;
+
     const MapWithMemoryTracking<UUID, CatalogRemovedPart> & pendingRemovals() const { return pending_removals; }
     void markPartCollected(const UUID & part_uuid);
 
@@ -208,7 +238,7 @@ public:
     CatalogCommitBasis commitBasis() const;
 
     /// Deterministic 128-bit SipHash of the shared applied state of protocol section 5.4 (excludes GC's
-    /// `pending_removals` and diagnostic `skipped_groups`).
+    /// `pending_removals` and the diagnostic `skipped_groups` and `finished_mutations`).
     UInt128 checksum() const;
 
     /// Compares the shared applied state of protocol section 5.4 for equality across nodes / snapshot reloads.
@@ -221,7 +251,9 @@ private:
         std::span<const CatalogPartRecord> part_nodes) const;
 
     bool isMutationStillPending(const CatalogPendingMutation & mutation) const;
-    void pruneCompletedMutations();
+    void pruneCompletedMutations(UInt64 finish_time_sec);
+    /// Moves a mutation that is no longer pending to `finished_mutations`.
+    void addFinishedMutation(CatalogPendingMutation mutation, UInt64 finish_time_sec, bool is_killed) noexcept;
 
     std::optional<UInt64> applied_position;
     UInt32 catalog_format = CATALOG_FORMAT_VERSION;
@@ -240,6 +272,7 @@ private:
     MapWithMemoryTracking<UInt64, CatalogPendingMutation> pending_mutations;
     MapWithMemoryTracking<UUID, CatalogRemovedPart> pending_removals;
 
+    MapWithMemoryTracking<UInt64, CatalogFinishedMutation> finished_mutations;
     UInt64 skipped_groups_count = 0;
     VectorWithMemoryTracking<CatalogSkippedGroup> skipped_groups;
 };

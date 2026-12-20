@@ -488,6 +488,84 @@ TEST(CatalogState, DefenseInDepthOnReplacePartsAndConvergentSkip)
     EXPECT_EQ(node_1.checksum(), node_2.checksum());
     EXPECT_EQ(node_1.skippedGroups(), node_2.skippedGroups());
 }
+
+/// The result of a mutation stands in the place of exactly one part (protocol section 7.2, work item `P2.6`); anything else is
+/// skipped by every node. The mutation is done once no part has a lower data version.
+TEST(CatalogState, MutationResults)
+{
+    CatalogState state;
+    auto create_hdr = makeHeader(CatalogLogGroupType::CreateTable, "c0");
+    create_hdr.metadata = "CREATE TABLE t (x UInt64) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    state.applyGroup(0, create_hdr);
+
+    auto add_hdr = makeHeader(CatalogLogGroupType::AddParts, "c1");
+    add_hdr.part_count = 2;
+    const auto p1 = makePart("p1", "1");
+    const auto p2 = makePart("p2", "2");
+    state.applyGroup(1, add_hdr, std::array{p1, p2});
+
+    auto mutation = makeHeader(CatalogLogGroupType::Mutation, "c2");
+    mutation.mutation_commands = "DELETE WHERE x = 0";
+    mutation.partition_filter = "1";
+    mutation.new_mutation_fence_version = 1;
+    state.applyGroup(4, mutation);
+    EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Pending);
+    EXPECT_EQ(state.mutationStatus(6), CatalogMutationStatus::Unknown);
+
+    auto replace = makeHeader(CatalogLogGroupType::ReplaceParts, "c3");
+    replace.part_count = 1;
+    replace.replace_kind = CatalogReplaceKind::Mutate;
+    replace.source_parts = {p1.part_uuid};
+    const auto & source = *state.findActivePart(p1.part_uuid);
+    auto good = makePart("p1_mut", "1");
+    good.has_explicit_range = true;
+    good.min_block = source.min_block;
+    good.max_block = source.max_block;
+    good.level = source.level;
+    good.data_version = 8;
+
+    UInt64 sequence = 5;
+    const auto rejected = [&](const CatalogLogHeader & header, const CatalogPartRecord & result)
+    {
+        const int code = errorCodeOf([&] { state.applyGroup(sequence, header, std::array{result}); });
+        sequence += 2;
+        return code == ErrorCodes::LOGICAL_ERROR && state.findActivePart(p1.part_uuid) && !state.findActivePart(result.part_uuid);
+    };
+
+    auto bad = good;
+    bad.level += 1;
+    EXPECT_TRUE(rejected(replace, bad));
+    bad = good;
+    bad.max_block += 2;
+    EXPECT_TRUE(rejected(replace, bad));
+    bad = good;
+    bad.partition_id = "2";
+    EXPECT_TRUE(rejected(replace, bad));
+    bad = good;
+    bad.data_version = source.data_version;
+    EXPECT_TRUE(rejected(replace, bad));
+    auto two_sources = replace;
+    two_sources.source_parts = {p1.part_uuid, p2.part_uuid};
+    EXPECT_TRUE(rejected(two_sources, good));
+    EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Pending);
+
+    /// Partition 2 is not in the filter: the mutation is done although `p2` is older.
+    state.applyGroup(sequence, replace, std::array{good});
+    EXPECT_NE(state.findActivePart(good.part_uuid), nullptr);
+    EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Done);
+
+    /// The history is bounded: the oldest mutations are forgotten.
+    sequence += 2;
+    for (size_t i = 0; i < CatalogState::MAX_FINISHED_MUTATIONS; ++i)
+    {
+        mutation.partition_filter = "none";
+        mutation.new_mutation_fence_version += 1;
+        state.applyGroup(sequence + i, mutation);
+    }
+    EXPECT_EQ(state.finishedMutations().size(), CatalogState::MAX_FINISHED_MUTATIONS);
+    EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Unknown);
+}
+
 #endif
 
 TEST(CatalogLogTailer, TailsWithExistsWatchOnNextNodeNeverListOnLog)

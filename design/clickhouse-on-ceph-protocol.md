@@ -782,7 +782,8 @@ Operations:
 1. `GROUP(KILL_MUTATION {mutation version};)`.
 
 No check. Applying it removes the mutation from the pending ones if it is pending and does nothing otherwise, so a
-repeated group is harmless and an unknown outcome is resolved by issuing it again. The scheduler cancels the
+repeated group is harmless and an unknown outcome is resolved by issuing it again, with a new commit ID (I-LOG: no
+commit ID is in the log twice). The scheduler cancels the
 mutation's assignments (`M-CANCEL`); a `MUTATE` result committed concurrently stays, as in `MergeTree`. The conversion
 mutation of a layout-changing `ALTER` cannot be killed (the command raises an exception): the new layout is already in
 effect, and parts left unconverted could not be read with it. A kill does not bump `mutation_fence`: a lightweight

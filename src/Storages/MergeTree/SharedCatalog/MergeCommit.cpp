@@ -70,8 +70,11 @@ MergeCommit::MergeCommit(MergeCommitRequest request_, ZooKeeperGetter get_zookee
     }
     if (request.base_partition_id.empty() || isPatchPartitionId(request.base_partition_id))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit requires a non-empty base partition id, got '{}'", request.base_partition_id);
-    if (request.replace_kind != CatalogReplaceKind::Merge && request.replace_kind != CatalogReplaceKind::Ttl)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit supports only merge and ttl kinds");
+    if (request.replace_kind != CatalogReplaceKind::Merge && request.replace_kind != CatalogReplaceKind::Ttl
+        && request.replace_kind != CatalogReplaceKind::Mutate)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit supports only merge, ttl and mutate kinds");
+    if (request.replace_kind == CatalogReplaceKind::Mutate && request.source_parts.size() != 1)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A mutation result replaces exactly one part, got {}", request.source_parts.size());
     if (request.scheduler_candidate_path.has_value() && request.scheduler_candidate_path->empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "MergeCommit received empty scheduler candidate path");
     if (request.assignment_name.has_value() && request.assignment_name->empty())

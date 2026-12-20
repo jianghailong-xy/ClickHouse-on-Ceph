@@ -306,7 +306,7 @@ CatalogState CatalogState::fromSnapshot(CatalogSnapshotData snapshot_data)
     for (const auto & [uuid, _] : state.pending_removals)
         state.known_part_uuids.insert(uuid);
 
-    state.pruneCompletedMutations();
+    std::erase_if(state.pending_mutations, [&](const auto & entry) { return !state.isMutationStillPending(entry.second); });
     return state;
 }
 
@@ -395,15 +395,46 @@ bool CatalogState::isMutationStillPending(const CatalogPendingMutation & mutatio
     return false;
 }
 
-void CatalogState::pruneCompletedMutations()
+void CatalogState::pruneCompletedMutations(UInt64 finish_time_sec)
 {
     for (auto it = pending_mutations.begin(); it != pending_mutations.end();)
     {
-        if (!isMutationStillPending(it->second))
-            it = pending_mutations.erase(it);
-        else
+        if (isMutationStillPending(it->second))
+        {
             ++it;
+            continue;
+        }
+        auto node = pending_mutations.extract(it++);
+        addFinishedMutation(std::move(node.mapped()), finish_time_sec, /*is_killed=*/ false);
     }
+}
+
+void CatalogState::addFinishedMutation(CatalogPendingMutation mutation, UInt64 finish_time_sec, bool is_killed) noexcept
+{
+    /// Called while a group is being applied, after the point where it may fail: losing an entry of the diagnostic history
+    /// is better than a half-applied group.
+    try
+    {
+        const UInt64 version = mutation.version;
+        finished_mutations.insert_or_assign(
+            version,
+            CatalogFinishedMutation{.mutation = std::move(mutation), .finish_time_sec = finish_time_sec, .is_killed = is_killed});
+        while (finished_mutations.size() > MAX_FINISHED_MUTATIONS)
+            finished_mutations.erase(finished_mutations.begin());
+    }
+    catch (...)
+    {
+        tryLogCurrentException("SharedCatalogState", "Cannot remember a finished mutation");
+    }
+}
+
+CatalogMutationStatus CatalogState::mutationStatus(UInt64 version) const
+{
+    if (pending_mutations.contains(version))
+        return CatalogMutationStatus::Pending;
+    if (auto it = finished_mutations.find(version); it != finished_mutations.end())
+        return it->second.is_killed ? CatalogMutationStatus::Killed : CatalogMutationStatus::Done;
+    return CatalogMutationStatus::Unknown;
 }
 
 std::optional<String> CatalogState::checkDefenseInDepth(
@@ -465,6 +496,25 @@ std::optional<String> CatalogState::checkDefenseInDepth(
 
             if (header.part_count == 1 && !part_nodes[0].has_explicit_range)
                 return fmt::format("REPLACE_PARTS result part {} lacks an explicit block range", toString(part_nodes[0].part_uuid));
+
+            if (header.replace_kind == CatalogReplaceKind::Mutate)
+            {
+                /// A mutation result stands in the place of its only source: the same partition, blocks and level, and a
+                /// higher data version (protocol section 7.2).
+                if (header.source_parts.size() != 1)
+                    return fmt::format("REPLACE_PARTS of kind mutate has {} source parts, expected 1", header.source_parts.size());
+                const auto & source = active_parts.at(header.source_parts.front());
+                const auto & result = part_nodes[0];
+                if (result.partition_id != source.partition_id || result.bucket != source.bucket || result.kind != source.kind
+                    || result.min_block != source.min_block || result.max_block != source.max_block || result.level != source.level)
+                    return fmt::format(
+                        "mutation result {} does not have the partition, block range and level of its source {}",
+                        toString(result.part_uuid), toString(source.part_uuid));
+                if (result.data_version <= source.data_version)
+                    return fmt::format(
+                        "mutation result {} has data version {}, not above {} of its source {}",
+                        toString(result.part_uuid), result.data_version, source.data_version, toString(source.part_uuid));
+            }
             return std::nullopt;
         }
 
@@ -736,6 +786,7 @@ void CatalogState::applyGroup(
         detached_parts.clear();
         known_part_uuids.clear();
         pending_mutations.clear();
+        finished_mutations.clear();
         pending_removals.clear();
         return;
     }
@@ -823,7 +874,7 @@ void CatalogState::applyGroup(
             }
             active_parts.merge(staged_new_parts);
             known_part_uuids.merge(staged_known_uuids);
-            pruneCompletedMutations();
+            pruneCompletedMutations(header.wall_time_sec);
             applied_position = end_sequence;
             return;
         }
@@ -893,7 +944,7 @@ void CatalogState::applyGroup(
             }
             active_parts.merge(staged_new_parts);
             known_part_uuids.merge(staged_known_uuids);
-            pruneCompletedMutations();
+            pruneCompletedMutations(header.wall_time_sec);
             applied_position = end_sequence;
             return;
         }
@@ -906,9 +957,12 @@ void CatalogState::applyGroup(
                 .partition_filter = header.partition_filter,
                 .is_conversion = false,
                 .layout_version = layout_version,
+                .create_time_sec = header.wall_time_sec,
             };
             if (isMutationStillPending(candidate))
                 staged_mutations.emplace(candidate.version, std::move(candidate));
+            else
+                addFinishedMutation(std::move(candidate), header.wall_time_sec, /*is_killed=*/ false);
 
             pending_mutations.merge(staged_mutations);
             mutation_fence_version = header.new_mutation_fence_version;
@@ -918,7 +972,8 @@ void CatalogState::applyGroup(
 
         case CatalogLogGroupType::KillMutation:
         {
-            pending_mutations.erase(header.killed_mutation_version);
+            if (auto node = pending_mutations.extract(header.killed_mutation_version))
+                addFinishedMutation(std::move(node.mapped()), header.wall_time_sec, /*is_killed=*/ true);
             applied_position = end_sequence;
             return;
         }
@@ -934,6 +989,7 @@ void CatalogState::applyGroup(
                     .partition_filter = {},
                     .is_conversion = true,
                     .layout_version = header.new_layout_version,
+                    .create_time_sec = header.wall_time_sec,
                 };
                 if (isMutationStillPending(conversion))
                     staged_mutations.emplace(conversion.version, std::move(conversion));
@@ -1001,7 +1057,7 @@ void CatalogState::applyGroup(
                 patch_fences.erase(node.key());
                 patch_fences.insert(std::move(node));
             }
-            pruneCompletedMutations();
+            pruneCompletedMutations(header.wall_time_sec);
             applied_position = end_sequence;
             return;
         }
@@ -1129,6 +1185,7 @@ UInt128 CatalogState::checksum() const
         hashString(hash, mutation.partition_filter);
         hash.update(static_cast<UInt8>(mutation.is_conversion ? 1 : 0));
         hash.update(mutation.layout_version);
+        hash.update(mutation.create_time_sec);
     }
 
     return hash.get128();

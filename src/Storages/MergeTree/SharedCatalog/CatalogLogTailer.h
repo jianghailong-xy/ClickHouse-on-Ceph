@@ -130,6 +130,16 @@ public:
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
 
     CatalogState stateSnapshot() const;
+    /// The pending and the remembered finished mutations, read together, without copying the parts (work item `P2.6`).
+    struct Mutations
+    {
+        MapWithMemoryTracking<UInt64, CatalogPendingMutation> pending;
+        MapWithMemoryTracking<UInt64, CatalogFinishedMutation> finished;
+    };
+    Mutations mutations() const;
+    /// Waits until the mutation is no longer pending in the applied state, the tailer leaves `Running`, or the timeout.
+    /// The mutation's group must be applied already.
+    CatalogMutationStatus waitForMutation(UInt64 version, UInt64 timeout_ms) const;
     /// The log groups skipped by the defense-in-depth checks of protocol section 5.3 (`system.scmt_catalog`,
     /// work item `P1.22`), without copying the rest of the state.
     VectorWithMemoryTracking<CatalogSkippedGroup> skippedGroups() const;

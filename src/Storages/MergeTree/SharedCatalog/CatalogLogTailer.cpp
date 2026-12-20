@@ -654,6 +654,23 @@ std::optional<UInt64> CatalogLogTailer::appliedPosition() const
     return state.position();
 }
 
+CatalogLogTailer::Mutations CatalogLogTailer::mutations() const
+{
+    std::lock_guard lock(state_mutex);
+    return {.pending = state.pendingMutations(), .finished = state.finishedMutations()};
+}
+
+CatalogMutationStatus CatalogLogTailer::waitForMutation(UInt64 version, UInt64 timeout_ms) const
+{
+    std::unique_lock lock(state_mutex);
+    state_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]
+    {
+        return state.mutationStatus(version) != CatalogMutationStatus::Pending || tailer_status != CatalogTailerStatus::Running
+            || stop_requested.load(std::memory_order_relaxed);
+    });
+    return state.mutationStatus(version);
+}
+
 VectorWithMemoryTracking<CatalogSkippedGroup> CatalogLogTailer::skippedGroups() const
 {
     std::lock_guard lock(state_mutex);
