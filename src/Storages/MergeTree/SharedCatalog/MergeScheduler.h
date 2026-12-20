@@ -43,10 +43,12 @@ struct MergeSchedulerRoundResult
 ///     (the leader catches up with the log first);
 ///  2. `M-CANCEL` of every assignment whose commit would fail definitively at the applied state (protocol section 7.2):
 ///     a source is no longer active (consumed by another commit, dropped, detached), or the range fence of its base
-///     partition, `table_fence`, or `layout_version` moved since its basis; of every unclaimed assignment that
+///     partition, `table_fence`, or `layout_version` moved since its basis; of every `MUTATE` assignment whose mutation was
+///     killed (work item `P2.6`, protocol section 7.9); of every unclaimed assignment that
 ///     shares a source with an earlier one (a duplicate left by an unknown outcome of `M-ASSIGN`, protocol section
 ///     3.7); and of every unclaimed assignment that failed `max_merge_attempts` times (work item `P2.4`, design
-///     section 8.4). After that cancel the partition is excluded from selection until its active part set changes;
+///     section 8.4). After that cancel the partition is excluded from selection until its active part set changes. A
+///     `MUTATE` assignment is never given up: it is retried until it succeeds or its mutation is killed;
 ///  3. `M-REASSIGN` of every claimed assignment whose owner is dead (protocol section 8.4): its node record is gone or
 ///     names another incarnation or process, or its heartbeat (the `mtime` of `R/nodes/<n>`) is older than
 ///     `owner_timeout_ms` against the Keeper time of the last GC round (the `mtime` of `R/gc/clock`, read once per
@@ -56,7 +58,9 @@ struct MergeSchedulerRoundResult
 ///     `max_new_per_round` new ones), `selector` chooses a merge among the active parts that no assignment in the
 ///     queue uses, and the round fills in its basis from the applied state (`MergeAssignment::setBasis`): the position,
 ///     and the range fence, `table_fence` and layout versions at that position. The new assignments are written by
-///     one `M-ASSIGN`.
+///     one `M-ASSIGN`. `mutation_selector` (work item `P2.6`) runs first, while the queue has fewer than
+///     `max_mutations_in_queue` `MUTATE` assignments. A mutation between two attempts does not count against
+///     `max_queue_size`, so a failing mutation cannot stop the merges of the table;
 ///
 /// The selector is the storage's: the existing selectors of `src/Storages/MergeTree/Compaction/` over `PartProperties`
 /// built from the applied state, with `SharedCatalogPartsCollector` and `SharedCatalogMergePredicate`, which forbids
@@ -80,7 +84,9 @@ public:
         size_t max_queue_size,
         size_t max_new_per_round,
         Int64 owner_timeout_ms,
-        UInt64 max_merge_attempts = 0);
+        UInt64 max_merge_attempts = 0,
+        const Selector & mutation_selector = {},
+        size_t max_mutations_in_queue = 0);
 
     /// Why the commit of `assignment` would fail definitively at the applied state `state`, or nullopt if it can still
     /// commit. Requires `state` at or after the assignment's basis.

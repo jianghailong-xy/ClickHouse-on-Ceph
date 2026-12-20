@@ -53,6 +53,10 @@ std::optional<String> MergeScheduler::staleReason(const MergeAssignment & assign
         return "`table_fence` moved since the basis (`TRUNCATE` or `DROP PARTITION ALL`)";
     if (state.layoutVersion() != assignment.layout_version)
         return "`layout_version` moved since the basis (a layout-changing `ALTER`)";
+    /// A source of a `MUTATE` assignment has a lower data version than the mutation, so an active source keeps the mutation
+    /// pending, unless a `KILL_MUTATION` group ended it (protocol section 7.9).
+    if (assignment.type == MergeAssignmentType::Mutate && !state.pendingMutations().contains(assignment.mutation_version))
+        return fmt::format("mutation {} was killed", assignment.mutation_version);
     return std::nullopt;
 }
 
@@ -100,7 +104,9 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     size_t max_queue_size,
     size_t max_new_per_round,
     Int64 owner_timeout_ms,
-    UInt64 max_merge_attempts)
+    UInt64 max_merge_attempts,
+    const Selector & mutation_selector,
+    size_t max_mutations_in_queue)
 {
     std::lock_guard lock(round_mutex);
     MergeSchedulerRoundResult result;
@@ -143,6 +149,11 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     SetWithMemoryTracking<UUID> kept_sources;
     for (auto & queued : queue)
     {
+        /// A failing mutation is retried until it succeeds or is killed, and its last exception stays in the queue, where
+        /// `system.mutations` reads it. Giving up on it would leave the mutation pending forever without a reason.
+        const bool attempts_exhausted = max_merge_attempts > 0 && queued.assignment.attempts >= max_merge_attempts
+            && queued.assignment.type != MergeAssignmentType::Mutate;
+
         std::optional<String> cancel_reason = staleReason(queued.assignment, state);
         if (!cancel_reason && !queued.assignment.isClaimed())
         {
@@ -155,8 +166,7 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
                 }
             }
         }
-        if (!cancel_reason && !queued.assignment.isClaimed() && max_merge_attempts > 0
-            && queued.assignment.attempts >= max_merge_attempts)
+        if (!cancel_reason && !queued.assignment.isClaimed() && attempts_exhausted)
         {
             cancel_reason = fmt::format(
                 "failed {} times (max_merge_attempts {}); last exception: {}",
@@ -169,7 +179,7 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
             {
                 ++result.cancelled;
                 LOG_INFO(log, "Cancelled merge assignment {} (M-CANCEL): {}", queued.name, *cancel_reason);
-                if (max_merge_attempts > 0 && queued.assignment.attempts >= max_merge_attempts)
+                if (attempts_exhausted)
                     poisonPartition(state, queued.assignment.partition_id);
                 continue;
             }
@@ -203,18 +213,23 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         kept.push_back(std::move(queued));
     }
 
-    /// 4. The selectors over the applied state, with the basis from the same state. Parts of a partition excluded
-    /// after `max_merge_attempts` are treated as already queued until the partition's active parts change.
-    SetWithMemoryTracking<UUID> excluded = kept_sources;
-    for (const auto & [partition_id, parts] : poisoned_partitions)
-        excluded.insert(parts.begin(), parts.end());
-
+    /// 4. The selectors over the applied state, with the basis from the same state.
     VectorWithMemoryTracking<MergeAssignment> new_assignments;
-    while (kept.size() + new_assignments.size() < max_queue_size && new_assignments.size() < max_new_per_round)
+    /// The assignments that count against `max_queue_size`, and the `MUTATE` assignments among all of them. A mutation that
+    /// waits for its next attempt does not take the place of merges: it may fail for a long time.
+    size_t occupying = 0;
+    size_t mutations = 0;
+    for (const auto & queued : kept)
     {
-        auto selected = selector(state, excluded);
+        mutations += queued.assignment.type == MergeAssignmentType::Mutate;
+        occupying += !queued.assignment.isMutationWaitingForRetry();
+    }
+
+    const auto select_next = [&](const Selector & select, SetWithMemoryTracking<UUID> & excluded)
+    {
+        auto selected = select(state, excluded);
         if (!selected)
-            break;
+            return false;
         if (selected->source_parts.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector returned an assignment without sources");
         for (const auto & source : selected->source_parts)
@@ -224,9 +239,26 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
             if (!excluded.insert(source).second)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge selector chose part {}, which is in another assignment", DB::toString(source));
         }
-        kept_sources.insert(selected->source_parts.begin(), selected->source_parts.end());
         selected->setBasis(state);
         new_assignments.push_back(std::move(*selected));
+        ++occupying;
+        return true;
+    };
+
+    SetWithMemoryTracking<UUID> excluded = kept_sources;
+
+    /// Mutations first: merges of the remaining parts would otherwise keep postponing them.
+    while (mutation_selector && mutations < max_mutations_in_queue && occupying < max_queue_size && new_assignments.size() < max_new_per_round
+        && select_next(mutation_selector, excluded))
+        ++mutations;
+
+    /// Parts of a partition excluded after `max_merge_attempts` are treated as already queued until the partition's active
+    /// parts change. They are still mutated.
+    for (const auto & [partition_id, parts] : poisoned_partitions)
+        excluded.insert(parts.begin(), parts.end());
+
+    while (occupying < max_queue_size && new_assignments.size() < max_new_per_round && select_next(selector, excluded))
+    {
     }
 
     if (!new_assignments.empty())
@@ -235,7 +267,8 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         result.assigned = result.new_assignments.size();
         for (size_t i = 0; i < new_assignments.size(); ++i)
         {
-            LOG_DEBUG(log, "Assigned merge {} of {} parts in partition {} as {} (M-ASSIGN, basis {})",
+            LOG_DEBUG(log, "Assigned {} {} of {} parts in partition {} as {} (M-ASSIGN, basis {})",
+                new_assignments[i].type == MergeAssignmentType::Mutate ? "mutation" : "merge",
                 new_assignments[i].result_part_name, new_assignments[i].source_parts.size(), new_assignments[i].partition_id,
                 result.new_assignments[i], new_assignments[i].basis_position);
             /// The data version of a new node is 0.

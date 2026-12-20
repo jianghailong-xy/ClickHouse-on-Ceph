@@ -16,6 +16,7 @@
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeMarksLoader.h>
+#include <Storages/MergeTree/MergeTreeMutationEntry.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -27,6 +28,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 
@@ -137,6 +139,7 @@ MergeSharedCatalogTask::~MergeSharedCatalogTask()
     {
         /// The writers of the merge hold copies of the blobset handle: they go first.
         merge_task.reset();
+        mutate_task.reset();
         new_part.reset();
         releaseClaimIfUncommitted("merge task destroyed");
     }
@@ -193,7 +196,7 @@ bool MergeSharedCatalogTask::executeStep()
                 fiu_do_on(FailPoints::scmt_merge_execute_fail, {
                     throw Exception(ErrorCodes::ABORTED, "Injected failure of a SharedCatalog merge");
                 });
-                if (merge_task->execute())
+                if (mutate_task ? mutate_task->execute() : merge_task->execute())
                     return true;
 
                 state = State::NEED_FINISH;
@@ -201,7 +204,7 @@ bool MergeSharedCatalogTask::executeStep()
             }
             catch (...)
             {
-                tryLogCurrentException(__PRETTY_FUNCTION__, "Exception in merge_task.");
+                tryLogCurrentException(__PRETTY_FUNCTION__, mutate_task ? "Exception in mutate_task." : "Exception in merge_task.");
                 if (write_part_log && !std::exchange(part_log_written, true))
                     write_part_log(ExecutionStatus::fromCurrentException("", true));
                 throw;
@@ -240,17 +243,21 @@ void MergeSharedCatalogTask::prepare()
     stopwatch_ptr = std::make_unique<Stopwatch>();
     (*merge_list_entry)->onExecutionStart();
 
-    storage.writePartLog(
-        PartLogElement::MERGE_PARTS_START, {}, 0,
-        future_part->name, new_part, future_part->parts, merge_list_entry.get(), {}, {}, {});
+    Strings mutation_ids;
+    for (const UInt64 version : merge_entry->mutation_versions)
+        mutation_ids.push_back(MergeTreeMutationEntry::versionToFileName(version));
 
-    write_part_log = [this](const ExecutionStatus & execution_status)
+    storage.writePartLog(
+        mutates() ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0,
+        future_part->name, new_part, future_part->parts, merge_list_entry.get(), {}, mutation_ids, {});
+
+    write_part_log = [this, mutation_ids, is_mutation = mutates()](const ExecutionStatus & execution_status)
     {
         auto profile_counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(
             thread_group->performance_counters.getPartiallyAtomicSnapshot());
         auto projections_duration_ms = merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{};
         storage.writePartLog(
-            PartLogElement::MERGE_PARTS,
+            is_mutation ? PartLogElement::MUTATE_PART : PartLogElement::MERGE_PARTS,
             execution_status,
             stopwatch_ptr->elapsed(),
             future_part->name,
@@ -258,7 +265,7 @@ void MergeSharedCatalogTask::prepare()
             future_part->parts,
             merge_list_entry.get(),
             std::move(profile_counters_snapshot),
-            {},
+            mutation_ids,
             projections_duration_ms);
     };
 
@@ -304,6 +311,24 @@ void MergeSharedCatalogTask::prepare()
             DataPartStorageFromManifest::WriteKind::Merge);
     };
 
+    if (mutates())
+    {
+        /// `MutateTask` writes this UUID into the part.
+        future_part->uuid = result_part_uuid;
+        mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
+            future_part,
+            metadata_snapshot,
+            merge_entry->mutation_commands,
+            merge_list_entry.get(),
+            ::time(nullptr),
+            task_context,
+            NO_TRANSACTION_PTR,
+            /*space_reservation=*/ nullptr,
+            table_lock_holder,
+            std::move(part_storage_factory));
+        return;
+    }
+
     merge_task = storage.merger_mutator.mergePartsToTemporaryPart(
         future_part,
         metadata_snapshot,
@@ -335,6 +360,7 @@ void MergeSharedCatalogTask::checkLease()
 
     /// A zombie stops all catalog work (protocol section 11.1).
     storage.catalog_node->checkNotZombie();
+    checkMutationsNotKilled();
 
     const auto & claim = *merge_entry->claim;
     std::optional<String> lost;
@@ -357,11 +383,30 @@ void MergeSharedCatalogTask::checkLease()
             "The merge of {} lost its lease on assignment {}: {}", future_part->name, claim.name, *lost);
 }
 
+void MergeSharedCatalogTask::checkMutationsNotKilled() const
+{
+    using namespace SharedCatalog;
+    if (merge_entry->mutation_versions.empty())
+        return;
+    /// The source is older than the mutations, so they stay pending while it is active, unless they are killed. If it is no
+    /// longer active, the commit fails anyway.
+    const auto mutations = storage.getTailer().mutations();
+    for (const UInt64 version : merge_entry->mutation_versions)
+    {
+        if (!mutations.pending.contains(version))
+            throw Exception(ErrorCodes::ABORTED, "Mutation {} of part {} is no longer pending: it was killed, or the part was dropped",
+                MergeTreeMutationEntry::versionToFileName(version), future_part->parts.front()->name);
+    }
+}
+
 void MergeSharedCatalogTask::finish()
 {
     using namespace SharedCatalog;
 
-    new_part = merge_task->takeResultPart();
+    /// A kill may come after this check: the result of the mutation then stays, as in `MergeTree` (protocol section 7.9).
+    checkMutationsNotKilled();
+
+    new_part = mutate_task ? mutate_task->takeResultPart() : merge_task->takeResultPart();
     new_part->is_temp = false;
     new_part->uuid = result_part_uuid;
 
@@ -420,7 +465,8 @@ void MergeSharedCatalogTask::finish()
     /// Unmutated merges carry `data_version == min_block`, matching `loadPartFromCatalog` (`mutation = 0` when
     /// `data_version == min_block`), whereas `max(source.data_version)` would synthesize a bogus mutation suffix.
     record.data_version = static_cast<UInt64>(new_part->info.getDataVersion());
-    record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
+    /// A mutation may keep files of the source as an older metadata version defines them, and then also keeps that version.
+    record.metadata_version = static_cast<UInt64>(mutate_task ? new_part->getMetadataVersion() : metadata_snapshot->getMetadataVersion());
     record.layout_version = merge_entry->basis.layout_version;
     record.rows = new_part->rows_count;
     record.bytes = new_part->getBytesOnDisk();
@@ -430,8 +476,23 @@ void MergeSharedCatalogTask::finish()
     record.storage_type = CatalogPartStorageType::PlainObject;
     record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
     record.manifest_blobset = blobset->id();
-    record.manifest_checksum = typeid_cast<const DataPartStorageFromManifest &>(new_part->getDataPartStorage()).getManifestChecksum();
+    const auto & result_storage = typeid_cast<const DataPartStorageFromManifest &>(new_part->getDataPartStorage());
+    record.manifest_checksum = result_storage.getManifestChecksum();
     record.blobsets.push_back(blobset->id());
+    if (mutate_task)
+    {
+        /// The blobsets of the reused files (protocol section 7.2, `ADD-PART(r, {b} ∪ R)`). The source's record must name
+        /// them: its references keep them from garbage collection until the commit adds those of the result.
+        for (const auto & referenced : result_storage.getReferencedBlobsets())
+        {
+            if (referenced == blobset->id())
+                continue;
+            if (std::ranges::find(merge_entry->source_blobsets, referenced) == merge_entry->source_blobsets.end())
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The mutated part {} refers to blobset {}, which its source part {} does not refer to",
+                    new_part->name, referenced, future_part->parts.front()->name);
+            record.blobsets.push_back(referenced);
+        }
+    }
 
     MergeCommitRequest request{
         .root = node.root(),
@@ -444,7 +505,8 @@ void MergeSharedCatalogTask::finish()
         .source_parts = merge_entry->source_uuids,
         .base_partition_id = merge_entry->base_partition_id,
         .result_part = std::move(record),
-        .replace_kind = isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
+        .replace_kind = mutate_task ? CatalogReplaceKind::Mutate
+            : isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
         /// The local executor commits in the scheduler leader's role (design sections 5.16, 8.1): `SCHED-FENCE`. A worker
         /// of the merge service commits without a leader fence: its lease is the assignment (protocol section 11.2).
         .scheduler_candidate_path = merge_entry->scheduler_candidate_path.empty()
@@ -479,13 +541,13 @@ void MergeSharedCatalogTask::finish()
     {
         auto prewarm_caches = storage.getCachesToPrewarm(new_part->getBytesUncompressedOnDisk());
 
-        if (prewarm_caches.mark_cache)
+        if (prewarm_caches.mark_cache && merge_task)
         {
             auto marks = merge_task->releaseCachedMarks();
             addMarksToCache(*active_part, marks, prewarm_caches.mark_cache.get());
         }
 
-        if (prewarm_caches.index_mark_cache)
+        if (prewarm_caches.index_mark_cache && merge_task)
         {
             auto index_marks = merge_task->releaseCachedIndexMarks();
             addMarksToCache(*active_part, index_marks, prewarm_caches.index_mark_cache.get());
@@ -504,10 +566,12 @@ void MergeSharedCatalogTask::finish()
     if (!std::exchange(part_log_written, true))
         write_part_log({});
 
-    StorageSharedCatalogMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
+    if (merge_task)
+        StorageSharedCatalogMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
 
     /// Destroy the writer/task resources while still under the task's `ThreadGroup` and before `finalize()`.
     merge_task.reset();
+    mutate_task.reset();
     new_part.reset();
     merge_entry->finalize();
 }
@@ -640,6 +704,11 @@ void MergeSharedCatalogTask::cancel() noexcept
         merge_task->cancel();
         merge_task.reset();
     }
+    if (mutate_task)
+    {
+        mutate_task->cancel();
+        mutate_task.reset();
+    }
 
     /// Never call `removeIfNeeded()`: part removal in SCMT belongs to GC via blobset abandonment.
     new_part.reset();
@@ -653,7 +722,10 @@ void MergeSharedCatalogTask::cancel() noexcept
 ContextMutablePtr MergeSharedCatalogTask::createTaskContext() const
 {
     auto context = Context::createCopy(storage.getContext()->getBackgroundContext());
-    context->makeQueryContextForMerge(*storage.getSettings());
+    if (mutates())
+        context->makeQueryContextForMutate(*storage.getSettings());
+    else
+        context->makeQueryContextForMerge(*storage.getSettings());
     const auto query_id = MergeSharedCatalogTask::getQueryId();
     context->setCurrentQueryId(query_id);
     return context;

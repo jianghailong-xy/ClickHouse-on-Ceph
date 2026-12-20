@@ -55,9 +55,6 @@ VectorWithMemoryTracking<const QueuedMergeAssignment *> MergeWorker::claimable(
         const auto & assignment = queued.assignment;
         if (assignment.owner || assignment.not_before_ms > now_ms)
             continue;
-        /// `MUTATE` assignments are executed by the mutations of work item `P2.6`.
-        if (assignment.type == MergeAssignmentType::Mutate)
-            continue;
         if (!partition_id.empty() && assignment.partition_id != partition_id)
             continue;
         result.push_back(&queued);

@@ -3,6 +3,8 @@
 #include <Storages/MergeTree/IExecutableTask.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTask.h>
+#include <Storages/MergeTree/MutateTask.h>
+#include <Storages/MutationCommands.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
@@ -27,6 +29,11 @@ class StorageSharedCatalogMergeTree;
 struct SharedCatalogMergeEntry
 {
     FutureMergedMutatedPartPtr future_part;
+    /// For a `MUTATE` assignment (work item `P2.6`): the commands to execute, and the versions of their mutations.
+    MutationCommandsConstPtr mutation_commands;
+    VectorWithMemoryTracking<UInt64> mutation_versions;
+    /// The blobsets in the record of the mutated part, the only ones besides the claim's that the result may refer to.
+    VectorWithMemoryTracking<UUID> source_blobsets;
     /// The claim (`M-CLAIM`): the assignment, its blobset, and the tracking of both (protocol section 8.3). Reset by
     /// `finalize`, which untracks them; the task releases an uncommitted claim before (`M-RELEASE`).
     std::optional<SharedCatalog::MergeClaim> claim;
@@ -68,6 +75,11 @@ using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 /// the claim (`M-RELEASE`), which also abandons the blobset while it is `writing`; an assignment that `OPTIMIZE`
 /// created for itself is then cancelled (`M-CANCEL`).
 ///
+/// A `MUTATE` assignment (work item `P2.6`, design section 9.1) runs `MutateTask` instead of `MergeTask`. The files of the
+/// source that the mutation does not change are not copied: the manifest of the result refers to their blobs, and its
+/// catalog record names the blobsets of these blobs besides the blobset of the claim (protocol section 7.2). The task stops
+/// if one of the mutations is killed. A result without rows is committed as an empty part, like an unchanged one.
+///
 /// A whole-part TTL drop (a `TTL` assignment of merge type `TTLDrop`, claimed without a blobset) runs no `MergeTask`:
 /// it commits `M-PART-DROP` of its sources with the removal of the assignment (work item `P5.2`, protocol section 7.3).
 /// A TTL merge whose result has no rows commits the same way instead of adding an empty part, and abandons its blobset.
@@ -102,6 +114,8 @@ private:
     /// Throws `ABORTED` once the claim is no longer this worker's lease (reassigned, cancelled, or committed by an
     /// earlier owner) or the node is a zombie; checked at most every few seconds while the merge executes.
     void checkLease();
+    /// Throws `ABORTED` once one of the mutations it executes was killed, as far as this node applied the catalog.
+    void checkMutationsNotKilled() const;
     void finish();
     /// The commit of a whole-part TTL drop, and of a TTL merge whose result has no rows (work item `P5.2`): `M-PART-DROP`
     /// of the sources with the removal of the assignment, kind `ttl` (protocol section 7.3). Returns the position.
@@ -110,6 +124,7 @@ private:
     void releaseClaimIfUncommitted(const String & reason) noexcept;
     /// Whether the claimed assignment is a whole-part TTL drop, which writes no data and runs no `MergeTask`.
     bool dropsWholeParts() const;
+    bool mutates() const { return merge_entry && merge_entry->mutation_commands; }
     ContextMutablePtr createTaskContext() const;
 
     enum class State : uint8_t
@@ -149,7 +164,9 @@ private:
     size_t max_retries = 0;
     std::optional<SharedCatalog::Blobset> blobset;
     UUID result_part_uuid;
+    /// One of the two, or none for a whole-part TTL drop.
     MergeTaskPtr merge_task;
+    MutateTaskPtr mutate_task;
     MergeTreeData::MutableDataPartPtr new_part;
 
     std::atomic<bool> committed{false};

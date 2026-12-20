@@ -142,6 +142,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
     extern const MergeTreeSettingsUInt64 max_merge_attempts;
     extern const MergeTreeSettingsUInt64 max_replicated_merges_in_queue;
+    extern const MergeTreeSettingsUInt64 max_replicated_mutations_in_queue;
     extern const MergeTreeSettingsUInt64 merge_failure_backoff_initial_ms;
     extern const MergeTreeSettingsUInt64 merge_failure_backoff_max_ms;
     extern const MergeTreeSettingsString merges_executor;
@@ -183,8 +184,6 @@ void checkCatalogRoot(const SharedCatalog::CatalogNode & node, const SharedCatal
             node.root(), table_id.getNameForLogs(), paths.root);
 }
 
-/// The parts are not read by the catalog's mutations yet: there are none before `P2.6`, and no patch parts before
-/// `P2.8`.
 /// The data of a storage snapshot of the engine (work item `P1.13`): the parts of the working set, captured at a catalog
 /// position at least the query's pin, and what the query holds while it reads them.
 struct SharedCatalogSnapshotData final : public MergeTreeData::SnapshotData
@@ -200,16 +199,6 @@ struct StorageSnapshotHolder final : public ICustomResourceHolder
 {
     explicit StorageSnapshotHolder(StorageSnapshotPtr snapshot_) : snapshot(std::move(snapshot_)) {}
     StorageSnapshotPtr snapshot;
-};
-
-struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
-{
-    SharedCatalogMutationsSnapshot() = default;
-    explicit SharedCatalogMutationsSnapshot(Params params_) : MutationsSnapshotBase(std::move(params_), {}, {}) {}
-
-    MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr &) const override { return {}; }
-    std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override { return std::make_shared<SharedCatalogMutationsSnapshot>(); }
-    NameSet getColumnsChangedOnFly() const override { return {}; }
 };
 
 }
@@ -1055,6 +1044,9 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
                     it->second->name, part_uuid, getStorageID().getNameForLogs());
         }
 
+        /// Throws, like the loading above, before anything is changed.
+        auto mutations = parsePendingMutations(state);
+
         had_removals = !to_remove.empty();
         if (!to_add.empty() || had_removals)
         {
@@ -1067,6 +1059,10 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
             /// the new ones again.
             removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
             addLoadedPartsToWorkingSet(to_add, parts_lock);
+        }
+        {
+            std::lock_guard mutations_lock(pending_mutations_mutex);
+            pending_mutations = std::move(mutations);
         }
         working_set_consistent = true;
 
@@ -1578,26 +1574,6 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
     }
 }
 
-MutationCounters StorageSharedCatalogMergeTree::getMutationCounters() const
-{
-    return {};
-}
-
-std::map<std::string, MutationCommands> StorageSharedCatalogMergeTree::getUnfinishedMutationCommands() const
-{
-    return {};
-}
-
-std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutationsStatus() const
-{
-    return {};
-}
-
-MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
-{
-    return std::make_shared<SharedCatalogMutationsSnapshot>(params);
-}
-
 CursorPromotersMap StorageSharedCatalogMergeTree::buildPromoters()
 {
     throwNotImplemented("Streaming reads");
@@ -1891,15 +1867,27 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         return std::move(*selected);
     };
 
+    const auto mutation_selector = [&](const CatalogState & selection_state, const SetWithMemoryTracking<UUID> & queued_sources)
+    {
+        std::lock_guard lock(currently_merging_mutex);
+        SetWithMemoryTracking<UUID> excluded = queued_sources;
+        excluded.insert(currently_merging_parts.begin(), currently_merging_parts.end());
+        return selectMutationAssignment(selection_state, excluded);
+    };
+
     /// The local executor runs at most as many merges as the pool has slots: more assignments would only wait. The
     /// workers of the merge service have pools of their own.
     size_t max_queue_size = (*getSettings())[MergeTreeSetting::max_replicated_merges_in_queue];
     if (auto executor = getContext()->getMergeMutateExecutor(); executor && mergeExecutionRole().executes_as_leader)
         max_queue_size = std::min(max_queue_size, executor->getMaxTasksCount());
 
+    /// Mutations leave at least half of the queue to merges, which keep the number of parts low.
+    const size_t max_mutations_in_queue = std::min<size_t>(
+        (*getSettings())[MergeTreeSetting::max_replicated_mutations_in_queue], std::max<size_t>(1, max_queue_size / 2));
+
     auto round = merge_scheduler->runRound(
         *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
-        (*getSettings())[MergeTreeSetting::max_merge_attempts]);
+        (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, max_mutations_in_queue);
     updateMergeQueueDepth(round.queued);
     return round;
 }
@@ -1923,11 +1911,12 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
     using namespace SharedCatalog;
 
     const MergeAssignment & assignment = queued.assignment;
-    /// `MUTATE` assignments are executed by the mutations of work item `P2.6`.
-    if (assignment.owner || assignment.type == MergeAssignmentType::Mutate)
+    const bool is_mutation = assignment.type == MergeAssignmentType::Mutate;
+    if (assignment.owner)
         return nullptr;
+    /// A mutation is retried until it succeeds or is killed (`MergeScheduler`).
     if (const UInt64 max_attempts = (*getSettings())[MergeTreeSetting::max_merge_attempts];
-        max_attempts > 0 && assignment.attempts >= max_attempts)
+        !is_mutation && max_attempts > 0 && assignment.attempts >= max_attempts)
         return nullptr;
     if (merger_mutator.merges_blocker.isCancelledForPartition(assignment.partition_id))
         return nullptr;
@@ -2028,11 +2017,33 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
         }
 
         auto future_part = std::make_shared<FutureMergedMutatedPart>();
-        future_part->merge_type = assignment.merge_type;
-        future_part->assign(std::move(source_parts), /*patch_parts_=*/ {}, ProjectionDescriptionRawPtr{nullptr});
+        MutationCommandsConstPtr mutation_commands;
+        VectorWithMemoryTracking<UInt64> mutation_versions;
+        VectorWithMemoryTracking<UUID> source_blobsets;
+        if (is_mutation)
+        {
+            if (source_parts.size() != 1)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Mutation assignment {} has {} sources", queued.name, source_parts.size());
+            /// From the state in which the source is active: a mutation killed since the assignment is left out.
+            const CatalogPartRecord & source_record = *state.findActivePart(assignment.source_parts.front());
+            mutation_commands = getCommandsToMutate(state, source_record, assignment.mutation_version, mutation_versions);
+            source_blobsets = source_record.blobsets;
+
+            const DataPartPtr & source = source_parts.front();
+            future_part->part_info = source->info;
+            future_part->part_info.mutation = static_cast<Int64>(assignment.mutation_version);
+            future_part->name = source->getNewName(future_part->part_info);
+            future_part->part_format = source->getFormat();
+            future_part->parts = std::move(source_parts);
+        }
+        else
+        {
+            future_part->merge_type = assignment.merge_type;
+            future_part->assign(std::move(source_parts), /*patch_parts_=*/ {}, ProjectionDescriptionRawPtr{nullptr});
+            future_part->final = assignment.final;
+        }
         future_part->part_format.storage_type = MergeTreeDataPartStorageType::FromManifest;
         future_part->path = getRelativeDataPath() + "/" + future_part->name;
-        future_part->final = assignment.final;
         future_part->uuid = UUIDHelpers::generateV4();
 
         MergeList::TTLMergeSlot ttl_merge_slot;
@@ -2041,6 +2052,9 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
 
         auto entry = std::make_shared<SharedCatalogMergeEntry>();
         entry->future_part = std::move(future_part);
+        entry->mutation_commands = std::move(mutation_commands);
+        entry->mutation_versions = std::move(mutation_versions);
+        entry->source_blobsets = std::move(source_blobsets);
         entry->basis = assignment.commitBasis();
         entry->source_uuids = assignment.source_parts;
         entry->base_partition_id = assignment.base_partition_id;
@@ -2084,13 +2098,16 @@ SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimNextMergeAssignme
     const SharedCatalog::QueuedMergeAssignments & queue,
     const String & candidate_path,
     const ContextPtr & query_context,
-    const String & partition_id)
+    const String & partition_id,
+    bool with_mutations)
 {
     const UInt64 now_ms = static_cast<UInt64>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
     for (const auto * queued : SharedCatalog::MergeWorker::claimable(queue, now_ms, partition_id))
     {
+        if (!with_mutations && queued->assignment.type == SharedCatalog::MergeAssignmentType::Mutate)
+            continue;
         if (auto entry = claimMergeAssignment(*queued, candidate_path, query_context, /*cancel_on_failure=*/ false))
             return entry;
     }
@@ -2191,7 +2208,7 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             queue = listMergeQueue(*zookeeper, *catalog_paths);
             updateMergeQueueDepth(queue.size());
         }
-        merge_entry = claimNextMergeAssignment(queue, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {});
+        merge_entry = claimNextMergeAssignment(queue, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {}, /*with_mutations=*/ true);
     }
     catch (...)
     {
@@ -2340,7 +2357,7 @@ bool StorageSharedCatalogMergeTree::merge(
             const QueuedMergeAssignment * existing = nullptr;
             for (const auto & queued : queue)
             {
-                if (partition_id.empty() || queued.assignment.partition_id == partition_id)
+                if ((partition_id.empty() || queued.assignment.partition_id == partition_id) && !queued.assignment.isMutationWaitingForRetry())
                 {
                     existing = &queued;
                     break;
@@ -2360,7 +2377,7 @@ bool StorageSharedCatalogMergeTree::merge(
         /// The assignments already in the queue for the partition first: their sources are not selectable otherwise.
         SharedCatalogMergeEntryPtr merge_entry = is_service
             ? nullptr
-            : claimNextMergeAssignment(queue, *candidate, local_context, partition_id);
+            : claimNextMergeAssignment(queue, *candidate, local_context, partition_id, /*with_mutations=*/ false);
         const bool executes_queued = merge_entry != nullptr;
 
         if (!merge_entry)
@@ -2376,7 +2393,7 @@ bool StorageSharedCatalogMergeTree::merge(
             {
                 bool partition_busy = false;
                 for (const auto & queued : queue)
-                    partition_busy |= queued.assignment.partition_id == partition_id;
+                    partition_busy |= queued.assignment.partition_id == partition_id && !queued.assignment.isMutationWaitingForRetry();
                 for (const auto & uuid : currently_merging_parts)
                 {
                     const auto * record = state.findActivePart(uuid);

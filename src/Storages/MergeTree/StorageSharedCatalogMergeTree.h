@@ -197,10 +197,23 @@ public:
         const PartitionCommands & commands,
         ContextPtr query_context) override;
 
+    /// Mutations (work item `P2.6`, design section 9.1), in `StorageSharedCatalogMergeTreeMutations.cpp`. A mutation is one
+    /// `MUTATION` group of the catalog log (`M-MUTATION`), visible to every node that applied it; its version is twice the
+    /// position of the group, and its identifier is `mutation_<version>.txt`. The scheduler assigns the parts with a lower
+    /// data version to the workers, and the mutation is done when none is left.
+    void mutate(const MutationCommands & commands, ContextPtr query_context) override;
+    /// Commits a `KILL_MUTATION` group (`M-KILL-MUTATION`): parts that are mutated already stay so, as in `MergeTree`.
+    CancellationCode killMutation(const String & mutation_id) override;
+    void waitForMutation(const String & mutation_id, bool wait_for_another_mutation) override;
+
     MutationCounters getMutationCounters() const override;
     std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override;
     std::vector<MergeTreeMutationStatus> getMutationsStatus() const override;
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
+
+    /// Patch parts are work item `P2.8`.
+    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
+
     CursorPromotersMap buildPromoters() override;
 
     /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): marks `T/dropped` `dropped`, tagged with
@@ -360,6 +373,41 @@ private:
         bool final,
         bool optimize_skip_merged_partitions);
 
+    /// Chooses one active part not in `excluded` with a pending mutation above its data version (work item `P2.6`), and the
+    /// version to mutate it to: several pending mutations are executed at once by the rules of `MergeTree`. The result has
+    /// no basis yet. Called under `currently_merging_mutex`.
+    std::optional<SharedCatalog::MergeAssignment> selectMutationAssignment(
+        const SharedCatalog::CatalogState & state, const SetWithMemoryTracking<UUID> & excluded);
+
+    /// The commands of a claimed `MUTATE` assignment: those of every mutation pending in `state` that applies to the part
+    /// `source`, above its data version and up to the version of the assignment. Fills their versions in `versions`.
+    MutationCommandsConstPtr getCommandsToMutate(
+        const SharedCatalog::CatalogState & state, const SharedCatalog::CatalogPartRecord & source, UInt64 mutation_version,
+        VectorWithMemoryTracking<UInt64> & versions) const;
+
+    /// The pending mutations of the applied state at the position of the working set, with their commands parsed. Replaced
+    /// as a whole by `syncWorkingSet` together with the parts, so that a query reads the parts and the mutations of one
+    /// position.
+    struct PendingMutations
+    {
+        struct Entry
+        {
+            MutationCommandsConstPtr commands;
+            UInt64 create_time_sec = 0;
+        };
+        MapWithMemoryTracking<UInt64, Entry> by_version;
+        MutationCounters counters;
+    };
+    using PendingMutationsPtr = std::shared_ptr<const PendingMutations>;
+
+    PendingMutationsPtr getPendingMutations() const;
+    /// Parses the mutations pending in `state`, taking those parsed already from `getPendingMutations`.
+    PendingMutationsPtr parsePendingMutations(const SharedCatalog::CatalogState & state) const;
+    MutationCommandsConstPtr parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const;
+
+    /// Until the mutation is done in the applied state and the working set has its result. Throws if it was killed or failed.
+    void waitForMutation(UInt64 version, const String & mutation_id);
+
     /// One round of the merge scheduler (`SharedCatalog::MergeScheduler`) in the leader role of `candidate_path`.
     SharedCatalog::MergeSchedulerRoundResult runSchedulerRound(
         const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
@@ -376,12 +424,14 @@ private:
         bool cancel_on_failure);
 
     /// The first assignment of `queue` (in order of priority, then sequence) that the local executor can claim now, and
-    /// its merge; nullptr if there is none. `partition_id`, if not empty, restricts to one partition.
+    /// its merge or mutation; nullptr if there is none. `partition_id`, if not empty, restricts to one partition.
+    /// `OPTIMIZE` claims no mutations (`with_mutations`).
     SharedCatalogMergeEntryPtr claimNextMergeAssignment(
         const SharedCatalog::QueuedMergeAssignments & queue,
         const String & candidate_path,
         const ContextPtr & query_context,
-        const String & partition_id);
+        const String & partition_id,
+        bool with_mutations);
 
     bool merge(
         bool aggressive,
@@ -436,6 +486,9 @@ private:
     VectorWithMemoryTracking<UInt8> working_set_buckets;
     /// False while a change of the working set is incomplete (after a failed load), until a sync completes.
     bool working_set_consistent = true;
+    /// Changed under `working_set_mutex` and `pending_mutations_mutex`; read under either.
+    PendingMutationsPtr pending_mutations = std::make_shared<PendingMutations>();
+    mutable std::mutex pending_mutations_mutex;
     std::unique_ptr<SharedCatalog::CatalogLogTailer> tailer;
     /// The node's registration as a reader of the table (work item `P1.12`), from `startup` on. Declared after
     /// `tailer`, which it refers to; `shutdown` removes it from the node's registry, which waits until the registry

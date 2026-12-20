@@ -24,7 +24,7 @@ namespace DB::SharedCatalog
 enum class MergeAssignmentType : UInt8
 {
     Merge,
-    /// Written by the mutation scheduling of work item `P2.6`.
+    /// Mutates one part (work item `P2.6`).
     Mutate,
     Ttl,
 };
@@ -98,6 +98,9 @@ struct MergeAssignment
     CatalogCommitBasis commitBasis() const;
 
     bool isClaimed() const { return owner.has_value(); }
+
+    /// A mutation that failed and is not being executed. It may fail for a long time, so merges do not wait for it.
+    bool isMutationWaitingForRetry() const { return type == MergeAssignmentType::Mutate && !isClaimed() && attempts > 0; }
 
     /// A whole-part TTL drop (work item `P5.2`): a `TTL` assignment of merge type `TTLDrop`, which writes no data. Its
     /// claim has no blobset (`M-CLAIM` without `M-INTENT`, protocol section 11.5), and its commit is `M-PART-DROP` with

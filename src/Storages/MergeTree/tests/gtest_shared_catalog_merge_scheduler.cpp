@@ -15,6 +15,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+#include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
@@ -38,7 +39,9 @@
 #include <fmt/ranges.h>
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
+#include <future>
 #include <cstring>
 #include <mutex>
 #include <limits>
@@ -260,13 +263,22 @@ struct SchedulerEnv
             res.min_block = 0;
         res.level = 1;
         res.data_version = res.min_block;
+        res.blobsets.push_back(claim.blobset->id());
+        const bool is_mutation = a.type == MergeAssignmentType::Mutate;
+        if (is_mutation)
+        {
+            /// The result has the level of its source and refers to the blobs of the source it reuses.
+            const auto & source = *state.findActivePart(a.source_parts.at(0));
+            res.level = source.level;
+            res.data_version = a.mutation_version;
+            res.blobsets.insert(res.blobsets.end(), source.blobsets.begin(), source.blobsets.end());
+        }
         res.rows = 20;
         res.bytes = 200;
         res.storage_type = CatalogPartStorageType::PlainObject;
         res.creation_time_sec = 2000;
         res.manifest_blobset = claim.blobset->id();
         res.manifest_checksum = 0x55AA;
-        res.blobsets.push_back(claim.blobset->id());
         MergeCommitRequest request{
             .root = root,
             .paths = paths,
@@ -278,7 +290,7 @@ struct SchedulerEnv
             .source_parts = a.source_parts,
             .base_partition_id = a.base_partition_id,
             .result_part = std::move(res),
-            .replace_kind = CatalogReplaceKind::Merge,
+            .replace_kind = is_mutation ? CatalogReplaceKind::Mutate : CatalogReplaceKind::Merge,
             .scheduler_candidate_path = std::move(candidate),
             .assignment_name = claim.name,
         };
@@ -286,6 +298,67 @@ struct SchedulerEnv
         auto result = commit.run();
         EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
         return result;
+    }
+
+    MutationCommitRequest mutationRequest(const String & commands, const String & partition_filter = "") const
+    {
+        return {
+            .table_root = paths.root,
+            .issuer_node = registry->nodeId(),
+            .issuer_incarnation = registry->incarnation(),
+            .commit_id = UUIDHelpers::generateV4(),
+            .commands = commands,
+            .partition_filter = partition_filter,
+        };
+    }
+
+    /// `M-MUTATION`. The default commands are not parsed by the catalog.
+    MutationCommitResult mutate(const String & commands = "UPDATE k = k + 1 WHERE 1", const String & partition_filter = "")
+    {
+        const auto result = MutationCommit(mutationRequest(commands, partition_filter), getter(), *tailer, [](const CatalogState &) {}, 5).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return result;
+    }
+
+    void kill(UInt64 mutation_version)
+    {
+        commitKillMutation(mutationRequest(""), mutation_version, *tailer->appliedPosition(), getter(), 5, log);
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    }
+
+    /// The first active part below the version of the last pending mutation, mutated to that version.
+    static MergeScheduler::Selector partsToMutate()
+    {
+        return [](const CatalogState & state, const SetWithMemoryTracking<UUID> & excluded) -> std::optional<MergeAssignment>
+        {
+            if (state.pendingMutations().empty())
+                return std::nullopt;
+            const auto & mutation = state.pendingMutations().rbegin()->second;
+            const CatalogPartRecord * source = nullptr;
+            for (const auto & [uuid, record] : state.activeParts())
+            {
+                if (!excluded.contains(uuid) && record.data_version < mutation.version && (!source || record.min_block < source->min_block))
+                    source = &record;
+            }
+            if (!source)
+                return std::nullopt;
+            MergeAssignment assignment;
+            assignment.type = MergeAssignmentType::Mutate;
+            assignment.mutation_version = mutation.version;
+            assignment.partition_id = source->partition_id;
+            assignment.base_partition_id = source->partition_id;
+            assignment.result_part_name = "mutated";
+            assignment.source_parts.push_back(source->part_uuid);
+            return assignment;
+        };
+    }
+
+    MergeSchedulerRoundResult mutationRound(size_t max_mutations, size_t max_queue = 10, UInt64 max_merge_attempts = 0)
+    {
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return scheduler.runRound(
+            *leader_zk, tailer->stateSnapshot(), election->fence(), allPartsOfOnePartition(), max_queue, 4,
+            std::numeric_limits<Int64>::max(), max_merge_attempts, partsToMutate(), max_mutations);
     }
 
     std::optional<MergeClaim> claim(const NodeRegistry & claimer, const QueuedMergeAssignment & queued)
@@ -856,8 +929,8 @@ TEST(SharedCatalogMergeWorker, Claimable)
             result.push_back(queued->name.substr(queued->name.size() - 1));
         return fmt::format("{}", fmt::join(result, ","));
     };
-    EXPECT_EQ(names(MergeWorker::claimable(queue, 1000, "")), "2,1,3");
-    EXPECT_EQ(names(MergeWorker::claimable(queue, 2000, "")), "5,2,1,3");
+    EXPECT_EQ(names(MergeWorker::claimable(queue, 1000, "")), "6,2,1,3");
+    EXPECT_EQ(names(MergeWorker::claimable(queue, 2000, "")), "5,6,2,1,3");
     EXPECT_EQ(names(MergeWorker::claimable(queue, 2000, "2")), "3");
 }
 
@@ -1571,5 +1644,186 @@ TEST(SharedCatalogMergeTtl, ReleaseClaimWithoutBlobset)
     ASSERT_EQ(current.size(), 1u);
     EXPECT_FALSE(current[0].assignment.isClaimed());
     EXPECT_EQ(current[0].assignment.attempts, 2u);
+    env.assertCleanCatalog();
+}
+
+/// `M-MUTATION` (protocol section 7.8, work item `P2.6`): the group, the version of the mutation, its bookkeeping, and the
+/// outcome after a lost request and a lost response. A mutation that is committed twice is applied twice.
+TEST(SharedCatalogMergeMutations, MutationCommitAndUnknownOutcome)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+
+    const auto log_entries = [&] { return env.harness.writer_zk->getChildren(env.paths.log()).size(); };
+    const auto fence = [&]
+    {
+        Coordination::Stat stat;
+        env.harness.writer_zk->get(env.paths.mutationFence(), &stat);
+        return stat.version;
+    };
+
+    size_t entries = log_entries();
+    const auto first = env.mutate("UPDATE k = 1 WHERE k = 2", "1");
+    EXPECT_EQ(first.attempts, 1u);
+    EXPECT_EQ(log_entries(), entries + 1);
+    EXPECT_EQ(fence(), 1);
+    {
+        const auto mutations = env.tailer->mutations();
+        ASSERT_EQ(mutations.pending.size(), 1u);
+        const auto & mutation = mutations.pending.begin()->second;
+        EXPECT_EQ(mutation.version, first.mutationVersion());
+        EXPECT_EQ(mutation.commands, "UPDATE k = 1 WHERE k = 2");
+        EXPECT_EQ(mutation.partition_filter, "1");
+        EXPECT_GT(mutation.create_time_sec, 0u);
+    }
+
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+    entries = log_entries();
+    FailPointInjection::enableFailPoint("scmt_m_mutation_before");
+    const auto lost_request = env.mutate();
+    EXPECT_EQ(lost_request.unknown_outcomes, 1u);
+    EXPECT_FALSE(lost_request.resolved_by_log);
+    EXPECT_EQ(log_entries(), entries + 1);
+
+    entries = log_entries();
+    FailPointInjection::enableFailPoint("scmt_m_mutation_after");
+    const auto lost_response = env.mutate();
+    EXPECT_EQ(lost_response.unknown_outcomes, 1u);
+    EXPECT_TRUE(lost_response.resolved_by_log);
+    EXPECT_EQ(log_entries(), entries + 1);
+
+    EXPECT_EQ(fence(), 3);
+    EXPECT_EQ(env.tailer->stateSnapshot().mutationFenceVersion(), 3u);
+    EXPECT_EQ(env.tailer->mutations().pending.size(), 3u);
+    EXPECT_TRUE(env.tailer->mutations().pending.contains(lost_response.mutationVersion()));
+
+    /// `M-KILL-MUTATION` (section 7.9) is issued again after an unknown outcome; a repeated group does nothing.
+    entries = log_entries();
+    FailPointInjection::enableFailPoint("scmt_m_kill_mutation_after");
+    env.kill(lost_response.mutationVersion());
+    EXPECT_EQ(log_entries(), entries + 2);
+    EXPECT_EQ(env.tailer->mutations().pending.size(), 2u);
+    EXPECT_EQ(env.tailer->stateSnapshot().mutationStatus(lost_response.mutationVersion()), CatalogMutationStatus::Killed);
+    env.assertCleanCatalog();
+}
+
+/// Two mutations on the same basis: the second one fails on `mutation_fence`, validates its commands again on the new basis,
+/// and commits after the first one.
+TEST(SharedCatalogMergeMutations, ConcurrentMutationsAreOrdered)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+
+    auto tailer = std::make_unique<CatalogLogTailer>(env.paths, [&]() { return env.harness.newSession().first; });
+    ASSERT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    std::atomic<size_t> validations{0};
+
+    FailPointInjection::enableFailPoint("scmt_mutation_after_basis");
+    auto paused = std::async(std::launch::async, [&]
+    {
+        return MutationCommit(
+            env.mutationRequest("DELETE WHERE k = 1"), env.getter(), *tailer, [&](const CatalogState &) { ++validations; }, 5).run();
+    });
+    FailPointInjection::waitForPause("scmt_mutation_after_basis");
+    const auto winner = env.mutate();
+    FailPointInjection::notifyFailPoint("scmt_mutation_after_basis");
+    const auto loser = paused.get();
+
+    EXPECT_EQ(loser.new_bases, 1u);
+    EXPECT_EQ(validations.load(), 2u);
+    EXPECT_GT(loser.position, winner.position);
+    EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    EXPECT_EQ(env.tailer->mutations().pending.size(), 2u);
+    EXPECT_EQ(env.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+    env.assertCleanCatalog();
+}
+
+/// `MUTATE` assignments: selected before merges, limited on their own, committed with the version of the mutation and with
+/// references to the blobsets of the source, after which the mutation is done.
+TEST(SharedCatalogMergeMutations, AssignAndCommit)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto a2 = env.insertPart("a2", "1");
+    const auto a3 = env.insertPart("a3", "1");
+    const UInt64 version = env.mutate().mutationVersion();
+
+    const auto round = env.mutationRound(/*max_mutations=*/ 1);
+    ASSERT_EQ(round.assigned, 2u);
+    auto queue = env.queue();
+    ASSERT_EQ(queue.size(), 2u);
+    EXPECT_EQ(queue[0].assignment.type, MergeAssignmentType::Mutate);
+    EXPECT_EQ(queue[0].assignment.mutation_version, version);
+    EXPECT_EQ(queue[0].assignment.source_parts, VectorWithMemoryTracking<UUID>{a1});
+    EXPECT_EQ(queue[1].assignment.type, MergeAssignmentType::Merge);
+    EXPECT_EQ(queue[1].assignment.source_parts, (VectorWithMemoryTracking<UUID>{a2, a3}));
+
+    const auto source = *env.tailer->stateSnapshot().findActivePart(a1);
+    {
+        const auto claim = env.claim(*env.registry, queue[0]);
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+    EXPECT_EQ(env.tailer->stateSnapshot().mutationStatus(version), CatalogMutationStatus::Pending);
+    EXPECT_EQ(env.blobsetState(source.blobsets.at(0)), "C");
+    env.assertCleanCatalog();
+
+    {
+        const auto claim = env.claim(*env.registry, env.queue().at(0));
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+    /// The merged part keeps the old data version here, so it is mutated next.
+    ASSERT_EQ(env.mutationRound(1).assigned, 1u);
+    EXPECT_EQ(env.tailer->waitForMutation(version, 1), CatalogMutationStatus::Pending);
+    {
+        const auto claim = env.claim(*env.registry, env.queue().at(0));
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+    EXPECT_EQ(env.tailer->waitForMutation(version, 10'000), CatalogMutationStatus::Done);
+    const auto mutations = env.tailer->mutations();
+    EXPECT_TRUE(mutations.pending.empty());
+    ASSERT_TRUE(mutations.finished.contains(version));
+    EXPECT_FALSE(mutations.finished.at(version).is_killed);
+    EXPECT_GT(mutations.finished.at(version).finish_time_sec, 0u);
+    env.assertCleanCatalog();
+}
+
+/// A killed mutation: its assignment is stale and cancelled. A failing one is never given up, and does not take the place of
+/// merges in the queue while it waits for its next attempt.
+TEST(SharedCatalogMergeMutations, KillAndRetry)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    const UInt64 version = env.mutate().mutationVersion();
+    ASSERT_EQ(env.mutationRound(8).assigned, 1u);
+
+    for (size_t i = 0; i < 3; ++i)
+    {
+        const auto queued = env.queue().at(0);
+        const auto claim = env.claim(*env.registry, queued);
+        ASSERT_TRUE(claim.has_value());
+        auto session = env.zk();
+        releaseMergeClaim(*session, env.root, env.paths, queued.name, env.registry->owner(), claim->blobset->id(), "boom", 0);
+    }
+    ASSERT_TRUE(env.queue().at(0).assignment.isMutationWaitingForRetry());
+    EXPECT_EQ(env.mutationRound(8, /*max_queue=*/ 10, /*max_merge_attempts=*/ 2).cancelled, 0u);
+    ASSERT_EQ(env.queue().size(), 1u);
+    EXPECT_EQ(env.queue().at(0).assignment.last_exception, "boom");
+
+    env.insertPart("b1", "2");
+    env.insertPart("b2", "2");
+    const auto with_merge = env.mutationRound(/*max_mutations=*/ 1, /*max_queue=*/ 1, /*max_merge_attempts=*/ 2);
+    EXPECT_EQ(with_merge.assigned, 1u);
+    EXPECT_EQ(env.queue().at(1).assignment.type, MergeAssignmentType::Merge);
+
+    env.kill(version);
+    EXPECT_EQ(env.tailer->waitForMutation(version, 1), CatalogMutationStatus::Killed);
+    EXPECT_TRUE(MergeScheduler::staleReason(env.queue().at(0).assignment, env.tailer->stateSnapshot()).has_value());
+    EXPECT_EQ(env.mutationRound(8).cancelled, 1u);
+    for (const auto & queued : env.queue())
+        EXPECT_NE(queued.assignment.type, MergeAssignmentType::Mutate);
     env.assertCleanCatalog();
 }

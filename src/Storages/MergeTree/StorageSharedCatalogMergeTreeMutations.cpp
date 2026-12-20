@@ -1,0 +1,666 @@
+/// The mutations of `SharedCatalogMergeTree` (work item `P2.6`, design section 9.1): the query side (`ALTER ... UPDATE`,
+/// `DELETE`, `KILL MUTATION`, `system.mutations`), the snapshot of pending mutations that queries read, and the selection of
+/// `MUTATE` assignments by the merge scheduler. `MergeSharedCatalogTask` executes the assignments.
+
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+
+#include <Common/CurrentThread.h>
+#include <Common/ErrorCodes.h>
+#include <Common/Exception.h>
+#include <Common/ThreadStatus.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <Core/Settings.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteBufferFromString.h>
+#include <Interpreters/CancellationCode.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/MutationsInterpreter.h>
+#include <Interpreters/ProcessList.h>
+#include <Parsers/ASTAlterQuery.h>
+#include <Storages/MergeTree/Compaction/CompactionStatistics.h>
+#include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
+#include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/MergeTreeMutationEntry.h>
+#include <Storages/MergeTree/MergeTreeMutationStatus.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
+#include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
+#include <Storages/MutationCommands.h>
+
+#include <algorithm>
+#include <limits>
+#include <ranges>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int CANNOT_ASSIGN_ALTER;
+    extern const int LOGICAL_ERROR;
+    extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNFINISHED;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+}
+
+namespace Setting
+{
+    extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsUInt64 max_expanded_ast_elements;
+    extern const SettingsUInt64 mutations_sync;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_initial_ms;
+    extern const MergeTreeSettingsUInt64 merge_failure_backoff_max_ms;
+}
+
+namespace
+{
+
+/// How long a mutation or a kill waits for this node to apply its own commit.
+constexpr UInt64 APPLY_OWN_MUTATION_TIMEOUT_MS = 300'000;
+
+/// A query that waits for a mutation looks at this interval whether the mutation failed or the query was cancelled.
+constexpr UInt64 MUTATION_WAIT_RECHECK_MS = 1'000;
+
+/// The pending mutations of one catalog position, as a query reads them.
+struct SharedCatalogMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
+{
+    using MutationsByVersion = MapWithMemoryTracking<UInt64, MutationCommandsConstPtr>;
+
+    SharedCatalogMutationsSnapshot() = default;
+    SharedCatalogMutationsSnapshot(Params params_, MutationCounters counters_, MutationsByVersion mutations_by_version_)
+        : MutationsSnapshotBase(std::move(params_), std::move(counters_), /*patches_=*/ {})
+        , mutations_by_version(std::move(mutations_by_version_))
+    {
+    }
+
+    MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override
+    {
+        MutationCommands result;
+        const UInt64 part_data_version = static_cast<UInt64>(part->info.getDataVersion());
+
+        for (const auto & [mutation_version, commands] : mutations_by_version | std::views::reverse)
+        {
+            if (mutation_version <= part_data_version)
+                break;
+            addSupportedCommands(*commands, mutation_version, result);
+        }
+
+        /// A command that names a partition applies to that partition alone.
+        filterCommandsOutsidePartition(result, part->info.getOriginalPartitionId());
+        std::reverse(result.begin(), result.end());
+        return result;
+    }
+
+    std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override
+    {
+        return std::make_shared<SharedCatalogMutationsSnapshot>();
+    }
+
+    NameSet getColumnsChangedOnFly() const override
+    {
+        NameSet res = getColumnsUpdatedInPatches();
+        if (hasAnyMutations())
+        {
+            for (const auto & [_, commands] : mutations_by_version)
+                addColumnsChangedOnFly(*commands, res);
+        }
+        return res;
+    }
+
+private:
+    MutationsByVersion mutations_by_version;
+};
+
+/// Whether `mutation` has still to be applied to the part.
+bool mutationAppliesTo(const SharedCatalog::CatalogPendingMutation & mutation, const SharedCatalog::CatalogPartRecord & part)
+{
+    return part.data_version < mutation.version && (mutation.partition_filter.empty() || mutation.partition_filter == part.partition_id);
+}
+
+/// The only partition all commands are scoped to, or an empty string. Requires resolved partitions. With one bucket, a user
+/// partition is one catalog partition; work item `P4.2` expands it to its bucket partitions (design section 7.1).
+String getPartitionFilter(const MutationCommands & commands)
+{
+    std::optional<String> filter;
+    for (const auto & command : commands)
+    {
+        if (!command.partition_ids || command.partition_ids->size() != 1)
+            return {};
+        const String & partition_id = *command.partition_ids->begin();
+        if (filter && *filter != partition_id)
+            return {};
+        filter = partition_id;
+    }
+    return filter.value_or("");
+}
+
+/// The size of the AST the commands expand to, which `max_expanded_ast_elements` limits for a batch of mutations.
+size_t getExpandedSize(const MutationCommands & commands, const StoragePtr & storage, const ContextPtr & context)
+{
+    size_t size = 0;
+    std::vector<MutationCommand> to_evaluate;
+    for (const auto & command : commands)
+    {
+        if (command.type == MutationCommand::Type::DROP_COLUMN || command.type == MutationCommand::Type::DROP_INDEX
+            || command.type == MutationCommand::Type::DROP_PROJECTION || command.type == MutationCommand::Type::DROP_STATISTICS
+            || command.type == MutationCommand::Type::RENAME_COLUMN)
+            size += command.ast()->size();
+        else
+            to_evaluate.push_back(command);
+    }
+    if (!to_evaluate.empty())
+    {
+        auto query_context = Context::createCopy(context);
+        query_context->makeQueryContext();
+        query_context->setCurrentQueryId("");
+        size += evaluateMutationCommandsSize(to_evaluate, storage, query_context);
+    }
+    return size;
+}
+
+/// The name of the error code in a message of `getCurrentExceptionMessage` ("Code: 395. DB::Exception: ..."), or an empty
+/// string. A released assignment keeps only the message.
+String getErrorCodeName(const String & exception_message)
+{
+    ReadBufferFromString buf(exception_message);
+    ErrorCodes::ErrorCode code = 0;
+    if (!checkString("Code: ", buf) || !tryReadIntText(code, buf))
+        return {};
+    return String(ErrorCodes::getName(code));
+}
+
+}
+
+std::expected<void, PreformattedMessage> StorageSharedCatalogMergeTree::supportsLightweightUpdate() const
+{
+    return std::unexpected(PreformattedMessage::create("Lightweight updates are not implemented yet for {} (work item P2.8)", getName()));
+}
+
+MutationCommandsConstPtr StorageSharedCatalogMergeTree::parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const
+{
+    auto commands = std::make_shared<MutationCommands>();
+    ReadBufferFromString buf(mutation.commands);
+    commands->readText(buf, /*with_pure_metadata_commands=*/ false);
+    assertEOF(buf);
+    /// `mutate` wrote the partitions as `ID '...'`: nothing is evaluated here.
+    resolvePartitionIdsOfScopedCommands(*commands, getContext(), /*only_pinned=*/ true);
+    return commands;
+}
+
+StorageSharedCatalogMergeTree::PendingMutationsPtr StorageSharedCatalogMergeTree::getPendingMutations() const
+{
+    std::lock_guard lock(pending_mutations_mutex);
+    return pending_mutations;
+}
+
+StorageSharedCatalogMergeTree::PendingMutationsPtr
+StorageSharedCatalogMergeTree::parsePendingMutations(const SharedCatalog::CatalogState & state) const
+{
+    const auto current = getPendingMutations();
+    auto result = std::make_shared<PendingMutations>();
+    for (const auto & [version, mutation] : state.pendingMutations())
+    {
+        auto it = current->by_version.find(version);
+        const auto & entry = result->by_version.emplace(version, it != current->by_version.end()
+            ? it->second
+            : PendingMutations::Entry{.commands = parseMutationCommands(mutation), .create_time_sec = mutation.create_time_sec}).first->second;
+        incrementMutationsCounters(result->counters, *entry.commands);
+    }
+    return result;
+}
+
+void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
+{
+    using namespace SharedCatalog;
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::mutate");
+    auto & catalog_tailer = getTailer();
+    catalog_node->checkNotZombie();
+    stopDelayingMergesAfterStartup();
+
+    delayMutationOrThrowIfNeeded(nullptr, query_context);
+
+    /// The log entry names exactly the partitions resolved here: no node evaluates a partition expression again.
+    MutationCommands resolved = commands;
+    resolvePartitionIdsOfScopedCommands(resolved, query_context);
+    /// A command whose partition is not a scope (`IN PARTITION ALL`) is not resolved: reject an invalid one here.
+    for (const auto & command : resolved)
+    {
+        if (command.has_partition)
+            continue;
+        const auto alter = command.ast();
+        if (alter && alter->partitions)
+        {
+            for (const auto & partition : alter->partitions->children)
+                getPartitionIDFromQuery(partition, query_context);
+        }
+        else if (alter && alter->partition)
+        {
+            getPartitionIDFromQuery(ASTPtr(alter->partition), query_context);
+        }
+    }
+
+    MutationCommitRequest request;
+    request.table_root = catalog_paths->root;
+    request.issuer_node = catalog_node->registry().nodeId();
+    request.issuer_incarnation = catalog_node->registry().incarnation();
+    request.commit_id = UUIDHelpers::generateV4();
+    {
+        WriteBufferFromOwnString buf;
+        resolved.writeText(buf, /*with_pure_metadata_commands=*/ false);
+        request.commands = buf.str();
+    }
+    request.partition_filter = getPartitionFilter(resolved);
+
+    /// The interpreter validated the commands against this metadata; the commit checks that it is the metadata in effect
+    /// at the position of the mutation (protocol section 7.8, operation 2).
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, false);
+    const auto metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
+    const auto validate = [&](const CatalogState & state)
+    {
+        if (state.metadataVersion() != metadata_version)
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                "The metadata of table {} changed concurrently (version {} in the catalog, the mutation was validated against {}): retry the query",
+                getStorageID().getNameForLogs(), state.metadataVersion(), metadata_version);
+    };
+
+    const size_t max_retries = query_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    MutationCommit commit(
+        std::move(request), makeCatalogZooKeeperGetter(catalog_node, query_context, "StorageSharedCatalogMergeTree::mutate"),
+        catalog_tailer, validate, max_retries);
+    const auto result = commit.run();
+    const UInt64 version = result.mutationVersion();
+    const String mutation_id = MergeTreeMutationEntry::versionToFileName(version);
+    LOG_INFO(log, "Committed mutation {} at catalog position {} (basis {}, {} attempts, {} unknown outcomes, {} new bases{})",
+        mutation_id, result.position, result.basis, result.attempts, result.unknown_outcomes, result.new_bases,
+        result.resolved_by_log ? ", resolved by the log" : "");
+
+    /// The query returns once this node applied the mutation, so that its next queries see it (`system.mutations`,
+    /// `apply_mutations_on_fly`).
+    const auto wait = catalog_tailer.waitForPosition(result.position, APPLY_OWN_MUTATION_TIMEOUT_MS);
+    if (wait != CatalogWaitResult::Reached)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "Mutation {} was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            mutation_id, getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
+    syncWorkingSet();
+    background_operations_assignee.trigger();
+
+    /// The parts are shared: the mutation is done for every node at once, and the other nodes serve its result as soon as
+    /// they apply the log, as for an insert. So 1 and 2 mean the same.
+    if (query_context->getSettingsRef()[Setting::mutations_sync] > 0)
+        waitForMutation(version, mutation_id);
+}
+
+void StorageSharedCatalogMergeTree::waitForMutation(const String & mutation_id, bool /*wait_for_another_mutation*/)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::waitForMutation");
+    waitForMutation(MergeTreeMutationEntry::parseFileName(mutation_id), mutation_id);
+}
+
+void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String & mutation_id)
+{
+    using namespace SharedCatalog;
+
+    LOG_INFO(log, "Waiting for mutation {}", mutation_id);
+
+    QueryStatusPtr process_list_element;
+    if (CurrentThread::isInitialized())
+    {
+        if (auto query_context = CurrentThread::get().tryGetQueryContext())
+            process_list_element = query_context->getProcessListElement();
+    }
+
+    auto & catalog_tailer = getTailer();
+    while (true)
+    {
+        const auto mutation_status = catalog_tailer.waitForMutation(version, MUTATION_WAIT_RECHECK_MS);
+
+        if (shutting_down.load(std::memory_order_acquire))
+            throw Exception(ErrorCodes::UNFINISHED,
+                "Mutation {} is not finished because the table was shut down. The mutation itself continues, unless the table was dropped",
+                mutation_id);
+
+        switch (mutation_status)
+        {
+            case CatalogMutationStatus::Done:
+                syncWorkingSet();
+                LOG_INFO(log, "Mutation {} done", mutation_id);
+                return;
+            case CatalogMutationStatus::Killed:
+                throw Exception(ErrorCodes::UNFINISHED, "Mutation {} was killed", mutation_id);
+            case CatalogMutationStatus::Unknown:
+                /// More than `CatalogState::MAX_FINISHED_MUTATIONS` mutations finished since, or the mutation never existed.
+                throw Exception(ErrorCodes::UNFINISHED,
+                    "Mutation {} is not pending, and this node does not know any more whether it was completed or killed", mutation_id);
+            case CatalogMutationStatus::Pending:
+                break;
+        }
+
+        if (const auto tailer_status = catalog_tailer.status(); tailer_status != CatalogTailerStatus::Running)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "The catalog of table {} is not applied (status {}): it is unknown whether mutation {} is finished",
+                getStorageID().getNameForLogs(), static_cast<int>(tailer_status), mutation_id);
+
+        if (process_list_element)
+            process_list_element->checkTimeLimit(OverflowMode::THROW);
+
+        for (auto & status : getMutationsStatus())
+        {
+            if (status.id != mutation_id)
+                continue;
+            /// An aborted attempt (a server that stops, a lost lease, another mutation of the batch killed) and the reassignment
+            /// from a dead worker, which has no error code, say nothing about the mutation: it is executed again.
+            const String & error = status.latest_fail_error_code_name;
+            if (error.empty() || error == ErrorCodes::getName(ErrorCodes::ABORTED))
+                continue;
+            std::optional<MergeTreeMutationStatus> checked(std::move(status));
+            checkMutationStatus(checked, {mutation_id});
+            break;
+        }
+    }
+}
+
+CancellationCode StorageSharedCatalogMergeTree::killMutation(const String & mutation_id)
+{
+    using namespace SharedCatalog;
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::killMutation");
+
+    const UInt64 version = MergeTreeMutationEntry::tryParseFileName(mutation_id);
+    if (!version)
+        return CancellationCode::NotFound;
+
+    auto & catalog_tailer = getTailer();
+    catalog_node->checkNotZombie();
+    /// The mutation may come from another node, or be finished by one.
+    if (const auto status = catalog_tailer.syncAndApplyToTip(); status != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot kill mutation {}",
+            getStorageID().getNameForLogs(), static_cast<int>(status), mutation_id);
+
+    const auto mutations = catalog_tailer.mutations();
+    const auto it = mutations.pending.find(version);
+    if (it == mutations.pending.end())
+        return CancellationCode::NotFound;
+    if (it->second.is_conversion)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Mutation {} of table {} converts the parts to the new layout of an `ALTER`, which is in effect already: it cannot be killed",
+            mutation_id, getStorageID().getNameForLogs());
+
+    const auto basis = catalog_tailer.appliedPosition();
+    if (!basis)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} has a pending mutation and no applied position", getStorageID().getNameForLogs());
+
+    MutationCommitRequest request;
+    request.table_root = catalog_paths->root;
+    request.issuer_node = catalog_node->registry().nodeId();
+    request.issuer_incarnation = catalog_node->registry().incarnation();
+    request.commit_id = UUIDHelpers::generateV4();
+
+    const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+    const UInt64 position = commitKillMutation(
+        request, version, *basis, makeCatalogZooKeeperGetter(catalog_node, nullptr, "StorageSharedCatalogMergeTree::killMutation"),
+        max_retries, log.load());
+    LOG_INFO(log, "Committed the kill of mutation {} at catalog position {}", mutation_id, position);
+
+    const auto wait = catalog_tailer.waitForPosition(position, APPLY_OWN_MUTATION_TIMEOUT_MS);
+    if (wait != CatalogWaitResult::Reached)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The kill of mutation {} was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
+            mutation_id, getStorageID().getNameForLogs(), position, static_cast<int>(wait));
+    syncWorkingSet();
+
+    /// The tasks of other nodes notice the kill themselves, and the scheduler cancels the assignments (`M-CANCEL`).
+    getContext()->getMergeList().cancelPartMutations(getStorageID(), {}, static_cast<Int64>(version));
+    background_operations_assignee.trigger();
+    return CancellationCode::CancelSent;
+}
+
+MutationCounters StorageSharedCatalogMergeTree::getMutationCounters() const
+{
+    return getPendingMutations()->counters;
+}
+
+std::map<std::string, MutationCommands> StorageSharedCatalogMergeTree::getUnfinishedMutationCommands() const
+{
+    std::map<std::string, MutationCommands> result;
+    const auto pending = getPendingMutations();
+    for (const auto & [version, entry] : pending->by_version)
+        result.emplace(MergeTreeMutationEntry::versionToFileName(version), *entry.commands);
+    return result;
+}
+
+std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutationsStatus() const
+{
+    using namespace SharedCatalog;
+
+    auto * catalog_tailer = getTailerIfActivated();
+    if (!catalog_tailer)
+        return {};
+
+    std::vector<MergeTreeMutationStatus> result;
+    const auto add = [&](const CatalogPendingMutation & mutation, const MergeTreeMutationStatus & status)
+    {
+        for (const auto & command : *parseMutationCommands(mutation))
+        {
+            auto & added = result.emplace_back(status);
+            added.id = MergeTreeMutationEntry::versionToFileName(mutation.version);
+            added.command = command.ast_text;
+            added.create_time = static_cast<time_t>(mutation.create_time_sec);
+            added.block_numbers = {{mutation.partition_filter, static_cast<Int64>(mutation.version)}};
+        }
+    };
+
+    const auto mutations = catalog_tailer->mutations();
+    for (const auto & [_, finished] : mutations.finished)
+    {
+        MergeTreeMutationStatus status;
+        status.finish_time = static_cast<time_t>(finished.finish_time_sec);
+        status.is_done = true;
+        status.is_killed = finished.is_killed;
+        add(finished.mutation, status);
+    }
+    if (mutations.pending.empty())
+        return result;
+
+    /// The progress and the failures are in the assignments of the queue: any worker may have executed them.
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::getMutationsStatus");
+    auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "StorageSharedCatalogMergeTree::getMutationsStatus")();
+    const auto queue = listMergeQueue(*zookeeper, *catalog_paths);
+    const CatalogState state = catalog_tailer->stateSnapshot();
+    const auto settings = getSettings();
+
+    for (const auto & [version, mutation] : mutations.pending)
+    {
+        MergeTreeMutationStatus status;
+        for (const auto & [_, part] : state.activeParts())
+        {
+            if (part.kind == CatalogPartKind::Regular && mutationAppliesTo(mutation, part))
+                status.parts_to_do_names.push_back(catalogPartInfoFromRecord(part).getPartNameV1());
+        }
+        std::ranges::sort(status.parts_to_do_names);
+
+        for (const auto & queued : queue)
+        {
+            const auto & assignment = queued.assignment;
+            if (assignment.type != MergeAssignmentType::Mutate || assignment.mutation_version < version || assignment.source_parts.empty())
+                continue;
+            const CatalogPartRecord * source = state.findActivePart(assignment.source_parts.front());
+            if (!source || !mutationAppliesTo(mutation, *source))
+                continue;
+
+            const String part_name = catalogPartInfoFromRecord(*source).getPartNameV1();
+            if (assignment.isClaimed())
+                status.parts_in_progress_names.push_back(part_name);
+            if (assignment.attempts == 0 || assignment.last_exception.empty())
+                continue;
+
+            /// `M-RELEASE` set the time of the next attempt to the time of the failure plus the delay.
+            const UInt64 backoff_ms = mergeFailureBackoffMs(
+                assignment.attempts, (*settings)[MergeTreeSetting::merge_failure_backoff_initial_ms],
+                (*settings)[MergeTreeSetting::merge_failure_backoff_max_ms]);
+            const time_t fail_time = assignment.not_before_ms > backoff_ms ? static_cast<time_t>((assignment.not_before_ms - backoff_ms) / 1000) : 0;
+            if (!status.latest_fail_reason.empty() && fail_time <= status.latest_fail_time)
+                continue;
+            status.latest_failed_part = part_name;
+            status.latest_fail_time = fail_time;
+            status.latest_fail_reason = assignment.last_exception;
+            status.latest_fail_error_code_name = getErrorCodeName(assignment.last_exception);
+        }
+        add(mutation, status);
+    }
+    return result;
+}
+
+MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
+{
+    const auto pending = getPendingMutations();
+    SharedCatalogMutationsSnapshot::MutationsByVersion mutations;
+    MutationCounters counters;
+
+    if (!params.need_data_mutations && !params.need_alter_mutations && pending->counters.num_metadata <= 0)
+        return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations));
+
+    UInt64 max_mutation_version = std::numeric_limits<UInt64>::max();
+    if (params.max_mutation_versions && !params.max_mutation_versions->empty())
+        max_mutation_version = static_cast<UInt64>(params.max_mutation_versions->begin()->second);
+
+    for (const auto & [version, entry] : pending->by_version)
+    {
+        if (version <= max_mutation_version && IMutationsSnapshot::needIncludeMutationToSnapshot(params, *entry.commands))
+        {
+            mutations.emplace(version, entry.commands);
+            incrementMutationsCounters(counters, *entry.commands);
+        }
+    }
+    return std::make_shared<SharedCatalogMutationsSnapshot>(params, counters, std::move(mutations));
+}
+
+std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::selectMutationAssignment(
+    const SharedCatalog::CatalogState & state, const SetWithMemoryTracking<UUID> & excluded)
+{
+    using namespace SharedCatalog;
+
+    const auto & pending = state.pendingMutations();
+    if (pending.empty() || shutting_down.load(std::memory_order_acquire) || !canEnqueueBackgroundTask())
+        return std::nullopt;
+
+    const UInt64 max_source_part_size = CompactionStatistics::getMaxSourcePartBytesForMutation(*this);
+    if (max_source_part_size == 0)
+    {
+        LOG_DEBUG(LogFrequencyLimiter(log.load(), 300),
+            "Not enough idle threads to apply mutations at the moment. See settings `number_of_free_entries_in_pool_to_execute_mutation` "
+            "and `background_pool_size`");
+        return std::nullopt;
+    }
+
+    const auto is_selectable = [&](const CatalogPartRecord & part)
+    {
+        return part.kind == CatalogPartKind::Regular && part.bytes <= max_source_part_size && !excluded.contains(part.part_uuid)
+            && !merger_mutator.merges_blocker.isCancelledForPartition(part.partition_id)
+            && std::any_of(pending.upper_bound(part.data_version), pending.end(), [&](const auto & kv) { return mutationAppliesTo(kv.second, part); });
+    };
+
+    /// The first one in the order of the parts, so that a mutation advances through the table in a predictable order.
+    const CatalogPartRecord * source = nullptr;
+    for (const auto & [_, part] : state.activeParts())
+    {
+        if (is_selectable(part)
+            && (!source || std::tie(part.partition_id, part.bucket, part.min_block) < std::tie(source->partition_id, source->bucket, source->min_block)))
+            source = &part;
+    }
+    if (!source)
+        return std::nullopt;
+
+    /// Mutations that can be executed together are one assignment, by the rules of `StorageMergeTree::selectPartsToMutate`.
+    VectorWithMemoryTracking<const CatalogPendingMutation *> applicable;
+    for (auto it = pending.upper_bound(source->data_version); it != pending.end(); ++it)
+    {
+        if (mutationAppliesTo(it->second, *source))
+            applicable.push_back(&it->second);
+    }
+
+    UInt64 mutation_version = applicable.front()->version;
+    if (applicable.size() > 1)
+    {
+        const auto parsed = getPendingMutations();
+        const size_t max_ast_elements = getContext()->getSettingsRef()[Setting::max_expanded_ast_elements];
+        size_t ast_elements = 0;
+        for (size_t i = 0; i < applicable.size(); ++i)
+        {
+            const auto it = parsed->by_version.find(applicable[i]->version);
+            const auto commands = it != parsed->by_version.end() ? it->second.commands : parseMutationCommands(*applicable[i]);
+            if (commands->containBarrierCommand() && i > 0)
+                break;
+            try
+            {
+                ast_elements += getExpandedSize(*commands, shared_from_this(), getContext());
+            }
+            catch (...)
+            {
+                /// The worker executes the mutations before this one. This one is assigned alone, after them: its failure is
+                /// then reported in `system.mutations` as its own.
+                tryLogCurrentException(log, fmt::format("Cannot evaluate the size of mutation {}, it is not combined with others", applicable[i]->version));
+                break;
+            }
+            if (i > 0 && ast_elements >= max_ast_elements)
+                break;
+            mutation_version = applicable[i]->version;
+            /// `MutateTask` removes a dropped column, index or projection after all other commands, so a later mutation that
+            /// writes it again must not be in the same task.
+            if (commands->containBarrierCommand() || std::ranges::any_of(*commands, [](const MutationCommand & command) { return command.isDropOrRename(); }))
+                break;
+        }
+    }
+
+    MergeAssignment assignment;
+    assignment.type = MergeAssignmentType::Mutate;
+    assignment.partition_id = source->partition_id;
+    assignment.base_partition_id = basePartitionIdOf(*source);
+    assignment.bucket = source->bucket;
+    assignment.source_parts.push_back(source->part_uuid);
+    assignment.mutation_version = mutation_version;
+    assignment.estimated_bytes = source->bytes;
+    assignment.estimated_rows = source->rows;
+    assignment.priority = source->bytes;
+
+    auto result_info = catalogPartInfoFromRecord(*source);
+    result_info.mutation = static_cast<Int64>(mutation_version);
+    assignment.result_part_name = result_info.getPartNameV1();
+    return assignment;
+}
+
+MutationCommandsConstPtr StorageSharedCatalogMergeTree::getCommandsToMutate(
+    const SharedCatalog::CatalogState & state, const SharedCatalog::CatalogPartRecord & source, UInt64 mutation_version,
+    VectorWithMemoryTracking<UInt64> & versions) const
+{
+    const auto parsed = getPendingMutations();
+    auto result = std::make_shared<MutationCommands>();
+    for (const auto & [version, mutation] : state.pendingMutations())
+    {
+        if (version > mutation_version)
+            break;
+        if (!mutationAppliesTo(mutation, source))
+            continue;
+        const auto it = parsed->by_version.find(version);
+        const auto commands = it != parsed->by_version.end() ? it->second.commands : parseMutationCommands(mutation);
+        result->insert(result->end(), commands->begin(), commands->end());
+        versions.push_back(version);
+    }
+    if (versions.empty() || versions.back() != mutation_version)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Mutation {} of part {} of table {} is not pending",
+            mutation_version, source.part_uuid, getStorageID().getNameForLogs());
+    return result;
+}
+
+}
