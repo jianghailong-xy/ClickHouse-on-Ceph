@@ -23,6 +23,8 @@ table_definition="(k UInt64, src String) ENGINE = SharedCatalogMergeTree ORDER B
 
 node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_node2"
 node2_id="${CLICKHOUSE_TEST_UNIQUE_NAME}-node2"
+sessions_root="/clickhouse/scmt_test_sessions_${CLICKHOUSE_TEST_UNIQUE_NAME}"
+keeper_client=()
 rm -rf "$node_dir" "$disk_path"
 
 node2_job=""
@@ -32,6 +34,7 @@ function cleanup()
         kill "$node2_job" 2>/dev/null ||:
         wait "$node2_job" 2>/dev/null ||:
     fi
+    [ ${#keeper_client[@]} -gt 0 ] && "${keeper_client[@]}" -q "rmr '${sessions_root}'" >/dev/null 2>&1
     rm -rf "$node_dir" "$disk_path"
 }
 trap cleanup EXIT
@@ -58,10 +61,15 @@ keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connectio
 # uses: with it, the probe never fails, and the `clickhouse-local` nodes of the test would connect without identity.
 keeper_identity=""
 env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse/scmt'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
+[ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
 identity_xml=""
 [ -n "$keeper_identity" ] && identity_xml="<identity>${keeper_identity}</identity>"
 
 mkdir -p "$node_dir"
+# `sessions_path` is private to the test: every `clickhouse-local` has the same all-zero server UUID, so concurrent
+# copies of the test would share one session node under the default `/clickhouse/sessions`, and the copies that create
+# it at the same time fail with `Node exists`.
 cat > "$node_dir/config.xml" <<EOF
 <clickhouse>
     <zookeeper>
@@ -70,6 +78,7 @@ cat > "$node_dir/config.xml" <<EOF
             <port>${keeper_port}</port>
         </node>
         ${identity_xml}
+        <sessions_path>${sessions_root}</sessions_path>
     </zookeeper>
     <shared_catalog>
         <node_id>${node2_id}</node_id>

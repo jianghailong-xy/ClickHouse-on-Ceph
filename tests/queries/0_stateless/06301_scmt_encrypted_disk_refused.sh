@@ -16,6 +16,9 @@ blob_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_blobs/
 blob_path2="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_blobs2/"
 gc_blob_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_gc_blobs/"
 isolated_root="/clickhouse/scmt_enc_refused_${CLICKHOUSE_TEST_UNIQUE_NAME}"
+# Every `clickhouse-local` has the same all-zero server UUID: under the default `/clickhouse/sessions`, concurrent tests
+# would share one session node, and those that create it at the same time fail with `Node exists`.
+sessions_root="/clickhouse/scmt_test_sessions_${CLICKHOUSE_TEST_UNIQUE_NAME}"
 
 keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
 keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
@@ -29,6 +32,7 @@ identity_xml=""
 cleanup()
 {
     "${keeper_client[@]}" -q "rmr '${isolated_root}'" >/dev/null 2>&1 || true
+    "${keeper_client[@]}" -q "rmr '${sessions_root}'" >/dev/null 2>&1 || true
     rm -rf "$work_dir" "$blob_path" "$blob_path2" "$gc_blob_path"
 }
 trap cleanup EXIT
@@ -66,6 +70,7 @@ cat > "$work_dir/node1/config.xml" <<EOF
             <port>${keeper_port}</port>
         </node>
         ${identity_xml}
+        <sessions_path>${sessions_root}</sessions_path>
     </zookeeper>
     <shared_catalog>
         <root>${isolated_root}</root>
@@ -96,6 +101,7 @@ cat > "$work_dir/node2/config.xml" <<EOF
             <port>${keeper_port}</port>
         </node>
         ${identity_xml}
+        <sessions_path>${sessions_root}</sessions_path>
     </zookeeper>
     <shared_catalog>
         <root>${isolated_root}</root>
