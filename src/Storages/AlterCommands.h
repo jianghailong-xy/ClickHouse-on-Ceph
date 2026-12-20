@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <Storages/IStorage_fwd.h>
 #include <Storages/StorageInMemoryMetadata.h>
@@ -223,6 +224,12 @@ struct AlterCommand
     /// Checks that only comment changed by alter
     [[nodiscard]] bool isCommentAlter() const;
 
+    /// Whether the command is on the allow-list of commands that change only the metadata of a `SharedCatalogMergeTree` table
+    /// (design/clickhouse-on-ceph.md, section 9.2): a part written before the command is valid after it. Everything else,
+    /// including a command added later, changes the layout (fail closed). `is_safe_setting` tells whether a change of a table
+    /// setting is metadata-only.
+    [[nodiscard]] bool isMetadataOnly(const std::function<bool(const String & setting_name)> & is_safe_setting) const;
+
     /// Checks that any TTL changed by alter
     [[nodiscard]] bool isTTLAlter(const StorageInMemoryMetadata & metadata) const;
 
@@ -293,6 +300,9 @@ public:
 
     /// All commands modify comments only.
     [[nodiscard]] bool isCommentAlter() const;
+
+    /// All commands that are not ignored are on the allow-list of metadata-only commands, see `AlterCommand::isMetadataOnly`.
+    [[nodiscard]] bool isMetadataOnly(const std::function<bool(const String & setting_name)> & is_safe_setting) const;
 
     /// Return mutation commands which some storages may execute as part of
     /// alter. If alter can be performed as pure metadata update, than result is
