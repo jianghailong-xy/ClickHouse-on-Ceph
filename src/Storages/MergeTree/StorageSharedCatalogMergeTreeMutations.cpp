@@ -18,6 +18,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
+#include <Interpreters/QueryMetadataCache.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Storages/MergeTree/Compaction/CompactionStatistics.h>
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
@@ -272,15 +273,34 @@ void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, Co
     request.partition_filter = getPartitionFilter(resolved);
 
     /// The interpreter validated the commands against this metadata; the commit checks that it is the metadata in effect
-    /// at the position of the mutation (protocol section 7.8, operation 2).
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, false);
-    const auto metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
+    /// at the position of the mutation (protocol section 7.8, operation 2). After a concurrent `ALTER` the commands are checked
+    /// again on the metadata of the new basis (work item `P2.7`).
+    UInt64 validated_version = 0;
+    {
+        const auto validated_handle = getInMemoryMetadataPtr(query_context, false);
+        const StorageMetadataPtr validated_metadata = validated_handle;
+        validated_version = static_cast<UInt64>(validated_metadata->getMetadataVersion());
+    }
     const auto validate = [&](const CatalogState & state)
     {
-        if (state.metadataVersion() != metadata_version)
+        if (state.metadataVersion() == validated_version)
+            return;
+        syncWorkingSet();
+        if (auto metadata_cache = query_context->getQueryMetadataCache())
+            metadata_cache->clear();
+        const auto metadata_handle = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        const StorageMetadataPtr metadata = metadata_handle;
+        /// The table is ahead of the basis only if another `ALTER` was applied since: the commit fails on its version.
+        if (static_cast<UInt64>(metadata->getMetadataVersion()) != state.metadataVersion())
             throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
-                "The metadata of table {} changed concurrently (version {} in the catalog, the mutation was validated against {}): retry the query",
-                getStorageID().getNameForLogs(), state.metadataVersion(), metadata_version);
+                "The metadata of table {} changed concurrently (version {} in the catalog, {} in use): retry the query",
+                getStorageID().getNameForLogs(), state.metadataVersion(), metadata->getMetadataVersion());
+        checkMutationIsPossible(commands, query_context->getSettingsRef());
+        auto validation_context = Context::createCopy(query_context);
+        validation_context->setAnalyzingBackgroundExpressions(true);
+        MutationsInterpreter(shared_from_this(), metadata, commands, validation_context, MutationsInterpreter::Settings(false)).validate();
+        LOG_DEBUG(log, "Validated the mutation again on metadata version {}", state.metadataVersion());
+        validated_version = state.metadataVersion();
     };
 
     const size_t max_retries = query_context->getSettingsRef()[Setting::insert_keeper_max_retries];
