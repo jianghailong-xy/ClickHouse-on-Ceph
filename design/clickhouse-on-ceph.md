@@ -1074,20 +1074,29 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     index expressions, so a table using `dictGet` could load before its dictionary, and `DROP DICTIONARY` dependency
     checks would miss it. Therefore, when the database reads a stub of this engine at startup, it substitutes the full
     statement composed from the local metadata cache, without Keeper (`DatabaseOrdinary::loadTablesMetadata`). A node
-    without a cached definition keeps the stub: the table reads the definition from the catalog when it loads, and has
-    no dependencies before that. A columnless `CREATE` and `recoverLostReplica` register the dependencies of the
-    composed statement. After every applied `ALTER_METADATA`, the engine re-registers its loading and referential
-    dependencies in `DatabaseCatalog` from the catalog metadata (`P2.7`).
+    without a cached definition keeps the stub: the table has no dependencies until its definition is read from the
+    catalog (below), which registers them. Until then `DROP DICTIONARY` does not see the table. A columnless `CREATE`
+    and `recoverLostReplica` register the dependencies of the composed statement. After every applied
+    `ALTER_METADATA`, the engine re-registers its loading and referential dependencies in `DatabaseCatalog` from the
+    catalog metadata (`P2.7`).
   - **Startup without Keeper.** A table loaded from the server's metadata (`FORCE_ATTACH` at startup, `FORCE_RESTORE`
     by `UNDROP`) is constructed with the structure from the local metadata cache, and nothing on that path contacts
     Keeper, so dependent views, `Distributed` tables, `system.columns`, and `SHOW CREATE TABLE` work. The table is
     **activated** later (the catalog node, the bucket map, the log applier, the working set, the reader registration):
     by a background task that retries with a backoff from 0.5 s to 10 s, or by the first query that needs the catalog.
     Until then, queries that read or write data fail with the retryable `SCMT_TABLE_NOT_SERVED` (there is no part set
-    without the catalog); once an activation failed, a query fails at once instead of waiting for Keeper. A node
-    without a cached definition fails the load of that table alone while Keeper is unreachable; with
-    `async_load_databases = false`, under which the server waits for every table to load, the server does not start.
+    without the catalog); once an activation failed, a query fails at once instead of waiting for Keeper.
     A table that a query creates or attaches needs Keeper in the query, which fails if the catalog does not exist.
+  - **Startup without a cached definition.** If the node has only the stub (the cache file was removed, or the metadata
+    was restored without it), the table is loaded as a stand-in, `StorageSharedCatalogTableStub`, also without Keeper
+    and whatever `async_load_databases` is, so the server always starts. The stand-in knows the name, the UUID, and the
+    engine of the table, and never guesses the rest: `system.tables` lists the table, `system.columns` has no columns of
+    it, and a query that needs its structure or data fails with the retryable `SCMT_TABLE_NOT_SERVED`. A background task
+    reads the definition from `T/metadata`, with the backoff of the activation, creates the table from it as from a cached
+    definition, writes the cache, and registers the dependencies; the first query makes the attempt itself unless one
+    failed already. The database then replaces the stand-in with the table, which is activated as above. `DROP TABLE`
+    and the recovery of a lost replica (`recoverLostReplica`) need only the UUID, so they work on the stand-in, also if
+    the catalog of the table no longer exists and its definition can never be read.
   - **`CREATE` replay.** The `Replicated` database DDL entry carries the statement as the query stated it, the full
     statement or a stub. Executing the entry is keyed by the table UUID: if `tables/<uuid>` does not exist, the first
     executing node initializes the catalog from the full statement (`create` fails if a concurrent node did it first);
@@ -1635,6 +1644,25 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P1.19` follow-up (startup without a cached definition, 2026-12-20)
+
+- **The server starts, and the table recovers.** Before, the load job of a stub without a definition in the node's
+  metadata cache read `T/metadata` itself. While Keeper was unreachable the job failed and was not retried: the table
+  stayed unavailable (`ASYNC_LOAD_WAIT_FAILED`) after Keeper was back, every query over all tables (`system.columns`)
+  failed with it, and with `async_load_databases = false` the server did not start. Now the job attaches a stand-in
+  without Keeper, and the table is created in the background with the definition of the catalog, the only source of it.
+  Section 5.12, "Startup without a cached definition".
+- **Always deferred.** The load does not try Keeper first, also when it is reachable: with an unreachable one, each such
+  table would hold up the startup for the connection timeout. The stand-in derives from `StorageTableProxy`
+  (`lazy_load_tables`), so the code that looks through a lazy table, and the replacement by the loaded table, apply to it.
+- **DDL without the definition.** `DROP TABLE` (`M-TABLE-DROP`), `UNDROP TABLE` (`M-TABLE-UNDROP`), and the recovery of a
+  lost replica work on the stand-in by UUID. Before, they waited for a load that cannot succeed when the catalog was
+  purged meanwhile, so the DDL log of the replica could not pass the entry that drops the table.
+- **Left as is.** A query that attaches such a table (`ATTACH TABLE`, `ATTACH DATABASE`) reads the definition in the
+  query and fails without Keeper. The referential and loading dependencies are unknown until the definition is read.
+- **Verification.** `test_start_without_keeper_and_cached_definition` in `test_scmt_replicated_database`, with
+  `async_load_databases` on and off.
 
 ### Changes in `P2.6` (mutations, 2026-12-20)
 
