@@ -455,11 +455,12 @@ inline bool isPackedPartStorage(const IDataPartStorage & storage)
     return storage.getType() == MergeTreeDataPartStorageType::Packed;
 }
 
-/// Storage formats with one addressable object per logical file (Full), unlike the packed
-/// single-archive format. Only these support per-file hardlink reuse during mutations.
+/// Storage formats with one addressable object per logical file (Full, and a manifest that refers to one blob per
+/// file), unlike the packed single-archive format. Only these support per-file hardlink reuse during mutations; with a
+/// manifest a hardlink is one more reference to the blob.
 inline bool isPerFilePartStorage(const IDataPartStorage & storage)
 {
-    return isFullPartStorage(storage);
+    return isFullPartStorage(storage) || storage.getType() == MergeTreeDataPartStorageType::FromManifest;
 }
 
 }

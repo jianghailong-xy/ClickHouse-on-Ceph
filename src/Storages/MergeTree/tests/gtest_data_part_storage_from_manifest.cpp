@@ -21,6 +21,7 @@
 #include <Storages/MergeTree/MergeTreeDataPartType.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <filesystem>
@@ -387,6 +388,63 @@ TEST_F(ManifestWriterTest, RoundTrip)
     EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), expected);
     DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, key, object_storage);
     EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
+    EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
+}
+
+/// A mutation reuses the files it does not change (work item `P2.6`, design section 5.6): the new manifest refers to the blobs
+/// of the source part, and names their blobsets for the references of the commit.
+TEST_F(ManifestWriterTest, ReusesBlobsOfAnotherPart)
+{
+    const auto source_attempt = intent();
+    {
+        auto output = writer(source_attempt);
+        output.createDirectories();
+        write(output, "x.bin", "column");
+        write(output, "y.bin", "old");
+        write(output, "count.txt", "1");
+        auto projection_output = output.getProjectionNoInitialize("p.proj");
+        projection_output->createDirectories();
+        write(*projection_output, "x.bin", "projection");
+        output.commitTransaction();
+    }
+    const auto source_key = source_attempt.manifestKey(part);
+    DataPartStorageFromManifest source("table", "all_1_1_0", manifest_store, source_key, object_storage);
+    const auto source_manifest = manifest_store->read(source_key);
+
+    const auto attempt = intent();
+    part = UUIDHelpers::generateV4();
+    auto output = writer(attempt);
+    output.createDirectories();
+    output.createHardLinkFrom(source, "x.bin", "x.bin");
+    output.createHardLinkFrom(source, "count.txt", "count.txt");
+    auto projection_output = output.getProjectionNoInitialize("p.proj");
+    projection_output->createDirectories();
+    projection_output->createHardLinkFrom(*source.getProjection("p.proj"), "x.bin", "x.bin");
+    /// `MutateTask` calls it after each reused projection: the manifest stays writable.
+    output.checkpointTransaction();
+    write(output, "y.bin", "new");
+    EXPECT_THROW(output.createHardLinkFrom(source, "missing.bin", "missing.bin"), DB::Exception);
+    output.commitTransaction();
+
+    const auto saved = manifest_store->read(attempt.manifestKey(part));
+    EXPECT_EQ(saved.files.at("x.bin"), source_manifest.files.at("x.bin"));
+    EXPECT_EQ(saved.projection_files.at("p").at("x.bin"), source_manifest.projection_files.at("p").at("x.bin"));
+    EXPECT_EQ(saved.small_files.at("count.txt"), "1");
+    EXPECT_TRUE(saved.files.at("y.bin").blob_key.starts_with(toString(attempt.id()) + "/"));
+
+    VectorWithMemoryTracking<UUID> expected{source_attempt.id(), attempt.id()};
+    if (expected[1] < expected[0])
+        std::swap(expected[0], expected[1]);
+    EXPECT_EQ(output.getReferencedBlobsets(), expected);
+    EXPECT_EQ(source.getReferencedBlobsets(), VectorWithMemoryTracking<UUID>{source_attempt.id()});
+
+    /// Only the written blob and the manifest belong to the blobset of the mutation.
+    CatalogMap journal{{saved.files.at("y.bin").blob_key, ""}, {attempt.manifestKey(part), ""}};
+    EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), journal);
+
+    DataPartStorageFromManifest reader("table", "all_1_1_0_5", manifest_store, attempt.manifestKey(part), object_storage);
+    EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
+    EXPECT_EQ(readToString(reader.readFile("y.bin", {}, {})), "new");
     EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
 }
 

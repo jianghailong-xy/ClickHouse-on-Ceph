@@ -94,6 +94,8 @@ public:
 
     UUID id() const { return blobset_id; }
     String newBlobKey() const;
+    /// The blobset a blob key belongs to: the inverse of `newBlobKey`. Throws `CORRUPTED_DATA` for any other key.
+    static UUID blobsetOfBlobKey(std::string_view blob_key);
     String manifestKey(const UUID & part) const { return manifestKey(blobset_id, part); }
     /// `manifests/<blobset_uuid>/<part_uuid>` (design section 5.3): the manifest of a part from its catalog record.
     static String manifestKey(const UUID & blobset, const UUID & part);

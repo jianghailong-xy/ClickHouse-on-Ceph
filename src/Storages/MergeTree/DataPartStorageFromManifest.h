@@ -32,6 +32,7 @@ public:
     enum class WriteKind : UInt8
     {
         Insert,
+        /// A merge or a mutation.
         Merge,
     };
 
@@ -109,6 +110,10 @@ public:
     /// part (protocol section 5.2). Throws `LOGICAL_ERROR` before the manifest is sealed.
     UInt64 getManifestChecksum() const;
 
+    /// The blobsets of all blobs the manifest refers to, sorted: the part's own and those of reused files (`R` in
+    /// protocol section 7.2).
+    VectorWithMemoryTracking<UUID> getReferencedBlobsets() const;
+
     ReplicatedFilesDescription getReplicatedFilesDescription(const NameSet & file_names) const override;
     ReplicatedFilesDescription getReplicatedFilesDescriptionForRemoteDisk(const NameSet & file_names) const override;
 
@@ -180,6 +185,7 @@ public:
     void removeRecursive() override;
     void removeSharedRecursive(bool keep_in_remote_fs) override;
 
+    /// There are no hardlinks: the manifest refers to the same blob as the source part (or repeats a small file).
     void createHardLinkFrom(const IDataPartStorage & source, const std::string & from, const std::string & to) override;
     void copyFileFrom(const IDataPartStorage & source, const std::string & from, const std::string & to) override;
 
@@ -187,6 +193,8 @@ public:
     /// and commits it together with the blobset instead.
     void beginTransaction() override;
     void commitTransaction() override;
+    /// Changes nothing: the manifest is written once, by `commitTransaction`, and the blobs are already in the object storage.
+    void checkpointTransaction() override;
     void precommitTransaction() override;
     void undoTransaction() override;
     bool hasActiveTransaction() const override;

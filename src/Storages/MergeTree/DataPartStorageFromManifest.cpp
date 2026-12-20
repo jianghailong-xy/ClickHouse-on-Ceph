@@ -5,7 +5,10 @@
 #include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFileDecorator.h>
 #include <IO/WriteBufferFromString.h>
+#include <IO/WriteSettings.h>
+#include <IO/copyData.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Common/FailPoint.h>
 #include <Common/SetWithMemoryTracking.h>
 
@@ -784,20 +787,74 @@ void DataPartStorageFromManifest::removeSharedRecursive(bool)
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Parts in the shared catalog are removed by garbage collection (design section 5.6), not per part");
 }
 
-void DataPartStorageFromManifest::createHardLinkFrom(const IDataPartStorage &, const std::string &, const std::string &)
+void DataPartStorageFromManifest::createHardLinkFrom(const IDataPartStorage & source, const std::string & from, const std::string & to)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest reuses blobs through the manifest, not hardlinks (work item P1.7)");
+    /// A mutation reuses the files it does not change (design sections 5.6 and 9.1): the new manifest refers to the blobs of
+    /// the source part. The commit adds a reference to every blobset returned by `getReferencedBlobsets`.
+    const auto * source_storage = dynamic_cast<const DataPartStorageFromManifest *>(&source);
+    if (!source_storage)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot refer to file {} of part {} from manifest {}: the part has no manifest",
+            from, source.getFullPath(), manifest_key);
+
+    /// One lock at a time: the two storages may share their state.
+    std::optional<SharedCatalog::ManifestBlobRef> blob;
+    std::optional<String> small_file;
+    {
+        std::lock_guard source_lock(source_storage->state->mutex);
+        if (auto it = source_storage->files->find(from); it != source_storage->files->end())
+            blob = it->second;
+        else if (auto small_it = source_storage->small_files.find(from); projection.empty() && small_it != source_storage->small_files.end())
+            small_file = small_it->second;
+        else
+            throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "No file {} in manifest of part {}", from, source.getFullPath());
+    }
+
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    const String slot_dir = projection.empty() ? String{} : part_dir;
+    if (files->contains(to) || small_files.contains(to) || state->pending.contains({slot_dir, to}))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot refer to file {}: manifest {} already has file {}", from, manifest_key, to);
+
+    if (blob)
+        files->emplace(to, *blob);
+    else
+        state->manifest.small_files.emplace(to, *small_file);
 }
 
-void DataPartStorageFromManifest::copyFileFrom(const IDataPartStorage &, const std::string &, const std::string &)
+void DataPartStorageFromManifest::copyFileFrom(const IDataPartStorage & source, const std::string & from, const std::string & to)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The write side of DataPartStorageFromManifest is work item P1.7");
+    auto in = source.readFile(from, getReadSettings(), std::nullopt);
+    auto out = writeFile(to, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, getWriteSettings());
+    copyData(*in, *out);
+    out->finalize();
+}
+
+VectorWithMemoryTracking<UUID> DataPartStorageFromManifest::getReferencedBlobsets() const
+{
+    std::lock_guard lock(state->mutex);
+    SetWithMemoryTracking<UUID> blobsets;
+    const auto add = [&](const FileMap & file_map)
+    {
+        for (const auto & [_, ref] : file_map)
+            blobsets.insert(SharedCatalog::Blobset::blobsetOfBlobKey(ref.blob_key));
+    };
+    add(state->manifest.files);
+    for (const auto & [_, file_map] : state->manifest.projection_files)
+        add(file_map);
+    return {blobsets.begin(), blobsets.end()};
 }
 
 void DataPartStorageFromManifest::beginTransaction()
 {
     std::lock_guard lock(state->mutex);
     requireWritable();
+}
+
+void DataPartStorageFromManifest::checkpointTransaction()
+{
+    std::lock_guard lock(state->mutex);
+    requireWritable();
+    requireNoPendingWrites();
 }
 
 void DataPartStorageFromManifest::precommitTransaction()

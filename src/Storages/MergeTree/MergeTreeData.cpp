@@ -17515,7 +17515,8 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::createE
     const String & new_part_name,
     const StorageMetadataPtr & metadata_snapshot,
     const MergeTreeTransactionPtr & txn,
-    std::optional<PatchPartIndex> patch_part_index) const
+    std::optional<PatchPartIndex> patch_part_index,
+    MutableDataPartStoragePtr part_storage) const
 {
     auto settings = getSettings();
 
@@ -17525,25 +17526,31 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::createE
     auto minmax_idx = std::make_shared<IMergeTreeDataPart::MinMaxIndex>();
     minmax_idx->update(block, getMinMaxColumns(*metadata_snapshot, getSettings()), metadata_snapshot->getColumns());
 
-    DB::IMergeTreeDataPart::TTLInfos move_ttl_infos;
-    VolumePtr volume = getStoragePolicy()->getVolume(0);
-    ReservationPtr reservation = reserveSpacePreferringTTLRules(metadata_snapshot, 0, move_ttl_infos, time(nullptr), 0, true);
-    /// The `SingleDiskVolume` is stored on the part for its whole lifetime; build it in the arena.
-    VolumePtr data_part_volume;
+    const bool is_on_table_disk = part_storage == nullptr;
+    scope_guard tmp_dir_holder;
+    std::optional<MergeTreeDataPartBuilder> builder;
+    if (is_on_table_disk)
     {
-        ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
-        data_part_volume = createVolumeFromReservation(reservation, volume);
+        DB::IMergeTreeDataPart::TTLInfos move_ttl_infos;
+        VolumePtr volume = getStoragePolicy()->getVolume(0);
+        ReservationPtr reservation = reserveSpacePreferringTTLRules(metadata_snapshot, 0, move_ttl_infos, time(nullptr), 0, true);
+        /// The `SingleDiskVolume` is stored on the part for its whole lifetime; build it in the arena.
+        VolumePtr data_part_volume;
+        {
+            ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
+            data_part_volume = createVolumeFromReservation(reservation, volume);
+        }
+
+        /// A leftover is possible here: the covering operation (DROP/DETACH/MOVE/REPLACE PARTITION) that
+        /// creates this empty part can be interrupted after the directory but before the rename.
+        String tmp_part_dir_name = EMPTY_PART_TMP_PREFIX + new_part_name;
+        tmp_dir_holder = claimTemporaryPartDirectory(data_part_volume->getDisk(), tmp_part_dir_name);
+        builder.emplace(getDataPartBuilder(new_part_name, data_part_volume, tmp_part_dir_name, getReadSettings(), PartDirIntent::CreateFresh));
     }
+    else
+        builder.emplace(*this, new_part_name, std::move(part_storage), getReadSettings(), PartDirIntent::CreateFresh);
 
-    /// A leftover is possible here: the covering operation (DROP/DETACH/MOVE/REPLACE PARTITION) that
-    /// creates this empty part can be interrupted after the directory but before the rename.
-    String tmp_part_dir_name = EMPTY_PART_TMP_PREFIX + new_part_name;
-    auto tmp_dir_holder = claimTemporaryPartDirectory(data_part_volume->getDisk(), tmp_part_dir_name);
-
-    auto new_data_part = getDataPartBuilder(new_part_name, data_part_volume, tmp_part_dir_name, getReadSettings(), PartDirIntent::CreateFresh)
-        .withBytesAndRows(0, 0, 0)
-        .withPartInfo(new_part_info)
-        .build();
+    auto new_data_part = builder->withBytesAndRows(0, 0, 0).withPartInfo(new_part_info).build();
     new_data_part->object_shared_data_serialization_version = chooseObjectSharedDataSerializationVersion(0, /*is_insert =*/false, /*projection =*/nullptr);
 
     /// Keep the format version and sort-key columns of the patch partition.
@@ -17555,7 +17562,8 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::createE
         new_data_part->setPatchPartIndex(std::move(*patch_part_index));
     }
 
-    if ((*settings)[MergeTreeSetting::assign_part_uuids])
+    /// The caller that passes a storage assigns the UUID.
+    if (is_on_table_disk && (*settings)[MergeTreeSetting::assign_part_uuids])
         new_data_part->uuid = UUIDHelpers::generateV4();
 
     SerializationInfo::Settings info_settings

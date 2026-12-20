@@ -193,6 +193,18 @@ String Blobset::newBlobKey() const
     return toString(blobset_id) + "/" + toString(UUIDHelpers::generateV4());
 }
 
+UUID Blobset::blobsetOfBlobKey(std::string_view blob_key)
+{
+    /// `<blobset_uuid>/<blob_uuid>`
+    constexpr size_t uuid_length = 36;
+    UUID blobset;
+    UUID blob;
+    if (blob_key.size() != 2 * uuid_length + 1 || blob_key[uuid_length] != '/'
+        || !tryParse(blobset, blob_key.substr(0, uuid_length)) || !tryParse(blob, blob_key.substr(uuid_length + 1)))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The blob key {} does not name a blobset", blob_key);
+    return blobset;
+}
+
 String Blobset::manifestKey(const UUID & blobset, const UUID & part)
 {
     return "manifests/" + toString(blobset) + "/" + toString(part);

@@ -565,7 +565,7 @@ static bool canRecalculateTTLWithoutRewritingData(
     const AlterConversions & alter_conversions)
 {
     if (!isCompactPart(source_part)
-        || !isFullPartStorage(source_part->getDataPartStorage())
+        || !isPerFilePartStorage(source_part->getDataPartStorage())
         || future_format.part_type != source_part->getType()
         || future_format.storage_type != source_part->getDataPartStorage().getType()
         || commands.empty()
@@ -2839,7 +2839,7 @@ static void processStatisticsChanges(
     std::erase_if(all_statistics, [&](const auto & entry) { return !new_part_columns.contains(entry.first); });
 
     /// Remove old statistics files.
-    if (isFullPartStorage(source_part.getDataPartStorage()))
+    if (isPerFilePartStorage(source_part.getDataPartStorage()))
     {
         /// File with statistics is always written during mutation.
         files_to_skip.emplace(statistics_file_name);
@@ -3115,6 +3115,9 @@ struct MutationContext
     time_t time_of_mutation{};
     ContextPtr context;
     ReservationSharedPtr space_reservation;
+    /// If set, creates the storage of the new part, which is then not on a disk of the table (`SharedCatalogMergeTree`).
+    /// There is no space reservation and no temporary directory.
+    MutateTask::PartStorageFactory part_storage_factory;
 
     CompressionCodecPtr compression_codec;
     bool is_explicit_recompression = false;
@@ -4910,7 +4913,8 @@ private:
         MergeTreePartition partition = ctx->new_data_part->partition;
         std::string part_name = ctx->new_data_part->getNewName(part_info);
 
-        auto [mutable_empty_part, tmp_dir_holder] = ctx->data->createEmptyPart(part_info, partition, part_name, ctx->new_data_part->getMetadataSnapshot(), ctx->txn, std::nullopt);
+        auto [mutable_empty_part, tmp_dir_holder] = ctx->data->createEmptyPart(part_info, partition, part_name, ctx->new_data_part->getMetadataSnapshot(), ctx->txn, std::nullopt,
+            ctx->part_storage_factory ? ctx->part_storage_factory(part_name) : nullptr);
         /// Drop the wrapped mutation's old part (living under tmp_mut_<part>) first, while its
         /// directory holder in ctx->temporary_directory_lock is still alive, so the old temp dir is
         /// never cleaned up without a temporary_parts entry (the lock-before-cleanup invariant). Only
@@ -4935,7 +4939,8 @@ MutateTask::MutateTask(
     const MergeTreeTransactionPtr & txn,
     MergeTreeData & data_,
     MergeTreeDataMergerMutator & mutator_,
-    PartitionActionBlocker & merges_blocker_)
+    PartitionActionBlocker & merges_blocker_,
+    PartStorageFactory part_storage_factory_)
     : ctx(std::make_shared<MutationContext>())
 {
     ctx->data = &data_;
@@ -4950,6 +4955,7 @@ MutateTask::MutateTask(
     ctx->metadata_snapshot = metadata_snapshot_;
     ctx->storage_snapshot = ctx->data->getStorageSnapshotWithoutData(ctx->metadata_snapshot, context_);
     ctx->space_reservation = space_reservation_;
+    ctx->part_storage_factory = std::move(part_storage_factory_);
     ctx->storage_columns = metadata_snapshot_->getColumns().getAllPhysical();
     ctx->txn = txn;
     ctx->source_part = ctx->future_part->parts[0];
@@ -5049,6 +5055,78 @@ void MutateTask::updateProfileEvents() const
 
     ProfileEvents::increment(ProfileEvents::MutationTotalMilliseconds, total_elapsed_ms);
     ProfileEvents::increment(ProfileEvents::MutationExecuteMilliseconds, execute_elapsed_ms);
+}
+
+namespace MutationHelpers
+{
+
+/// The new part is the source part with another mutation version: every file is reused, only `uuid.txt` and the
+/// `checksums.txt` that lists it are the new part's own. The counterpart of `MergeTreeData::cloneAndLoadDataPart`
+/// for a part whose storage comes from `part_storage_factory`.
+static MergeTreeData::MutableDataPartPtr cloneIntoCreatedStorage(const MutationContext & ctx)
+{
+    const auto & source_part = ctx.source_part;
+    const auto & source_storage = source_part->getDataPartStorage();
+    const bool copy = (*ctx.data->getSettings())[MergeTreeSetting::always_use_copy_instead_of_hardlinks];
+
+    auto storage = ctx.part_storage_factory(ctx.future_part->name);
+    storage->beginTransaction();
+    storage->createDirectories();
+
+    const auto reuse = [copy](const IDataPartStorage & from, IDataPartStorage & to, const String & name)
+    {
+        if (copy)
+            to.copyFileFrom(from, name, name);
+        else
+            to.createHardLinkFrom(from, name, name);
+    };
+
+    for (auto it = source_storage.iterate(); it->isValid(); it->next())
+    {
+        const String name = it->name();
+        if (it->isFile())
+        {
+            if (name != IMergeTreeDataPart::UUID_FILE_NAME && name != "checksums.txt")
+                reuse(source_storage, *storage, name);
+            continue;
+        }
+        storage->createProjection(name);
+        auto projection_from = source_storage.getProjection(name);
+        auto projection_to = storage->getProjection(name);
+        for (auto projection_it = projection_from->iterate(); projection_it->isValid(); projection_it->next())
+            reuse(*projection_from, *projection_to, projection_it->name());
+    }
+
+    const auto write_settings = ctx.context->getWriteSettings();
+    auto checksums = source_part->checksums;
+    checksums.files.erase(String(IMergeTreeDataPart::UUID_FILE_NAME));
+    if (ctx.future_part->uuid != UUIDHelpers::Nil)
+    {
+        auto out = storage->writeFile(IMergeTreeDataPart::UUID_FILE_NAME, 4096, write_settings);
+        HashingWriteBuffer out_hashing(*out);
+        writeUUIDText(ctx.future_part->uuid, out_hashing);
+        out_hashing.finalize();
+        auto & checksum = checksums.files[IMergeTreeDataPart::UUID_FILE_NAME];
+        checksum.file_size = out_hashing.count();
+        checksum.file_hash = out_hashing.getHash();
+        out->finalize();
+    }
+    {
+        auto out = storage->writeFile("checksums.txt", 4096, write_settings);
+        checksums.write(*out);
+        out->finalize();
+    }
+
+    auto part = MergeTreeDataPartBuilder(*ctx.data, ctx.future_part->name, storage, getReadSettings(), PartDirIntent::OpenExisting)
+        .withPartInfo(ctx.future_part->part_info)
+        .withPartFormatFromDisk()
+        .build();
+    part->version->setAndStoreCreationTID(Tx::NonTransactionalTID, nullptr);
+    part->is_temp = true;
+    part->loadColumnsChecksumsIndexes(/*require_columns_checksums=*/ true, /*check_consistency=*/ true);
+    return part;
+}
+
 }
 
 static bool canSkipConversionToNullable(const MergeTreeDataPartPtr & part, const StorageMetadataPtr & metadata_snapshot, const MutationCommand & command)
@@ -5521,7 +5599,7 @@ bool MutateTask::prepare()
         && ctx->commands_for_part.size() > 1
         && ctx->commands_for_part.size() <= max_coalescing_commands
         && isWidePart(ctx->source_part)
-        && isFullPartStorage(ctx->source_part->getDataPartStorage())
+        && isPerFilePartStorage(ctx->source_part->getDataPartStorage())
         && !MutationHelpers::hasDynamicColumnsWithoutRecordedSubstreams(ctx->source_part)
         && !MutationHelpers::haveMutationsOfDynamicColumns(ctx->source_part, ctx->commands_for_part, ctx->metadata_snapshot->getColumns())
         && !context_for_reading->getSettingsRef()[Setting::max_bytes_in_set];
@@ -5573,6 +5651,15 @@ bool MutateTask::prepare()
     /// a storage-type change must fall through to the full rewrite.
     if (!is_storage_touched.any_rows_affected && !ctx->changes_storage_type)
     {
+        if (ctx->part_storage_factory)
+        {
+            LOG_TRACE(ctx->log, "Part {} doesn't change up to mutation version {}", ctx->source_part->name, ctx->future_part->part_info.mutation);
+            auto part = MutationHelpers::cloneIntoCreatedStorage(*ctx);
+            ProfileEvents::increment(ProfileEvents::MutationUntouchedParts);
+            setResultPart(std::move(part));
+            return false;
+        }
+
         NameSet files_to_copy_instead_of_hardlinks;
         auto settings_ptr = ctx->data->getSettings();
         /// In zero-copy replication checksums file path in s3 (blob path) is used for zero copy locks in ZooKeeper. If we will hardlink checksums file, we will have the same blob path
@@ -5662,7 +5749,8 @@ bool MutateTask::prepare()
                 ctx->future_part->name,
                 ctx->source_part->getMetadataSnapshot(),
                 ctx->txn,
-                /*patch_part_index=*/ std::nullopt);
+                /*patch_part_index=*/ std::nullopt,
+                ctx->part_storage_factory ? ctx->part_storage_factory(ctx->future_part->name) : nullptr);
 
             /// Keep the temporary-directory holder alive until the part is renamed/committed, so
             /// the in-memory `temporary_parts` entry outlives the physical `tmp_empty_<part>`
@@ -5799,23 +5887,34 @@ bool MutateTask::prepare()
     /// mutated part's lifetime, so create it in the dedicated arena. `build()` re-enters the arena for
     /// the part object; the mutation planning below (column transforms, projection/statistics
     /// collections, file lists, task construction) is transient and stays on the default per-CPU arenas.
-    VolumePtr single_disk_volume;
+    std::optional<MergeTreeDataPartBuilder> builder;
+    if (ctx->part_storage_factory)
     {
-        ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
-        single_disk_volume = std::make_shared<SingleDiskVolume>("volume_" + ctx->future_part->name, ctx->space_reservation->getDisk(), 0);
+        /// Only for temporary files.
+        ctx->disk = ctx->data->getStoragePolicy()->getAnyDisk();
+        builder.emplace(*ctx->data, ctx->future_part->name, ctx->part_storage_factory(ctx->future_part->name), getReadSettings(), PartDirIntent::CreateFresh);
+        builder->withPartType(ctx->future_part->part_format.part_type);
     }
-    ctx->disk = single_disk_volume->getDisk();
+    else
+    {
+        VolumePtr single_disk_volume;
+        {
+            ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
+            single_disk_volume = std::make_shared<SingleDiskVolume>("volume_" + ctx->future_part->name, ctx->space_reservation->getDisk(), 0);
+        }
+        ctx->disk = single_disk_volume->getDisk();
 
-    String tmp_part_dir_name = TEMP_DIRECTORY_PREFIX + ctx->future_part->name;
+        String tmp_part_dir_name = TEMP_DIRECTORY_PREFIX + ctx->future_part->name;
 
-    /// The name is deterministic, so claim it and reclaim a leftover of an interrupted mutation.
-    ctx->temporary_directory_lock = ctx->data->claimTemporaryPartDirectory(ctx->disk, tmp_part_dir_name);
+        /// The name is deterministic, so claim it and reclaim a leftover of an interrupted mutation.
+        ctx->temporary_directory_lock = ctx->data->claimTemporaryPartDirectory(ctx->disk, tmp_part_dir_name);
 
-    auto builder = ctx->data->getDataPartBuilder(ctx->future_part->name, single_disk_volume, tmp_part_dir_name, getReadSettings(), PartDirIntent::CreateFresh);
-    builder.withPartFormat(ctx->future_part->part_format);
-    builder.withPartInfo(ctx->future_part->part_info);
+        builder.emplace(ctx->data->getDataPartBuilder(ctx->future_part->name, single_disk_volume, tmp_part_dir_name, getReadSettings(), PartDirIntent::CreateFresh));
+        builder->withPartFormat(ctx->future_part->part_format);
+    }
+    builder->withPartInfo(ctx->future_part->part_info);
 
-    ctx->new_data_part = std::move(builder).build();
+    ctx->new_data_part = std::move(*builder).build();
     ctx->new_data_part->object_shared_data_serialization_version = ctx->data->chooseObjectSharedDataSerializationVersion(
         ctx->source_part->getTotalColumnsSize().data_uncompressed,
         /*is_insert =*/false,
