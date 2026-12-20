@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromFileDecorator.h>
+#include <IO/SwapHelper.h>
 #include <IO/WriteBufferFromFileDecorator.h>
 
 #include <algorithm>
@@ -81,11 +82,21 @@ namespace
 class MissingBlobCheckingReadBuffer final : public ReadBufferFromFileDecorator
 {
 public:
-    MissingBlobCheckingReadBuffer(std::unique_ptr<ReadBufferFromFileBase> impl_, ObjectStoragePtr storage_, StoredObject object_)
+    MissingBlobCheckingReadBuffer(
+        std::unique_ptr<ReadBufferFromFileBase> impl_,
+        ObjectStoragePtr storage_,
+        StoredObject object_,
+        bool use_external_buffer_)
         : ReadBufferFromFileDecorator(std::move(impl_), object_.local_path)
         , storage(std::move(storage_))
         , object(std::move(object_))
+        , use_external_buffer(use_external_buffer_)
     {
+    }
+
+    bool supportsExternalBufferMode() const override
+    {
+        return use_external_buffer && impl->supportsExternalBufferMode();
     }
 
     bool nextImpl() override
@@ -124,9 +135,44 @@ public:
         }
     }
 
+    size_t getFileOffsetOfBufferEnd() const override { return impl->getFileOffsetOfBufferEnd(); }
+    bool supportsRightBoundedReads() const override { return impl->supportsRightBoundedReads(); }
+    bool checkIfActuallySeekable() override { return impl->checkIfActuallySeekable(); }
+    String getInfoForLog() override { return impl->getInfoForLog(); }
+    bool isSeekCheap() override { return impl->isSeekCheap(); }
+    bool isContentCached(size_t offset, size_t size) override { return impl->isContentCached(offset, size); }
+    bool isRangeCachedLocally(size_t offset, size_t size) const override { return impl->isRangeCachedLocally(offset, size); }
+
+    void setReadUntilPosition(size_t position) override
+    {
+        try
+        {
+            SwapHelper swap(*this, *impl);
+            impl->setReadUntilPosition(position);
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
+    void setReadUntilEnd() override
+    {
+        try
+        {
+            SwapHelper swap(*this, *impl);
+            impl->setReadUntilEnd();
+        }
+        catch (...)
+        {
+            rethrowReadError(*storage, object);
+        }
+    }
+
 private:
     const ObjectStoragePtr storage;
     const StoredObject object;
+    const bool use_external_buffer;
 };
 
 class LostReplyWriteBuffer final : public WriteBufferFromFileDecorator
@@ -285,7 +331,17 @@ std::unique_ptr<ReadBufferFromFileBase> FaultInjectingObjectStorage::readObject(
     {
         rethrowReadError(*underlying, object);
     }
-    return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object);
+    return std::make_unique<MissingBlobCheckingReadBuffer>(std::move(impl), underlying, object, use_external_buffer);
+}
+
+void FaultInjectingObjectStorage::prepareRead(
+    ObjectStoragePtr storage,
+    const StoredObjects & objects,
+    const ReadSettings & read_settings,
+    std::optional<size_t> read_hint,
+    ReadPipeline & pipeline) const
+{
+    underlying->prepareRead(std::move(storage), objects, read_settings, read_hint, pipeline);
 }
 
 std::unique_ptr<WriteBufferFromFileBase> FaultInjectingObjectStorage::writeObject(
@@ -325,7 +381,8 @@ void FaultInjectingObjectStorage::removeObjectIfExists(const StoredObject & obje
     {
         throw Exception(ErrorCodes::ABORTED, "Injected object storage delete error for {}", object.remote_path);
     });
-    underlying->removeObjectIfExists(object);
+    for (auto storage = underlying; storage; storage = storage->getUnderlying())
+        storage->removeObjectIfExists(object);
 }
 
 void FaultInjectingObjectStorage::removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects)
@@ -334,7 +391,25 @@ void FaultInjectingObjectStorage::removeObjectsIfExist(const StoredObjects & obj
     {
         throw Exception(ErrorCodes::ABORTED, "Injected object storage batch delete error");
     });
-    underlying->removeObjectsIfExist(objects, successful_objects);
+    /// `CachedObjectStorage::removeObjectsIfExist` only evicts the local cache and marks every object
+    /// successful; pass `successful_objects` only to the innermost backing storage layer.
+    for (auto storage = underlying; storage; storage = storage->getUnderlying())
+    {
+        auto next = storage->getUnderlying();
+        storage->removeObjectsIfExist(objects, next ? nullptr : successful_objects);
+    }
+}
+
+ObjectStoragePtr unwrapUnderlyingObjectStorage(ObjectStoragePtr storage)
+{
+    while (storage)
+    {
+        auto next = storage->getUnderlying();
+        if (!next)
+            break;
+        storage = std::move(next);
+    }
+    return storage;
 }
 
 }

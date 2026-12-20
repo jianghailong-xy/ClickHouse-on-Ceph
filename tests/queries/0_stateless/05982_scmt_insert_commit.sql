@@ -26,7 +26,7 @@ SETTINGS disk = 'local_disk_2';
 SYSTEM STOP MERGES scmt_insert;
 
 -- The engine needs an object storage disk.
-CREATE TABLE scmt_local_disk (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k; -- { serverError SUPPORT_IS_DISABLED }
+CREATE TABLE scmt_local_disk (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'default'; -- { serverError SUPPORT_IS_DISABLED }
 
 SELECT '-- the first insert: CREATE_TABLE is entry 0, the ADD_PARTS header entry 1, the part node entry 2, block 4';
 INSERT INTO scmt_insert SELECT number, 0, toString(number % 3) FROM numbers(10) ORDER BY ALL;

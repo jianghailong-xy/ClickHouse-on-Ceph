@@ -246,6 +246,8 @@ enum class DefaultTableEngine : uint8_t
     ReplicatedReplacingMergeTree,
     SharedMergeTree,
     SharedReplacingMergeTree,
+    SharedCatalogMergeTree,
+    SharedCatalogReplacingMergeTree,
     Memory,
 };
 

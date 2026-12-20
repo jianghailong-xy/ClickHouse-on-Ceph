@@ -69,6 +69,7 @@ namespace Setting
     extern const SettingsUInt64 keeper_max_retries;
     extern const SettingsUInt64 keeper_retry_initial_backoff_ms;
     extern const SettingsUInt64 keeper_retry_max_backoff_ms;
+    extern const SettingsBool scmt_forbid_non_replaced_merge_tree;
 }
 
 namespace MergeTreeSetting
@@ -112,6 +113,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int ILLEGAL_STATISTICS;
     extern const int NOT_IMPLEMENTED;
+    extern const int SCMT_ENGINE_NOT_REPLACED;
 }
 
 
@@ -605,6 +607,15 @@ static StoragePtr create(const StorageFactory::Arguments & args)
 
     bool replicated = isReplicated(args.engine_name);
     const bool shared_catalog = isSharedCatalog(args.engine_name);
+    if (!shared_catalog
+        && (isFreshDefinition(args.mode) || args.mode == LoadingStrictnessLevel::SECONDARY_CREATE)
+        && args.table_id.database_name != DatabaseCatalog::SYSTEM_DATABASE
+        && local_settings[Setting::scmt_forbid_non_replaced_merge_tree])
+    {
+        throw Exception(ErrorCodes::SCMT_ENGINE_NOT_REPLACED,
+            "Table {} uses non-replaced engine `{}` while `scmt_forbid_non_replaced_merge_tree` is enabled",
+            args.table_id.getNameForLogs(), args.engine_name);
+    }
     std::string_view name_part = getNamePart(args.engine_name);
 
     MergeTreeData::MergingParams merging_params;

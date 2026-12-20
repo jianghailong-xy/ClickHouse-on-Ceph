@@ -66,6 +66,8 @@ struct MergeTreeTemporaryPart
     void cancel();
     void finalize();
     void prewarmCaches();
+    /// Prewarms marks, primary index, and statistics into `target_part`'s active cache keys (for SCMT working-set parts).
+    void prewarmCachesForPart(const IMergeTreeDataPart & target_part);
 };
 
 using MergeTreeTemporaryPartPtr = std::unique_ptr<MergeTreeTemporaryPart>;

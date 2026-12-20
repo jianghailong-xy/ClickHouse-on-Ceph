@@ -253,6 +253,7 @@ OPTIONS_TO_INSTALL_ARGUMENTS = {
     "distributed plan": "--distributed-plan",
     "azure": "--azure",
     "rados": "--rados",
+    "SCMT": "--scmt",
     "AsyncInsert": " --async-insert",
     "BugfixValidation": " --bugfix-validation",
     "db disk": "--remote-database-disk",
@@ -265,6 +266,7 @@ DIAGNOSTICS_MODE_RUNNER_ARGUMENTS = (
     "--s3-storage",
     "--azure-blob-storage",
     "--encrypted-storage",
+    "--replace-merge-tree-engine=SharedCatalogMergeTree",
 )
 
 OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
@@ -276,6 +278,7 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "azure": " --azure-blob-storage --no-random-settings --no-random-merge-tree-settings",  # azurite is slow, with randomization it can be super slow
     # The optional Ceph configuration (plan item P1R.2); the job that runs the suite on the `rados` disk is P3.3.
     "rados": "--rados",
+    "SCMT": "--replace-merge-tree-engine=SharedCatalogMergeTree --no-stateful",
     "parallel": "--no-sequential",
     "sequential": "--no-parallel",
     "flaky check": "--flaky-check",
@@ -546,6 +549,7 @@ def main():
     is_rados = False
     is_database_replicated = False
     is_shared_catalog = False
+    is_scmt = False
     is_encrypted_storage = random.choice([True, False])
     is_parallel_replicas = False
     is_plan_based_parallel_replicas = False
@@ -614,12 +618,17 @@ def main():
             is_database_replicated = True
         if "SharedCatalog" in to:
             is_shared_catalog = True
+        if to == "SCMT":
+            is_scmt = True
         if to == "ParallelReplicas":
             is_parallel_replicas = True
         if to == "plan-based":
             is_plan_based_parallel_replicas = True
 
     is_no_stateful = "--no-stateful" in runner_options
+    if is_scmt:
+        # `StorageSharedCatalogMergeTree` rejects encrypted object-storage disks.
+        is_encrypted_storage = False
 
     # The xfail inversion (and therefore the "a crash on master HEAD is a
     # reproduction" reading of a server death) only applies when the PR is
@@ -786,7 +795,7 @@ def main():
         )
         print(f"NOTE: {clock_offset_note}")
 
-    if is_shared_catalog or is_parallel_replicas:
+    if is_shared_catalog or is_scmt or is_parallel_replicas:
         pass
     else:
         if allow_oversubscription(args.options, test_options, is_flaky_check, is_targeted_check):

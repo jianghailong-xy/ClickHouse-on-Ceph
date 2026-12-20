@@ -28,4 +28,4 @@ awk -v s3="$S3_BASE" '
     next
 }
 { print }
-' "$INIT_SQL" | clickhouse-client -m --data_type_default_nullable=1
+' "$INIT_SQL" | clickhouse-client -m --data_type_default_nullable=1 --scmt_forbid_non_replaced_merge_tree=0

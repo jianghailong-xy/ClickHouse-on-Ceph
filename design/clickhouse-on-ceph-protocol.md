@@ -443,10 +443,11 @@ table with a lower version do not apply to it, as for an inserted part. Patch pa
 ### 5.2 Part node
 
 The catalog record of a part (design §5.3), about 400–500 bytes: part UUID, partition ID, bucket, kind (regular or
-patch), block range and level (for `REPLACE_PARTS` results and patch parts; for the others the range follows from
-the node's sequence number), data version, metadata version, layout version (the layout under which its data was
-written), rows, bytes, TTL infos, projection names, part storage type, creation time, manifest key
-(`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`.
+patch), block range (for `REPLACE_PARTS` results and patch parts; for the others the range follows from the node's
+sequence number), level (stored on every part node, including sequence-derived `ADD_PARTS` with `optimize_on_insert = 1`,
+`ATTACH`, and `DROP_RANGE` new parts), data version (when the block range is explicit), metadata version, layout version
+(the layout under which its data was written), rows, bytes, TTL bounds, optional `ttl.txt` infos, optional default codec, projection names, part storage type, creation
+time, manifest key (`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`.
 
 ### 5.3 Applying groups
 
@@ -2064,9 +2065,10 @@ Keeper memory per part low (design section 6).
 - **Catalog log entry.** Byte 0 is the format version, byte 1 is the entry kind (`'H'` header, `'P'` part node),
   byte 2 of a header is the group type. Then the fields of section 5.1 / 5.2 in their documented order, with
   presence bytes for the optional fields (the explicit block range of a part, TTL, conversion commands, the source
-  of a `REPLACE PARTITION`). The block range, level and data version of a part added by `ADD_PARTS`, `ATTACH` or
-  `DROP_RANGE` follow from the node's sequence number and are not stored (section 3.1); only an attached part's
-  level is stored, as the optional explicit range. The TTL of a part node is one flags byte (`P5.2`): bit 0, the
+  of a `REPLACE PARTITION`). When `has_explicit_range` is 0 (`ADD_PARTS`, `ATTACH`, and new parts of `DROP_RANGE`),
+  `min_block`, `max_block`, and `data_version` follow from the node's sequence number and are omitted (section 3.1),
+  while `level` is stored as a varint immediately after the `has_explicit_range` byte so `optimize_on_insert = 1`
+  and `DROP_RANGE` replacement parts preserve their level. The TTL of a part node is one flags byte (`P5.2`): bit 0, the
   table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
   the text of its `ttl.txt`); bit 2, the part's default codec follows (a string, set only for tables with a
   `RECOMPRESS` TTL). Other bits are rejected (`CORRUPTED_DATA`). A node written before `P5.2` has the byte 0 or 1, which
@@ -2116,7 +2118,7 @@ Keeper memory per part low (design section 6).
   numeric order. The sequence number is always parsed, never compared as a string (design section 5.4, K2).
 
 Sizes of format version 1 (measured by `system.scmt_catalog_format_check` on samples with two-blobset parts,
-36-byte UUID text and a seven-character partition ID): a part node is 122 bytes including two projection names; the
+36-byte UUID text and a seven-character partition ID): a part node is 123 bytes including two projection names; the
 `parts/<part_uuid>` record is 35 bytes with two blobsets (2 bytes plus 16 bytes per blobset); a small `ADD_PARTS`
 header is 51 bytes. The paths of the five znodes of an insert (blobset, `refs` container, one reference, part
 record, dedup node) are fixed by the frozen layout of section 4 and are unchanged; reference nodes carry no data

@@ -1,0 +1,16 @@
+<clickhouse>
+    <storage_configuration>
+        <policies>
+            <scmt_local>
+                <volumes>
+                    <main>
+                        <disk>local_disk_2</disk>
+                    </main>
+                </volumes>
+            </scmt_local>
+        </policies>
+    </storage_configuration>
+    <merge_tree>
+        <storage_policy>scmt_local</storage_policy>
+    </merge_tree>
+</clickhouse>

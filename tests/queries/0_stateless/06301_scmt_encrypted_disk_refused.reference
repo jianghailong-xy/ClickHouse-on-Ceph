@@ -1,0 +1,5 @@
+create_encrypted_refused=1
+create_cached_encrypted_refused=1
+gc_encrypted_error_logged=1
+gc_blobset_kept=1
+gc_files_preserved=1

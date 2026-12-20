@@ -796,16 +796,33 @@ IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::loadIndexToCache(PrimaryIndexCa
 
 void IMergeTreeDataPart::moveIndexToCache(PrimaryIndexCache & index_cache)
 {
-    std::scoped_lock lock(index_mutex);
-    if (!index)
-        return;
+    moveIndexToCacheForPart(*this, index_cache);
+}
 
-    auto key = PrimaryIndexCache::hash(getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart());
-    index_cache.set(key, std::const_pointer_cast<Index>(index));
-    index.reset();
+void IMergeTreeDataPart::moveIndexToCacheForPart(const IMergeTreeDataPart & target_part, PrimaryIndexCache & index_cache)
+{
+    {
+        std::scoped_lock lock(index_mutex);
+        if (index)
+        {
+            auto key = PrimaryIndexCache::hash(target_part.getDataPartStorage().getDiskName() + ":" + target_part.getRelativePathOfActivePart());
+            index_cache.set(key, std::const_pointer_cast<Index>(index));
+            index.reset();
+        }
+    }
 
-    for (const auto & [_, projection] : projection_parts)
-        projection->moveIndexToCache(index_cache);
+    const auto & target_projections = target_part.getProjectionParts();
+    for (const auto & [projection_name, projection] : projection_parts)
+    {
+        if (&target_part == this)
+        {
+            projection->moveIndexToCache(index_cache);
+        }
+        else if (auto it = target_projections.find(projection_name); it != target_projections.end())
+        {
+            projection->moveIndexToCacheForPart(*it->second, index_cache);
+        }
+    }
 }
 
 void IMergeTreeDataPart::removeIndexFromCache(PrimaryIndexCache * index_cache) const
@@ -2091,9 +2108,12 @@ MergeTreeDataPartBuilder IMergeTreeDataPart::getProjectionPartBuilder(
     MutableDataPartStoragePtr projection_storage;
     {
         ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
-        projection_storage = intent == PartDirIntent::OpenExisting
-            ? getDataPartStorage().getProjection(projection_name + projection_extension, !is_temp_projection)
-            : getDataPartStorage().getProjectionNoInitialize(projection_name + projection_extension, !is_temp_projection);
+        if (intent == PartDirIntent::OpenExisting)
+            projection_storage = getDataPartStorage().getProjection(projection_name + projection_extension, !is_temp_projection);
+        else if (intent == PartDirIntent::Synthetic)
+            projection_storage = getDataPartStorage().getSyntheticProjection(projection_name + projection_extension, !is_temp_projection);
+        else
+            projection_storage = getDataPartStorage().getProjectionNoInitialize(projection_name + projection_extension, !is_temp_projection);
     }
     if (intent == PartDirIntent::CreateFresh && projection_storage->exists())
     {

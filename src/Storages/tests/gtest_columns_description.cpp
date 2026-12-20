@@ -61,6 +61,25 @@ TEST_F(ColumnsDescriptionTest, Normalize)
     ASSERT_EQ(ColumnsDescription::parse(columns), ColumnsDescription::parse(columns_normalized));
 }
 
+TEST_F(ColumnsDescriptionTest, AliasedDefaultAndTTLRoundTrip)
+{
+    tryRegisterFunctions();
+
+    const String columns = trim(R"(
+columns format version: 1
+4 columns:
+`d` Date
+`q` String
+`w` String	DEFAULT	(concat(q, 'D') AS w)	TTL d + toIntervalDay(1)
+`t` Int64	TTL (d + toIntervalDay(1) AS t)
+    )", isWhitespaceASCII) + "\n";
+
+    const auto parsed = ColumnsDescription::parse(columns);
+    const String serialized = parsed.toString(/*include_comments=*/ false);
+    const auto reparsed = ColumnsDescription::parse(serialized);
+    EXPECT_EQ(parsed, reparsed);
+}
+
 TEST_F(ColumnsDescriptionTest, ColumnsSameAsSubcolumns1)
 {
     auto columns = ColumnsDescription::parse(trim(R"(

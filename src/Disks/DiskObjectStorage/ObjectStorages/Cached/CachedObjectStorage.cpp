@@ -88,7 +88,7 @@ SmallObjectDataWithMetadata CachedObjectStorage::readSmallObjectAndGetObjectMeta
 }
 
 void CachedObjectStorage::prepareRead(
-    ObjectStoragePtr /* storage */,
+    ObjectStoragePtr storage,
     const StoredObjects & objects,
     const ReadSettings & read_settings,
     std::optional<size_t> read_hint,
@@ -99,7 +99,10 @@ void CachedObjectStorage::prepareRead(
     /// (e.g. `LocalObjectStorage` forces `local_fs_method = pread` and disables
     /// `direct_io`). Those tweaks must be in effect when the inner storage builds
     /// the source, so we patch before delegating.
-    object_storage->prepareRead(object_storage, objects, patchSettings(read_settings), read_hint, pipeline);
+    /// Preserve an outer decorator passed via `storage` (e.g. `FaultInjectingObjectStorage`)
+    /// so reads still pass through it beneath the filesystem cache layer.
+    auto next_storage = (storage && storage.get() != this) ? std::move(storage) : object_storage;
+    object_storage->prepareRead(std::move(next_storage), objects, patchSettings(read_settings), read_hint, pipeline);
 
     /// Add the filesystem cache stage if filesystem cache is enabled.
     if (read_settings.enable_filesystem_cache)
@@ -107,7 +110,10 @@ void CachedObjectStorage::prepareRead(
         if (cache->isInitialized())
         {
             auto global_context = Context::getGlobalContextInstance();
-            pipeline.needFilesystemCache(cache, read_settings.filesystem_cache_settings, global_context->getFilesystemCacheLog());
+            pipeline.needFilesystemCache(
+                cache,
+                read_settings.filesystem_cache_settings,
+                global_context ? global_context->getFilesystemCacheLog() : nullptr);
         }
         else
         {

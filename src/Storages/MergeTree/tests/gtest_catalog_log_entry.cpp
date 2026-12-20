@@ -297,6 +297,11 @@ TEST(CatalogPartRecord, RoundTrip)
     EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
     EXPECT_EQ(catalogLogEntryKind(record.serialize()), CatalogLogEntryKind::PartNode);
 
+    /// An insert with `optimize_on_insert = 1` sets `level = 1` without an explicit range.
+    record.level = 1;
+    EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
+    record.level = 0;
+
     /// A merge result: explicit range, level and data version; no TTL (the format drops the values), no projections.
     record.has_explicit_range = true;
     record.min_block = 100;
@@ -316,6 +321,60 @@ TEST(CatalogPartRecord, RoundTrip)
     record.level = 0;
     record.data_version = 24681;
     EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
+}
+
+TEST(CatalogPartRecord, NonExplicitRangeNonZeroLevelRoundTrip)
+{
+    CatalogPartRecord record;
+    record.part_uuid = makeUUID("part-level");
+    record.partition_id = "2026-12";
+    record.bucket = 1;
+    record.kind = CatalogPartKind::Regular;
+    record.has_explicit_range = false;
+    record.level = 3;
+    record.metadata_version = 7;
+    record.layout_version = 2;
+    record.rows = 42;
+    record.bytes = 1024;
+    record.storage_type = CatalogPartStorageType::PlainObject;
+    record.creation_time_sec = 1765000000;
+    record.manifest_blobset = makeUUID("manifest-level");
+    record.manifest_checksum = 0xCAFE;
+    record.blobsets = {makeUUID("bs-level")};
+
+    const String serialized_level_3 = record.serialize();
+    const CatalogPartRecord parsed = CatalogPartRecord::parse(serialized_level_3);
+    EXPECT_EQ(parsed, record);
+    EXPECT_FALSE(parsed.has_explicit_range);
+    EXPECT_EQ(parsed.level, 3U);
+    EXPECT_EQ(parsed.metadata_version, 7ULL);
+    EXPECT_EQ(parsed.layout_version, 2ULL);
+
+    record.level = 0;
+    EXPECT_NE(record.serialize(), serialized_level_3);
+
+    /// Combined format (`P1.23` `level` + `P5.2` TTL flags, `ttl_infos`, and `default_codec`) with `has_explicit_range = false`.
+    record.level = 3;
+    record.has_ttl = true;
+    record.ttl_min_sec = 1765000000;
+    record.ttl_max_sec = 1769000000;
+    record.ttl_infos = "ttl format version: 1\n{\"table\":{\"min\":1765000000,\"max\":1769000000}}\n";
+    record.default_codec = "CODEC(ZSTD(1))";
+    const String serialized_combined = record.serialize();
+    const CatalogPartRecord parsed_combined = CatalogPartRecord::parse(serialized_combined);
+    EXPECT_EQ(parsed_combined, record);
+    EXPECT_FALSE(parsed_combined.has_explicit_range);
+    EXPECT_EQ(parsed_combined.level, 3U);
+    EXPECT_TRUE(parsed_combined.has_ttl);
+    EXPECT_EQ(parsed_combined.ttl_min_sec, 1765000000U);
+    EXPECT_EQ(parsed_combined.ttl_max_sec, 1769000000U);
+    EXPECT_EQ(parsed_combined.ttl_infos, record.ttl_infos);
+    EXPECT_EQ(parsed_combined.default_codec, record.default_codec);
+    EXPECT_EQ(parsed_combined.metadata_version, 7ULL);
+    EXPECT_EQ(parsed_combined.layout_version, 2ULL);
+
+    record.level = 0;
+    EXPECT_NE(record.serialize(), serialized_combined);
 }
 
 /// The block range, level and data version derived from the sequence number for groups that add parts without an
