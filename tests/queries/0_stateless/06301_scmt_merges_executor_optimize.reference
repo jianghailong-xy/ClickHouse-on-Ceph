@@ -1,0 +1,13 @@
+-- 1. merges_executor = 'service': query node executes no merges and OPTIMIZE requires a worker leader
+service scheduler candidates	0
+service queue assignments	0
+service active parts	6
+service query-node merges	0
+NOT_A_LEADER
+-- 2. merges_executor = 'local': scheduler and worker run in-process and OPTIMIZE merges
+local active parts	1
+local queue after optimize	0
+local data	6	21
+local merges > 0	1
+-- 3. invalid merges_executor is rejected
+BAD_ARGUMENTS

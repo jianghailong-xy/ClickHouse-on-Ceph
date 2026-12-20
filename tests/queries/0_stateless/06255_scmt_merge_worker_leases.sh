@@ -189,6 +189,6 @@ service_root="/clickhouse/scmt/tables/$(q "SELECT uuid FROM system.tables WHERE 
 q "SELECT 'scheduler candidates', count() FROM system.zookeeper WHERE path = '${service_root}/leaders/scheduler'"
 q "SELECT 'assignments', count() FROM system.zookeeper WHERE path = '${service_root}/merges/queue'"
 q "SELECT count(), sum(k) FROM scmt_service"
-q "OPTIMIZE TABLE scmt_service FINAL" 2>&1 | grep -o -m1 "NOT_IMPLEMENTED"
+q "OPTIMIZE TABLE scmt_service FINAL" 2>&1 | grep -o -m1 "NOT_A_LEADER"
 $CLICKHOUSE_CLIENT -q "CREATE TABLE scmt_bad (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS ${disk_definition}, merges_executor = 'remote'" 2>&1 | grep -o -m1 "BAD_ARGUMENTS"
 q "DROP TABLE scmt_service SYNC"

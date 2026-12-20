@@ -482,5 +482,26 @@ def test_merge_worker_executes_scmt_merges(started_cluster):
         "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
     ) == "0\n"
 
+    # P2.5: OPTIMIZE routes its merge assignment to the merge service and waits for the worker to commit it.
+    for i in range(6, 8):
+        node1.query(
+            f"INSERT INTO mw_scmt.t SELECT number, repeat('b', 100) FROM numbers({i * 1000}, 1000)"
+        )
+    assert int(node1.query("SELECT count() FROM system.parts WHERE database = 'mw_scmt' AND table = 't' AND active").strip()) > 1
+    node1.query("OPTIMIZE TABLE mw_scmt.t FINAL")
+    assert node1.query(active_parts) == "1\t2\n"
+    assert node1.query("SELECT count(), sum(k) FROM mw_scmt.t") == "8000\t31996000\n"
+    assert zk.get_children(f"{table_root}/merges/queue") == []
+    node1.query("SYSTEM FLUSH LOGS part_log")
+    assert node1.query(
+        "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
+    ) == "0\n"
+    worker.query("SYSTEM FLUSH LOGS part_log")
+    assert int(
+        worker.query(
+            "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
+        ).strip()
+    ) >= 2
+
     node1.query("DROP TABLE mw_scmt.t SYNC")
     node1.query("DROP DATABASE mw_scmt ON CLUSTER query_and_merge SYNC")
