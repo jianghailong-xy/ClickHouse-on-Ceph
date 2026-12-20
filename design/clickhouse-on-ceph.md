@@ -1556,8 +1556,9 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 - Merges and inserts between `P` and `Q` need no check: patch rows address rows by part and offset (or block number
   and offset), so later inserts are unaffected, and a merge that did not apply the patch keeps a lower data version,
   so the patch still applies to the merged part.
-- Short updates can starve a long one on the same partition through the patch fence; accepted, and visible in
-  `system.mutations`.
+- Short updates can starve a long one on the same partition through the patch fence; accepted. An update that conflicts gives
+  up with an exception after `lock_acquire_timeout`, but not before ten attempts; the event
+  `SharedCatalogLightweightUpdateConflicts` counts the attempts that were computed in vain.
 - Range drops cover patch parts too: a `DROP_RANGE` on partition `p` also covers the patch partitions of `p`
   (`patch-<hash>-<partition_id>` partition IDs, `MergeTreePartInfo.h`), and bumps the same fence. Patch partitions
   have no range fences of their own: merges of patch parts check the fence of their base partition. The scheduler
@@ -1568,8 +1569,27 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   the partition is not yet applied to a detached part, as upstream `assertNoPatchesForParts` does: a re-attached part
   gets a block number above every patch version, so an update not yet applied to it would be lost. The same rule
   refuses `ATTACH` / `REPLACE PARTITION FROM` and `BACKUP` (sections 5.7, 5.14).
-- Lightweight deletes are mutations of a special kind and follow section 9.1. Patch parts are applied by merges as
-  today.
+- Lightweight deletes are mutations of a special kind and follow section 9.1, or, with a `lightweight_delete_mode` that
+  asks for it, updates of `_row_exists` through patch parts. Patch parts are applied by merges as today.
+
+`P2.8`: `StorageSharedCatalogMergeTreeUpdates.cpp`, `SharedCatalogMergeTreeSinkPatch`, and `SharedCatalog::PatchCommit`.
+
+- **Reading at `P`.** The update reads a snapshot of exactly the applied state whose position becomes `P`, also in its
+  subqueries on the table, with the patch parts and the pending mutations applied: the patch replaces the values that they
+  give to its rows. It runs on one node.
+- **One commit.** The patch parts of all partitions are written after the last row was read and committed together, so an
+  update changes at most `max_parts_per_commit` partitions.
+- **Computing again.** `update_parallel_mode` tells how the updates of one node avoid conflicts: `auto` runs them in
+  parallel, and one that conflicted runs alone, `sync` runs each alone, and `async` only relies on the commit. Updates of
+  different nodes always meet in the commit.
+- **Merges.** An assignment lists the patch parts that the merge applies, up to the first one that is being merged itself,
+  and the data version of the result. A merge of regular parts that could not apply a patch to one of its sources that
+  needs it, while the other one has it, is not selected. Which merges of patch parts are allowed, and why `M-ASSIGN` checks
+  the version of the queue, is in protocol section 7.2.
+- **Mutations** apply the patch parts whose version is between that of the part and that of the mutation, as of the claim.
+  One assignment does not cover two mutations with a patch part between them.
+- **Removal.** The scheduler drops patch parts that every part of the base partition has (`remove_unused_patch_parts`,
+  a `DROP_PATCHES` assignment). `DROP PARTITION` of a patch partition is refused: it would undo acknowledged updates.
 
 ## 10. Verification strategy
 
@@ -1644,6 +1664,28 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.8` (lightweight updates, 2026-12-20)
+
+- **Lightweight updates.** `UPDATE`, `ALTER ... UPDATE` and `DELETE` through patch parts: `M-PATCH`
+  (`SharedCatalog::PatchCommit`), the sink `SharedCatalogMergeTreeSinkPatch`, and the repeated computation after a
+  conflict. Section 9.3 says how; new are the limit of `max_parts_per_commit` partitions, the end of the attempts, and that
+  a starving update is visible in a profile event instead of `system.mutations`.
+- **Merges with patch parts.** The commit checks did not cover every case: a merge that applies a patch part and commits
+  after the basis of a merge of that patch part with a later one creates a data version inside the range of the merged patch.
+  Protocol section 7.2 said that nothing else can fall inside the range. Assignments now record the patch parts they apply and
+  the data version of the result (format version 2 of the assignment), `M-MERGE` checks the applied patch parts, `M-ASSIGN`
+  requires the version of `T/merges/queue` of its plan, and a table with patch parts is planned at the tip of the log.
+  Protocol sections 4.2, 7.2, 11.5. No check, fence, `refs` rule (R1), or GC horizon rule was removed or weakened.
+- **Removal of patch parts.** `DROP_PATCHES` assignments, committed by `M-PART-DROP` (protocol section 7.3).
+- **Mutations** apply patch parts and do not cross them (section 9.3). `KILL MUTATION`: protocol section 7.9 said that an
+  update reads without the pending mutations; it reads with them.
+- **`system.merge_assignments`** has the column `applied_patches`.
+- **Range drops** cover patch parts since the applier of `P1.4`; tested on the engine now.
+- **For `P2.9`.** The model does not have merges that apply patch parts (protocol section 14).
+- **Verification.** Gtests `SharedCatalogPatchCommit.*` and `SharedCatalogPatchMerges.*`; the stateless tests
+  `06310_scmt_lightweight_updates`, `06311_scmt_lightweight_updates_conflicts`, `06312_scmt_lightweight_updates_merges`,
+  `06313_scmt_lightweight_updates_keeper_faults`; `utils/lightweight_updates_stress.py --engine SharedCatalogMergeTree`.
 
 ### Changes in the `P1.19` follow-up (startup without a cached definition, 2026-12-20)
 

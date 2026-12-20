@@ -377,6 +377,7 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/ops/<o>/batches/<k>` | persistent | `blobsets` | — | `M-OP-REF` | never | `M-OP-RELEASE`, `M-OP-BACKUP-CONVERT`, `M-GC-OP-CLEANUP` |
 | `T/bucket_map` | persistent | own map: `epoch`, `change_id`, `shards` (name, replica node IDs), `assignment` (bucket → shard); or a reference: `shared` (name), `bucket_count` | own map: serializes map changes; a reference never changes | `M-TABLE-CREATE` | `M-BUCKET-MAP` (own map only) | `M-TABLE-PURGE` |
 | `R/bucket_maps/<name>` | persistent | `epoch`, `change_id`, `shards`, `assignment` | serializes map changes of all tables that use it | `M-BUCKET-MAP-SHARED-CREATE` | `M-BUCKET-MAP` | never (a few hundred bytes; a later table may use the name again) |
+| `T/merges/queue` | persistent | — | counts the `M-ASSIGN`s (`P2.8`) | `M-TABLE-CREATE` | `M-ASSIGN` | `M-TABLE-PURGE` |
 | `T/merges/queue/assignment-<seq>` | persistent sequential | section 11.5 | lease version | `M-ASSIGN` | `M-CLAIM`, `M-RELEASE`, `M-REASSIGN` | `M-MERGE`, `M-PART-DROP` (commit), `M-CANCEL`, `M-TABLE-PURGE` |
 | `T/leaders/scheduler/candidate-<seq>` | ephemeral sequential | `node`, `incarnation`, `process` | — | `M-LEADER-CANDIDATE` | never | session end, resignation |
 | `T/dropped` | persistent | `state` (`live`, `dropped`, `purging`), `entry` (the `Replicated` database log entry that set it) | guard: every state change is a versioned `set` | `M-TABLE-DROP` | `M-TABLE-DROP`, `M-TABLE-UNDROP`, `M-TABLE-PURGE` | `M-TABLE-PURGE` |
@@ -599,7 +600,8 @@ position: the fence states, the `table_fence` version, and the layout version re
 
 Inputs: sources `s_1 .. s_k`, active at the basis, all in partition `q` (or all in patch partitions of base partition
 `q`); result `r`, written into blobset `b`; for a mutation, the set `R` of source blobsets whose files `r` reuses
-(each listed in the record of some source).
+(each listed in the record of some source); for a merge of regular parts, the patch parts `x_1 .. x_m` that it applies
+(`P2.8`), recorded in the assignment.
 
 Operations:
 
@@ -608,7 +610,7 @@ Operations:
 1. `COMMIT-BLOBSET(b)`.
 2. `FENCE-CHECK({q})`.
 3. `LAYOUT-CHECK`.
-4. For each source: `remove T/parts/<s_i> v0`.
+4. For each source: `remove T/parts/<s_i> v0`. For each applied patch part: `check T/parts/<x_j> v0`.
 5. With an assignment: `remove T/merges/queue/<a>`.
 6. `ADD-PART(r, {b} ∪ R)`.
 7. `GROUP(REPLACE_PARTS {sources, assignment, blobset: b, kind}; r)`.
@@ -621,7 +623,7 @@ On failure:
 - 2: a range drop or `TRUNCATE` after the basis. Definitive; the scheduler cancels the assignment.
 - 3: a layout-changing `ALTER` after the basis. Definitive.
 - 4, `ZNONODE`: a source was consumed by another commit, or collected after a range drop; `ZBADVERSION`: a source was
-  detached. Definitive.
+  detached. The same for an applied patch part: it was merged or dropped. Definitive.
 - 5, `ZNONODE`: the assignment was cancelled. Definitive.
 - 6: violation (R3 holds through operations 1 and 4).
 - Unknown outcome: section 3.6; the guard is operation 1.
@@ -636,8 +638,25 @@ A merge of patch parts must not produce a patch whose range of data versions spa
 of the base partition (upstream `findDataVersionInRange`, `MergeTreeMergePredicate`): such a patch could be neither
 applied to that part nor skipped. The scheduler's predicate checks the data versions of the active parts at the basis
 **and the versions of the mutations pending at the basis**, because a `MUTATE` result committed after the basis gets
-such a version as its data version. Versions committed after the basis are above every patch version visible at it, so
-nothing else can fall inside the range.
+such a version as its data version. Versions committed after the basis are above every patch version visible at it.
+
+One more kind of version can fall inside the range (`P2.8`): that of a merge which applies patch parts. Its result gets the
+highest version it applied as its data version. If such a merge applied `x_1` alone and commits after the basis of a merge of
+`x_1` and `x_2`, its result has `x_1` and not `x_2`, and the merged patch spans its version. A `MUTATE` result never does,
+because the versions of the pending mutations are counted above. The commits protect from it as follows:
+
+- the check of the applied patch parts in operation 4 refuses the merge of regular parts if the merge of patch parts
+  committed first;
+- in the other order no operation of either commit fails, so the scheduler must not assign both. An assignment records the
+  patch parts it applies and the data version of its result. The scheduler does not merge a patch part that a queued
+  assignment applies, does not merge patch parts across the data version a queued assignment is going to create, and does not
+  apply a patch part that a queued assignment merges;
+- two planners (a round and an `OPTIMIZE`) that list the queue at the same time would not see each other's assignment, so
+  `M-ASSIGN` requires the version of the queue as of the listing (section 11.5);
+- an assignment that is not in the listed queue may have committed after the state the planner holds. With patch parts in
+  the table, a planner applies the log to its tip **after** it listed the queue, and plans on that state.
+
+A worker verifies the planned data version when it claims the assignment.
 
 ### 7.3 `M-PART-DROP`: part-level drop (`REPLACE_PARTS` without a result)
 
@@ -651,7 +670,7 @@ Inputs: parts `s_1 .. s_k` active at the basis, in partitions `Q`. A patch part 
 Operations:
 
 0. In the P1 interim path, and for the local executor of `merges_executor = 'local'` executing a `TTL` assignment
-   (`P5.2`, as for `M-MERGE` in section 7.2): `SCHED-FENCE`.
+   (`P5.2`, as for `M-MERGE` in section 7.2) or a `DROP_PATCHES` assignment (`P2.8`): `SCHED-FENCE`.
 1. For each part: `remove T/parts/<s_i> v0`.
 2. `FENCE-CHECK(Q)`.
 3. With an assignment: `remove T/merges/queue/<a>`.
@@ -676,7 +695,13 @@ TTL has expired and the table has only an unconditional rows TTL (`MergeTask` wo
 it); its claim has no blobset (`M-CLAIM` without `M-INTENT`, section 11.5), and the worker commits this operation with
 the assignment's basis and kind `ttl`. A TTL merge whose result has no rows commits this operation too instead of
 `M-MERGE`, then issues `M-ABANDON-OWN(b)` for its blobset, which no part references. Implemented by `DropCommit`
-(`DropCommitRequest::assignment_name`) and `MergeSharedCatalogTask::commitTTLDrop`.
+(`DropCommitRequest::assignment_name`) and `MergeSharedCatalogTask::commitPartsDrop`.
+
+Obsolete patch parts (`P2.8`). A patch part is obsolete when the data version of every active part of its base partition is
+at least its own: each of them has the update. This does not change later: new parts get a version above every committed
+patch, and a result has at least the lowest data version of its sources. The scheduler writes a `DROP_PATCHES` assignment for the
+obsolete patch parts of one patch partition that no queued assignment applies or merges. Its claim has no blobset, and the
+commit is this operation with kind `drop_part`.
 
 ### 7.4 `M-DETACH`: `DETACH PART`, `DETACH PARTITION` (`DETACH`)
 
@@ -787,8 +812,8 @@ commit ID is in the log twice). The scheduler cancels the
 mutation's assignments (`M-CANCEL`); a `MUTATE` result committed concurrently stays, as in `MergeTree`. The conversion
 mutation of a layout-changing `ALTER` cannot be killed (the command raises an exception): the new layout is already in
 effect, and parts left unconverted could not be read with it. A kill does not bump `mutation_fence`: a lightweight
-update computed while the mutation was pending read data without it, which stays consistent once the mutation is
-gone.
+update computed while the mutation was pending read data with the mutation applied (section 7.11), so the values it wrote
+stay as if the mutation had been executed for these rows before the kill, as a part that was mutated before the kill does.
 
 ### 7.10 `M-ALTER`: `ALTER` of table metadata (`ALTER_METADATA`)
 
@@ -839,6 +864,14 @@ Operations:
 On failure: 1: section 3.6. 2–5: a mutation, layout-changing `ALTER`, range drop, or another lightweight update of
 the same partition after `P`. Definitive for this attempt; the update is recomputed at a new `P` with a new blobset.
 6: violation. Unknown outcome: the guard is operation 1.
+
+The update is computed from values that have every change visible at `P`: the patch parts and the pending mutations are
+applied by its `SELECT`, whatever the settings of the query say. The patch hides all of them on the rows it updates, because
+its version is above theirs. It is refused while a pending mutation clears `_block_number` or `_block_offset`, by which a
+patch finds its rows.
+
+Implemented by `PatchCommit` (`src/Storages/MergeTree/SharedCatalog/PatchCommit.cpp`, `P2.8`) and
+`StorageSharedCatalogMergeTree::updateLightweight`, which computes the update again after a conflict.
 
 Derived property, for `P0.2` and `P2.8`. Within one base partition, committed patch versions increase in commit order:
 a patch committed after another one in the same partition passes operation 5 only if its `P` is at least the other's
@@ -1637,7 +1670,8 @@ following `DROP` entry purges it again. This is harmless.
 
 ### 11.5 Merge assignments (design §8.2–§8.4)
 
-Data of `T/merges/queue/assignment-<seq>`: `type` (`MERGE`, `MUTATE`, `TTL`), source part UUIDs, basis position,
+Data of `T/merges/queue/assignment-<seq>`: `type` (`MERGE`, `MUTATE`, `TTL`, `DROP_PATCHES`), source part UUIDs, the UUIDs of
+the patch parts to apply and the data version of the result (`P2.8`, section 7.2), basis position,
 range fence state of the partition, `table_fence` version, layout version, mutation version (`MUTATE`), priority,
 estimated size, `owner` (none, or node ID, incarnation, process ID, attempt), `blobset`, attempt count, last
 exception, not-before time. Its data version is the lease version `x`.
@@ -1646,15 +1680,19 @@ exception, not-before time. Its data version is the lease version `x`.
 current `merge_worker` scheduler leader's candidate):
 
 1. `SCHED-FENCE`.
-2. `create-seq T/merges/queue/assignment- {...}`, possibly several.
+2. `set T/merges/queue v<y> {}`, where `y` is the version of the node as of the listing of the queue that the assignments
+   were planned against (`P2.8`). The children and the version are read by one request.
+3. `create-seq T/merges/queue/assignment- {...}`, possibly several.
 
-If the scheduler leader and a query node's `OPTIMIZE` concurrently assign overlapping sources, `MergeScheduler` cancels
+On failure: 2, `ZBADVERSION`: another planner assigned after the listing. Nothing is assigned; list the queue and plan again.
+
+If overlapping sources are assigned twice nevertheless (a repeated `M-ASSIGN` after an unknown outcome), `MergeScheduler` cancels
 the later unclaimed duplicate (`M-CANCEL`), and `M-MERGE`'s `remove T/parts/<uuid> v0` ensures at most one commits.
 
 `M-CLAIM`, by a worker:
 
 1. `set T/merges/queue/<a> v<x> {owner: (n, incarnation, process, attempt), blobset: b}`.
-2. The operations of `M-INTENT` for `b`; none for an assignment that writes no data (a whole-part TTL drop).
+2. The operations of `M-INTENT` for `b`; none for an assignment that writes no data (a whole-part TTL drop, `DROP_PATCHES`).
 
 On failure: 1, `ZBADVERSION` or `ZNONODE`: claimed by another worker, reassigned, or cancelled; skip it. During the
 resolution of an unknown outcome this applies only after section 3.7 ruled out that the lost claim applied.
@@ -1823,7 +1861,7 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-INTENT` | 3 | 3 |
 | `M-INSERT`, one hash per part, distinct partitions | `4 + 5k` | `k = 1`: 9 (12 with its intent); `k = 16`: 84 |
 | `M-CLAIM` | 4 | 4 |
-| `M-MERGE` | `10 + k + |R|` (one more in the P1 interim path) | merge of 5 parts: 15 (19 with its claim) |
+| `M-MERGE` | `10 + k + m + |R|`, `m`: applied patch parts (one more in the P1 interim path) | merge of 5 parts: 15 (19 with its claim) |
 | `M-PART-DROP` | `|Q| + k + 3` with an assignment, `|Q| + k + 2` without | one part: 4 or 5 |
 | `M-DROP-RANGE` | `|Q| + 1` to `2|Q| + 1` | user partition with 16 buckets: 17, or 33 the first time |
 | `M-MUTATION` | 3 | 3 |
@@ -1976,8 +2014,9 @@ For `P0.9`: the operation counts of section 12.3, and the latency of a final com
 FROM` with 10^3 and 10^4 parts. If it is too slow, `ATTACH` (not `REPLACE`, which must stay atomic) can be split into
 several `ATTACH` groups, each with a one-shot `set` of the operation record.
 
-For `P2.2` / `P2.8`: the merge predicate for patch parts includes the mutation versions pending at the basis (section
-7.2).
+For `P2.9`: the model has to cover the data versions of merges that apply patch parts (section 7.2): the version check of
+`M-ASSIGN`, and planning on the state at the tip after the queue was listed. Without either of them, a merge of patch parts
+can span the version of a part.
 
 For `P5.5`: backups and restores of partitions with patch parts. This specification refuses them while patches are
 unapplied (I-PATCH); restoring patch parts needs their versions kept in order with the data versions of the restored
