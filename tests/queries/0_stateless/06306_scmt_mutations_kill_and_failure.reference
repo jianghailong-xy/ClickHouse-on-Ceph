@@ -35,5 +35,7 @@ waiting
 10	260
 -- 7. the same if both mutations are in one assignment
 1
+[]	1
 waiting
+[]	0
 10	540

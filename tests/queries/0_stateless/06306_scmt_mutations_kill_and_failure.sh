@@ -137,9 +137,16 @@ q "SYSTEM STOP MERGES scmt_kill"
 q "ALTER TABLE scmt_kill UPDATE a = throwIf(1, 'scmt mutation failed') WHERE 1 SETTINGS mutations_sync = 0"
 failing=$(last_mutation)
 q "ALTER TABLE scmt_kill UPDATE a = a + 1 WHERE 1 SETTINGS mutations_sync = 0"
+waiting=$(last_mutation)
+status="SELECT parts_in_progress_names, latest_fail_reason LIKE '%scmt mutation failed%' FROM system.mutations WHERE database = currentDatabase() AND table = 'scmt_kill' AND mutation_id = '${waiting}'"
 q "SYSTEM START MERGES scmt_kill"
 wait_for "SELECT max(attempts) > 0 FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_kill'" 1
+# No further attempt, so that the failure of the last one stays in the assignment after the kill.
+q "SYSTEM ENABLE FAILPOINT scmt_merge_executor_idle"
+wait_for "$status" "[]	1"
 q "KILL MUTATION WHERE database = currentDatabase() AND table = 'scmt_kill' AND mutation_id = '${failing}'" | cut -f 1
+q "$status"
+q "SYSTEM DISABLE FAILPOINT scmt_merge_executor_idle"
 q "ALTER TABLE scmt_kill UPDATE a = a * 2 WHERE 1 SETTINGS mutations_sync = 1"
 q "SELECT count(), sum(a) FROM scmt_kill"
 
