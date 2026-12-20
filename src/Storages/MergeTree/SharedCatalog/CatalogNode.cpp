@@ -274,7 +274,7 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     String root = rootFromConfig(global_context);
     String node_id = config.getString("shared_catalog.node_id", getFQDNOrHostName() + "-" + toString(global_context->getTCPPort()));
 
-    const UInt64 reader_position_update_interval_ms = config.getUInt64("shared_catalog.reader_position_update_interval_ms", 30'000);
+    const UInt64 reader_position_update_interval_ms = config.getUInt64("shared_catalog.reader_position_update_interval_ms", 60'000);
     if (reader_position_update_interval_ms == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.reader_position_update_interval_ms` must be positive");
 

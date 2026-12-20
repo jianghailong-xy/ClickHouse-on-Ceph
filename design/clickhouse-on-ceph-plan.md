@@ -53,7 +53,8 @@ Exit:
 - [ ] Keeper semantics confirmed by tests: consecutive sequence numbers in a `multi`, no numbers consumed by a
       failed `multi`, linearizable `sync`.
 - [ ] Fault-injection test plan (list of failpoints and `ZooKeeperWithFaultInjection` paths) reviewed.
-- [ ] Synthetic Keeper capacity estimate available (first data point for §6).
+- [x] Synthetic Keeper capacity estimate available (first data point for §6): `P0.9`,
+      [`keeper-capacity/report.md`](keeper-capacity/report.md).
 - [x] Decisions D1–D10 recorded as signed off, deferred to a named gate, or rejected (section 7 of this plan):
       [decision record](#decision-record) (`P0.10`).
 - [x] Performance baseline (`P0.11`) published ([`perf-baseline/README.md`](perf-baseline/README.md)) and performance
@@ -517,8 +518,8 @@ expected result; the long `updates` configuration was not among them.
   trigger of 1.5 KB. `P1.25` confirms it on dedicated hardware, and the fallback of several Keeper clusters is decided
   there.
 - `reader_position_update_interval`: by the rule of protocol specification 10.4.1, the `P0.9` numbers make the default
-  60 s instead of 30 s. **Not applied yet:** the server default is still 30 s, and the `P0.9` report and the document
-  updates (commit `d08bde85681d`, branch `p0.9-keeper-capacity`) are not on the project branch.
+  60 s instead of 30 s ([report](keeper-capacity/report.md)). Applied on 2026-12-20: the server default of
+  `shared_catalog.reader_position_update_interval_ms` is 60000.
 - The `P0.9` throughput numbers come from a shared host and are not capacity limits.
 
 ### Performance targets (`P0.12`, recorded 2026-12-20)

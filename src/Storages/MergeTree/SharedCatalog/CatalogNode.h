@@ -28,11 +28,11 @@ namespace DB::SharedCatalog
 ///     <shared_catalog>
 ///         <root>/clickhouse/scmt</root>       <!-- the catalog root `R` -->
 ///         <node_id>host-9000</node_id>        <!-- unique per server; default: FQDN and TCP port -->
-///         <reader_position_update_interval_ms>30000</reader_position_update_interval_ms>
+///         <reader_position_update_interval_ms>60000</reader_position_update_interval_ms>
 ///     </shared_catalog>
 ///
 /// `reader_position_update_interval_ms` is the interval of the batched `M-READER-UPDATE` of protocol section 10.4.1
-/// (the decision of `P0.7`), for all tables of the node.
+/// (the decision of `P0.7`; the default of 60 s is from `P0.9`), for all tables of the node.
 ///
 /// The owner's self-cleanup (protocol section 8.3, the follow-up of `P1.9`; `OwnerSelfCleanup`) runs every
 /// `self_cleanup_interval_ms` (default 60000; 0: only after an unknown outcome and on `SYSTEM SCMT SELF CLEANUP`), and

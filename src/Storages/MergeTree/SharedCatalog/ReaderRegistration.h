@@ -354,8 +354,8 @@ using ReaderRegistrationPtr = std::shared_ptr<ReaderRegistration>;
 
 struct ReaderRegistrySettings
 {
-    /// `reader_position_update_interval` of protocol section 10.4.1 (default 30 s).
-    UInt64 position_update_interval_ms = 30'000;
+    /// `reader_position_update_interval` of protocol section 10.4.1 (default 60 s).
+    UInt64 position_update_interval_ms = 60'000;
     /// The interval is jittered by this fraction per tick (±20%), so that nodes do not tick together.
     double position_update_jitter = 0.2;
     /// At most this many `set`s per `multi` (protocol section 10.4.1, rule 2).

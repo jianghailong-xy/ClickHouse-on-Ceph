@@ -5,8 +5,9 @@ Status: draft, revision 8, 2026-12-01. Target: private fork (no upstream compati
 Revisions 2–5 incorporate the reviews of revisions 1–4; revision 6 fills the gaps found while writing the project
 plan (`design/clickhouse-on-ceph-plan.md`); revision 7 applies the protocol specification
 (`design/clickhouse-on-ceph-protocol.md`, work item `P0.1`), which freezes the Keeper layout and lists every Keeper
-`multi` with its operations and checks. Where the two differ, the specification is normative. Section 13 lists the
-changes, the open items left for P0, and the items to be verified.
+`multi` with its operations and checks; revision 8 applies the Keeper capacity prototype (`P0.9`). Where the design and
+the specification differ, the specification is normative. Section 13 lists the changes, the open items left for P0, and
+the items to be verified.
 
 ## 1. Goals and non-goals
 
@@ -1604,6 +1605,11 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P0.9` follow-up (default of the reader position update interval, 2026-12-20)
+
+- The server default of `shared_catalog.reader_position_update_interval_ms` is 60000 instead of 30000 (revision 8,
+  protocol specification 10.4.1). The entries of `P1.12` and `P1.13` below describe the earlier default.
 
 ### Changes in `P0.10` (decision record, 2026-12-20)
 
