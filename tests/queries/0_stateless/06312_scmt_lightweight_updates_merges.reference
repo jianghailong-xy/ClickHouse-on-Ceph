@@ -1,0 +1,22 @@
+-- a merge of patch parts
+2	3	3
+20	259	20
+2	1	1
+20	259	20
+-- a patch partition is dropped with its partition, not by itself
+BAD_ARGUMENTS
+20	259	20
+-- a merge applies the patch parts; without remove_unused_patch_parts they stay
+1	1	1
+20	259	20
+-- while a merge applies a patch part, an update is committed and the patch parts are not merged across the version of the result
+MERGE	all	2	1
+2	2	2
+1	2	2
+20	220	20
+20	200	20
+1	2	2
+20	220	20
+-- patch parts that every part has are removed, the others are not
+1	1	1
+20	201	40

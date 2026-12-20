@@ -1,0 +1,42 @@
+-- a mutation
+0	11	10
+1	11	10
+conflicts	1
+-- a mutation of another partition
+0	2	10
+1	10	10
+conflicts	1
+-- an update of one of the partitions
+0	2	10
+1	11	10
+conflicts	1
+-- an update of other rows of the partition
+0	2	5
+0	10	5
+1	1	10
+conflicts	1
+-- DROP PARTITION of one of the partitions
+0	2	10
+conflicts	1
+-- TRUNCATE
+conflicts	1
+-- an update of another partition does not conflict
+0	2	10
+1	10	10
+conflicts	0
+-- DROP PARTITION of another partition does not conflict
+0	2	10
+conflicts	0
+-- an insert and a merge do not conflict
+0	2	10
+0	5	10
+1	2	10
+conflicts	0
+1
+-- concurrent updates, mutations and merges: every one of them is applied once
+sync: 20	321	321
+sync: 20	1321	1321
+auto: 20	321	321
+auto: 20	1321	1321
+async: 20	321	321
+async: 20	1321	1321

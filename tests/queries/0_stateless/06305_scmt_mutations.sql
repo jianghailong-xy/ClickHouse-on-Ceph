@@ -124,8 +124,6 @@ OPTIMIZE TABLE scmt_mut_wide PARTITION 1 FINAL;
 SELECT partition, rows, level, has_lightweight_delete FROM system.parts
 WHERE database = currentDatabase() AND table = 'scmt_mut_wide' AND active ORDER BY partition;
 SELECT count(), sum(k) FROM scmt_mut_wide;
--- Lightweight updates (patch parts) come with `P2.8`.
-UPDATE scmt_mut_wide SET a = 1 WHERE k = 9 SETTINGS enable_lightweight_update = 1; -- { serverError NOT_IMPLEMENTED }
 
 SELECT '-- a mutation that deletes every row of a part';
 ALTER TABLE scmt_mut_compact DELETE WHERE p = 1;

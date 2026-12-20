@@ -1,0 +1,17 @@
+-- the outcome of M-PATCH is unknown
+triggered: 1
+20000	1	1
+triggered: 1
+20000	2	2
+triggered: 1
+20000	3	3
+-- the update fails before the commit
+Injected failure after patch blob write
+triggered: 1
+20000	3	3
+Injected failure after patch manifest write
+triggered: 1
+20000	3	3
+-- concurrent updates with random Keeper faults
+20000	18	18
+20000	18	18
