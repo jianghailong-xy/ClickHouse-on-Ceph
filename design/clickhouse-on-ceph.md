@@ -1117,7 +1117,8 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   to one replica, `DROP DATABASE` of a `Replicated` database or the recovery of a lost replica, never writes it: other
   replicas still serve the table. `TRUNCATE` of the table is not replicated through the DDL log: the replica that
   runs it truncates the shared catalog once, and a replica that executed the entry later would drop the parts
-  inserted after it. After
+  inserted after it. Neither are mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, `DELETE`, `P2.6`): each
+  replica would commit the mutation again, and `UPDATE a = a + 1` would be applied once per replica. After
   `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
   publishes a final snapshot at the log tip, removes the table's log (from then on no lagging node can commit into
   it or pin it for a multi-step operation, which checks the log, section 5.7), abandons its operations, then the
@@ -1409,6 +1410,9 @@ runs the selectors with the sources of the queue excluded and writes the new ass
 `max_replicated_merges_in_queue` (bounded by the size of the merge pool) assignments in the queue and 4 new ones per
 round. Every write of a round carries `SCHED-FENCE`.
 
+`P2.6`: a round assigns `MUTATE` before the merge selectors run, and cancels the assignments of a killed mutation
+(section 9.1).
+
 ### 8.3 Leases
 
 A worker claims an assignment by writing `owner = (node_id, incarnation, attempt)` into it (versioned `set`).
@@ -1459,6 +1463,26 @@ re-validation. The scheduler creates `MUTATE` assignments for parts with a lower
 `MutateTask`. The result reuses unchanged files of the source part (references to its blobsets, section 5.6).
 `KILL MUTATION` commits a `KILL_MUTATION` group; applying it ends the pending mutation, and the scheduler cancels its
 assignments. Parts mutated before stay mutated, as in `MergeTree`.
+
+`P2.6`: `StorageSharedCatalogMergeTreeMutations.cpp` and `SharedCatalog::MutationCommit`.
+
+- **Commands.** The group carries the commands with their partitions resolved to IDs, so no node evaluates a partition
+  expression again, and a partition filter: the only partition all commands name, otherwise empty (`P4.2` expands it to
+  the bucket partitions of a user partition). Lightweight `DELETE` is the same group with the command that updates
+  `_row_exists`.
+- **Scheduling.** The scheduler of section 8.2 assigns mutations before merges, one part per assignment, in the order
+  of partition and block number, up to `max_replicated_mutations_in_queue` and at most half of the queue. One
+  assignment covers all mutations of the part that `StorageMergeTree` would also execute together; its
+  `mutation_version` is the version of the last one, and the result's data version. An assignment whose mutation was
+  killed is cancelled (`M-CANCEL`) and chosen again without it.
+- **Failures.** A failed `MUTATE` assignment is released with the backoff of section 8.4 but never cancelled after
+  `max_merge_attempts`: as in `MergeTree`, it is tried until it succeeds or is killed, and `system.mutations` shows its
+  last exception on every node. It does not keep the partition from being merged.
+- **Waiting.** `mutations_sync` of 1 and 2 mean the same, because the parts are shared: the query waits until no active
+  part is older than the mutation. It raises an exception when the mutation is killed or an attempt fails.
+- **`system.mutations`.** Pending mutations come from the applied state, their progress and failures from the queue of
+  assignments. Finished and killed ones are kept in memory, the last 100 of each table, and forgotten on restart.
+- **`Replicated` databases.** Mutations are not replicated through the DDL log (section 5.12).
 
 ### 9.2 `ALTER`
 
@@ -1611,6 +1635,29 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P2.6` (mutations, 2026-12-20)
+
+- **Mutations.** `M-MUTATION` and `M-KILL-MUTATION` (`SharedCatalog::MutationCommit`), `MUTATE` assignments in the
+  scheduler, `MutateTask` in `MergeSharedCatalogTask`, lightweight `DELETE`, `apply_mutations_on_fly`,
+  `system.mutations`, `KILL MUTATION`. Sections 8.2 and 9.1 say how; new are the unlimited attempts of a failed
+  mutation, the meaning of `mutations_sync`, and that finished mutations are kept in memory only.
+- **Reused files.** `DataPartStorageFromManifest` implements `createHardLinkFrom` and `copyFileFrom` by a reference in
+  the manifest to the blob of the source part, and the record of the result lists the blobsets of these blobs
+  (`{b} ∪ R`, protocol section 7.2). The commit raises an exception if one is not in the record of the source, whose
+  references keep it from garbage collection until then. Section 5.6.
+- **Applied state.** `CatalogState::applyGroup` also checks a `REPLACE_PARTS` group of kind `mutate` (one source, the
+  same block range and level, a higher data version), in addition to the checks of the commit.
+- **`Replicated` databases.** `ALTER` with mutation commands alone, `DELETE` and `UPDATE` of these tables are not
+  replicated through the DDL log. Section 5.12. `ON CLUSTER` outside of a `Replicated` database still runs the
+  statement on each host, each of which commits a mutation; rejecting `ON CLUSTER` belongs to `P2.7` (section 9.2).
+- **Left out.** Lightweight `UPDATE` is refused until `P2.8`. `system.mutations.parts_postpone_reasons` is empty.
+- **Verification.** Gtests `SharedCatalogMergeMutations.*`, `CatalogState.MutationResults`,
+  `ManifestWriterTest.ReusesBlobsOfAnotherPart`; the stateless tests `06305_scmt_mutations`,
+  `06306_scmt_mutations_kill_and_failure`, `06307_scmt_mutations_reused_blobsets_gc`,
+  `06308_scmt_mutations_keeper_faults`, `06309_scmt_mutations_replicated_database`; `test_mutations_are_applied_once` in
+  `tests/integration/test_scmt_replicated_database`. No commit check, fence, `refs` rule (R1), or GC horizon rule
+  changed.
 
 ### Changes in `P2.4` (failure handling and signals, 2026-12-20)
 
