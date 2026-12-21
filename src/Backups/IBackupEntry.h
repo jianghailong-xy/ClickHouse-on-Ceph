@@ -60,6 +60,21 @@ public:
     [[nodiscard]] virtual String getFilePath() const { return ""; }
     [[nodiscard]] virtual DiskPtr getDisk() const { return nullptr; }
 
+    /// An object of an object storage that holds exactly the data of the entry, from its first byte to its last.
+    struct SourceObject
+    {
+        /// The disk whose object storage has the object: the writer of the backup takes the client of the storage from it.
+        DiskPtr disk;
+        String key;
+        /// The bucket or container.
+        String objects_namespace;
+        UInt64 size = 0;
+    };
+
+    /// The object that an entry which is not a file of a disk reads, so that the backup writer can copy it on the side of the
+    /// storage (S3 `CopyObject`). Whoever makes the entry keeps the object from being deleted until the entry is written.
+    [[nodiscard]] virtual std::optional<SourceObject> getSourceObject() const { return {}; }
+
     [[nodiscard]] virtual bool isReference() const { return false; }
     [[nodiscard]] virtual String getReferenceTarget() const
     {

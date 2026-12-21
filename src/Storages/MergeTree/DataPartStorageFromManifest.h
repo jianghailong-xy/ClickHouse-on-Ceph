@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/IDataPartStorage.h>
 #include <Storages/MergeTree/SharedCatalog/IPartManifestStore.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/IDisk.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 
 namespace DB
@@ -181,6 +182,14 @@ public:
         const WriteSettings & settings) override;
 
     std::unique_ptr<WriteBufferFromFileBase> writeTransactionFile(const String & txn_file_name, WriteMode mode) const override;
+
+    /// Whether `writeFile` stores the file `name` as an object of its own, rather than in the manifest.
+    bool isObjectFile(const String & name) const;
+
+    /// Writes the file `name`, which must be an object file, with a function that writes the object itself, as
+    /// `IDisk::writeFileUsingBlobWritingFunction`: `RESTORE` copies a file of a backup on the side of the storage this way. The
+    /// key is allocated in the journal of the blobset as for `writeFile`, so the object is protected and cleaned up the same way.
+    void writeFileUsingBlobWritingFunction(const String & name, WriteMode mode, IDisk::WriteBlobFunction && write_blob_function);
 
     void createFile(const String & name) override;
     void moveFile(const String & from_name, const String & to_name) override;

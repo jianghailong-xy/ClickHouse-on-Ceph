@@ -37,6 +37,7 @@ public:
     String getNamespace() const override { return getInternalBackupEntry()->getNamespace(); }
     String getFilePath() const override { return getInternalBackupEntry()->getFilePath(); }
     DiskPtr getDisk() const override { return getInternalBackupEntry()->getDisk(); }
+    std::optional<SourceObject> getSourceObject() const override { return getInternalBackupEntry()->getSourceObject(); }
     bool isReference() const override { return getInternalBackupEntry()->isReference(); }
     String getReferenceTarget() const override { return getInternalBackupEntry()->getReferenceTarget(); }
 

@@ -12,6 +12,8 @@
 
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
+#include "config.h"
+
 #include <Backups/BackupEntriesCollector.h>
 #include <Backups/BackupEntryFromMemory.h>
 #include <Backups/BackupPathUtils.h>
@@ -23,12 +25,14 @@
 #include <Backups/RestoreSettings.h>
 #include <Backups/RestorerFromBackup.h>
 #include <Common/Exception.h>
+#include <Common/assert_cast.h>
 #include <Common/FailPoint.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
 #include <Core/Settings.h>
+#include <Disks/ReadOnlyDiskWrapper.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
@@ -55,8 +59,11 @@
 
 #include <algorithm>
 #include <ctime>
+#include <filesystem>
 #include <limits>
 #include <optional>
+
+namespace fs = std::filesystem;
 
 namespace DB
 {
@@ -155,6 +162,66 @@ private:
     std::unique_ptr<SharedCatalog::MultiStepOperation> operation;
     const std::optional<SharedCatalog::CatalogBackupRecord> in_place_backup;
     const LoggerPtr log;
+};
+
+/// The destination of `IBackup::copyFileToDisk` for one file of a part that `RESTORE` writes: the file `file_name` of the part
+/// storage `part_storage`, at the synthetic path `path`. The backup reader of an object storage on the same service as the disk of
+/// the table copies the file on the side of the storage into an object that the journal of the blobset allocated; every other
+/// reader writes it through `writeFile`.
+class RestoredFileDisk final : public ReadOnlyDiskWrapper
+{
+public:
+    RestoredFileDisk(const DiskPtr & disk_, DataPartStorageFromManifest & part_storage_, String file_name_, String path_)
+        : ReadOnlyDiskWrapper(disk_), disk(disk_), part_storage(part_storage_), file_name(std::move(file_name_)), path(std::move(path_))
+    {
+    }
+
+    /// The kind of the disk, so that a reader of the same service copies natively (`DataSourceDescription::sameKind`), but never
+    /// equal to it: `DiskObjectStorage::copyFile` (the reader of a `Disk` backup) treats an equal disk as a `DiskObjectStorage`
+    /// and writes its metadata, and must copy through `writeFile` here instead.
+    DataSourceDescription getDataSourceDescription() const override
+    {
+        auto description = disk->getDataSourceDescription();
+        description.zookeeper_name = "SharedCatalogMergeTree restore";
+        return description;
+    }
+
+#if USE_AWS_S3
+    std::shared_ptr<const S3::Client> getS3StorageClient() const override { return disk->getS3StorageClient(); }
+    std::shared_ptr<const S3::Client> tryGetS3StorageClient() const override { return disk->tryGetS3StorageClient(); }
+#endif
+
+    bool isReadOnly() const override { return false; }
+
+    void writeFileUsingBlobWritingFunction(const String & path_, WriteMode mode, WriteBlobFunction && write_blob_function) override
+    {
+        checkPath(path_);
+        part_storage.writeFileUsingBlobWritingFunction(file_name, mode, std::move(write_blob_function));
+    }
+
+    std::unique_ptr<WriteBufferFromFileBase> writeFile(const String & path_, size_t buf_size, WriteMode mode, const WriteSettings & settings) override
+    {
+        checkPath(path_);
+        return part_storage.writeFile(file_name, buf_size, mode, settings);
+    }
+
+    void createFile(const String & path_) override
+    {
+        checkPath(path_);
+        part_storage.createFile(file_name);
+    }
+
+private:
+    void checkPath(const String & path_) const
+    {
+        if (path_ != path)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A file of a restored part is written to {}, expected {}", path_, path);
+    }
+
+    const DiskPtr disk;
+    DataPartStorageFromManifest & part_storage;
+    const String file_name;
+    const String path;
 };
 
 SharedCatalog::MultiStepOperationSettings makeOperationSettings(const MergeTreeSettings & storage_settings, size_t max_retries)
@@ -554,6 +621,7 @@ bool StorageSharedCatalogMergeTree::RestoreSession::isSkippedFile(const String &
 void StorageSharedCatalogMergeTree::RestoreSession::copyFiles(const String & part_path_in_backup, DataPartStorageFromManifest & storage_of_part) const
 {
     const auto write_settings = query_context->getWriteSettings();
+    const auto disk = storage->getStoragePolicy()->getVolume(0)->getDisk();
     MapWithMemoryTracking<String, MutableDataPartStoragePtr> projections;
     for (const String & file_name : backup->listFiles(part_path_in_backup, /*recursive=*/ true))
     {
@@ -561,7 +629,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::copyFiles(const String & par
         if (isSkippedFile(file_name))
             continue;
 
-        IDataPartStorage * target = &storage_of_part;
+        DataPartStorageFromManifest * target = &storage_of_part;
         String target_name = file_name;
         if (const auto separator = file_name.find('/'); separator != String::npos)
         {
@@ -574,10 +642,20 @@ void StorageSharedCatalogMergeTree::RestoreSession::copyFiles(const String & par
                 storage_of_part.createProjection(directory);
                 it = projections.emplace(directory, storage_of_part.getProjection(directory)).first;
             }
-            target = it->second.get();
+            target = &assert_cast<DataPartStorageFromManifest &>(*it->second);
         }
 
-        auto in = backup->readFile(joinBackupPath(part_path_in_backup, file_name));
+        const String path_in_backup = joinBackupPath(part_path_in_backup, file_name);
+        if (target->isObjectFile(target_name))
+        {
+            /// The backup copies the file into a new object of the blobset, on the side of the storage if it can.
+            const String path = fs::path(target->getRelativePath()) / target_name;
+            backup->copyFileToDisk(
+                path_in_backup, std::make_shared<RestoredFileDisk>(disk, *target, target_name, path), path, WriteMode::Rewrite, /*sync=*/ false);
+            continue;
+        }
+
+        auto in = backup->readFile(path_in_backup);
         auto out = target->writeFile(target_name, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, write_settings);
         copyData(*in, *out, [this] { checkNotCancelled(); });
         out->finalize();
