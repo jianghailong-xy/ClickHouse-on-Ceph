@@ -155,7 +155,7 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 | Area | Works now | Planned |
 |------|-----------|---------|
 | `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION`, backups |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, `BACKUP` and `RESTORE`, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION` |
 | Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
@@ -404,6 +404,7 @@ SELECT count() FROM system.part_log WHERE database = 'demo' AND table = 'events'
 |-----------|--------|
 | `SYSTEM SCMT GC` | Runs one round of garbage collection. Works only on the current garbage collection leader; rounds also run in the background. |
 | `SYSTEM SCMT SELF CLEANUP` | Gives up unfinished writes that this server no longer tracks, so that garbage collection can delete them. |
+| `SYSTEM DROP SCMT BACKUP '<backup ID or UUID>'` | Deletes an in-place backup, so that garbage collection can delete the data that only the backup refers to. |
 | `SYSTEM CHECK SCMT CATALOG [db.]table` | Checks the catalog of a table and returns one row per violation, or no rows if it finds none. |
 
 ## Operations and status checks
@@ -453,6 +454,20 @@ ceph osd df
 rados -p clickhouse-data ls --all | head
 ```
 
+Back up and restore a table. `RESTORE` always creates a table with a catalog of its own; it never attaches the old one. The backup has the layout of `MergeTree`, and the destination can be any that `BACKUP` supports:
+
+```sql
+BACKUP TABLE demo.events TO Disk('backups', 'events');
+RESTORE TABLE demo.events AS demo.events_restored FROM Disk('backups', 'events');
+```
+
+With `shared_catalog_in_place = 1` the backup copies no data. It keeps the data of the table at this moment, also when the table is dropped, until it is deleted. Deleting the files at the destination does not free the data:
+
+```sql
+BACKUP TABLE demo.events TO Disk('backups', 'events_in_place') SETTINGS shared_catalog_in_place = 1, id = 'before-migration';
+SYSTEM DROP SCMT BACKUP 'before-migration';
+```
+
 The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
 
 ## Known limits
@@ -460,7 +475,8 @@ The [previous section](#server-setting-and-system-statements) describes these st
 * The catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `ALTER`, `DELETE` and `UPDATE` of a `SharedCatalogMergeTree` table act on the shared table of all servers. Run them once, on any server: `ON CLUSTER` is refused.
-* `BACKUP` of the data of a `SharedCatalogMergeTree` table fails with `NOT_IMPLEMENTED` (backups are planned in `P5.5`); this includes `BACKUP DATABASE` of a database that has such a table. Only a backup with `structure_only = 1` is allowed, and it saves just the table definition.
+* `BACKUP` of a `SharedCatalogMergeTree` table fails while a partition has lightweight updates that are not applied (run `ALTER TABLE ... APPLY PATCHES` first), and while an `ALTER` still converts the parts.
+* An in-place backup is not a copy: it is lost with the storage or with Keeper, and it can be restored only to the same disk.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
