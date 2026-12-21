@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 
 namespace scmt_test
@@ -68,6 +70,10 @@ struct SpySessionControl
     bool fail_next_set = false;
     /// The next `set` is applied, and the caller gets `ZCONNECTIONLOSS`: a response lost in a live session (`P4.3`).
     bool lose_next_set_response = false;
+    /// Called with every `multi` before it is sent. If it returns an error, the `multi` is not sent, and the caller gets the
+    /// error. A test keeps the requests to send them later: a copy of a lost write that applies late (K12). Set it only
+    /// while no other thread uses the session.
+    std::function<std::optional<Coordination::Error>(std::span<const Coordination::RequestPtr>)> on_multi;
     VectorWithMemoryTracking<String> exists_watched_paths;
     std::condition_variable exists_watched;
     VectorWithMemoryTracking<String> get_watched_paths;
@@ -443,6 +449,18 @@ public:
             resp.error = Coordination::Error::ZSESSIONEXPIRED;
             callback(resp);
             return;
+        }
+        if (control->on_multi)
+        {
+            /// A copy: the callback may replace itself.
+            const auto on_multi = control->on_multi;
+            if (const auto error = on_multi(requests))
+            {
+                Coordination::MultiResponse resp;
+                resp.error = *error;
+                callback(resp);
+                return;
+            }
         }
         if (features->refuses(requests))
         {
