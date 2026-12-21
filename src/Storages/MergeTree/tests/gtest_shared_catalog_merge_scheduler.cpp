@@ -1983,12 +1983,21 @@ TEST(SharedCatalogAlterCommit, ConflictsArePlannedAgain)
     const auto run = [&](const String & suffix, bool layout_changing, const std::function<void()> & concurrent) -> std::pair<AlterCommitResult, size_t>
     {
         size_t plans = 0;
+        std::atomic<bool> returned = false;
         FailPointInjection::enableFailPoint("scmt_alter_after_basis");
         auto paused = std::async(std::launch::async, [&]
         {
+            /// If the `ALTER` ends without pausing (e.g. an exception before its basis), disabling the failpoint wakes
+            /// `waitForPause`, so that the test fails instead of hanging.
+            SCOPE_EXIT({
+                returned = true;
+                FailPointInjection::disableFailPoint("scmt_alter_after_basis");
+            });
             return env.alterCommit(*other_tailer, suffix, layout_changing, "", &plans).run();
         });
         FailPointInjection::waitForPause("scmt_alter_after_basis");
+        if (returned)
+            return {paused.get(), plans};
         concurrent();
         FailPointInjection::notifyFailPoint("scmt_alter_after_basis");
         const auto result = paused.get();
