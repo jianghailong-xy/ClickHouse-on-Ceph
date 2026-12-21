@@ -1112,7 +1112,8 @@ void CatalogState::applyGroup(
             for (size_t i = 0; i < part_nodes.size(); ++i)
             {
                 CatalogPartRecord resolved = part_nodes[i];
-                UInt32 src_level = resolved.has_explicit_range ? resolved.level : 0;
+                /// Every other source is not a part of this table: the part node carries the level (protocol section 5.2).
+                UInt32 src_level = resolved.level;
                 if (!resolved.has_explicit_range && header.attach_source == CatalogAttachSource::Detached)
                     src_level = detached_parts.at(header.detached_sources[i]).level;
                 resolved.deriveFromSequence(header_sequence + 1 + i, src_level);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
@@ -124,6 +125,8 @@ struct MultiStepOperationSettings
 ///  - The final commit is the caller's (`M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` of `P5.4`): it puts
 ///    `commitGuard` first into its `multi` and reports the result with `commitApplied`; or `markDone` (`M-OP-DONE`)
 ///    ends an operation whose result was committed elsewhere.
+///  - An in-place backup (`P5.5`) calls `convertToBackup` and `activateBackup` instead (protocol section 9.7).
+///  - A restore (`P5.5`) starts with `start` (`M-OP-START`) in its target table and commits batches (`batchGuard`).
 ///  - `releaseAndFinish` (`M-OP-RELEASE` per batch, handing the blobsets to GC through `R/gc/released/<o>-<k>`, then
 ///    `M-OP-FINISH`), which releases the pin.
 ///  - `abandon` (`M-OP-ABANDON-OWN`): ends a failed or cancelled operation; GC cleans it up. The destructor abandons an
@@ -153,7 +156,10 @@ public:
         UInt64 applied_position = 0;
         UUID target_table{};
         VectorWithMemoryTracking<String> target_partitions;
+        /// Only for an in-place backup: `<id>` of `R/backups/<id>` and the record that `M-OP-PIN` creates there; the
+        /// state, the owner and the operation are filled by `pin`.
         String backup_id;
+        std::optional<CatalogBackupRecord> in_place_backup;
     };
 
     /// `M-OP-PIN` (protocol section 9.2). Throws `TABLE_IS_DROPPED` if the source table is being purged.
@@ -161,6 +167,25 @@ public:
         String root,
         const UUID & table_uuid,
         PinRequest request,
+        ZooKeeperGetter get_zookeeper,
+        MultiStepOperationSettings settings,
+        LoggerPtr log);
+
+    struct StartRequest
+    {
+        OperationKind kind = OperationKind::Restore;
+        NodeOwner owner;
+        OwnRecordTrackerPtr own_records;
+        String backup_id;
+    };
+
+    /// `M-OP-START` (protocol section 9.4): an operation of kind `restore` or `copy` in its target table, which does not
+    /// pin. It commits numbered batches (`batchGuard`) and ends with `finishBatches`. Throws `TABLE_IS_DROPPED` if the
+    /// table is being purged.
+    static std::unique_ptr<MultiStepOperation> start(
+        String root,
+        const UUID & table_uuid,
+        StartRequest request,
         ZooKeeperGetter get_zookeeper,
         MultiStepOperationSettings settings,
         LoggerPtr log);
@@ -199,6 +224,23 @@ public:
     /// `SCMT_OPERATION_ABANDONED`.
     bool resolveCommitGuard();
 
+    /// The guard of batch `batch` of a restore (`M-RESTORE-ATTACH`, `M-ATTACH-COPY`): `set T/ops/<o> v<w> {batch}`.
+    /// Batches are numbered from 1 and committed in order.
+    Coordination::RequestPtr batchGuard(UInt64 batch) const;
+    /// Called after the batch applied, with the version that `batchGuard` wrote.
+    void batchApplied(int32_t new_version);
+    /// Resolves an unknown outcome of the commit of the next batch, as `resolveCommitGuard`.
+    bool resolveBatchGuard();
+    /// `M-OP-FINISH` after the last batch (protocol section 9.7).
+    void finishBatches();
+
+    /// `M-OP-BACKUP-CONVERT` (protocol section 9.7) for every referenced batch of an in-place backup: the references of the
+    /// operation become references of the backup.
+    void convertToBackup();
+    /// `M-BACKUP-ACTIVATE` (protocol section 9.7), once the metadata of the backup is written to its destination, then
+    /// `M-OP-FINISH`. `backup` is the record passed to `pin`.
+    void activateBackup(const CatalogBackupRecord & backup);
+
     /// `M-OP-DONE` (protocol section 9.5).
     void markDone();
 
@@ -220,6 +262,7 @@ private:
         LoggerPtr log_);
 
     void doPin(const PinRequest & request);
+    void doStart(const StartRequest & request);
     /// Reads the record after `sync`; nullopt if it is gone.
     std::optional<std::pair<OperationRecord, int32_t>> readRecord(ZooKeeperWithFaultInjection & zk) const;
     [[noreturn]] void throwAbandoned(const char * write, const std::optional<std::pair<OperationRecord, int32_t>> & current);

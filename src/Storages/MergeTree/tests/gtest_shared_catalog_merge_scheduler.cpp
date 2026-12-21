@@ -2,7 +2,9 @@
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
 #include <Storages/MergeTree/SharedCatalog/AlterCommit.h>
+#include <Storages/MergeTree/SharedCatalog/AttachCommit.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -16,6 +18,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+#include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
@@ -55,7 +58,9 @@ using namespace DB::SharedCatalog;
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
+    extern const int BACKUP_NOT_FOUND;
     extern const int CORRUPTED_DATA;
+    extern const int SCMT_OPERATION_ABANDONED;
 }
 
 namespace DB::FailPoints
@@ -427,6 +432,56 @@ struct SchedulerEnv
     {
         EXPECT_TRUE(patch(seed, {partition}, tailer->stateSnapshot().commitBasis()).position.has_value());
         return scmt_test::makeUUID(seed + "-" + partition);
+    }
+
+    /// `M-OP-START` of a restore.
+    std::unique_ptr<MultiStepOperation> startRestore() const
+    {
+        MultiStepOperation::StartRequest request;
+        request.owner = registry->owner();
+        request.own_records = registry->ownRecords();
+        return MultiStepOperation::start(root, harness.table_uuid, request, getter(), {}, log);
+    }
+
+    /// Batch `batch` of a restore with one part per partition, at level 3. `extra_blobsets` belong to the in-place backup.
+    AttachCommitResult attach(
+        MultiStepOperation & operation, UInt64 batch, const String & seed, const Strings & partitions, const CatalogCommitBasis & basis,
+        std::optional<AttachCommitRequest::InPlaceBackup> backup = {}, const VectorWithMemoryTracking<UUID> & extra_blobsets = {}, UUID * blobset_id = nullptr)
+    {
+        auto session = zk();
+        auto bs = Blobset::create(*session, root, *registry, harness.table_uuid, "restore", "local", "");
+        if (blobset_id)
+            *blobset_id = bs.id();
+        AttachCommitRequest request{
+            .root = root,
+            .paths = paths,
+            .blobset = bs,
+            .owner_node = registry->nodeId(),
+            .owner_incarnation = registry->incarnation(),
+            .basis = basis,
+            .commit_id = UUIDHelpers::generateV4(),
+            .parts = {},
+            .in_place_backup = backup,
+            .copied_table = {},
+        };
+        for (const auto & partition : partitions)
+        {
+            CatalogPartRecord record;
+            record.part_uuid = scmt_test::makeUUID(seed + "-" + partition);
+            record.partition_id = partition;
+            record.level = 3;
+            record.storage_type = CatalogPartStorageType::PlainObject;
+            record.manifest_blobset = bs.id();
+            record.blobsets.push_back(bs.id());
+            record.blobsets.insert(record.blobsets.end(), extra_blobsets.begin(), extra_blobsets.end());
+            record.rows = 1;
+            record.bytes = 10;
+            record.creation_time_sec = 1000;
+            request.parts.push_back(std::move(record));
+        }
+        auto result = AttachCommit(std::move(request), operation, batch, getter(), *tailer, /*max_retries=*/ 5).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return result;
     }
 
     /// `M-DROP-RANGE` of `partitions`, or of the whole table if there are none.
@@ -2590,4 +2645,96 @@ TEST(SharedCatalogPatchMerges, Predicate)
         usage.sources.insert(y.part_uuid);
         EXPECT_EQ(applied_to(SharedCatalogMergePredicate(state, usage), {p2}), Versions{});
     }
+}
+
+/// The commits of a restore (protocol sections 9.4 and 9.7, work item `P5.5`): the parts get new block numbers in their order and
+/// keep their level, and a lost response, a lost request and a copy of the request that arrives late commit each batch once.
+TEST(SharedCatalogAttachCommit, CommitsBatchesOnceAndInOrder)
+{
+    SchedulerEnv env;
+    env.insertPart("old", "1");
+    const auto basis = env.tailer->stateSnapshot().commitBasis();
+    /// Neither an insert nor a drop of another partition conflicts.
+    env.insertPart("concurrent", "1");
+    env.dropRange({"9"});
+
+    auto operation = env.startRestore();
+    UInt64 previous = 0;
+    UInt64 batch = 0;
+    for (const char * failpoint : {"", "scmt_m_attach_copy_before", "scmt_m_attach_copy_after", "scmt_m_attach_copy_late"})
+    {
+        ++batch;
+        const String seed = "restored-" + std::to_string(batch);
+        if (*failpoint)
+            FailPointInjection::enableFailPoint(failpoint);
+        SCOPE_EXIT({ if (*failpoint) FailPointInjection::disableFailPoint(failpoint); });
+        const auto result = env.attach(*operation, batch, seed, {"1", "2"}, basis);
+        EXPECT_GT(result.position, previous) << failpoint;
+        EXPECT_EQ(result.unknown_outcomes, *failpoint ? 1u : 0u) << failpoint;
+        previous = result.position;
+
+        const auto state = env.tailer->stateSnapshot();
+        const auto * first = state.findActivePart(scmt_test::makeUUID(seed + "-1"));
+        const auto * second = state.findActivePart(scmt_test::makeUUID(seed + "-2"));
+        ASSERT_TRUE(first && second) << failpoint;
+        EXPECT_EQ(second->min_block, 2 * result.position) << failpoint;
+        EXPECT_EQ(first->min_block, 2 * (result.position - 1)) << failpoint;
+        EXPECT_EQ(first->level, 3u) << failpoint;
+        EXPECT_EQ(first->data_version, first->min_block) << failpoint;
+        EXPECT_EQ(operation->currentRecord().batch, batch) << failpoint;
+    }
+    /// The old part, the concurrent one, and two parts per batch.
+    EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 2 + 2 * batch);
+    /// Every batch is guarded by its number.
+    EXPECT_THROW(operation->batchGuard(batch), Exception);
+    EXPECT_THROW(operation->batchGuard(batch + 2), Exception);
+
+    operation->finishBatches();
+    EXPECT_TRUE(operation->finished());
+    EXPECT_FALSE(env.zk()->exists(env.paths.op(operation->id())));
+    env.assertCleanCatalog();
+}
+
+/// Every failed check of the commit is definitive: no part appears, and the blobset is abandoned.
+TEST(SharedCatalogAttachCommit, ConflictsAbandonTheBatch)
+{
+    SchedulerEnv env;
+    const UUID old_part = env.insertPart("old", "1");
+    const auto basis = env.tailer->stateSnapshot().commitBasis();
+    const UUID source = env.tailer->stateSnapshot().findActivePart(old_part)->blobsets.at(0);
+    auto operation = env.startRestore();
+    UUID blobset;
+
+    /// `FENCE-CHECK(Q)`: the partition was dropped after the basis.
+    env.dropRange({"2"});
+    EXPECT_EQ(errorCodeOf([&] { env.attach(*operation, 1, "dropped", {"1", "2"}, basis, {}, {}, &blobset); }), ErrorCodes::ABORTED);
+    EXPECT_EQ(env.blobsetState(blobset), String(1, static_cast<char>(BlobsetState::Abandoned)));
+    EXPECT_EQ(operation->currentRecord().batch, 0u);
+
+    /// The in-place backup: active at the version that was read, then deleted. The part refers to the blobset of the backup too.
+    CatalogBackupRecord backup;
+    backup.state = CatalogBackupState::Active;
+    backup.table = env.harness.table_uuid;
+    const String backup_path = CatalogPaths::backupPath(env.root, "id");
+    env.harness.writer_zk->create(backup_path, backup.serialize(), zkutil::CreateMode::Persistent);
+    env.attach(*operation, 1, "in-place", {"1"}, basis, AttachCommitRequest::InPlaceBackup{.id = "id", .version = 0}, {source});
+    EXPECT_TRUE(env.zk()->exists(CatalogPaths::blobsetRefPath(env.root, source, toString(scmt_test::makeUUID("in-place-1")))));
+    backup.state = CatalogBackupState::Deleting;
+    env.harness.writer_zk->set(backup_path, backup.serialize());
+    EXPECT_EQ(errorCodeOf([&]
+    {
+        env.attach(*operation, 2, "deleted", {"1"}, basis, AttachCommitRequest::InPlaceBackup{.id = "id", .version = 0}, {source}, &blobset);
+    }), ErrorCodes::BACKUP_NOT_FOUND);
+    EXPECT_EQ(env.blobsetState(blobset), String(1, static_cast<char>(BlobsetState::Abandoned)));
+
+    /// The guard: GC abandoned the operation, so its owner, a zombie, commits nothing more.
+    const String op_path = env.paths.op(operation->id());
+    auto abandoned = OperationRecord::parse(env.harness.writer_zk->get(op_path));
+    abandoned.state = OperationState::Abandoned;
+    abandoned.reason = "owner dead";
+    env.harness.writer_zk->set(op_path, abandoned.serialize());
+    EXPECT_EQ(errorCodeOf([&] { env.attach(*operation, 2, "zombie", {"1"}, basis); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
+
+    env.tailer->syncAndApplyToTip();
+    EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 2u);
 }

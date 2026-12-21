@@ -1,4 +1,5 @@
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
@@ -35,6 +36,9 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int BACKUP_NOT_FOUND;
+    extern const int BAD_ARGUMENTS;
+    extern const int CONCURRENT_ACCESS_NOT_SUPPORTED;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
@@ -151,6 +155,38 @@ struct OpEnv
         op_settings.max_retries = max_retries;
         return MultiStepOperation::pin(root, harness.table_uuid, request, getter(), op_settings, getLogger("MultiStepOperationTest"));
     }
+
+    /// The record of an in-place backup of the table by the `BACKUP` query `query` with the ID `backup_id`.
+    CatalogBackupRecord backupRecord(const String & query, const String & backup_id) const
+    {
+        CatalogBackupRecord backup;
+        backup.table = harness.table_uuid;
+        backup.backup_uuid = makeUUID(query);
+        backup.backup_id = backup_id;
+        backup.create_time_sec = 1000;
+        return backup;
+    }
+
+    std::unique_ptr<MultiStepOperation> pinBackup(const CatalogBackupRecord & backup, size_t max_retries = 10)
+    {
+        MultiStepOperation::PinRequest request;
+        request.kind = OperationKind::Backup;
+        request.owner = owner_registry.owner();
+        request.own_records = owner_registry.ownRecords();
+        request.backup_id = CatalogBackupRecord::idOf(backup.backup_uuid, backup.table);
+        request.in_place_backup = backup;
+        auto op_settings = settings();
+        op_settings.max_retries = max_retries;
+        return MultiStepOperation::pin(root, harness.table_uuid, request, getter(), op_settings, getLogger("MultiStepOperationTest"));
+    }
+
+    size_t dropBackup(const String & backup_id_or_uuid) const
+    {
+        return dropCatalogBackups(root, getter(), backup_id_or_uuid, /*max_retries=*/ 10, getLogger("MultiStepOperationTest"));
+    }
+
+    bool backupRef(const UUID & blobset, const String & id) const { return zk->exists(CatalogPaths::blobsetRefPath(root, blobset, backupRefId(id))); }
+    CatalogBackupState backupState(const String & id) const { return CatalogBackupRecord::parse(zk->get(CatalogPaths::backupPath(root, id))).state; }
 
     /// `M-OP-PIN` whose response is lost (`scmt_m_op_pin_after`) and that is not re-read: the record exists, and its
     /// owner gave up on it. Returns its ID.
@@ -882,4 +918,218 @@ TEST(OwnerSelfCleanup, NeverTouchesAnotherIncarnationOrProcess)
     EXPECT_EQ(env.blobsetState(old_attempt).first, '-');
     EXPECT_FALSE(env.exists(env.paths.op(old_op)));
     EXPECT_EQ(env.blobsetState(third_attempt).first, 'W');
+}
+
+TEST(CatalogBackup, RecordsRoundTripAndFailClosed)
+{
+    CatalogBackupRecord record;
+    record.state = CatalogBackupState::Active;
+    record.owner = {"node", 7, "process"};
+    record.op_id = "op";
+    record.table = makeUUID("table");
+    record.backup_uuid = makeUUID("query");
+    record.backup_id = "my backup";
+    record.create_time_sec = 1234567;
+    const String data = record.serialize();
+    EXPECT_EQ(CatalogBackupRecord::parse(data).serialize(), data);
+    EXPECT_EQ(CatalogBackupRecord::parse(data).backup_id, "my backup");
+    EXPECT_EQ(errorCodeOf([&] { CatalogBackupRecord::parse(data + "x"); }), ErrorCodes::CORRUPTED_DATA);
+    String unknown_state = data;
+    unknown_state[1] = '?';
+    EXPECT_EQ(errorCodeOf([&] { CatalogBackupRecord::parse(unknown_state); }), ErrorCodes::CORRUPTED_DATA);
+    String newer = data;
+    newer[0] = static_cast<char>(CATALOG_FORMAT_VERSION + 1);
+    EXPECT_EQ(errorCodeOf([&] { CatalogBackupRecord::parse(newer); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+
+    InPlaceBackupManifest manifest;
+    manifest.id = "id";
+    manifest.table = record.table;
+    manifest.position = 42;
+    manifest.disk_name = "disk";
+    manifest.objects_namespace = "bucket";
+    manifest.parts = {makePart("a", "all"), makePart("b", "all")};
+    const String manifest_data = manifest.serialize();
+    const auto parsed = InPlaceBackupManifest::parse(manifest_data);
+    EXPECT_EQ(parsed.parts, manifest.parts);
+    EXPECT_EQ(parsed.serialize(), manifest_data);
+    for (size_t size = 0; size < manifest_data.size(); ++size)
+        EXPECT_NE(errorCodeOf([&] { InPlaceBackupManifest::parse(manifest_data.substr(0, size)); }), 0) << size;
+}
+
+/// The whole life of an in-place backup (protocol section 9.7), with the response of every write lost once: the references of the
+/// operation become those of the backup, GC keeps the blobsets while the backup is active, and deletes them after the deletion.
+TEST(CatalogBackup, KeepsItsBlobsetsUntilItIsDeleted)
+{
+    OpEnv env;
+    const UUID with_part = env.committedBlobset(/*part_ref=*/ true);
+    VectorWithMemoryTracking<UUID> blobsets{with_part, env.committedBlobset(false), env.committedBlobset(false)};
+    const auto backup = env.backupRecord("query-1", "backup one");
+    const String id = CatalogBackupRecord::idOf(backup.backup_uuid, backup.table);
+
+    std::unique_ptr<MultiStepOperation> op;
+    {
+        FailPointGuard guard("scmt_m_op_pin_after");
+        op = env.pinBackup(backup);
+    }
+    const String op_id = op->id();
+    EXPECT_EQ(env.backupState(id), CatalogBackupState::Writing);
+    EXPECT_EQ(env.record(op_id).backup_id, id);
+    EXPECT_EQ(op->reference(blobsets), 3u);
+    EXPECT_EQ(errorCodeOf([&] { env.dropBackup("backup one"); }), ErrorCodes::CONCURRENT_ACCESS_NOT_SUPPORTED);
+
+    {
+        FailPointGuard before("scmt_m_op_backup_convert_before");
+        FailPointGuard after("scmt_m_op_backup_convert_after");
+        op->convertToBackup();
+    }
+    EXPECT_TRUE(env.children(env.paths.opBatches(op_id)).empty());
+    EXPECT_EQ(env.children(CatalogPaths::backupBatchesPath(env.root, id)), (Strings{"0", "1"}));
+    for (const auto & blobset : blobsets)
+    {
+        EXPECT_TRUE(env.backupRef(blobset, id));
+        EXPECT_FALSE(env.opRef(blobset, op_id));
+    }
+    EXPECT_EQ(env.backupState(id), CatalogBackupState::Writing);
+
+    {
+        FailPointGuard activate("scmt_m_backup_activate_after");
+        FailPointGuard finish("scmt_m_op_finish_after");
+        op->activateBackup(backup);
+    }
+    EXPECT_EQ(env.backupState(id), CatalogBackupState::Active);
+    EXPECT_FALSE(env.exists(env.paths.op(op_id)));
+    op.reset();
+
+    /// The owner is not needed any more.
+    env.killOwner();
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.backups_deleted, 0u);
+    for (const auto & blobset : blobsets)
+        EXPECT_TRUE(env.blobExists(blobset));
+
+    {
+        FailPointGuard mark("scmt_m_backup_delete_after");
+        FailPointGuard release("scmt_m_backup_release_after");
+        FailPointGuard finish("scmt_m_backup_finish_after");
+        EXPECT_EQ(env.dropBackup("backup one"), 1u);
+    }
+    EXPECT_FALSE(env.exists(CatalogPaths::backupPath(env.root, id)));
+    for (const auto & blobset : blobsets)
+        EXPECT_FALSE(env.backupRef(blobset, id));
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_TRUE(env.blobExists(blobsets[0]));
+    EXPECT_FALSE(env.blobExists(blobsets[1]));
+    EXPECT_FALSE(env.blobExists(blobsets[2]));
+    EXPECT_TRUE(env.children(CatalogPaths::gcReleasedDirPath(env.root)).empty());
+    EXPECT_EQ(errorCodeOf([&] { env.dropBackup("backup one"); }), ErrorCodes::BACKUP_NOT_FOUND);
+}
+
+/// The owner dies at each step before `M-BACKUP-ACTIVATE`: GC abandons the operation and deletes the backup with whatever
+/// references either of them has, and the owner, a zombie now, can neither convert nor activate.
+TEST(CatalogBackup, IncompleteBackupOfADeadOwnerIsDeleted)
+{
+    for (const size_t steps : {0, 1, 2})
+    {
+        OpEnv env;
+        const VectorWithMemoryTracking<UUID> blobsets{env.committedBlobset(true), env.committedBlobset(false), env.committedBlobset(false)};
+        const auto backup = env.backupRecord("query-1", "backup one");
+        const String id = CatalogBackupRecord::idOf(backup.backup_uuid, backup.table);
+        auto op = env.pinBackup(backup);
+        if (steps >= 1)
+            op->reference(blobsets);
+        if (steps >= 2)
+            op->convertToBackup();
+
+        env.killOwner();
+        auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u) << steps;
+        EXPECT_EQ(stats.backups_deleted, 1u) << steps;
+        EXPECT_EQ(stats.operations_removed, 1u) << steps;
+        EXPECT_FALSE(env.exists(CatalogPaths::backupPath(env.root, id))) << steps;
+        for (const auto & blobset : blobsets)
+        {
+            EXPECT_FALSE(env.backupRef(blobset, id)) << steps;
+            EXPECT_FALSE(env.opRef(blobset, op->id())) << steps;
+        }
+        EXPECT_TRUE(env.blobExists(blobsets[0])) << steps;
+        if (steps >= 1)
+        {
+            EXPECT_FALSE(env.blobExists(blobsets[1])) << steps;
+            EXPECT_FALSE(env.blobExists(blobsets[2])) << steps;
+        }
+
+        if (steps == 1)
+            EXPECT_EQ(errorCodeOf([&] { op->convertToBackup(); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
+        if (steps == 2)
+            EXPECT_EQ(errorCodeOf([&] { op->activateBackup(backup); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
+        EXPECT_FALSE(env.exists(CatalogPaths::backupPath(env.root, id))) << steps;
+    }
+}
+
+/// `M-OP-FINISH` after `M-BACKUP-ACTIVATE` failed: the operation is abandoned, and GC removes it but not the active backup.
+TEST(CatalogBackup, ActiveBackupOutlivesAnAbandonedOperation)
+{
+    OpEnv env;
+    const UUID blobset = env.committedBlobset(false);
+    const auto backup = env.backupRecord("query-1", "backup one");
+    const String id = CatalogBackupRecord::idOf(backup.backup_uuid, backup.table);
+    auto op = env.pinBackup(backup, /*max_retries=*/ 0);
+    const String op_id = op->id();
+    op->reference({blobset});
+    op->convertToBackup();
+    {
+        FailPointGuard finish("scmt_m_op_finish_before");
+        op->activateBackup(backup);
+    }
+    op.reset();
+    EXPECT_EQ(env.record(op_id).state, OperationState::Abandoned);
+
+    const auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.operations_removed, 1u);
+    EXPECT_EQ(stats.backups_deleted, 0u);
+    EXPECT_EQ(env.backupState(id), CatalogBackupState::Active);
+    EXPECT_TRUE(env.backupRef(blobset, id));
+    EXPECT_TRUE(env.blobExists(blobset));
+}
+
+TEST(CatalogBackup, DeletionIsFinishedByGcAndNamesOneBackup)
+{
+    OpEnv env;
+    const auto make_active = [&](const CatalogBackupRecord & backup, const UUID & blobset)
+    {
+        auto op = env.pinBackup(backup);
+        op->reference({blobset});
+        op->convertToBackup();
+        op->activateBackup(backup);
+        return CatalogBackupRecord::idOf(backup.backup_uuid, backup.table);
+    };
+    const UUID first_blobset = env.committedBlobset(false);
+    const UUID second_blobset = env.committedBlobset(false);
+    const auto first = env.backupRecord("query-1", "same name");
+    const auto second = env.backupRecord("query-2", "same name");
+    const String first_id = make_active(first, first_blobset);
+    const String second_id = make_active(second, second_blobset);
+
+    /// The ID of a `BACKUP` may be used again: only the UUID names one.
+    EXPECT_EQ(errorCodeOf([&] { env.dropBackup("same name"); }), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(env.backupState(first_id), CatalogBackupState::Active);
+
+    /// The process that deletes the first backup dies after `M-BACKUP-DELETE`.
+    auto deleting = CatalogBackupRecord::parse(env.zk->get(CatalogPaths::backupPath(env.root, first_id)));
+    deleting.state = CatalogBackupState::Deleting;
+    env.zk->set(CatalogPaths::backupPath(env.root, first_id), deleting.serialize());
+    const auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.backups_deleted, 1u);
+    EXPECT_FALSE(env.exists(CatalogPaths::backupPath(env.root, first_id)));
+    EXPECT_FALSE(env.blobExists(first_blobset));
+    EXPECT_TRUE(env.blobExists(second_blobset));
+
+    EXPECT_EQ(env.dropBackup(toString(second.backup_uuid)), 1u);
+    env.gcRound();
+    EXPECT_FALSE(env.blobExists(second_blobset));
+    EXPECT_TRUE(env.children(env.root + "/backups").empty());
 }
