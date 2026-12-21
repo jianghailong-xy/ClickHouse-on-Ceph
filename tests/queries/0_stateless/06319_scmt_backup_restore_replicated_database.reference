@@ -1,0 +1,35 @@
+CREATE TABLE <db>.t (`k` UInt64, `v` String DEFAULT toString(k + 1)) ENGINE = SharedCatalogMergeTree PARTITION BY k % 2 ORDER BY k SETTINGS disk = disk(...) COMMENT 'a comment'
+200	19900	8481508039241854153
+the stub in the database: 1	0	0
+-- the backup has the full definition
+BACKUP_CREATED
+BACKUP_CREATED
+-- RESTORE to a new Replicated database: a stub, a new UUID, a new catalog
+RESTORED
+the same definition
+the same rows
+the stub in the database: 1	0	0
+a new UUID
+2
+-- the tables are independent
+205
+the source did not change
+-- the restored database loads its table again
+205
+-- RESTORE to an Atomic database
+RESTORED
+the same definition
+the same rows
+a new UUID
+-- ... and from there to a Replicated one, with ON CLUSTER
+BACKUP_CREATED
+RESTORED
+the same definition
+the same rows
+the stub in the database: 1	0	0
+-- the source database is dropped and restored as a whole
+RESTORED
+Replicated
+the same definition
+the same rows
+the stub in the database: 1	0	0

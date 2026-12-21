@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/GarbageCollector.h>
 
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -90,10 +91,10 @@ String GarbageCollectorRoundStats::toString() const
         "leader {}, latched {}, generation {}, tables {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
-        "tables purged {}, errors {}",
+        "backups deleted {}, tables purged {}, errors {}",
         leader, latched, generation, tables, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
-        operation_refs_released, released_records_processed, tables_purged, errors);
+        operation_refs_released, released_records_processed, backups_deleted, tables_purged, errors);
 }
 
 struct GarbageCollector::Round
@@ -334,6 +335,7 @@ GarbageCollectorRoundStats GarbageCollector::runRound()
     std::erase_if(tables, [&](const auto & item) { return !present.contains(item.first); });
 
     collectAttempts(round);
+    collectBackups(round);
     collectReleased(round);
 
     LOG_INFO(log, "GC round done: {}", round.stats.toString());
@@ -768,6 +770,25 @@ void GarbageCollector::cleanupOperation(Round & round, const CatalogTablePaths &
     const String path = paths.op(op_id);
     const String ref_id = operationRefId(op_id);
 
+    /// An in-place backup that the operation left `writing` is not complete and never becomes `active`: `M-BACKUP-ACTIVATE` sets
+    /// the operation record at the version that the abandonment changed (protocol sections 9.6, 9.7). It is deleted before the
+    /// record, which is what leads GC to it.
+    retryUnknown(round, "M-BACKUP-DELETE", [&]
+    {
+        if (const String backup_id = OperationRecord::parse(round.zk->get(path)).backup_id; !backup_id.empty())
+        {
+            const String backup_path = CatalogPaths::backupPath(root, backup_id);
+            round.zk->sync(backup_path);
+            String data;
+            if (round.zk->tryGet(backup_path, data))
+            {
+                const auto backup = CatalogBackupRecord::parse(data);
+                if (backup.op_id == op_id && backup.state != CatalogBackupState::Active)
+                    deleteBackup(round, backup_id);
+            }
+        }
+    });
+
     /// `M-GC-OP-CLEANUP`, per batch. Only GC changes an `abandoned` record, and only the owner (whose writes now fail on
     /// the operation version) and GC create or remove the batch records and `op-<o>` references, so the reads after
     /// `sync` are exact.
@@ -866,6 +887,49 @@ void GarbageCollector::cleanupOperation(Round & round, const CatalogTablePaths &
             throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
         }
     });
+}
+
+void GarbageCollector::deleteBackup(Round & round, const String & id)
+{
+    CatalogBackupDeletion deletion(
+        root,
+        [&] { return round.zk; },
+        [&](CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed) { return fencedMulti(round, write_id, ops, failed); },
+        settings.max_retries,
+        log);
+    if (deletion.run(id))
+        ++round.stats.backups_deleted;
+}
+
+void GarbageCollector::collectBackups(Round & round)
+{
+    const String dir = root + "/backups";
+    round.zk->sync(dir);
+    Strings ids;
+    const auto code = round.zk->tryGetChildren(dir, ids);
+    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
+        throw zkutil::KeeperException::fromPath(code, dir);
+
+    for (const auto & id : ids)
+    {
+        try
+        {
+            String data;
+            if (!round.zk->tryGet(CatalogPaths::backupPath(root, id), data))
+                continue;
+            if (CatalogBackupRecord::parse(data).state == CatalogBackupState::Deleting)
+                deleteBackup(round, id);
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                throw;
+            if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, *round.zk))
+                throw;
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("Cannot finish the deletion of the in-place backup {}", id));
+        }
+    }
 }
 
 void GarbageCollector::collectReleased(Round & round)

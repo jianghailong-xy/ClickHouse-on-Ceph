@@ -1,0 +1,61 @@
+3027	4495632	3027	1373299999918968146	10899944205500133550
+0 2 1010,1 2 1010,2 2 1010,
+-- BACKUP, and the source changes after it
+BACKUP_CREATED
+operations left: 0
+-- RESTORE to another table
+RESTORED
+the same rows
+0 2 1010,1 2 1010,2 2 1010,
+a new UUID
+2
+operations left: 0
+0	1498544	1009
+1	1498544	1009
+2	1498544	1009
+33
+-- the restored table is a normal one, also after it is loaded again
+the same rows
+3032	3	5
+0 1 1014,1 1 1009,2 1 1009,
+-- a table with data is refused, unless the query allows it
+CANNOT_RESTORE_TABLE
+RESTORED
+6059
+-- partitions
+RESTORED
+1 2 1010,
+BACKUP_CREATED
+RESTORED
+2 1 1009,
+-- an incremental backup writes only the files that changed
+BACKUP_CREATED
+BACKUP_CREATED
+1	1	1
+RESTORED
+the same rows
+-- only the definition
+RESTORED
+0
+-- ... and the data into the empty table
+RESTORED
+the same rows
+-- the source is dropped, and restored under its own name
+RESTORED
+the same rows
+-- between SharedCatalogMergeTree and MergeTree, in both directions
+RESTORED
+the same rows
+BACKUP_CREATED
+RESTORED
+the same rows
+-- a database with the engine Backup reads the backup
+MergeTree
+the same rows
+-- a table with another partition key is refused, and nothing of it is committed
+(CANNOT_READ_ALL_DATA) (version
+0
+-- an empty table
+BACKUP_CREATED
+RESTORED
+0

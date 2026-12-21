@@ -1,0 +1,22 @@
+100	4950	4393208986674251731
+-- the parts are merged, dropped and collected by GC while the backup still has to read them
+BACKUP_CREATED
+0
+RESTORED
+the same rows
+-- RESTORE fails while it writes the data: nothing of the batch is committed, and GC deletes its blobsets
+Injected failure after blob write of a copying restore
+0
+Injected failure after manifest write of a copying restore
+0
+Injected failure after manifest write of an in-place restore
+0
+operations and blobsets left: 0 0
+RESTORED
+the same rows
+-- DROP PARTITION during a RESTORE: the parts that it was to drop do not appear after it
+ABORTED
+0
+-- a BACKUP is killed: nothing holds the parts any more
+QUERY_WAS_CANCELLED
+operations and backups left: 0 0

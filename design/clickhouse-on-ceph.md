@@ -1117,7 +1117,8 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     created with, not from the stored statement (`DatabaseOnDisk::getCreateTableQueryImpl`).
   - **`BACKUP` / `RESTORE` of the database.** The backup entry of the table contains the composed full statement, not
     the stub (`DatabaseReplicated::getTablesForBackup`). `RESTORE` into a `Replicated` database creates the table from
-    the full statement (initializing a new catalog, section 5.14) and stores the stub.
+    the full statement, with a new UUID and a new catalog (section 5.14), and stores the stub; `RESTORE` into an `Atomic`
+    database stores the full statement.
   - Since the database never stores catalog-owned metadata, it does not matter whether the table's catalog is on the
     database's Keeper cluster or on an auxiliary one (section 6).
 - UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
@@ -1186,12 +1187,34 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 
 `BACKUP TABLE` is a multi-step operation (section 5.7) at a pinned position: it references every blobset used at
 that position, then either copies the blobs and drops the references, or (in-place backup within the same Ceph
-cluster and Keeper cluster) keeps `backup-<id>` references until the backup is deleted. The snapshot of the catalog
-at the position is stored with the backup; partitions with patch parts not yet applied are refused, as for
-`ATTACH PARTITION FROM` (section 5.7). `RESTORE` creates a new table whose parts reference copied blobsets, or,
-in place, the same blobsets (subject to R1–R3). Every batch of a restore sets the `restore` operation record of the new
-table, checks the backup record, and checks the new table's `layout_version`, so a batch is never committed twice or
-after the restore was abandoned, and never with an outdated layout.
+cluster and Keeper cluster) keeps `backup-<id>` references until the backup is deleted.
+
+- **Copying backup** (the default). The files of the parts are written to the destination in the layout of any `MergeTree`
+  table, so `RESTORE` works in both directions between `SharedCatalogMergeTree` and `MergeTree` (with
+  `allow_different_table_def`), and incremental backups work. The data is read from the objects of the table and written by
+  the backup engine, so neither the disk of the table nor the destination has to be an S3 service. A completion hook in
+  `src/Backups/` (`IBackupCompletionHook`) commits and releases the operation when the files are written; if the backup
+  fails or is cancelled, the operation is abandoned and GC releases the references.
+- **In-place backup** (`BACKUP ... SETTINGS shared_catalog_in_place = 1`). The destination gets only the definition and the
+  snapshot of the backed up parts (one file per table). The data stays where it is, protected by the references of
+  `R/backups/<id>`, also when the table is dropped, until `SYSTEM DROP SCMT BACKUP '<backup ID or UUID>'` (grant
+  `SYSTEM UNFREEZE`). Deleting the files at the destination does not release the data. It protects from logical errors, not
+  from the loss of the storage or of Keeper. It is refused with `ON CLUSTER`.
+- **What is refused**, because the backup would not have the data of the table: partitions with patch parts that are not
+  applied, as for `ATTACH PARTITION FROM` (section 5.7), and a table whose parts an `ALTER` has not converted yet. An ordinary
+  mutation that is not applied is written for information, as with `MergeTree`; `RESTORE` does not run it.
+- **`RESTORE`** writes new parts: copied data, or, in place, new manifests that refer to the same objects (subject to R1–R3).
+  An in-place backup can be restored only to the disk that has its data. Every batch of a restore sets the `restore`
+  operation record of the target table, checks the backup record of an in-place backup, and checks the target's
+  `layout_version` and the fences of its partitions, so a batch is never committed twice or after the restore was abandoned,
+  never with an outdated layout, and never after a `DROP PARTITION` that ran during the restore. A restore that fails keeps
+  the batches it committed, as with `MergeTree`.
+- **The catalog of a restored table is always its own.** The table that `RESTORE` creates has a new UUID, so a new catalog:
+  `RESTORE` never attaches the catalog of the source, also when the source was dropped, or is still there under the same
+  name in another database. A restore into an existing table (`allow_non_empty_tables`, or an empty one) adds the parts to
+  the catalog of that table.
+- **`ON CLUSTER`.** The hosts serve the same table, so one host writes the data to the paths of all of them, and one host
+  restores it; the others apply the log.
 
 ### 5.15 Meta store
 
@@ -1683,6 +1706,27 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P5.5` (`BACKUP` and `RESTORE`, 2026-12-22)
+
+- **Both kinds of backup.** Section 5.14 says how: a copying backup in the layout of `MergeTree`, and an in-place backup with
+  the new `BACKUP` setting `shared_catalog_in_place` and the new statement `SYSTEM DROP SCMT BACKUP`. New are what a backup
+  refuses, and that a restored table always has a catalog of its own.
+- **In-place restore writes manifests.** Section 5.14 said that the parts of the new table reference the same blobsets. A
+  restored part has a new UUID and metadata version, which its files record, so each batch writes new manifests into a
+  blobset of its own, and `M-RESTORE-ATTACH` commits that blobset too (protocol section 9.7). No data is copied.
+- **Fences.** `M-RESTORE-ATTACH` and `M-ATTACH-COPY` of a restore check the fences of their partitions against the state at the
+  start of the `RESTORE`, for all batches. This adds a check; the protocol had it only for a copy.
+- **GC** continues interrupted deletions of backups in every round (`backups_deleted` in `system.scmt_gc`), and does not
+  delete an `active` backup when it cleans up the operation that made it.
+- **Record of a backup.** It has the UUID and the ID of the `BACKUP` query, by which the user names it, instead of the
+  destination, which can hold credentials.
+- **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
+- **Verification.** Gtests `CatalogBackup.*` and `SharedCatalogAttachCommit.*`; the stateless tests `06325_scmt_backup_restore`,
+  `06319_scmt_backup_restore_replicated_database`, `06320_scmt_backup_refused`, `06321_scmt_backup_in_place`,
+  `06322_scmt_backup_restore_keeper_faults`, `06323_scmt_backup_restore_concurrency`, which write to a
+  `local_blob_storage` disk. The `Backup` database engine reads a copying backup.
+  The TLA+ models do not cover the new writes yet, and backups to S3 copy through the server; both have follow-up tasks. The restore of broken parts as detached ones is left to `P5.3`.
 
 ### Changes in `P2.7` (catalog-authoritative `ALTER`, 2026-12-21)
 
@@ -2490,10 +2534,10 @@ Status and evidence of each: plan section 7, "Decision record".
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
-  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); remaining writers deferred | `P2.8`, `P2.9`, `P5.4`, `P5.5` |
+  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); remaining writers deferred | `P2.8`, `P2.9`, `P5.4` |
   | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); remaining commits deferred | `P2.6`, `P2.7`, `P2.9`, `P5.3`, `P5.4` |
   | §3.3 Garbage collection (`M-HORIZON-ADVANCE` covered; `M-GC-*`, orphan scan/latch, GC leader fence, `M-LOG-DELETE`/`M-TRUNCATE` not yet implemented) | `M-HORIZON-ADVANCE` covered (`ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`); remaining GC failpoints registered | `P1.15`, `P1.16`, `P1.17` |
-  | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Failpoints registered; framework not yet implemented | `P1.20`, `P5.4`, `P5.5` |
+  | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Covered for backups and restores (`P1.20`, `P5.5`: `MultiStepOperation.*`, `CatalogBackup.*`, `06322`, `06323`); `M-OP-COMMIT-*` not yet implemented | `P5.4` |
   | §3.5 Supporting — implemented paths (`M-READER-*`, `M-NODE-*`, `scmt_node_zombie`, `M-BOOTSTRAP`, `M-TABLE-CREATE`, `M-BUCKET-MAP`, `M-BUCKET-MAP-SHARED-CREATE`) | Covered | `ScmtFaultInjection.NodeRegistryAndBootstrapFaultResolution`, `ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`, `BucketMap.*`, `05985`, `05987` |
   | §3.5 Supporting — not yet implemented (`M-SNAPSHOT-PUBLISH`, leaders `M-LEADER-CANDIDATE`/`M-ASSIGN`/`M-CLAIM`/`M-CANCEL`/`M-REASSIGN`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered; features not yet implemented | `P1.17`, `P1.15`, `P1.19`, `P2.2`, `P2.4` |
   | §4.1 `ZooKeeperWithFaultInjection` on all catalog paths (`insert_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_probability`) | Covered for insert, drop, and merge paths | `05983`, `05985`, `05994`, `06211`, `ScmtFaultInjection.ZooKeeperWithFaultInjectionBeforeAndAfterModes` |
@@ -3065,7 +3109,7 @@ Gaps found while writing the project plan:
   (modelled by `P0.4`: the orphan scan then deletes data written after the restore point unless the runbook latch is
   set; `P1.16`, runbook); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
   rule stays as written until a decision to simplify it); the size of the final commit of a large
-  `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`).
+  `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`: they stay refused).
 
 ### Changes from revision 2
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <queue>
+#include <Backups/IBackupCompletionHook.h>
 #include <Backups/BackupSettings.h>
 #include <Core/QualifiedTableName.h>
 #include <Databases/DDLRenamingVisitor.h>
@@ -73,6 +74,11 @@ public:
     /// This function is designed to help making a consistent in some complex cases like
     /// 1) we need to join (in a backup) the data of replicated tables gathered on different hosts.
     void addPostTask(std::function<void()> task);
+
+    /// Adds a hook which is called after the backup entries of this host are written, see `IBackupCompletionHook`.
+    void addCompletionHook(BackupCompletionHookPtr hook);
+    /// The hooks added by the tables, for the caller of `run`.
+    [[nodiscard]] BackupCompletionHooks takeCompletionHooks();
 
 private:
     /// Returns true if the table's data is excluded via EXCEPT DATA FROM TABLE. Used internally
@@ -259,6 +265,8 @@ private:
     std::optional<std::unordered_map<UUID, AccessEntityPtr>> all_access_entities;
 
     BackupEntries backup_entries;
+    /// Before `post_tasks`: a task may hold what its hook releases.
+    BackupCompletionHooks completion_hooks;
     std::queue<std::function<void()>> post_tasks;
 
     ThreadPool & threadpool;

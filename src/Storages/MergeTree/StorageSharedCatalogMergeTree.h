@@ -36,6 +36,7 @@ struct AlterPlan;
 struct CatalogPartRecord;
 struct CatalogTableMetadataText;
 struct DropCommitRequest;
+struct InPlaceBackupManifest;
 }
 
 /** The `SharedCatalogMergeTree` family of table engines (design/clickhouse-on-ceph.md, section 5.1).
@@ -416,9 +417,19 @@ private:
 
     std::shared_ptr<SharedCatalog::BucketMapHolder> bucket_map;
 
-    /// The data of the table is not backed up yet (work item `P5.5`): `BACKUP` would save only the table definition and
-    /// report success. A `structure_only` backup does not call this.
+    /// Work item `P5.5`, in `StorageSharedCatalogMergeTreeBackup.cpp`.
     void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
+    void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
+    /// Pins a position, references its parts, and adds them to the backup; the backup of all hosts is written by one of them.
+    void backupPartsOfCatalog(
+        BackupEntriesCollector & backup_entries_collector,
+        const Strings & data_paths_in_backup,
+        const std::optional<std::unordered_set<String>> & partition_ids,
+        UInt64 layout_version);
+    class RestoreSession;
+    /// Checks that the data of an in-place backup can be used by this table, and that the backup is active. Returns the version of
+    /// its record, which every commit of the restore checks.
+    int32_t findInPlaceBackup(const SharedCatalog::InPlaceBackupManifest & manifest, const ContextPtr & query_context) const;
 
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;

@@ -356,7 +356,7 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `R/blobsets/<b>/refs/<part_uuid>` | persistent | — | — | `ADD-PART` (in `M-INSERT`, `M-MERGE`, `M-PATCH`, `M-ATTACH-DETACHED`, `M-OP-COMMIT-*`, `M-ATTACH-COPY`, `M-RESTORE-ATTACH`) | never | `M-GC-COLLECT-PART` |
 | `R/blobsets/<b>/refs/op-<o>` | persistent | — | — | `M-OP-REF` | never | `M-OP-RELEASE`, `M-OP-BACKUP-CONVERT`, `M-GC-OP-CLEANUP` |
 | `R/blobsets/<b>/refs/backup-<id>` | persistent | — | — | `M-OP-BACKUP-CONVERT` | never | `M-BACKUP-RELEASE` |
-| `R/backups/<id>` | persistent | `state` (`writing`, `active`, `deleting`), `owner`, `op`, `table`, `destination` (written by `M-OP-PIN`) | guard: every state change is a versioned `set` | `M-OP-PIN` (in-place backup) | `M-BACKUP-ACTIVATE`, `M-BACKUP-DELETE` | `M-BACKUP-FINISH` |
+| `R/backups/<id>` | persistent | `state` (`writing`, `active`, `deleting`), `owner`, `op`, `table`, the UUID and the ID of the `BACKUP` query, creation time (written by `M-OP-PIN`) | guard: every state change is a versioned `set` | `M-OP-PIN` (in-place backup) | `M-BACKUP-ACTIVATE`, `M-BACKUP-DELETE` | `M-BACKUP-FINISH` |
 | `R/backups/<id>/batches/<k>` | persistent | `blobsets` | — | `M-OP-BACKUP-CONVERT` | never | `M-BACKUP-RELEASE` |
 | `T` | persistent | `catalog_format` | — | `M-TABLE-CREATE` | never | `M-TABLE-PURGE` |
 | `T/metadata` | persistent | full table metadata | metadata version | `M-TABLE-CREATE` | `M-ALTER` | `M-TABLE-PURGE` |
@@ -1139,8 +1139,8 @@ Operations:
 
 1. `create T_s/ops/<o> {kind, state: running, owner, pinned: P, target, backup}`.
 2. `create T_s/ops/<o>/batches {}`.
-3. For an in-place backup: `create R/backups/<id> {state: writing, owner, op: o, table, destination}` and
-   `create R/backups/<id>/batches {}`.
+3. For an in-place backup: `create R/backups/<id> {state: writing, owner, op: o, table, UUID and ID of the query, time}`
+   and `create R/backups/<id>/batches {}`.
 4. `set T_s/gc_horizon v<u> {position: H}` (same value).
 5. `set T_s/snapshot v<w_s> {unchanged}` (same value), so that the pin is serialized with truncation like a reader's
    registration (I-T1).
@@ -1301,13 +1301,18 @@ state `abandoned` (abandoned by its owner, `M-OP-ABANDON-OWN`).
 and finally `GC-FENCE`, `remove T_s/ops/<o>/batches`, `remove T_s/ops/<o> v<w_a>` (the same for a `restore` or `copy`
 record in a target table, which has no batches). For an in-place backup still in state `writing`, GC also deletes the
 backup: `M-BACKUP-DELETE`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH` (section 9.7), with `GC-FENCE` in each `multi`. A
-zombie owner fails its next `multi`, because every `multi` of the operation checks or sets `w` (design §5.7).
+zombie owner fails its next `multi`, because every `multi` of the operation checks or sets `w` (design §5.7). A backup
+that is `active` is not deleted: its operation is only what `M-OP-FINISH` did not remove. Every GC round also continues
+the deletion of each backup in state `deleting`, whose deleter may have died.
 
 ### 9.7 In-place backups and restores
 
-Backups follow the rule I-PATCH: `M-OP-PIN` refuses a backup of partitions with unapplied patch parts, and patch parts
-are not backed up; restoring patch parts, which needs their versions kept in order with the restored parts, is left to
-`P5.5` (section 14).
+Backups follow the rule I-PATCH: a backup of partitions with unapplied patch parts is refused (section 9.2), patch parts
+are not backed up, and a restore refuses a backup of another engine that has patch parts: a restored part gets a new
+block number, which the versions of the patch parts would not match (`P5.5`).
+
+`<id>` is the UUID of the `BACKUP` query, `-`, and the UUID of the table. A `BACKUP` of several tables makes one record per
+table, each with its own operation.
 
 `M-OP-BACKUP-CONVERT`, per batch `k`, instead of `M-OP-RELEASE`:
 
@@ -1318,31 +1323,41 @@ are not backed up; restoring patch parts, which needs their versions kept in ord
 
 R3: the operation's own reference to `b` exists, guarded by operation 1.
 
-`M-BACKUP-ACTIVATE`, after the backup's own metadata, including the catalog snapshot at `P` (design §5.14), was
-written to the destination:
+`M-OP-BACKUP-CONVERT` runs when the files of the backup are written, and `M-BACKUP-ACTIVATE` when the backup's own metadata,
+including the list of the parts (Appendix A), was written to the destination:
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
 2. `set R/backups/<id> v0 {state: active}`.
 
 then `M-OP-FINISH`.
 
-`M-RESTORE-ATTACH`, restoring in place into a new table `T_r` (created by `M-TABLE-CREATE`), in batches of parts. The
-restore first creates its `restore` record `T_r/ops/<o>` (`M-OP-START`); `w` is that record's current version, `j`
-the batch number, and `y` the version of `R/backups/<id>` read together with `state: active`:
+`M-RESTORE-ATTACH`, restoring in place into a table `T_r` (a new one, created by `M-TABLE-CREATE`, or one that exists), in
+batches of parts. The restore first creates its `restore` record `T_r/ops/<o>` (`M-OP-START`); `w` is that record's
+current version, `j` the batch number, and `y` the version of `R/backups/<id>` read together with `state: active`. A
+restored part has a new UUID and its own metadata files (`metadata_version.txt`, `checksums.txt`), so the restore writes
+a new manifest for it into a new blobset `b'` of the batch (`M-INTENT`); the manifest refers to the objects of the source
+part, and the record lists `b'` and the blobsets `B` of the source part:
 
 1. `set T_r/ops/<o> v<w> {batch: j}` (the guard of the batch).
-2. `check R/backups/<id> v<y>`.
-3. `LAYOUT-CHECK` on `T_r`.
-4. For each part: `ADD-PART(u, B)` in `T_r`.
-5. `GROUP(ATTACH {source: backup <id>, batch: j}; u, ...)` in `T_r`.
+2. `COMMIT-BLOBSET(b')`.
+3. `check R/backups/<id> v<y>`.
+4. `LAYOUT-CHECK` on `T_r`.
+5. `FENCE-CHECK(Q_r)` on `T_r`, for the partitions of the batch.
+6. For each part: `ADD-PART(u, {b'} ∪ B)` in `T_r`.
+7. `GROUP(ATTACH {source: backup <id>, batch: j}; u, ...)` in `T_r`.
 
-On failure: 1, `ZBADVERSION`: the restore was abandoned; stop. 2: the backup is being deleted; the restore fails
-(`M-OP-ABANDON-OWN`). 3: an `ALTER` of the new table during the restore; the restore fails. 4: violation. Unknown
-outcome: the guard is operation 1; a batch is never re-issued with new part UUIDs. After the last batch,
+The basis of operations 4 and 5 is the state at the start of the restore, the same for all batches: a `DROP PARTITION` or
+`TRUNCATE` in between must not see parts of the restore appear after it.
+
+On failure: 1, `ZBADVERSION`: the restore was abandoned; stop. 2: as `M-INSERT`. 3: the backup is being deleted; the
+restore fails (`M-OP-ABANDON-OWN`). 4, 5: a layout-changing `ALTER`, or a drop of a restored partition, during the
+restore; the restore fails. 6: violation. Unknown outcome: the guard is operation 1; a batch is never re-issued with new
+part UUIDs. The batches committed before a failure stay in the table. After the last batch,
 `M-OP-FINISH` removes the record.
 
 R3: the backup's references exist while it is `active`. They are removed only after `M-BACKUP-DELETE` changed its
-version. A restore from a copying backup copies the data and uses `M-ATTACH-COPY` with a `restore` record instead.
+version. A restore from a copying backup copies the data and uses `M-ATTACH-COPY` with a `restore` record instead,
+with the same basis for all batches.
 
 `M-BACKUP-DELETE`, when the backup is deleted, with `y` read together with the state (`active`; or `writing` when GC
 deletes the backup of an abandoned operation):
@@ -1357,7 +1372,8 @@ then `M-BACKUP-RELEASE` per batch, with `y_d` the version written by the transit
 4. `create R/gc/released/backup-<id>-<k> {blobsets}`.
 
 and `M-BACKUP-FINISH`: `remove R/backups/<id>/batches`, `remove R/backups/<id> v<y_d>`. The released blobsets are
-candidates for `M-GC-DELETE`. Readers of a backup record go by its `state`; the version is only a guard.
+candidates for `M-GC-DELETE`. Readers of a backup record go by its `state`; the version is only a guard. The user deletes a
+backup with `SYSTEM DROP SCMT BACKUP` (design §5.14), which refuses a backup in state `writing`.
 
 ## 10. Snapshots, truncation, readers, GC horizon (design §5.8, §5.9)
 
@@ -1877,6 +1893,8 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-READER-REGISTER` | 3 | 3 |
 | `M-OP-PIN` | 5, or 7 for an in-place backup | |
 | `M-OP-REF` | `2 + |B_k|` | |
+| `M-OP-BACKUP-CONVERT`, `M-BACKUP-RELEASE` | `3 + 2|B_k|`, `3 + |B_k|` | |
+| `M-ATTACH-COPY`, `M-RESTORE-ATTACH` of a restore | as an insert of the same parts, plus the guard, the `check` of the backup, and one reference per source blobset | |
 | `M-READER-UPDATE` | 1 per table | batched by `P0.7` |
 | `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 4 each | |
 | `M-GC-COLLECT-PART` | `4 + |blobsets|` at most | 5–6 |
@@ -2025,9 +2043,8 @@ For `P2.9`: the model has to cover the data versions of merges that apply patch 
 `M-ASSIGN`, and planning on the state at the tip after the queue was listed. Without either of them, a merge of patch parts
 can span the version of a part.
 
-For `P5.5`: backups and restores of partitions with patch parts. This specification refuses them while patches are
-unapplied (I-PATCH); restoring patch parts needs their versions kept in order with the data versions of the restored
-parts.
+Backups and restores of partitions with patch parts stay refused while patches are unapplied (I-PATCH, `P5.5`):
+restoring patch parts would need their versions kept in order with the data versions of the restored parts.
 
 For `P6.3` (runbook): before restoring Keeper from a backup, stop all GC-eligible nodes, and create `R/gc/latch` in the
 restored Keeper before starting them again.
@@ -2167,6 +2184,14 @@ Keeper memory per part low (design section 6).
 - **Blobset lists** (`P1.20`): `T/ops/<o>/batches/<k>`, `R/gc/released/<release_id>` and `R/backups/<id>/batches/<k>`:
   format version, a varint count, then the blobset UUIDs. `<k>` is the batch number in decimal; the `release_id` of
   `M-OP-RELEASE` and `M-GC-OP-CLEANUP` is `<o>-<k>`. The containers `T/ops/<o>/batches` have no data.
+- **`R/backups/<id>`** (`P5.5`, section 9.7): format version, the state byte (`'W'` writing, `'A'` active, `'D'` deleting),
+  the owner's node ID as a string, its incarnation as a varint, its process ID as a string, the operation ID as a string,
+  the table UUID, the UUID of the `BACKUP` query, its ID in `system.backups` as a string, and the creation time in seconds as
+  a varint. The container `R/backups/<id>/batches` has no data, and the `release_id` of `M-BACKUP-RELEASE` is
+  `backup-<id>-<k>`.
+- **`scmt_in_place_backup.bin`** (`P5.5`), the only data file of a table in an in-place backup: format version, `<id>` as a
+  string, the table UUID, the position `p` as a varint, the disk name and the blob namespace as strings, then a varint count
+  and the part records at `p`, each as a string with the encoding of `T/parts/<u>`.
 - **`T/dedup/<q>/<h>`** (`P1.9`): format version, the blobset UUID, then the part UUID. `<h>` is the block ID of
   `ReplicatedMergeTree` (`<partition>_<hash>`); the container `T/dedup/<q>` has no data.
 - **`R/cluster_id`** (`P1.9`): format version, then a random UUID. **`R/gc_generation`**: format version, then the

@@ -21,6 +21,7 @@
 #include <Storages/MergeTree/Compaction/MergeSelectors/ManualMergeSelector.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
@@ -48,6 +49,7 @@ namespace DB
 
 namespace Setting
 {
+    extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsSeconds max_execution_time;
 }
 
@@ -468,6 +470,18 @@ void registerSystemCommandsStorage(SystemCommandFactory & factory)
     factory.registerCommand(Type::CHECK_SCMT_CATALOG, tableAccessOnCluster(AccessType::SHOW_TABLES), [](ASTSystemQuery &, SystemCommandContext & context)
     {
         return checkScmtCatalog(context);
+    });
+
+    factory.registerSimpleCommand(Type::DROP_SCMT_BACKUP, AccessType::SYSTEM_UNFREEZE, [](ASTSystemQuery & query, SystemCommandContext & context)
+    {
+        /// Work item `P5.5`: the data that only an in-place backup keeps is deleted by the next GC round. The same grant as for
+        /// the other command that deletes the data of a backup, `SYSTEM UNFREEZE`.
+        auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::dropScmtBackup");
+        const auto node = SharedCatalog::CatalogNode::get(context.getContext());
+        const size_t tables = SharedCatalog::dropCatalogBackups(
+            node->root(), SharedCatalog::makeCatalogZooKeeperGetter(node, context.getContext(), "SharedCatalogDropBackup", context.log),
+            query.backup_name, context.getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], context.log);
+        LOG_INFO(context.log, "SYSTEM DROP SCMT BACKUP: deleted the in-place backup `{}` of {} tables", query.backup_name, tables);
     });
 
     factory.registerSimpleCommand(Type::FLUSH_LOGS, AccessType::SYSTEM_FLUSH_LOGS, [](ASTSystemQuery & query, SystemCommandContext & context)

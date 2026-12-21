@@ -46,6 +46,7 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
         {"operations_removed", nullable_uint64(), "Abandoned multi-step operations whose cleanup finished."},
         {"operation_refs_released", nullable_uint64(), "`op-<o>` references removed by operation cleanups."},
         {"released_records_processed", nullable_uint64(), "`R/gc/released/*` records processed."},
+        {"backups_deleted", nullable_uint64(), "In-place backups deleted: incomplete backups of abandoned operations, and unfinished deletions."},
         {"tables_purged", nullable_uint64(), "Dropped tables purged from the catalog."},
         {"errors", nullable_uint64(), "Steps of the last round that failed and are retried by the next one."},
     };
@@ -90,6 +91,7 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
     res_columns[i++]->insert(stats.operations_removed);
     res_columns[i++]->insert(stats.operation_refs_released);
     res_columns[i++]->insert(stats.released_records_processed);
+    res_columns[i++]->insert(stats.backups_deleted);
     res_columns[i++]->insert(stats.tables_purged);
     res_columns[i++]->insert(stats.errors);
 }

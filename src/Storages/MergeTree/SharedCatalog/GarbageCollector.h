@@ -65,6 +65,9 @@ struct GarbageCollectorRoundStats
     UInt64 operations_removed = 0;
     UInt64 operation_refs_released = 0;
     UInt64 released_records_processed = 0;
+    /// In-place backups (`P5.5`) deleted by GC: backups that an abandoned operation left `writing`, and deletions that a
+    /// process did not finish.
+    UInt64 backups_deleted = 0;
     UInt64 tables_purged = 0;
     UInt64 errors = 0;
 
@@ -178,6 +181,10 @@ private:
     void collectOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, bool purge);
     /// `M-GC-OP-CLEANUP` of an `abandoned` record read at version `abandoned_version`.
     void cleanupOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, int32_t abandoned_version);
+    /// Deletes the in-place backup `id` (protocol section 9.7) with `GC-FENCE`.
+    void deleteBackup(Round & round, const String & id);
+    /// Finishes the deletions of in-place backups that another process left in state `deleting`.
+    void collectBackups(Round & round);
     /// `M-GC-RELEASED` (protocol section 8.7).
     void collectReleased(Round & round);
 

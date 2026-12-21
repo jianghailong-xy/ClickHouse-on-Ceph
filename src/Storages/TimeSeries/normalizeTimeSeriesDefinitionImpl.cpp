@@ -1521,6 +1521,8 @@ namespace
             std::string_view engine_name = engine.name;
             if (engine_name.starts_with("Replicated"))
                 engine_name.remove_prefix(strlen("Replicated"));
+            else if (engine_name.starts_with("SharedCatalog"))
+                engine_name.remove_prefix(strlen("SharedCatalog"));
             else if (engine_name.starts_with("Shared"))
                 engine_name.remove_prefix(strlen("Shared"));
 
@@ -2132,13 +2134,14 @@ namespace
     }
 
     /// Whether an inner engine merges the rows with the same sorting key into one: every engine of the `MergeTree` family
-    /// does it except `MergeTree` itself (`ReplicatedMergeTree` and `SharedMergeTree` are `MergeTree` with another replication type).
+    /// does it except `MergeTree` itself (`ReplicatedMergeTree`, `SharedMergeTree` and `SharedCatalogMergeTree` are `MergeTree`
+    /// with another replication type).
     bool isInnerEngineMergingRows(const ASTStorage & inner_engine)
     {
         std::string_view engine_name = inner_engine.engine->name;
         if (!engine_name.ends_with("MergeTree"))
             return false;
-        for (std::string_view replication_prefix : {"Replicated", "Shared"})
+        for (std::string_view replication_prefix : {"Replicated", "SharedCatalog", "Shared"})
         {
             if (engine_name.starts_with(replication_prefix))
             {

@@ -419,6 +419,11 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
             ostr << quoteString(backup_name);
             break;
         }
+        case Type::DROP_SCMT_BACKUP:
+        {
+            ostr << " " << quoteString(backup_name);
+            break;
+        }
         case Type::UNLOCK_SNAPSHOT:
         {
             ostr << " " << quoteString(backup_name);
@@ -1100,6 +1105,10 @@ void ASTSystemQuery::readJSON(const Poco::JSON::Object & json)
         case Type::CHECK_SCMT_CATALOG:
             if (!table)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "`SYSTEM {}` requires 'table' during AST JSON deserialization", typeToString(type));
+            break;
+        case Type::DROP_SCMT_BACKUP:
+            if (backup_name.empty())
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "`SYSTEM {}` requires 'backup_name' during AST JSON deserialization", typeToString(type));
             break;
         case Type::SYNC_DATABASE_REPLICA:
             if (!database)

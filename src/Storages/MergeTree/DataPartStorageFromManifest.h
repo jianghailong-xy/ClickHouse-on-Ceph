@@ -16,7 +16,7 @@ namespace DB
 /// a no-op.
 ///
 /// A writer accumulates one manifest shared with its projections and publishes it before catalog commit.
-class DataPartStorageFromManifest final : public IDataPartStorage
+class DataPartStorageFromManifest final : public IDataPartStorage, public std::enable_shared_from_this<DataPartStorageFromManifest>
 {
 public:
     /// Loads the manifest of the part (`manifest_key` is `manifests/<blobset_uuid>/<part_uuid>`, design
@@ -36,6 +36,10 @@ public:
         Merge,
         /// A lightweight update.
         Patch,
+        /// `RESTORE` from a copying backup (`M-ATTACH-COPY`).
+        RestoreCopy,
+        /// `RESTORE` from an in-place backup (`M-RESTORE-ATTACH`): only the manifest is new.
+        RestoreInPlace,
     };
 
     DataPartStorageFromManifest(

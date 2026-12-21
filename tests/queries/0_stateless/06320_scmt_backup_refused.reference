@@ -1,0 +1,33 @@
+-- a lightweight update that is not applied to the parts of its partition
+Apply them with `ALTER TABLE ... APPLY PATCHES
+Apply them with `ALTER TABLE ... APPLY PATCHES
+Apply them with `ALTER TABLE ... APPLY PATCHES
+-- ... does not concern another partition, nor a backup of the definition
+BACKUP_CREATED
+BACKUP_CREATED
+-- ... nor a part that was inserted after the update
+BACKUP_CREATED
+-- after APPLY PATCHES the backup has the updated rows
+Apply them with `ALTER TABLE ... APPLY PATCHES
+BACKUP_CREATED
+RESTORED
+0	3	17
+1	5	7
+0	3	17
+1	5	7
+-- the restored table takes lightweight updates
+0	3	110
+1	5	100
+-- an ALTER that has not converted the parts yet
+still converts its parts
+BACKUP_CREATED
+-- an ordinary mutation that is not applied: the backup has the rows of the parts, and the mutation for information
+BACKUP_CREATED
+RESTORED
+10	0
+0
+-- an in-place backup with ON CLUSTER
+shared_catalog_in_place is not supported with ON CLUSTER
+-- the operations of the backups that failed are gone, or are abandoned for GC
+0
+0
