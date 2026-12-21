@@ -950,6 +950,16 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
             }
             break;
         }
+        case Type::DROP_SCMT_BACKUP:
+        {
+            ASTPtr ast;
+            if (!ParserStringLiteral{}.parse(pos, ast, expected))
+                return false;
+            res->backup_name = ast->as<ASTLiteral &>().value.safeGet<String>();
+            if (res->backup_name.empty())
+                return false;
+            break;
+        }
         case Type::UNLOCK_SNAPSHOT:
         {
 

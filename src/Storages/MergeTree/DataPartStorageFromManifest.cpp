@@ -1,5 +1,7 @@
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 
+#include <Backups/BackupPathUtils.h>
+
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
 #include <IO/ReadSettings.h>
@@ -8,6 +10,8 @@
 #include <IO/WriteSettings.h>
 #include <IO/copyData.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/BackupEntryFromPartStorage.h>
+#include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Common/FailPoint.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -40,6 +44,10 @@ namespace FailPoints
     extern const char scmt_merge_after_manifest_write[];
     extern const char scmt_patch_after_blob_write[];
     extern const char scmt_patch_after_manifest_write[];
+    extern const char scmt_attach_copy_after_blob_write[];
+    extern const char scmt_attach_copy_after_manifest_write[];
+    extern const char scmt_restore_attach_after_blob_write[];
+    extern const char scmt_restore_attach_after_manifest_write[];
 }
 
 struct DataPartStorageFromManifest::State
@@ -87,7 +95,54 @@ bool isInlinePartFile(const String & name)
 {
     return name == "columns.txt" || name == "checksums.txt" || name == "count.txt" || name == "partition.dat"
         || name == "ttl.txt" || name == "serialization.json" || name == "metadata_version.txt"
-        || name == "default_compression_codec.txt" || name == "uuid.txt" || (name.starts_with("minmax_") && name.ends_with(".idx"));
+        || name == "default_compression_codec.txt" || name == "uuid.txt"
+        || name == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME || (name.starts_with("minmax_") && name.ends_with(".idx"));
+}
+
+void failAfterBlobWrite(DataPartStorageFromManifest::WriteKind write_kind)
+{
+    using WriteKind = DataPartStorageFromManifest::WriteKind;
+    switch (write_kind)
+    {
+        case WriteKind::Insert:
+            fiu_do_on(FailPoints::scmt_insert_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write"); });
+            break;
+        case WriteKind::Merge:
+            fiu_do_on(FailPoints::scmt_merge_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge blob write"); });
+            break;
+        case WriteKind::Patch:
+            fiu_do_on(FailPoints::scmt_patch_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch blob write"); });
+            break;
+        case WriteKind::RestoreCopy:
+            fiu_do_on(FailPoints::scmt_attach_copy_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write of a copying restore"); });
+            break;
+        case WriteKind::RestoreInPlace:
+            fiu_do_on(FailPoints::scmt_restore_attach_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write of an in-place restore"); });
+            break;
+    }
+}
+
+void failAfterManifestWrite(DataPartStorageFromManifest::WriteKind write_kind)
+{
+    using WriteKind = DataPartStorageFromManifest::WriteKind;
+    switch (write_kind)
+    {
+        case WriteKind::Insert:
+            fiu_do_on(FailPoints::scmt_insert_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write"); });
+            break;
+        case WriteKind::Merge:
+            fiu_do_on(FailPoints::scmt_merge_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge manifest write"); });
+            break;
+        case WriteKind::Patch:
+            fiu_do_on(FailPoints::scmt_patch_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch manifest write"); });
+            break;
+        case WriteKind::RestoreCopy:
+            fiu_do_on(FailPoints::scmt_attach_copy_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write of a copying restore"); });
+            break;
+        case WriteKind::RestoreInPlace:
+            fiu_do_on(FailPoints::scmt_restore_attach_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write of an in-place restore"); });
+            break;
+    }
 }
 
 /// Iterates the entries of a manifest: the blob files and the small files as files, and each
@@ -481,17 +536,36 @@ IDataPartStorage::ReplicatedFilesDescription DataPartStorageFromManifest::getRep
 }
 
 void DataPartStorageFromManifest::backup(
-    const MergeTreeDataPartChecksums &,
-    const NameSet &,
-    const String &,
+    const MergeTreeDataPartChecksums & checksums,
+    const NameSet & files_without_checksums,
+    const String & path_in_backup,
     const BackupSettings &,
-    bool,
-    BackupEntries &,
+    bool make_temporary_hard_links,
+    BackupEntries & backup_entries,
     TemporaryFilesOnDisks *,
-    bool,
-    bool) const
+    bool is_projection_part,
+    bool allow_backup_broken_projection) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Backup of SharedCatalogMergeTree parts is a later work item (design section 5.14)");
+    /// The objects are kept by the multi-step operation of the backup (design section 5.14).
+    if (make_temporary_hard_links)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} has no files that a backup can hold with hard links", fullPath());
+
+    auto files_to_backup = files_without_checksums;
+    for (const auto & [name, _] : checksums.files)
+        if (!name.ends_with(PROJECTION_SUFFIX))
+            files_to_backup.insert(name);
+
+    const String part_path_in_backup = joinBackupPath(path_in_backup, part_dir);
+    const auto storage = shared_from_this();
+    for (const auto & name : files_to_backup)
+    {
+        if (is_projection_part && allow_backup_broken_projection && !existsFile(name))
+            continue;
+        std::optional<UInt128> hash;
+        if (auto it = checksums.files.find(name); it != checksums.files.end())
+            hash = it->second.file_hash;
+        backup_entries.emplace_back(joinBackupPath(part_path_in_backup, name), std::make_shared<BackupEntryFromPartStorage>(storage, name, hash));
+    }
 }
 
 std::shared_ptr<IDataPartStorage> DataPartStorageFromManifest::freeze(
@@ -687,18 +761,7 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
         }
         else
         {
-            if (shared->write_kind == WriteKind::Insert)
-            {
-                fiu_do_on(FailPoints::scmt_insert_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after blob write"); });
-            }
-            else if (shared->write_kind == WriteKind::Merge)
-            {
-                fiu_do_on(FailPoints::scmt_merge_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge blob write"); });
-            }
-            else
-            {
-                fiu_do_on(FailPoints::scmt_patch_after_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch blob write"); });
-            }
+            failAfterBlobWrite(shared->write_kind);
             auto & entries = proj.empty()
                 ? shared->manifest.files
                 : (tmp_proj ? shared->tmp_projection_files.at(proj) : shared->manifest.projection_files.at(proj));
@@ -887,18 +950,7 @@ void DataPartStorageFromManifest::commitTransaction()
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} already exists", key);
     state->manifest_checksum = SharedCatalog::PartManifestFormat::checksum(SharedCatalog::PartManifestFormat::serialize(state->manifest));
     state->sealed = true;
-    if (state->write_kind == WriteKind::Insert)
-    {
-        fiu_do_on(FailPoints::scmt_insert_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after manifest write"); });
-    }
-    else if (state->write_kind == WriteKind::Merge)
-    {
-        fiu_do_on(FailPoints::scmt_merge_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after merge manifest write"); });
-    }
-    else
-    {
-        fiu_do_on(FailPoints::scmt_patch_after_manifest_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure after patch manifest write"); });
-    }
+    failAfterManifestWrite(state->write_kind);
 }
 
 UInt64 DataPartStorageFromManifest::getManifestChecksum() const

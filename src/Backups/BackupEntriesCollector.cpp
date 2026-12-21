@@ -15,6 +15,9 @@
 #include <Interpreters/StorageID.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <base/chrono_io.h>
 #include <base/insertAtEnd.h>
@@ -900,7 +903,14 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
         checkIsQueryCancelled();
 
         ASTPtr new_create_query = table_info.create_table_query;
-        table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
+        const auto & create_query = new_create_query->as<const ASTCreateQuery &>();
+        /// The data of a `SharedCatalogMergeTree` table is shared by the hosts, as that of a replicated table: the path of its
+        /// catalog identifies it (see `StorageSharedCatalogMergeTree::backupData`).
+        if (SharedCatalog::TableDefinition::isSharedCatalogTable(create_query) && create_query.uuid != UUIDHelpers::Nil)
+            table_info.replicated_table_zk_path
+                = SharedCatalog::CatalogPaths::tablePath(SharedCatalog::CatalogNode::rootFromConfig(context), create_query.uuid);
+        else
+            table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(create_query, context);
         adjustCreateQueryForBackup(new_create_query, context->getGlobalContext());
         renameDatabaseAndTableNameInCreateQuery(new_create_query, renaming_map, context->getGlobalContext());
 
@@ -1168,6 +1178,20 @@ void BackupEntriesCollector::addPostTask(std::function<void()> task)
     if (current_stage == Stage::WRITING_BACKUP)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Adding of post tasks is not allowed");
     post_tasks.push(std::move(task));
+}
+
+void BackupEntriesCollector::addCompletionHook(BackupCompletionHookPtr hook)
+{
+    std::lock_guard lock(mutex);
+    if (current_stage == Stage::WRITING_BACKUP)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Adding of completion hooks is not allowed");
+    completion_hooks.push_back(std::move(hook));
+}
+
+BackupCompletionHooks BackupEntriesCollector::takeCompletionHooks()
+{
+    std::lock_guard lock(mutex);
+    return std::exchange(completion_hooks, {});
 }
 
 /// Runs all the tasks added with addPostCollectingTask().

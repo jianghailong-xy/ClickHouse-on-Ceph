@@ -111,6 +111,12 @@ struct BackupSettings
     /// This will avoid repeated data copy from original object storage to backup files. Instead of that, data will copy to destinated storage directly.
     bool experimental_lightweight_snapshot = false;
 
+    /// Only for `SharedCatalogMergeTree` tables: the backup has the definitions of the tables and the lists of their parts, but
+    /// not the data. The data stays where it is, and the shared catalog keeps it, also after the table is dropped, until
+    /// `SYSTEM DROP SCMT BACKUP`. Such a backup can be restored only with the same shared catalog and object storage, and does not
+    /// protect from their loss. The other tables are backed up as usual.
+    bool shared_catalog_in_place = false;
+
     /// Is it allowed to use blob paths to calculate checksums of backup entries?
     bool allow_checksums_from_remote_paths = true;
 

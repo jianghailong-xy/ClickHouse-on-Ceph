@@ -1473,14 +1473,6 @@ void StorageSharedCatalogMergeTree::throwNotImplemented(const char * operation) 
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not implemented yet for {}", operation, getName());
 }
 
-void StorageSharedCatalogMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
-{
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-        "Backup of the data of {} is not implemented yet (work item P5.5): it would save only the table definition. "
-        "Use the `structure_only` setting to back up the definition alone",
-        getStorageID().getNameForLogs());
-}
-
 Pipe StorageSharedCatalogMergeTree::alterPartition(
     const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context)
 {
@@ -2815,7 +2807,7 @@ bool StorageSharedCatalogMergeTree::optimize(
 void StorageSharedCatalogMergeTree::attachRestoredParts(
     MutableDataPartsVector &&, const ContextPtr &, const std::optional<ZooKeeperRetriesInfo> &)
 {
-    throwNotImplemented("`RESTORE`");
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "`restoreDataFromBackup` commits restored parts to the catalog of {}", getStorageID().getNameForLogs());
 }
 
 void StorageSharedCatalogMergeTree::startBackgroundMovesIfNeeded()

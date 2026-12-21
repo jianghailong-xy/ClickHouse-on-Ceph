@@ -164,6 +164,7 @@ public:
         SCMT_GC,
         SCMT_SELF_CLEANUP,
         CHECK_SCMT_CATALOG,
+        DROP_SCMT_BACKUP,
         INSTRUMENT_ADD,
         INSTRUMENT_REMOVE,
         RESET_DDL_WORKER,

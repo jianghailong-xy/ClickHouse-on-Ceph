@@ -550,6 +550,11 @@ struct BackupsWorker::BackupStarter
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
                 "backup_use_packed_format is not supported with ON CLUSTER yet");
 
+        /// One node backs up the whole shared table, and the other hosts would not know when the backup is complete.
+        if (on_cluster && backup_settings.shared_catalog_in_place)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "shared_catalog_in_place is not supported with ON CLUSTER: the tables are shared, back them up on one node");
+
         /// A lightweight snapshot stores files by object_key, which packing has no path for.
         if (backup_settings.backup_use_packed_format && backup_settings.experimental_lightweight_snapshot)
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -895,6 +900,9 @@ void BackupsWorker::doBackup(
 
     maybeSleepForTesting();
 
+    /// Destroyed after the backup entries, also if the backup fails: a table keeps the data of its entries with its hook.
+    BackupCompletionHooks completion_hooks;
+
     /// Write the backup.
     if (on_cluster && !is_internal_backup)
     {
@@ -957,6 +965,7 @@ void BackupsWorker::doBackup(
                     context,
                     getThreadPool(backup_thread_pool_id));
                 entries_with_names = backup_entries_collector.run();
+                completion_hooks = backup_entries_collector.takeCompletionHooks();
             }
 
             auto built = buildFileInfosForBackupEntries(
@@ -968,6 +977,9 @@ void BackupsWorker::doBackup(
 
         /// Write the backup entries to the backup.
         writeBackupEntries(backup, std::move(backup_entries), backup_id, backup_coordination, is_internal_backup, backup_thread_pool_id, context->getProcessListElement());
+
+        for (const auto & hook : completion_hooks)
+            hook->onEntriesWritten();
 
         /// We have written our backup entries (there is no need to sync it with other hosts because it's the last stage).
         backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
@@ -983,6 +995,9 @@ void BackupsWorker::doBackup(
     backup->finalizeWriting();
     if (!is_internal_backup)
     {
+        for (const auto & hook : completion_hooks)
+            hook->onBackupFinalized();
+
         num_files = backup->getNumFiles();
         total_size = backup->getTotalSize();
         num_entries = backup->getNumEntries();
