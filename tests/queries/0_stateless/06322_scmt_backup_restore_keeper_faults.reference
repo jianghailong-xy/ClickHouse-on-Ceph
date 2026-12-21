@@ -1,0 +1,50 @@
+100	4950	4393208986674251731
+-- BACKUP
+scmt_m_op_pin_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_pin_after: BACKUP_CREATED, triggered: 1
+scmt_m_op_ref_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_ref_after: BACKUP_CREATED, triggered: 1
+scmt_m_op_done_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_done_after: BACKUP_CREATED, triggered: 1
+scmt_m_op_release_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_release_after: BACKUP_CREATED, triggered: 1
+scmt_m_op_finish_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_finish_after: BACKUP_CREATED, triggered: 1
+operations left: 0
+-- RESTORE
+scmt_m_op_start_before: RESTORED, triggered: 1
+operations left: 0
+scmt_m_op_start_after: RESTORED, triggered: 1
+operations left: 0
+scmt_m_attach_copy_before: RESTORED, triggered: 1
+operations left: 0
+scmt_m_attach_copy_after: RESTORED, triggered: 1
+operations left: 0
+scmt_m_op_finish_before: RESTORED, triggered: 1
+operations left: 0
+scmt_m_op_finish_after: RESTORED, triggered: 1
+operations left: 0
+-- in-place BACKUP
+scmt_m_op_backup_convert_before: BACKUP_CREATED, triggered: 1
+scmt_m_op_backup_convert_after: BACKUP_CREATED, triggered: 1
+scmt_m_backup_activate_before: BACKUP_CREATED, triggered: 1
+scmt_m_backup_activate_after: BACKUP_CREATED, triggered: 1
+operations left: 0
+-- in-place RESTORE
+scmt_m_restore_attach_before: RESTORED, triggered: 1
+scmt_m_restore_attach_after: RESTORED, triggered: 1
+-- SYSTEM DROP SCMT BACKUP
+scmt_m_backup_delete_before: ok, triggered: 1
+scmt_m_backup_delete_after: ok, triggered: 1
+scmt_m_backup_release_before: ok, triggered: 1
+scmt_m_backup_release_after: ok, triggered: 1
+scmt_m_backup_finish_before: ok, triggered: 1
+scmt_m_backup_finish_after: ok, triggered: 1
+0
+-- random Keeper faults
+BACKUP_CREATED
+RESTORED
+BACKUP_CREATED
+RESTORED
+BACKUP_CREATED
+RESTORED

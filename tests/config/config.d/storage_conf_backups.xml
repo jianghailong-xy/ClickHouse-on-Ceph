@@ -5,6 +5,11 @@
                 <type>local</type>
                 <path>/var/lib/clickhouse/disks/backups/</path>
             </backups>
+            <!-- A destination in an object storage, without any S3 service. -->
+            <backups_local_blob_storage>
+                <type>local_blob_storage</type>
+                <path>/var/lib/clickhouse/disks/backups_local_blob_storage/</path>
+            </backups_local_blob_storage>
         </disks>
     </storage_configuration>
 </clickhouse>

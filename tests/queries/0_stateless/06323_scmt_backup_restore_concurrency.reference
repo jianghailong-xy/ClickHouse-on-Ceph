@@ -1,0 +1,12 @@
+100	4950	4393208986674251731
+-- the parts are merged, dropped and collected by GC while the backup still has to read them
+BACKUP_CREATED
+0
+RESTORED
+the same rows
+-- DROP PARTITION during a RESTORE: the parts that it was to drop do not appear after it
+ABORTED
+0
+-- a BACKUP is killed: nothing holds the parts any more
+QUERY_WAS_CANCELLED
+operations and backups left: 0 0

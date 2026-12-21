@@ -1,0 +1,32 @@
+the table has at least 1.2 MB: 1
+-- the backup has no data
+BACKUP_CREATED
+2	1
+1
+-- GC keeps the data after the table is dropped
+yes
+the objects are there: 1
+-- RESTORE writes no data either
+RESTORED
+RESTORED
+the same rows
+1	400	80200
+2	400	79800
+less than 400 KB more objects: 1
+a new UUID
+-- the restored table does not change the backup
+800	0
+RESTORED
+the same rows
+-- another disk is refused
+it can be restored only on the same disk
+-- SYSTEM DROP SCMT BACKUP: needs a grant, and names an existing backup
+necessary to have the grant SYSTEM UNFREEZE
+BACKUP_NOT_FOUND
+SYSTEM DROP SCMT BACKUP \'an id\'
+BACKUP_NOT_FOUND
+BACKUP_NOT_FOUND
+-- the tables that were restored from it keep what they refer to
+the same rows
+-- GC deletes the data when nothing refers to it
+yes
