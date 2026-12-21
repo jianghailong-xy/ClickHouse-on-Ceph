@@ -74,7 +74,7 @@ function cleanup()
     fi
     disks "remove orphan"
     disks "remove .hidden/live"
-    disks "remove .hidden"
+    disks "remove --recursive .hidden"
     rm -rf "$WORK"
 }
 trap cleanup EXIT
