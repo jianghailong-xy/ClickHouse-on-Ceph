@@ -1998,8 +1998,11 @@ TEST(SharedCatalogAlterCommit, ConflictsArePlannedAgain)
         FailPointInjection::waitForPause("scmt_alter_after_basis");
         if (returned)
             return {paused.get(), plans};
-        concurrent();
-        FailPointInjection::notifyFailPoint("scmt_alter_after_basis");
+        {
+            /// Resumed also when `concurrent` throws: the destructor of `paused` waits for the paused thread.
+            SCOPE_EXIT({ FailPointInjection::notifyFailPoint("scmt_alter_after_basis"); });
+            concurrent();
+        }
         const auto result = paused.get();
         EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
         return {result, plans};
