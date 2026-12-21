@@ -26,6 +26,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
@@ -297,54 +298,50 @@ void MultiStepOperation::doStart(const StartRequest & request)
     record.owner = request.owner;
     record.backup_id = request.backup_id;
 
-    Coordination::Requests ops;
-    ops.emplace_back(zkutil::makeCreateRequest(path(), record.serialize(), zkutil::CreateMode::Persistent));
-
-    bool lost = false;
     for (size_t attempt = 0;; ++attempt)
     {
         auto zk = get_zookeeper();
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeCreateRequest(path(), record.serialize(), zkutil::CreateMode::Persistent));
+        Coordination::Responses responses;
+        Coordination::Error code = Coordination::Error::ZOK;
         try
         {
-            /// The guard is the `create` of a new operation ID (protocol sections 3.7, 9.4): the record exists means applied.
-            if (lost)
-            {
-                if (auto current = readRecord(*zk))
-                {
-                    if (!(current->first == record) || current->second != 0)
-                        throwAbandoned("M-OP-START", current);
-                    record_version = 0;
-                    return;
-                }
-            }
-
-            Coordination::Responses responses;
-            const bool reissued = lost;
-            lost = true;
-            const auto code = catalogTryMulti(CatalogWriteId::MOpStart, *zk, ops, responses);
-            if (code == Coordination::Error::ZOK)
-            {
-                record_version = 0;
-                LOG_DEBUG(log, "Started multi-step operation {} of `{}`", op_id, paths.root);
-                return;
-            }
-            /// The lost write applied between our read and the re-issue: read it again and adopt it.
-            if (code == Coordination::Error::ZNODEEXISTS && reissued && attempt < settings.max_retries)
-                continue;
-            lost = false;
-            if (code == Coordination::Error::ZNONODE)
-                throw Exception(ErrorCodes::TABLE_IS_DROPPED, "Table `{}` is being purged: `{}` does not exist", paths.root, paths.ops());
-            if (code == Coordination::Error::ZNODEEXISTS)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: operation ID {} of `{}` exists already", op_id, paths.root);
-            throw zkutil::KeeperException::fromPath(code, path());
+            code = catalogTryMulti(CatalogWriteId::MOpStart, *zk, ops, responses);
         }
         catch (const zkutil::KeeperException & e)
         {
             if (!Coordination::isHardwareError(e.code) || attempt >= settings.max_retries)
                 throw;
-            LOG_INFO(log, "Unknown outcome of M-OP-START of operation {} of `{}` (attempt {}): {}", op_id, paths.root, attempt + 1, e.message());
+            LOG_INFO(log, "Unknown outcome of M-OP-START of operation {} of `{}` (attempt {}), retrying with a new operation ID: {}",
+                op_id, paths.root, attempt + 1, e.message());
+            /// The `create` is not a guard: it succeeds again after GC abandoned the operation and removed its record.
+            replaceLostOperationId(*request.own_records);
+            continue;
         }
+        if (code == Coordination::Error::ZOK)
+        {
+            record_version = 0;
+            LOG_DEBUG(log, "Started multi-step operation {} of `{}`", op_id, paths.root);
+            return;
+        }
+        if (code == Coordination::Error::ZNONODE)
+            throw Exception(ErrorCodes::TABLE_IS_DROPPED, "Table `{}` is being purged: `{}` does not exist", paths.root, paths.ops());
+        if (code == Coordination::Error::ZNODEEXISTS)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: operation ID {} of `{}` exists already", op_id, paths.root);
+        throw zkutil::KeeperException::fromPath(code, path());
     }
+}
+
+void MultiStepOperation::replaceLostOperationId(OwnRecordTracker & own_records)
+{
+    String new_id = toString(UUIDHelpers::generateV4());
+    /// Tracked from before the next write is sent, as the first ID (protocol section 8.3).
+    auto new_tracking = own_records.trackOperation(paths.root, new_id);
+    op_id = std::move(new_id);
+    /// Untracks the old ID: the self-cleanup abandons its record if the lost write applied, or applies later.
+    tracking = std::move(new_tracking);
+    own_records.notifyUnknownOutcome();
 }
 
 MultiStepOperation::~MultiStepOperation()
@@ -399,7 +396,8 @@ void MultiStepOperation::doPin(const PinRequest & request)
     const size_t horizon_index = request.in_place_backup ? 4 : 2;
     const size_t snapshot_index = horizon_index + 1;
 
-    /// The write whose outcome is unknown; it is re-issued identically until its outcome is known (protocol section 3.7).
+    /// The write whose outcome is unknown; it is re-issued identically until its outcome is known (protocol section 3.7). New
+    /// values are never written with the ID of an operation that a lost copy may have created.
     Coordination::Requests issued;
     bool lost = false;
     /// `issued` was sent before and its outcome was unknown.
@@ -492,6 +490,17 @@ void MultiStepOperation::doPin(const PinRequest & request)
             {
                 /// A horizon advance, truncation, publication or another registration in between; the write cannot apply
                 /// any more. Re-read and retry with random jitter (design section 5.9).
+                if (reissued)
+                {
+                    /// The lost copy may have applied before, and GC may have abandoned the operation and removed its records.
+                    /// A late `M-GC-OP-CLEANUP` for it would match a new record with the same ID.
+                    if (request.in_place_backup)
+                        throw Exception(ErrorCodes::ABORTED,
+                            "The connection to Keeper was lost while the operation {} of the in-place backup {} of `{}` was started, and the "
+                            "operation may have been abandoned since; nothing was backed up, retry the `BACKUP`",
+                            op_id, record.backup_id, paths.root);
+                    replaceLostOperationId(*request.own_records);
+                }
                 if (attempt >= settings.max_retries)
                     throw zkutil::KeeperException::fromPath(error, issued[failed]->getPath());
                 if (settings.pin_retry_jitter_ms)
@@ -630,10 +639,8 @@ void MultiStepOperation::commitApplied(int32_t new_version)
     record_version = new_version;
 }
 
-bool MultiStepOperation::resolveCommitGuard()
+std::optional<bool> MultiStepOperation::commitGuardApplied(const std::optional<std::pair<OperationRecord, int32_t>> & current)
 {
-    auto zk = get_zookeeper();
-    auto current = readRecord(*zk);
     OperationRecord committed = record;
     committed.state = OperationState::Committed;
     if (current && current->first == committed && current->second == record_version + 1)
@@ -643,7 +650,34 @@ bool MultiStepOperation::resolveCommitGuard()
     }
     if (current && current->first == record && current->second == record_version)
         return false;
+    return std::nullopt;
+}
+
+bool MultiStepOperation::resolveCommitGuard()
+{
+    auto zk = get_zookeeper();
+    const auto current = readRecord(*zk);
+    if (const auto applied = commitGuardApplied(current))
+        return *applied;
     throwAbandoned("the final commit", current);
+}
+
+bool MultiStepOperation::resolveBackupActivation()
+{
+    auto zk = get_zookeeper();
+    const auto current = readRecord(*zk);
+    if (const auto applied = commitGuardApplied(current))
+        return *applied;
+
+    /// GC abandoned the operation, before the activation or after it, and no copy of the activation can apply any more: the
+    /// record of the backup tells which (protocol section 3.7).
+    const String backup_path = CatalogPaths::backupPath(root, record.backup_id);
+    zk->sync(backup_path);
+    String data;
+    if (!zk->tryGet(backup_path, data) || CatalogBackupRecord::parse(data).state != CatalogBackupState::Active)
+        throwAbandoned("M-BACKUP-ACTIVATE", current);
+    record.state = OperationState::Abandoned;
+    return true;
 }
 
 Coordination::RequestPtr MultiStepOperation::batchGuard(UInt64 batch) const
@@ -714,35 +748,42 @@ void MultiStepOperation::convertToBackup()
         }
         ops.emplace_back(zkutil::makeRemoveRequest(batch_path, -1));
 
+        /// Whether the batch belongs to the backup. The record is read last: at our version, GC did not touch the batches before.
+        const auto is_converted = [&](ZooKeeperWithFaultInjection & zk)
+        {
+            zk.sync(path());
+            const bool is_own = zk.exists(batch_path);
+            const bool is_of_backup = zk.exists(backup_batch_path);
+            const auto current = readRecord(zk);
+            if (!current || current->second != record_version)
+                throwAbandoned("M-OP-BACKUP-CONVERT", current);
+            if (!is_own && !is_of_backup)
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "Protocol violation: batch {} of the running operation {} is neither its own nor of backup {}", batch, op_id, record.backup_id);
+            /// Both exist if a late copy of `M-OP-REF` created the batch again after its conversion (protocol section 9.7):
+            /// `activateBackup` releases it.
+            return is_of_backup;
+        };
+
+        /// The outcome of an earlier attempt is unknown.
         bool lost = false;
         for (size_t attempt = 0;; ++attempt)
         {
             auto zk = get_zookeeper();
             try
             {
-                if (lost)
-                {
-                    /// The batch record moves from the operation to the backup in one `multi` (protocol section 3.7).
-                    auto current = readRecord(*zk);
-                    if (!current || current->second != record_version)
-                        throwAbandoned("M-OP-BACKUP-CONVERT", current);
-                    if (!zk->exists(batch_path))
-                    {
-                        if (!zk->exists(backup_batch_path))
-                            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                                "Protocol violation: batch {} of the running operation {} is neither its own nor of backup {}", batch, op_id, record.backup_id);
-                        break;
-                    }
-                }
+                if (lost && is_converted(*zk))
+                    break;
+                const bool reissued = lost;
                 lost = true;
                 Coordination::Responses responses;
                 const auto code = catalogTryMulti(CatalogWriteId::MOpBackupConvert, *zk, ops, responses);
                 if (code == Coordination::Error::ZOK)
                     break;
                 const size_t failed = zkutil::getFailedOpIndex(code, responses);
-                /// A failed guard, or a re-issue after a copy that applied late: the next read decides.
-                if ((failed == 0 || attempt > 0) && attempt < settings.max_retries)
-                    continue;
+                /// The operation was abandoned, or a lost copy applied just before this one.
+                if ((failed == 0 || reissued) && is_converted(*zk))
+                    break;
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "Protocol violation: M-OP-BACKUP-CONVERT of batch {} of operation {} failed on `{}` ({})",
                     batch, op_id, ops[failed]->getPath(), responses[failed]->error);
@@ -777,7 +818,7 @@ void MultiStepOperation::activateBackup(const CatalogBackupRecord & backup)
     {
         try
         {
-            if (lost && resolveCommitGuard())
+            if (lost && resolveBackupActivation())
                 break;
             auto zk = get_zookeeper();
             Coordination::Responses responses;
@@ -789,8 +830,9 @@ void MultiStepOperation::activateBackup(const CatalogBackupRecord & backup)
                 break;
             }
             const size_t failed = zkutil::getFailedOpIndex(code, responses);
-            if (failed == 0 && attempt < settings.max_retries)
-                continue;
+            /// The operation was abandoned, or a lost copy applied just before this one.
+            if (failed == 0 && resolveBackupActivation())
+                break;
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "Protocol violation: M-BACKUP-ACTIVATE of operation {} failed on `{}` ({}) while the operation was running",
                 op_id, ops[failed]->getPath(), responses[failed]->error);
@@ -803,11 +845,18 @@ void MultiStepOperation::activateBackup(const CatalogBackupRecord & backup)
         }
     }
 
+    if (record.state == OperationState::Abandoned)
+    {
+        LOG_INFO(log, "GC abandoned the operation {} of `{}` after it activated the backup {}, and took over its cleanup", op_id, paths.root, record.backup_id);
+        return;
+    }
+
     /// The backup is active and does not depend on the operation any more: if the record cannot be removed now, the
-    /// destructor abandons it and GC removes it, without the backup (protocol section 9.6).
+    /// destructor abandons it and GC removes it, without the backup (protocol section 9.6). A late copy of `M-OP-REF` can have
+    /// created converted batches again: they are released first. No copy applies after the activation, which changed the version.
     try
     {
-        finish();
+        releaseAndFinish();
     }
     catch (...)
     {

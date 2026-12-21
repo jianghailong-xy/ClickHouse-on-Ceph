@@ -63,7 +63,7 @@ public:
     HandlePtr trackAttempt(const UUID & blobset);
 
     /// Tracks the operation `op_id` whose record lives under the table root `table_root`. Call before the write that
-    /// creates the record (`M-OP-PIN`) is sent. The table is remembered for the life of the process: the self-cleanup
+    /// creates the record (`M-OP-PIN`, `M-OP-START`) is sent. The table is remembered for the life of the process: the self-cleanup
     /// lists the operations of every table in which this process created one.
     HandlePtr trackOperation(const String & table_root, const String & op_id);
 
@@ -83,7 +83,7 @@ public:
     /// The table roots in which this process claimed merge assignments.
     VectorWithMemoryTracking<String> claimTables() const;
 
-    /// Called by a writer after an unknown outcome of the write that creates a record (`M-INTENT`, `M-OP-PIN`): the
+    /// Called by a writer after an unknown outcome of the write that creates a record (`M-INTENT`, `M-OP-PIN`, `M-OP-START`): the
     /// write may apply later with nobody tracking it, so the self-cleanup is asked to run (protocol section 8.3). Calls
     /// the callback set by `setUnknownOutcomeCallback`, if any. Never throws.
     void notifyUnknownOutcome() const;
