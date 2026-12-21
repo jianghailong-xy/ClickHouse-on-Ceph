@@ -20,6 +20,8 @@ RESTORED
 the same rows
 -- another disk is refused
 it can be restored only on the same disk
+-- a database with the engine Backup would show an empty table
+does not have its data: restore the table with `RESTORE`
 -- SYSTEM DROP SCMT BACKUP: needs a grant, and names an existing backup
 necessary to have the grant SYSTEM UNFREEZE
 BACKUP_NOT_FOUND

@@ -4,6 +4,16 @@ BACKUP_CREATED
 0
 RESTORED
 the same rows
+-- RESTORE fails while it writes the data: nothing of the batch is committed, and GC deletes its blobsets
+Injected failure after blob write of a copying restore
+0
+Injected failure after manifest write of a copying restore
+0
+Injected failure after manifest write of an in-place restore
+0
+operations and blobsets left: 0 0
+RESTORED
+the same rows
 -- DROP PARTITION during a RESTORE: the parts that it was to drop do not appear after it
 ABORTED
 0

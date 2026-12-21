@@ -48,6 +48,9 @@ the same rows
 BACKUP_CREATED
 RESTORED
 the same rows
+-- a database with the engine Backup reads the backup
+MergeTree
+the same rows
 -- a table with another partition key is refused, and nothing of it is committed
 (CANNOT_READ_ALL_DATA) (version
 0
