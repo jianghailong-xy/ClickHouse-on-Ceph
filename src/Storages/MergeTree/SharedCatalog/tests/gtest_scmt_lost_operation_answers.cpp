@@ -260,6 +260,7 @@ TEST(LostOperationAnswers, PinAfterAnAbandonmentUsesANewId)
 {
     OpEnv env;
     OwnerSession session(env);
+    const UUID blobset = env.committedBlobset(true);
     String abandoned_id;
     session.before_attempt = [&]
     {
@@ -281,7 +282,7 @@ TEST(LostOperationAnswers, PinAfterAnAbandonmentUsesANewId)
     EXPECT_TRUE(env.owner_registry.ownRecords()->isOperationTracked(env.paths.root, op->id()));
     EXPECT_FALSE(env.owner_registry.ownRecords()->isOperationTracked(env.paths.root, abandoned_id));
     EXPECT_EQ(env.children(env.paths.ops()), Strings{op->id()});
-    EXPECT_EQ(op->reference({env.committedBlobset(true)}), 1u);
+    EXPECT_EQ(op->reference({blobset}), 1u);
 }
 
 /// The same for an in-place backup, whose record is named after the `BACKUP` query: the query fails, and nothing stays.
