@@ -147,6 +147,13 @@ q "RESTORE TABLE plain AS dst FROM $(backup_name plain) SETTINGS allow_different
 [ "$(contents dst)" == "$before" ] && echo "the same rows"
 q "SYSTEM CHECK SCMT CATALOG dst"
 
+echo "-- a database with the engine Backup reads the backup"
+# Its tables are `MergeTree` ones, also when the suite forbids tables whose engine was not replaced.
+$CLICKHOUSE_CLIENT $SETTINGS --scmt_forbid_non_replaced_merge_tree=1 -q "CREATE DATABASE ${CLICKHOUSE_DATABASE}_attached ENGINE = Backup('${CLICKHOUSE_DATABASE}', $(backup_name full))"
+q "SELECT engine FROM system.tables WHERE database = '${CLICKHOUSE_DATABASE}_attached' AND name = 'src'"
+[ "$(contents "${CLICKHOUSE_DATABASE}_attached.src")" == "$before" ] && echo "the same rows"
+q "DROP DATABASE ${CLICKHOUSE_DATABASE}_attached"
+
 echo "-- a table with another partition key is refused, and nothing of it is committed"
 q "CREATE TABLE other (k UInt64, p UInt8, s String) ENGINE = SharedCatalogMergeTree PARTITION BY k ORDER BY k SETTINGS ${disk_definition}"
 q "RESTORE TABLE plain AS other FROM $(backup_name plain) SETTINGS allow_different_table_def = 1" 2>&1 | grep -o -m1 -E "RESTORED|\([A-Z_]+\) \(version"

@@ -582,6 +582,15 @@ void DatabaseBackup::loadTablesMetadata(ContextPtr local_context, ParsedTablesMe
         current_database_name, tables_in_database, dictionaries_in_database);
 }
 
+void DatabaseBackup::loadTableFromMetadata(
+    ContextMutablePtr local_context, const String & file_path, const QualifiedTableName & name, const ASTPtr & ast, LoadingStrictnessLevel mode)
+{
+    /// The tables are ordinary `MergeTree` ones over the files of the backup, whatever engine they were backed up from.
+    auto table_context = Context::createCopy(local_context);
+    table_context->setSetting("scmt_forbid_non_replaced_merge_tree", false);
+    DatabaseOrdinary::loadTableFromMetadata(table_context, file_path, name, ast, mode);
+}
+
 ASTPtr DatabaseBackup::getCreateQueryFromMetadata(const String & table_name, bool throw_on_error) const
 {
     std::lock_guard lock{table_name_to_create_query_mutex};

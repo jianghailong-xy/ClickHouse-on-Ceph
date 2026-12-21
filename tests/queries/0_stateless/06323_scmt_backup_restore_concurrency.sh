@@ -26,12 +26,14 @@ disk_definition="disk = disk(name = '${disk_name}', type = 'object_storage', obj
 rm -rf "$disk_path"
 
 pauses="scmt_op_after_ref_batch_k scmt_op_before_final_commit"
+write_failpoints="scmt_attach_copy_after_blob_write scmt_attach_copy_after_manifest_write scmt_restore_attach_after_manifest_write"
 
 cleanup()
 {
-    for failpoint in $pauses; do
+    for failpoint in $pauses $write_failpoints; do
         $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT ${failpoint}" >/dev/null 2>&1 || true
     done
+    $CLICKHOUSE_CLIENT -q "SYSTEM DROP SCMT BACKUP '${CLICKHOUSE_TEST_UNIQUE_NAME}_in_place'" >/dev/null 2>&1 || true
     for table in t restored; do
         $CLICKHOUSE_CLIENT -q "DROP TABLE IF EXISTS ${table} SYNC" >/dev/null 2>&1 || true
     done
@@ -81,6 +83,32 @@ wait
 q "SELECT count() FROM t"
 q "RESTORE TABLE t FROM $(backup_name concurrent)" | cut -f2
 [ "$(contents t)" == "$before" ] && echo "the same rows"
+
+echo "-- RESTORE fails while it writes the data: nothing of the batch is committed, and GC deletes its blobsets"
+in_place_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_in_place"
+q "BACKUP TABLE t TO $(backup_name in_place) SETTINGS shared_catalog_in_place = 1, id = '${in_place_id}' FORMAT Null"
+# All parts are in one batch.
+q "CREATE TABLE restored (k UInt64, p UInt8) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS ${disk_definition}, max_parts_per_commit = 100"
+for failpoint in $write_failpoints; do
+    name="concurrent"
+    [[ "$failpoint" == scmt_restore_attach* ]] && name="in_place"
+    q "SYSTEM ENABLE FAILPOINT ${failpoint}"
+    q "RESTORE TABLE t AS restored FROM $(backup_name "$name") SETTINGS allow_different_table_def = 1" 2>&1 | grep -o -m1 -E "Injected failure after [a-z -]*|RESTORED"
+    q "SELECT count() FROM restored"
+    q "SYSTEM CHECK SCMT CATALOG restored"
+done
+uuid=$(q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'restored'")
+for _ in $(seq 1 100); do
+    $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC"
+    left="$(operations restored) $(q "SELECT countIf(position(value, toString(reinterpretAsFixedString(toUUID('${uuid}')))) > 0) FROM system.zookeeper WHERE path = '/clickhouse/scmt/blobsets'")"
+    [ "$left" == "0 0" ] && break
+    sleep 0.1
+done
+echo "operations and blobsets left: ${left}"
+q "RESTORE TABLE t AS restored FROM $(backup_name in_place) SETTINGS allow_different_table_def = 1" | cut -f2
+[ "$(contents restored)" == "$before" ] && echo "the same rows"
+q "SYSTEM DROP SCMT BACKUP '${in_place_id}'"
+q "DROP TABLE restored SYNC"
 
 echo "-- DROP PARTITION during a RESTORE: the parts that it was to drop do not appear after it"
 q "CREATE TABLE restored AS t"

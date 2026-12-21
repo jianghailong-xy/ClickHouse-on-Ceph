@@ -121,6 +121,10 @@ echo "-- another disk is refused"
 q "CREATE TABLE other_disk (k UInt64, p UInt8, a UInt64, s String CODEC(NONE)) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'local_disk_2'"
 q "RESTORE TABLE t AS other_disk FROM ${backup} SETTINGS allow_different_table_def = 1" 2>&1 | grep -o -m1 "it can be restored only on the same disk"
 
+echo "-- a database with the engine Backup would show an empty table"
+q "CREATE DATABASE ${CLICKHOUSE_DATABASE}_attached ENGINE = Backup('${CLICKHOUSE_DATABASE}', ${backup})" 2>&1 | grep -o -m1 "does not have its data: restore the table with .RESTORE."
+q "DROP DATABASE IF EXISTS ${CLICKHOUSE_DATABASE}_attached"
+
 echo "-- SYSTEM DROP SCMT BACKUP: needs a grant, and names an existing backup"
 q "CREATE USER ${user}"
 $CLICKHOUSE_CLIENT --user "$user" -q "SYSTEM DROP SCMT BACKUP '${backup_id}'" 2>&1 | grep -o -m1 "necessary to have the grant SYSTEM UNFREEZE"
