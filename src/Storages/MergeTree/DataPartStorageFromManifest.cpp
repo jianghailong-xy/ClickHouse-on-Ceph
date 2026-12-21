@@ -555,6 +555,19 @@ void DataPartStorageFromManifest::backup(
         if (!name.ends_with(PROJECTION_SUFFIX))
             files_to_backup.insert(name);
 
+    /// A file that is an object is the whole object: the backup writer may copy it on the side of the storage, with a client of
+    /// the disk of the object storage. The objects stay protected as for a read: by the operation of the backup, until the
+    /// entries are written (design section 5.14).
+    DiskPtr source_disk;
+    const auto global_context = Context::getGlobalContextInstance();
+    if (const String disk_name = object_storage->getDiskName(); global_context && !disk_name.empty())
+    {
+        const auto disks = global_context->getDisksMap();
+        if (const auto it = disks.find(disk_name); it != disks.end()
+            && it->second->getObjectStorage()->getObjectsNamespace() == object_storage->getObjectsNamespace())
+            source_disk = it->second;
+    }
+
     const String part_path_in_backup = joinBackupPath(path_in_backup, part_dir);
     const auto storage = shared_from_this();
     for (const auto & name : files_to_backup)
@@ -564,7 +577,16 @@ void DataPartStorageFromManifest::backup(
         std::optional<UInt128> hash;
         if (auto it = checksums.files.find(name); it != checksums.files.end())
             hash = it->second.file_hash;
-        backup_entries.emplace_back(joinBackupPath(part_path_in_backup, name), std::make_shared<BackupEntryFromPartStorage>(storage, name, hash));
+        std::optional<IBackupEntry::SourceObject> source_object;
+        if (source_disk)
+        {
+            std::lock_guard lock(state->mutex);
+            if (const auto it = files->find(name); it != files->end())
+                source_object = IBackupEntry::SourceObject{
+                    .disk = source_disk, .key = it->second.blob_key, .objects_namespace = it->second.blob_namespace, .size = it->second.size};
+        }
+        backup_entries.emplace_back(
+            joinBackupPath(part_path_in_backup, name), std::make_shared<BackupEntryFromPartStorage>(storage, name, hash, std::move(source_object)));
     }
 }
 
@@ -772,6 +794,46 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
         shared->pending.erase(file_slot);
     };
     return std::make_unique<ManifestFileWriter>(std::move(out), std::move(finish));
+}
+
+bool DataPartStorageFromManifest::isObjectFile(const String & name) const
+{
+    return !projection.empty() || !isInlinePartFile(name);
+}
+
+void DataPartStorageFromManifest::writeFileUsingBlobWritingFunction(
+    const String & name, WriteMode mode, IDisk::WriteBlobFunction && write_blob_function)
+{
+    if (!isObjectFile(name))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "File {} of part {} is stored in the manifest, not as an object", name, fullPath());
+    const String slot_dir = projection.empty() ? String{} : part_dir;
+    const auto slot = std::make_pair(slot_dir, name);
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->journal)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Cannot write to a loaded manifest part");
+        requireWritable();
+        /// Only a `RESTORE` writes files this way, and the failpoints of an insert are not checked here.
+        if (state->write_kind == WriteKind::Insert)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "An insert writes file {} of part {} with a blob writing function", name, fullPath());
+        if (mode != WriteMode::Rewrite || !state->pending.emplace(slot).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Concurrent write or append to manifest file {}", name);
+    }
+
+    /// A failed write leaves the slot pending, as in `writeFile`: an incomplete manifest cannot be sealed.
+    const String key = state->journal->allocateBlob();
+    const String objects_namespace = object_storage->getObjectsNamespace();
+    const size_t bytes = std::move(write_blob_function)(Strings{key, objects_namespace}, WriteMode::Rewrite, /*object_attributes=*/ std::nullopt);
+
+    std::lock_guard lock(state->mutex);
+    failAfterBlobWrite(state->write_kind);
+    auto & entries = projection.empty()
+        ? state->manifest.files
+        : (is_tmp_projection ? state->tmp_projection_files.at(projection) : state->manifest.projection_files.at(projection));
+    entries[name] = {key, objects_namespace, bytes};
+    if (projection.empty())
+        state->manifest.small_files.erase(name);
+    state->pending.erase(slot);
 }
 
 std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeTransactionFile(const String &, WriteMode) const

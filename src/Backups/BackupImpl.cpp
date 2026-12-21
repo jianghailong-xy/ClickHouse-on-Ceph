@@ -2251,6 +2251,19 @@ void BackupImpl::writeFile(const BackupFileInfo & info, BackupEntryPtr entry)
                     info.data_file_name, src_disk, src_file_path, info.encrypted_by_disk, info.base_size, info.size - info.base_size);
             }
         }
+        else if (auto source_object = entry->getSourceObject())
+        {
+            LOG_TRACE(log, "Writing backup for file {} from object {} (disk {}): data file #{}",
+                info.data_file_name, source_object->key, source_object->disk->getName(), info.data_file_index);
+            if (source_object->size != info.size)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The object {} of backup entry {} has {} bytes, the entry has {}",
+                    source_object->key, info.data_file_name, source_object->size, info.size);
+            auto create_read_buffer = [entry, read_settings = writer->getReadSettings()] { return entry->getReadBuffer(read_settings); };
+            if (!writer->copyFileFromBlobPath(
+                    info.data_file_name, source_object->disk, source_object->key, source_object->objects_namespace, info.encrypted_by_disk,
+                    info.base_size, info.size - info.base_size, source_object->size, create_read_buffer))
+                writer->copyDataToFile(info.data_file_name, create_read_buffer, info.base_size, info.size - info.base_size);
+        }
         else
         {
             LOG_TRACE(log, "Writing backup for file {} from {}: data file #{}", info.data_file_name, src_file_desc, info.data_file_index);

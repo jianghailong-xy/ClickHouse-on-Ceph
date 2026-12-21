@@ -1192,7 +1192,12 @@ cluster and Keeper cluster) keeps `backup-<id>` references until the backup is d
 - **Copying backup** (the default). The files of the parts are written to the destination in the layout of any `MergeTree`
   table, so `RESTORE` works in both directions between `SharedCatalogMergeTree` and `MergeTree` (with
   `allow_different_table_def`), and incremental backups work. The data is read from the objects of the table and written by
-  the backup engine, so neither the disk of the table nor the destination has to be an S3 service. A completion hook in
+  the backup engine, so neither the disk of the table nor the destination has to be an S3 service. Every file of a part
+  that is an object is a whole object, and its backup entry names it (`IBackupEntry::getSourceObject`): when the
+  destination is on the same S3 service as the disk of the table, the backup writer copies it on the side of the storage
+  (`CopyObject`, `UploadPartCopy`, `allow_s3_native_copy`), as for `MergeTree`; the files in the manifest are written from
+  memory. The objects are protected by the references of the operation until all files are written, a native copy as any
+  other read. A completion hook in
   `src/Backups/` (`IBackupCompletionHook`) commits and releases the operation when the files are written; if the backup
   fails or is cancelled, the operation is abandoned and GC releases the references.
 - **In-place backup** (`BACKUP ... SETTINGS shared_catalog_in_place = 1`). The destination gets only the definition and the
@@ -1204,6 +1209,8 @@ cluster and Keeper cluster) keeps `backup-<id>` references until the backup is d
   applied, as for `ATTACH PARTITION FROM` (section 5.7), and a table whose parts an `ALTER` has not converted yet. An ordinary
   mutation that is not applied is written for information, as with `MergeTree`; `RESTORE` does not run it.
 - **`RESTORE`** writes new parts: copied data, or, in place, new manifests that refer to the same objects (subject to R1–R3).
+  A copied file that is an object goes to a key that the journal of the blobset of the batch allocates, as for any write,
+  and the backup reader copies it there on the side of the storage when the backup is on the same S3 service.
   An in-place backup can be restored only to the disk that has its data. Every batch of a restore sets the `restore`
   operation record of the target table, checks the backup record of an in-place backup, and checks the target's
   `layout_version` and the fences of its partitions, so a batch is never committed twice or after the restore was abandoned,
@@ -1707,6 +1714,15 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in the `P5.5` follow-up (server-side copy of backups on S3, 2026-12-22)
+
+- **Native copy.** A copying backup of a table on an `s3` disk to the same S3 service copies the objects of the parts with
+  `CopyObject` instead of reading them through the server, and `RESTORE` copies them into new objects of its blobsets the
+  same way (section 5.14). New are `IBackupEntry::getSourceObject`, which `BackupImpl` passes to
+  `IBackupWriter::copyFileFromBlobPath`, and `DataPartStorageFromManifest::writeFileUsingBlobWritingFunction`.
+- **No check was weakened.** A native copy is a read of an object referenced by the operation of the backup, or a write of a
+  key of a `writing` blobset of the restore; commit checks, fences, the `refs` rule (R1) and the GC horizon are unchanged.
+
 ### Changes in `P5.5` (`BACKUP` and `RESTORE`, 2026-12-22)
 
 - **Both kinds of backup.** Section 5.14 says how: a copying backup in the layout of `MergeTree`, and an in-place backup with
@@ -1726,7 +1742,8 @@ Status and evidence of each: plan section 7, "Decision record".
   `06319_scmt_backup_restore_replicated_database`, `06320_scmt_backup_refused`, `06321_scmt_backup_in_place`,
   `06322_scmt_backup_restore_keeper_faults`, `06323_scmt_backup_restore_concurrency`, which write to a
   `local_blob_storage` disk. The `Backup` database engine reads a copying backup.
-  The TLA+ models do not cover the new writes yet, and backups to S3 copy through the server; both have follow-up tasks. The restore of broken parts as detached ones is left to `P5.3`.
+  The TLA+ models do not cover the new writes yet, and backups to S3 copy through the server; both have follow-up tasks
+  (the copy: the `P5.5` follow-up above). The restore of broken parts as detached ones is left to `P5.3`.
 
 ### Changes in `P2.7` (catalog-authoritative `ALTER`, 2026-12-21)
 

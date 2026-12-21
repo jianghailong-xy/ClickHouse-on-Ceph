@@ -1,0 +1,11 @@
+BACKUP_CREATED
+RESTORED
+allow_s3_native_copy = 1: backup copies 1, restore copies 1
+engine: SharedCatalogMergeTree
+same rows
+BACKUP_CREATED
+RESTORED
+allow_s3_native_copy = 0: backup copies 0, restore copies 0
+engine: SharedCatalogMergeTree
+same rows
+source unchanged

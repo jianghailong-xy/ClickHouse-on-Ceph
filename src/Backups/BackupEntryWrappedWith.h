@@ -35,6 +35,7 @@ public:
     [[nodiscard]] String getRemotePath() const override { return entry->getRemotePath(); }
     [[nodiscard]] String getFilePath() const override { return entry->getFilePath(); }
     [[nodiscard]] DiskPtr getDisk() const override { return entry->getDisk(); }
+    [[nodiscard]] std::optional<SourceObject> getSourceObject() const override { return entry->getSourceObject(); }
 
 private:
     BackupEntryPtr entry;
