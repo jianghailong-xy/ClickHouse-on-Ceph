@@ -33,6 +33,7 @@
 
 #include <Storages/checkAndGetLiteralArgument.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/StorageFactory.h>
 
 #include <Interpreters/Context.h>
@@ -200,6 +201,14 @@ bool hasDeprecatedMergeTreeSyntax(const ASTStorage & storage)
     return storage.engine->arguments && !storage.engine->arguments->children.empty() && !storage.isExtendedStorageDefinition();
 }
 
+constexpr std::string_view shared_catalog_engine_prefix = "SharedCatalog";
+
+/// A table of the `SharedCatalogMergeTree` family. A copying backup has its parts in the layout of `MergeTree`.
+bool isSharedCatalogEngine(const ASTStorage & storage)
+{
+    return storage.engine->name.starts_with(shared_catalog_engine_prefix);
+}
+
 void updateCreateQueryWithDatabaseBackupStoragePolicy(
     ASTCreateQuery * create_query, const String & local_database_name, const DatabaseBackup::Configuration & config)
 {
@@ -216,6 +225,11 @@ void updateCreateQueryWithDatabaseBackupStoragePolicy(
     {
         is_replicated_or_shared_engine = true;
         engine->name = storage->engine->name.substr(replicated_engine_prefix.size());
+    }
+    else if (isSharedCatalogEngine(*storage))
+    {
+        /// Its arguments are those of the ordinary engine: the engine has no path in Keeper and no replica name.
+        engine->name = storage->engine->name.substr(shared_catalog_engine_prefix.size());
     }
     else if (storage->engine->name.starts_with(shared_engine_prefix))
     {
@@ -494,6 +508,14 @@ void DatabaseBackup::loadTablesMetadata(ContextPtr local_context, ParsedTablesMe
                     create_query->getTable(), create_query->storage->engine->name);
                 return;
             }
+
+            /// An in-place backup has only references to the data, and the table would be empty.
+            if (isSharedCatalogEngine(*create_query->storage)
+                && backup->fileExists(fmt::format("/data/{}/{}/{}", escapeForFileName(config.database_name),
+                    escapeForFileName(create_query->getTable()), SharedCatalog::InPlaceBackupManifest::FILE_NAME)))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "The backup of table {} was made with `shared_catalog_in_place` and does not have its data: restore the table with `RESTORE`",
+                    create_query->getTable());
 
             updateCreateQueryWithDatabaseBackupStoragePolicy(create_query, current_database_name, config);
 
