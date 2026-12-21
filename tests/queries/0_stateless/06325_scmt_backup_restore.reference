@@ -30,7 +30,8 @@ RESTORED
 2 1 1009,
 -- an incremental backup writes only the files that changed
 BACKUP_CREATED
-1	1
+BACKUP_CREATED
+1	1	1
 RESTORED
 the same rows
 -- only the definition

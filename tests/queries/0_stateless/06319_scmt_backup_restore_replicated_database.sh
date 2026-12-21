@@ -66,7 +66,8 @@ q "INSERT INTO ${db}.t (k) SELECT number FROM numbers(100, 100)"
 q "ALTER TABLE ${db}.t UPDATE v = 'updated' WHERE k % 10 = 0"
 source_definition=$(definition "$db")
 source_contents=$(contents "$db")
-echo "$source_definition"
+# Without the settings that `clickhouse-test` adds at random; the comparisons below include them.
+echo "$source_definition" | sed -e "s/disk = disk(\.\.\.), .* COMMENT/disk = disk(...) COMMENT/"
 echo "$source_contents"
 echo "the stub in the database: $(stub "${zk_path}/source")"
 

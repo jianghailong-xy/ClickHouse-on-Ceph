@@ -116,7 +116,10 @@ q "DROP TABLE dst SYNC"
 
 echo "-- an incremental backup writes only the files that changed"
 q "BACKUP TABLE src TO $(backup_name increment) SETTINGS base_backup = $(backup_name full)" | cut -f2
-q "SELECT num_files > 0, uncompressed_size < total_size FROM system.backups WHERE name LIKE '%${CLICKHOUSE_TEST_UNIQUE_NAME}_increment%'"
+# Compared with a full backup of the same data by the number of files: the sizes include the metadata of the backup.
+q "BACKUP TABLE src TO $(backup_name full_again)" | cut -f2
+q "SELECT max(num_files) = min(num_files), argMin(name, num_entries) LIKE '%_increment%', max(num_entries) > min(num_entries)
+   FROM system.backups WHERE name LIKE '%${CLICKHOUSE_TEST_UNIQUE_NAME}_increment%' OR name LIKE '%${CLICKHOUSE_TEST_UNIQUE_NAME}_full_again%'"
 now=$(contents src)
 q "RESTORE TABLE src AS dst FROM $(backup_name increment)" | cut -f2
 [ "$(contents dst)" == "$now" ] && echo "the same rows"
