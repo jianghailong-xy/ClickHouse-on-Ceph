@@ -65,6 +65,8 @@ struct CatalogTableMetadataText
     String definition;
 
     String serialize() const;
+    /// The content of the node `T/metadata` with the text `text` of `serialize` (protocol appendix A).
+    static String serializeRecord(const String & text);
     /// Throws `CORRUPTED_DATA` if the text has no columns.
     static CatalogTableMetadataText parse(const String & text);
 };

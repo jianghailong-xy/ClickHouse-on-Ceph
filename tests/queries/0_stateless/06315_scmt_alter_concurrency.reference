@@ -1,0 +1,50 @@
+-- an ALTER of the other node: the server has the new columns, and the node keeps none of its own
+['k UInt64','a UInt64','b UInt64']
+11	95
+11	95
+-- concurrent ALTERs: both are applied
+the query succeeded
+['k UInt64','a UInt64','b UInt64','d UInt8','c UInt8']
+3	3	3
+-- concurrent ALTERs that add the same column: the second one is refused
+DUPLICATE_COLUMN
+['k UInt64','a UInt64','b UInt64','d UInt8','c UInt8','e String']
+4	4	4
+-- an insert that wrote its part before an ALTER that changes the layout is refused
+ABORTED
+11
+-- and not before a metadata-only ALTER
+the query succeeded
+13	13
+-- a merge of the old layout is not committed after an ALTER that changes the layout
+ABORTED
+13	13	897	39	52
+1
+['a','b','c','d','k']
+-- a mutation is checked again on the metadata of a concurrent ALTER
+NO_SUCH_COLUMN_IN_TABLE
+the query succeeded
+13	65
+0
+-- a mutation committed before a conversion: as with MergeTree, it runs with the metadata of the conversion
+scmt_alt: [301]
+mt_alt: [301]
+-- the server was away during an ALTER: it starts with its old definition
+['k UInt64','a String','b UInt64','c UInt16','g UInt8']
+altered
+13	0
+-- alter_sync = 2 waits for the other node, which does not apply the log
+1 nodes are behind: node2
+waited for
+in effect on the server, still waiting: 1
+the ALTER returned
+13
+paused
+x
+x
+h
+-- concurrent ALTERs, inserts and merges on both nodes
+33	165	165	33	66
+10	2
+10	1
+the same columns on both nodes

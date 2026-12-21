@@ -21,6 +21,7 @@
 #include <Storages/IStorage.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/MergeTree/MergeTreeVirtualColumns.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <QueryPipeline/QueryPlanResourceHolder.h>
 #include <Core/Settings.h>
 #include <Core/ServerSettings.h>
@@ -142,6 +143,10 @@ BlockIO InterpreterUpdateQuery::execute()
         required_access.emplace_back(AccessType::ALTER_DELETE, update_query.getDatabase(), update_query.getTable());
     if (updates_columns)
         required_access.emplace_back(AccessType::ALTER_UPDATE, update_query.getDatabase(), update_query.getTable());
+
+    /// As for `ALTER`: a user who can't update the table is refused below, so that the error does not tell its engine.
+    if (table_for_access && getContext()->getAccess()->isGranted(required_access))
+        rejectOnClusterForSharedCatalogTable(table_for_access, update_query.cluster, getContext());
 
     if (!update_query.cluster.empty())
     {

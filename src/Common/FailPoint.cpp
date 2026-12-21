@@ -182,6 +182,7 @@ namespace DB
     PAUSEABLE_ONCE(scmt_drop_range_before_late_copy) \
     PAUSEABLE_ONCE(scmt_drop_after_basis) \
     PAUSEABLE_ONCE(scmt_mutation_after_basis) \
+    PAUSEABLE_ONCE(scmt_alter_after_basis) \
     PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \

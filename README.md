@@ -155,7 +155,7 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 | Area | Works now | Planned |
 |------|-----------|---------|
 | `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), garbage collection | catalog snapshots, `ALTER` of columns and settings, lightweight `UPDATE`, `ATTACH` and `DETACH PARTITION`, backups |
+| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION`, backups |
 | Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
@@ -459,7 +459,7 @@ The [previous section](#server-setting-and-system-statements) describes these st
 
 * The catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
-* A mutation of a `SharedCatalogMergeTree` table acts on the shared parts of all servers. Run it once, without `ON CLUSTER`: each host of the cluster would commit it again. `Replicated` databases run it once.
+* `ALTER`, `DELETE` and `UPDATE` of a `SharedCatalogMergeTree` table act on the shared table of all servers. Run them once, on any server: `ON CLUSTER` is refused.
 * `BACKUP` of the data of a `SharedCatalogMergeTree` table fails with `NOT_IMPLEMENTED` (backups are planned in `P5.5`); this includes `BACKUP DATABASE` of a database that has such a table. Only a backup with `structure_only = 1` is allowed, and it saves just the table definition.
 * The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.

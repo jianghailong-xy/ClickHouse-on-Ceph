@@ -1,0 +1,33 @@
+-- ALTERs, also one that changes settings, the comment and the columns together
+(`k` UInt64, `v` String DEFAULT dictGet('<db>.dict', 'v', k), `x` UInt16) ENGINE COMMENT 'a comment' 
+5	UInt16	40
+DDL entries: 0
+the stub is the same
+-- the dependencies are those of the new definition
+['dict']
+HAVE_DEPENDENT_OBJECTS
+-- the database loads the table from the rewritten copy of the definition
+(`k` UInt64, `v` String DEFAULT dictGet('<db>.dict', 'v', k), `x` UInt16) ENGINE COMMENT 'a comment' 
+['dict']
+5	UInt16	40
+0
+[]
+-- metadata commands and mutations in one ALTER stay refused
+QUERY_IS_PROHIBITED
+-- ON CLUSTER is refused
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+5	0
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+is in effect on every node already
+3	0

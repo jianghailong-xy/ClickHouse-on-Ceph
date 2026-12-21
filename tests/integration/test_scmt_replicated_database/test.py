@@ -18,6 +18,9 @@
 # P2.3: with `merges_executor = 'service'` the worker schedules and executes the merges of a `SharedCatalogMergeTree`
 # table, reading its sources without the filesystem cache; the query node takes no part.
 # P2.6: a mutation is committed once to the shared catalog, by the replica that runs the query, and executed by the worker.
+# P2.7: an `ALTER` is committed once to the shared catalog, and every node takes the new metadata from it: the other query
+# node, the worker, which converts the parts, and a server that was down, which then starts without Keeper from the
+# definition it rewrote on its disk. `ON CLUSTER` is refused also by a host that executes the query of another initiator.
 
 import pytest
 
@@ -677,3 +680,119 @@ def test_mutations_are_applied_once(started_cluster):
     node2.query("DROP DATABASE mut SYNC")
     node1.query("DROP TABLE mut.t SYNC")
     node1.query("DROP DATABASE mut ON CLUSTER query_and_merge SYNC")
+
+
+def test_alter(started_cluster):
+    node1.query(
+        "CREATE DATABASE alt ON CLUSTER query_and_merge "
+        "ENGINE = Replicated('/clickhouse/databases/alt', 's1', '{replica}')"
+    )
+    create_database(node2, "alt", "r2")
+    node1.query(
+        "CREATE DICTIONARY alt.d (k UInt64, v String) PRIMARY KEY k "
+        "SOURCE(CLICKHOUSE(QUERY 'SELECT number AS k, toString(number) AS v FROM numbers(100)')) "
+        "LIFETIME(0) LAYOUT(FLAT())"
+    )
+    node1.query(
+        "CREATE TABLE alt.t (k UInt64, a UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k "
+        "SETTINGS disk = 's3', merges_executor = 'service', min_bytes_for_wide_part = 0"
+    )
+    for node in [node2, worker]:
+        node.query("SYSTEM SYNC DATABASE REPLICA alt")
+    node1.query("INSERT INTO alt.t SELECT number, number FROM numbers(10)")
+
+    # Every reader uses the new metadata when the query returns. The worker converts the parts.
+    everywhere = {"alter_sync": 2, "mutations_sync": 1, "replication_wait_for_inactive_replica_timeout": 300}
+    columns = (
+        "SELECT groupArray(name || ' ' || type) FROM "
+        "(SELECT name, type FROM system.columns WHERE database = 'alt' AND table = 't' ORDER BY position)"
+    )
+    node1.query("ALTER TABLE alt.t MODIFY COLUMN a String", settings=everywhere)
+    for node in [node1, node2, worker]:
+        assert node.query(columns) == "['k UInt64','a String']\n", node.name
+    node2.query("ALTER TABLE alt.t ADD COLUMN b UInt64 DEFAULT k + 1", settings=everywhere)
+    for node in [node1, node2, worker]:
+        assert node.query(columns) == "['k UInt64','a String','b UInt64']\n", node.name
+    node2.query("INSERT INTO alt.t (k, a) VALUES (10, 'ten')")
+    assert node2.query("SELECT count(), sum(b), max(a) FROM alt.t") == "11\t66\tten\n"
+    mutated_parts = (
+        "SELECT count() FROM system.part_log WHERE database = 'alt' AND table = 't' AND event_type = 'MutatePart'"
+    )
+    for node, expected in [(worker, "1\n"), (node1, "0\n"), (node2, "0\n")]:
+        assert_eq_with_retry(
+            node, f"SYSTEM FLUSH LOGS part_log; {mutated_parts}", expected, retry_count=120, sleep_time=0.5
+        )
+
+    # `node2` is down during an `ALTER` and starts with the old definition on its disk. A node that is down has no reader
+    # registration to wait for.
+    node2.stop_clickhouse()
+    node1.query(
+        "ALTER TABLE alt.t ADD COLUMN v String DEFAULT dictGet('alt.d', 'v', k), RENAME COLUMN b TO c, "
+        "MODIFY COMMENT 'altered'",
+        settings={"alter_sync": 1, "mutations_sync": 1},
+    )
+    node2.start_clickhouse()
+    new_columns = "['k UInt64','a String','c UInt64','v String']\n"
+    assert_eq_with_retry(node2, columns, new_columns, retry_count=120, sleep_time=0.5)
+    show_create = node1.query("SHOW CREATE TABLE alt.t")
+    assert "altered" in show_create
+    assert node2.query("SHOW CREATE TABLE alt.t") == show_create
+    assert_eq_with_retry(
+        node2, "SELECT count(), sum(c), max(v) FROM alt.t", "11\t66\t9\n", retry_count=120, sleep_time=0.5
+    )
+
+    # It rewrote the definition on its disk, and registered the new dependency: the next start needs no Keeper for them.
+    dependencies = (
+        "SELECT loading_dependencies_table FROM system.tables WHERE database = 'alt' AND name = 't'"
+    )
+    assert_eq_with_retry(node2, dependencies, "['d']\n", retry_count=120, sleep_time=0.5)
+    uuid = table_uuid(node2, "alt", "t")
+    cached_definition = f"/var/lib/clickhouse/shared_catalog/metadata_cache/{uuid}.sql"
+    assert "altered" in node2.exec_in_container(["cat", cached_definition])
+    with PartitionManager() as pm:
+        pm.drop_instance_zk_connections(node2, action="REJECT --reject-with tcp-reset")
+        node2.restart_clickhouse()
+        assert node2.query(columns) == new_columns
+        assert node2.query(dependencies) == "['d']\n"
+    assert_eq_with_retry(
+        node2, "SELECT count(), sum(c), max(v) FROM alt.t", "11\t66\t9\n", retry_count=120, sleep_time=0.5
+    )
+    assert_eq_with_retry(
+        node2,
+        "SELECT is_readonly FROM system.database_replicas WHERE database = 'alt'",
+        "0\n",
+        retry_count=120,
+        sleep_time=0.5,
+    )
+
+    node2.query("DROP DATABASE alt SYNC")
+    node1.query("DROP TABLE alt.t SYNC")
+    node1.query("DROP DATABASE alt ON CLUSTER query_and_merge SYNC")
+
+
+def test_alter_on_cluster_is_refused_by_hosts(started_cluster):
+    # The initiator does not have the table, so it cannot tell that the engine refuses `ON CLUSTER`; the host that has the
+    # table does.
+    node1.query("CREATE DATABASE on_cluster ON CLUSTER query_and_merge ENGINE = Atomic")
+    node1.query(
+        "CREATE TABLE on_cluster.t ON CLUSTER query_and_merge (k UInt64, a UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k "
+        "SETTINGS disk = 's3', enable_block_number_column = 1, enable_block_offset_column = 1"
+    )
+    node1.query("INSERT INTO on_cluster.t VALUES (1, 0)")
+    uuid = table_uuid(node1, "on_cluster", "t")
+    log = f"{CATALOG_ROOT}/tables/{uuid}/log"
+    zk = cluster.get_kazoo_client("zoo1")
+    entries = len(zk.get_children(log))
+    node1.query("DETACH TABLE on_cluster.t PERMANENTLY")
+
+    for query in [
+        "ALTER TABLE on_cluster.t ON CLUSTER query_and_merge ADD COLUMN b UInt8",
+        "ALTER TABLE on_cluster.t ON CLUSTER query_and_merge UPDATE a = a + 1 WHERE 1",
+        "UPDATE on_cluster.t ON CLUSTER query_and_merge SET a = a + 1 WHERE 1",
+    ]:
+        answer = node1.query(query, settings={"distributed_ddl_output_mode": "never_throw"})
+        assert "is in effect on every node already" in answer, (query, answer)
+    assert len(zk.get_children(log)) == entries
+
+    node1.query("ATTACH TABLE on_cluster.t")
+    node1.query("DROP DATABASE on_cluster ON CLUSTER query_and_merge SYNC")

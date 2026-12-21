@@ -81,6 +81,10 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
 - `_after` for `M-ALTER`, `M-MUTATION`: the fence version moved; the re-issued `multi` fails on the guard, and the
   committer resolves "applied" by `commit_id`, not by retrying the DDL a second time (no duplicated `MUTATION` entry:
   finding F1 of the review record).
+- `scmt_alter_after_basis` (P, `P2.7`): `M-ALTER` pauses after its basis is taken; another node commits an `ALTER`, or a
+  mutation if the paused one changes the layout. The paused commit fails on `T/metadata` or `T/mutation_fence` and is
+  validated and planned on the new metadata (`06315_scmt_alter_concurrency`). `_before` and `_after` of `M-ALTER`:
+  `06316_scmt_alter_keeper_faults`.
 - `_after` for `M-DETACH` with a pending patch: I-PATCH is not bypassed by the re-issue.
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`

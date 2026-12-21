@@ -1,6 +1,7 @@
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
+#include <Storages/MergeTree/SharedCatalog/AlterCommit.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
@@ -327,6 +328,48 @@ struct SchedulerEnv
     {
         const auto result = MutationCommit(mutationRequest(commands, partition_filter), getter(), *tailer, [](const CatalogState &) {}, 5).run();
         EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return result;
+    }
+
+    /// `M-ALTER` with a plan that appends `suffix` to the metadata of the basis.
+    AlterCommit alterCommit(CatalogLogTailer & with_tailer, const String & suffix, bool layout_changing, const String & conversion = "",
+        size_t * plans = nullptr) const
+    {
+        AlterCommitRequest request
+        {
+            .table_root = paths.root,
+            .issuer_node = registry->nodeId(),
+            .issuer_incarnation = registry->incarnation(),
+            .commit_id = UUIDHelpers::generateV4(),
+        };
+        const auto plan = [=](const CatalogState & state) -> std::optional<AlterPlan>
+        {
+            if (plans)
+                ++*plans;
+            return AlterPlan{.metadata = state.metadata() + suffix, .layout_changing = layout_changing, .conversion_commands = conversion};
+        };
+        return AlterCommit(std::move(request), getter(), with_tailer, plan, /*max_retries=*/ 5);
+    }
+
+    AlterCommitResult alter(const String & suffix, bool layout_changing, const String & conversion = "")
+    {
+        const auto result = alterCommit(*tailer, suffix, layout_changing, conversion).run();
+        EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return result;
+    }
+
+    /// The versions of `T/metadata`, `T/layout_version` and `T/mutation_fence`, which the applied state must have too.
+    std::array<UInt64, 3> alterVersions() const
+    {
+        std::array<UInt64, 3> result{};
+        for (size_t i = 0; const auto & path : {paths.metadata(), paths.layoutVersion(), paths.mutationFence()})
+        {
+            Coordination::Stat stat;
+            harness.writer_zk->get(path, &stat);
+            result[i++] = static_cast<UInt64>(stat.version);
+        }
+        const auto state = tailer->stateSnapshot();
+        EXPECT_EQ(result, (std::array<UInt64, 3>{state.metadataVersion(), state.layoutVersion(), state.mutationFenceVersion()}));
         return result;
     }
 
@@ -1835,6 +1878,162 @@ TEST(SharedCatalogMergeMutations, ConcurrentMutationsAreOrdered)
     EXPECT_GT(loser.position, winner.position);
     EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
     EXPECT_EQ(env.tailer->mutations().pending.size(), 2u);
+    EXPECT_EQ(env.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+    env.assertCleanCatalog();
+}
+
+using AlterVersions = std::array<UInt64, 3>;
+
+/// `M-ALTER` (protocol section 7.10, work item `P2.7`): a metadata-only `ALTER` moves only the version of the metadata, so no
+/// insert, merge or mutation conflicts with it; a layout-changing one also moves the layout version and the mutation fence,
+/// and is a mutation if it has conversion commands.
+TEST(SharedCatalogAlterCommit, MetadataOnlyLayoutChangingAndConversion)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    const String initial = env.tailer->stateSnapshot().metadata();
+    ASSERT_EQ(env.alterVersions(), (AlterVersions{0, 0, 0}));
+
+    size_t entries = env.logEntries();
+    const auto metadata_only = env.alter(" COMMENT", /*layout_changing=*/ false);
+    EXPECT_TRUE(metadata_only.committed);
+    EXPECT_FALSE(metadata_only.layout_changing);
+    EXPECT_EQ(metadata_only.metadata_version, 1u);
+    EXPECT_EQ(metadata_only.attempts, 1u);
+    EXPECT_EQ(env.logEntries(), entries + 1);
+    EXPECT_EQ(env.alterVersions(), (AlterVersions{1, 0, 0}));
+    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " COMMENT");
+
+    const auto layout_changing = env.alter(" COLUMN", /*layout_changing=*/ true);
+    EXPECT_TRUE(layout_changing.layout_changing);
+    EXPECT_FALSE(layout_changing.has_conversion);
+    EXPECT_EQ(env.alterVersions(), (AlterVersions{2, 1, 1}));
+    EXPECT_TRUE(env.tailer->mutations().pending.empty());
+
+    const auto conversion = env.alter(" TYPE", /*layout_changing=*/ true, "MODIFY COLUMN k UInt32");
+    EXPECT_TRUE(conversion.has_conversion);
+    EXPECT_EQ(env.alterVersions(), (AlterVersions{3, 2, 2}));
+    {
+        const auto mutations = env.tailer->mutations();
+        ASSERT_EQ(mutations.pending.size(), 1u);
+        const auto & mutation = mutations.pending.begin()->second;
+        EXPECT_EQ(mutation.version, conversion.mutationVersion());
+        EXPECT_EQ(mutation.commands, "MODIFY COLUMN k UInt32");
+        EXPECT_TRUE(mutation.is_conversion);
+    }
+
+    /// Nothing to change: no group is committed.
+    entries = env.logEntries();
+    const auto unchanged = env.alter("", /*layout_changing=*/ false);
+    EXPECT_FALSE(unchanged.committed);
+    EXPECT_EQ(unchanged.metadata_version, 3u);
+    EXPECT_EQ(env.logEntries(), entries);
+
+    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " COMMENT COLUMN TYPE");
+    EXPECT_EQ(env.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+    env.assertCleanCatalog();
+}
+
+/// The outcome after a lost request and a lost response (protocol section 3.6). The plan appends to the metadata, so an
+/// `ALTER` applied twice would be seen.
+TEST(SharedCatalogAlterCommit, UnknownOutcome)
+{
+    SchedulerEnv env;
+    const String initial = env.tailer->stateSnapshot().metadata();
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+
+    for (const bool layout_changing : {false, true})
+    {
+        const auto before = env.alterVersions();
+        size_t entries = env.logEntries();
+        FailPointInjection::enableFailPoint("scmt_m_alter_before");
+        const auto lost_request = env.alter(" x", layout_changing);
+        EXPECT_EQ(lost_request.unknown_outcomes, 1u);
+        EXPECT_FALSE(lost_request.resolved_by_log);
+        EXPECT_EQ(env.logEntries(), entries + 1);
+
+        entries = env.logEntries();
+        FailPointInjection::enableFailPoint("scmt_m_alter_after");
+        const auto lost_response = env.alter(" y", layout_changing);
+        EXPECT_EQ(lost_response.unknown_outcomes, 1u);
+        EXPECT_TRUE(lost_response.resolved_by_log);
+        EXPECT_TRUE(lost_response.committed);
+        EXPECT_EQ(lost_response.metadata_version, before[0] + 2);
+        EXPECT_EQ(lost_response.position, *env.tailer->appliedPosition());
+        EXPECT_EQ(env.logEntries(), entries + 1);
+
+        const UInt64 moved = layout_changing ? 2 : 0;
+        EXPECT_EQ(env.alterVersions(), (AlterVersions{before[0] + 2, before[1] + moved, before[2] + moved}));
+    }
+    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " x y x y");
+    env.assertCleanCatalog();
+}
+
+/// A commit between the basis and the `multi`: an `ALTER` conflicts with another one and with a mutation, whose fence version
+/// its header records, and not with an insert. It is then planned again on the new metadata, and neither change is lost.
+TEST(SharedCatalogAlterCommit, ConflictsArePlannedAgain)
+{
+    SchedulerEnv env;
+    env.insertPart("a1", "1");
+    const String initial = env.tailer->stateSnapshot().metadata();
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+    auto other_tailer = std::make_unique<CatalogLogTailer>(env.paths, [&]() { return env.harness.newSession().first; });
+    ASSERT_EQ(other_tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+    const auto run = [&](const String & suffix, bool layout_changing, const std::function<void()> & concurrent) -> std::pair<AlterCommitResult, size_t>
+    {
+        size_t plans = 0;
+        std::atomic<bool> returned = false;
+        FailPointInjection::enableFailPoint("scmt_alter_after_basis");
+        auto paused = std::async(std::launch::async, [&]
+        {
+            /// If the `ALTER` ends without pausing (e.g. an exception before its basis), disabling the failpoint wakes
+            /// `waitForPause`, so that the test fails instead of hanging.
+            SCOPE_EXIT({
+                returned = true;
+                FailPointInjection::disableFailPoint("scmt_alter_after_basis");
+            });
+            return env.alterCommit(*other_tailer, suffix, layout_changing, "", &plans).run();
+        });
+        FailPointInjection::waitForPause("scmt_alter_after_basis");
+        if (returned)
+            return {paused.get(), plans};
+        {
+            /// Resumed also when `concurrent` throws: the destructor of `paused` waits for the paused thread.
+            SCOPE_EXIT({ FailPointInjection::notifyFailPoint("scmt_alter_after_basis"); });
+            concurrent();
+        }
+        const auto result = paused.get();
+        EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return {result, plans};
+    };
+
+    {
+        const auto [result, plans] = run(" b", /*layout_changing=*/ false, [&] { env.alter(" a", /*layout_changing=*/ false); });
+        EXPECT_EQ(result.new_bases, 1u);
+        EXPECT_EQ(plans, 2u);
+        EXPECT_EQ(env.alterVersions(), (AlterVersions{2, 0, 0}));
+    }
+    {
+        const auto [result, plans] = run(" c", /*layout_changing=*/ true, [&] { env.mutate(); });
+        EXPECT_EQ(result.new_bases, 1u);
+        EXPECT_EQ(plans, 2u);
+        EXPECT_EQ(env.alterVersions(), (AlterVersions{3, 1, 2}));
+    }
+    {
+        const auto [result, plans] = run(" d", /*layout_changing=*/ false, [&] { env.mutate(); });
+        EXPECT_EQ(result.new_bases, 1u);
+        EXPECT_EQ(plans, 2u);
+        EXPECT_EQ(env.alterVersions(), (AlterVersions{4, 1, 3}));
+    }
+    for (const bool layout_changing : {false, true})
+    {
+        const auto [result, plans] = run(layout_changing ? " f" : " e", layout_changing, [&] { env.insertPart(layout_changing ? "a3" : "a2", "1"); });
+        EXPECT_EQ(result.new_bases, 0u);
+        EXPECT_EQ(plans, 1u);
+    }
+    EXPECT_EQ(env.alterVersions(), (AlterVersions{6, 2, 4}));
+    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " a b c d e f");
     EXPECT_EQ(env.tailer->stateSnapshot().skippedGroupsCount(), 0u);
     env.assertCleanCatalog();
 }

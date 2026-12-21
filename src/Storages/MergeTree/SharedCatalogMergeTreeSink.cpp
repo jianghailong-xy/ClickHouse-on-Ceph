@@ -188,6 +188,13 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot insert",
                 storage.getStorageID().getNameForLogs(), static_cast<int>(tailer.status()));
 
+        /// The commit checks that the layout version is still that of the basis, so the parts must be written with the metadata
+        /// of it. After a concurrent `ALTER` the header of the insert no longer matches the table: only the client can retry.
+        if (const UInt64 layout = storage.layoutVersionOf(*metadata_snapshot); layout != basis->layout_version)
+            throw Exception(ErrorCodes::ABORTED,
+                "A layout-changing ALTER of table {} was applied after the INSERT took the metadata of the table (layout version {}, now {}); "
+                "retry the INSERT", storage.getStorageID().getNameForLogs(), layout, basis->layout_version);
+
         const auto & settings = context->getSettingsRef();
         auto faulty_zookeeper = node.getZooKeeperWithFaultInjection(context, "SharedCatalogMergeTreeSink", log, /*is_insert=*/ true);
         InsertCommit::ZooKeeperGetter get_zookeeper = [faulty_zookeeper, catalog_node = storage.catalog_node]

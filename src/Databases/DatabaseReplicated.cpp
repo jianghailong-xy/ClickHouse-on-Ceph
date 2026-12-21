@@ -3345,17 +3345,12 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
         if (is_keeper_map_table(query_ptr) && !alter->isSettingsOrCommentAlter())
             return false;
 
-        /// A mutation of a `SharedCatalogMergeTree` table is one group in its shared catalog, committed by the replica that
-        /// runs the query, for the parts of every replica and shard (`M-MUTATION`, work item `P2.6`). Executed by each replica,
-        /// `UPDATE c = c + 1` would be applied as many times as there are replicas. A statement that also has commands which
-        /// change the metadata goes through the database.
+        /// Every `ALTER` of a `SharedCatalogMergeTree` table is one group in its shared catalog, committed by the replica that
+        /// runs the query, for every replica and shard: the metadata (`M-ALTER`, work item `P2.7`), a mutation (`M-MUTATION`,
+        /// `P2.6`), a drop. Executed by each replica, `UPDATE c = c + 1` would be applied as many times as there are replicas,
+        /// and `ADD COLUMN` would fail on all but one. The statement the database stores is a stub that no `ALTER` changes.
         if (is_shared_catalog_table(query_ptr))
-            return !std::ranges::all_of(alter->command_list->children, [](const ASTPtr & child)
-            {
-                const auto * command = child->as<ASTAlterCommand>();
-                return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command)
-                    && MutationCommand::parse(*command);
-            });
+            return false;
 
         if (has_many_shards() || !is_replicated_table(query_ptr))
             return true;

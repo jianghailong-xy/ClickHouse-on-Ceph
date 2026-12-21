@@ -1,0 +1,14 @@
+-- the outcome of M-ALTER is unknown: metadata-only, a change of the layout, a conversion
+triggered: 1, versions: 1 0 0
+triggered: 1, versions: 2 1 1
+triggered: 1, versions: 3 2 2
+10	45	55	String
+triggered: 1, versions: 4 2 2
+triggered: 1, versions: 5 3 3
+triggered: 1, versions: 6 4 4
+10	45	65	UInt64
+2	1
+-- concurrent ALTERs with random Keeper faults
+metadata versions: 30
+15	1	UInt16
+10	50	50	50

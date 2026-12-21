@@ -59,6 +59,7 @@
 #include <Common/quoteString.h>
 #include <Common/randomSeed.h>
 
+#include <algorithm>
 #include <ranges>
 #include <vector>
 
@@ -1789,6 +1790,33 @@ bool AlterCommand::isCommentAlter() const
     return false;
 }
 
+bool AlterCommand::isMetadataOnly(const std::function<bool(const String & setting_name)> & is_safe_setting) const
+{
+    /// An allow-list: a type that is not named here, also one added later, changes the layout.
+    switch (type)
+    {
+        case COMMENT_TABLE:
+        case COMMENT_COLUMN:
+        /// With `materialize_ttl_after_modify` the command also needs a mutation, which makes the `ALTER` change the layout.
+        case MODIFY_TTL:
+        /// Parts without the new index, projection or statistics are read without it.
+        case ADD_INDEX:
+        case ADD_PROJECTION:
+        case ADD_STATISTICS:
+        case ADD_CONSTRAINT:
+        case DROP_CONSTRAINT:
+            return true;
+        case MODIFY_COLUMN:
+            return isCommentAlter() && !add_enum_values && to_remove == RemoveProperty::NO_PROPERTY;
+        case MODIFY_SETTING:
+        case RESET_SETTING:
+            return std::ranges::all_of(settings_changes, [&](const SettingChange & change) { return is_safe_setting(change.name); })
+                && std::ranges::all_of(settings_resets, is_safe_setting);
+        default:
+            return false;
+    }
+}
+
 bool AlterCommand::isTTLAlter(const StorageInMemoryMetadata & metadata) const
 {
     if (type == MODIFY_TTL)
@@ -2975,6 +3003,11 @@ void AlterCommands::applySettingsCommands(SettingsChanges & changes) const
 bool AlterCommands::isCommentAlter() const
 {
     return std::all_of(begin(), end(), [](const AlterCommand & c) { return c.isCommentAlter(); });
+}
+
+bool AlterCommands::isMetadataOnly(const std::function<bool(const String & setting_name)> & is_safe_setting) const
+{
+    return std::ranges::all_of(*this, [&](const AlterCommand & command) { return command.ignore || command.isMetadataOnly(is_safe_setting); });
 }
 
 static MutationCommand createMaterializeTTLCommand()

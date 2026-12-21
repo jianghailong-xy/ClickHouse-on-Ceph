@@ -24,6 +24,7 @@ namespace Setting
 
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int SCMT_TABLE_NOT_SERVED;
 }
 
@@ -169,6 +170,17 @@ bool isSharedCatalogTable(const StoragePtr & table)
 {
     return dynamic_cast<const StorageSharedCatalogTableStub *>(table.get())
         || castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip);
+}
+
+void rejectOnClusterForSharedCatalogTable(const StoragePtr & table, const String & cluster, const ContextPtr & context)
+{
+    const bool on_cluster
+        = !cluster.empty() || (context->isDDLOrOnClusterInternal() && !context->getClientInfo().is_replicated_database_internal);
+    if (on_cluster && table && isSharedCatalogTable(table))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`ON CLUSTER` is not supported for an `ALTER`, `DELETE` or `UPDATE` of table {} with the engine {}: the change is committed to the "
+            "shared catalog of the table and is in effect on every node already. Run the query on one node without `ON CLUSTER`",
+            table->getStorageID().getNameForLogs(), table->getName());
 }
 
 }

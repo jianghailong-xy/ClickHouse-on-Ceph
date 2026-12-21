@@ -92,4 +92,10 @@ private:
 /// is known; the stand-in of `lazy_load_tables` is loaded to find out.
 bool isSharedCatalogTable(const StoragePtr & table);
 
+/// Throws if an `ALTER`, `DELETE` or `UPDATE` of `table` (which may be null) is distributed with `ON CLUSTER`, on the initiator
+/// (`cluster` is not empty) and on a host that executes the query of another initiator, which may not have the table (work
+/// item `P2.7`, design section 9.2): the one group in the shared catalog is in effect on every node, and every host would
+/// commit one more.
+void rejectOnClusterForSharedCatalogTable(const StoragePtr & table, const String & cluster, const ContextPtr & context);
+
 }

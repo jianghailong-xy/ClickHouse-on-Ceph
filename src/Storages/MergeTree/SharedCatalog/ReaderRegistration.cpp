@@ -242,7 +242,8 @@ ReaderRegistration::ReaderRegistration(
     CatalogLogTailer & tailer_,
     SnapshotLoader snapshot_loader_,
     ReaderRegistrationSettings settings_,
-    BucketMapEpochGetter bucket_map_epoch_)
+    BucketMapEpochGetter bucket_map_epoch_,
+    AppliedLimitGetter applied_limit_)
     : paths(std::move(paths_))
     , node_id(std::move(node_id_))
     , incarnation(incarnation_)
@@ -251,11 +252,18 @@ ReaderRegistration::ReaderRegistration(
     , snapshot_loader(std::move(snapshot_loader_))
     , settings(settings_)
     , bucket_map_epoch(std::move(bucket_map_epoch_))
+    , applied_limit(std::move(applied_limit_))
     , log(getLogger("ReaderRegistration"))
 {
 }
 
 ReaderRegistration::~ReaderRegistration() = default;
+
+UInt64 ReaderRegistration::publishableApplied(UInt64 position) const
+{
+    const auto limit = applied_limit ? applied_limit() : std::nullopt;
+    return limit ? std::min(position, *limit) : position;
+}
 
 void ReaderRegistration::setWakeCallback(std::function<void()> wake)
 {
@@ -511,7 +519,9 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
         }
 
         ReaderPositions positions;
-        positions.applied = applied_position;
+        /// Never below the truncated part of the log, which the node does not need whatever metadata it uses: `T/snapshot`
+        /// is checked against `truncated_below` by this `multi` (I-T1).
+        positions.applied = std::max(publishableApplied(applied_position), pointer.truncated_below > 0 ? pointer.truncated_below - 1 : 0);
         positions.pinned = std::max(applied_position, horizon.position);
         positions.bucket_map_epoch = bucket_map_epoch ? bucket_map_epoch() : 0;
 
@@ -973,7 +983,7 @@ std::optional<ReaderRegistration::PendingUpdate> ReaderRegistration::pendingUpda
 
     const auto actual_applied = tailer.appliedPosition();
     ReaderPositions positions;
-    positions.applied = std::max(last_written->applied, actual_applied.value_or(0));
+    positions.applied = std::max(last_written->applied, publishableApplied(actual_applied.value_or(0)));
 
     if (current_phase == ReaderPhase::Gated)
     {
