@@ -713,7 +713,6 @@
 02792_drop_projection_lwd  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 02796_projection_date_filter_on_view  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 02800_transform_alter  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
-02801_backup_native_copy  # [P5.5 | backup-native-copy] backups of SharedCatalogMergeTree copy the data through the server: no native copy in S3 yet
 02810_async_insert_dedup_replicated_collapsing  # [P1.10 | async-insert] async insert multi-hash deduplication is deferred to work item P1.10
 02813_optimize_lazy_materialization  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 02832_alter_delete_indexes_projections  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
@@ -2195,7 +2194,7 @@
 05305_json_shared_typed_paths_scale  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05306_json_shared_typed_paths_uncompressed_cache  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 05314_ttl_merge_keeps_rows_without_rows_ttl_info  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
-05315_blob_storage_log_copy_event  # [P5.5 | backup-native-copy] backups of SharedCatalogMergeTree copy the data through the server: no native copy in S3 yet
+05315_blob_storage_log_copy_event  # [non-goal | manifest-part-storage] finds the source objects in system.remote_data_paths, which lists only objects of disk metadata files; SharedCatalogMergeTree names its objects in part manifests (the Copy events themselves pass)
 05315_forbid_drop_column_referenced_by_mv_index_hint  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05315_low_cardinality_subcolumn_mutation_lazy_stream  # [P2.6 | mutations] Mutations are not yet supported by SharedCatalogMergeTree (work item P2.6)
 05315_plain_rewritable_part_removal_without_copies  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -2503,7 +2502,6 @@
 05618_zero_copy_compatible_mode_hardlinks  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05619_alter_through_alias_add_enum_values_implicit_numbers  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05619_reattach_tables_before_query_refreshable_view  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
-05620_backup_s3_native_copy_out_of_range_jitter  # [P5.5 | backup-native-copy] backups of SharedCatalogMergeTree copy the data through the server: no native copy in S3 yet
 05620_lazy_materialization_for_join_projection  # [P2.7 | alter] ALTER is not yet implemented for SharedCatalogMergeTree (work item P2.7)
 05620_merge_subcolumn_of_child_without_subcolumns  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05620_s3queue_ordered_migrate_from_one_bucket  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
