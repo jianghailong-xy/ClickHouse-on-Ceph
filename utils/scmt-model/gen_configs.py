@@ -530,6 +530,117 @@ witness("w_bmap_conflict", "bucket_map", "WitBmapConflict", "a rebalance fails o
 witness("w_boot_race", "boot", "WitBootRace", "the second M-BOOTSTRAP finds the cluster bootstrapped")
 witness("w_live_stale_node", "live_stale", "WitStaleNode", "a late registration creates a node of a closed session")
 
+# --- The restore commit and in-place backups (P5.5): module SCMTBackup.tla. ---
+BALL = ["InvBkNoDeleteReachable", "InvBkBatchOnce", "InvBkNoCommitAfterAbandon", "InvBkRestoreBasis", "InvBkOutcome",
+        "InvBkActiveKept", "InvBkTracked", "InvBkLeaderTerms", "InvBkNoViolation"]
+B = {}
+
+def bcfg(name, on, about, nb=2, terms=1, lost=1, bugs=(), expect="pass", invariants=BALL, prop=None):
+    B[name] = dict(on=list(on), about=about, nb=nb, terms=terms, lost=lost, bugs=list(bugs), expect=expect,
+                   invariants=list(invariants), prop=prop)
+
+def bmutant(name, base, bug, expect, about):
+    b = B[base]
+    bcfg(name, b["on"], "mutant of configuration %s: %s" % (base, about), b["nb"], b["terms"], b["lost"], [bug], expect,
+         b["invariants"] if b["prop"] else [expect], b["prop"])
+
+def bwitness(name, base, wit, about):
+    b = B[base]
+    bcfg(name, b["on"], "reachability in configuration %s: %s" % (base, about), b["nb"], b["terms"], b["lost"], (), wit,
+         [wit])
+
+bcfg("bk_create", ["backup", "giveup", "srcdrop", "purge"],
+     "an in-place backup of a table that is dropped and purged at any time, its owner abandoned, giving up, or stopping "
+     "at every step, two lost answers: M-OP-PIN, M-OP-REF, M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, M-OP-FINISH, "
+     "M-OP-ABANDON-OWN, and GC's deletion of an unfinished backup", lost=2)
+bcfg("bk_restore", ["restore", "user", "srcdrop"],
+     "a restore in two batches (M-OP-START, M-INTENT, M-RESTORE-ATTACH, M-OP-FINISH) against the user deleting the backup, "
+     "the drop of the source, and GC abandoning the restore or a blobset of it at every step, a lost answer")
+bcfg("bk_restore_basis", ["restore", "dstdrop", "alter"],
+     "a restore in two batches against DROP PARTITION and a layout-changing ALTER of the target, two lost answers", lost=2)
+bcfg("bk_restore_fresh", ["restore", "fresh"],
+     "a restore whose owner writes a batch again with a new blobset and new part UUIDs after an unknown outcome (more than "
+     "the protocol allows), two lost answers: the batch guard alone keeps a batch from being committed twice", lost=2)
+bcfg("bk_delete", ["user", "srcdrop", "purge"],
+     "the user deleting an active backup and stopping at every step, two GC leaders losing their fence, the source dropped "
+     "and purged, two lost answers: M-BACKUP-DELETE, M-BACKUP-RELEASE, M-BACKUP-FINISH", terms=3, lost=2)
+bcfg("bk_all", ["backup", "restore", "user", "srcdrop"],
+     "creation, restore, and deletion of one backup together, with a GC leader losing its fence and a lost answer", nb=1,
+     terms=2)
+LIVE = "liveness, with fairness of the current GC leader only: once a backup is being deleted, its references and record go "\
+       "away, and in the end no blobset is left that no part and no active backup refers to"
+bcfg("bk_live_create", ["backup", "giveup", "srcdrop", "purge"], LIVE + " (creation)", nb=1, prop="LBkReleased")
+bcfg("bk_live_restore", ["restore", "user", "srcdrop"], LIVE + " (restore)", nb=1, prop="LBkReleased")
+bcfg("bk_live_delete", ["user", "srcdrop", "purge"], LIVE + " (deletion, a GC leader losing its fence)", terms=2,
+     prop="LBkReleased")
+STOPS = "every behaviour stops changing, so the liveness properties are not vacuous"
+for b in ["create", "restore", "delete"]:
+    bcfg("bk_stops_" + b, B["bk_live_" + b]["on"], STOPS + " (%s)" % b, B["bk_live_" + b]["nb"], B["bk_live_" + b]["terms"],
+         prop="LBkStops")
+
+# Pre-fix forms: bugs that this model found in the protocol of P5.5 (protocol specification 14).
+bmutant("f_bk_activate", "bk_create", "ACTIVATE_BY_RECORD", "InvBkOutcome",
+        "pre-fix: a lost M-BACKUP-ACTIVATE is resolved by the operation's record alone; GC abandoned the committed operation "
+        "meanwhile, so the BACKUP query fails and leaves an active backup that nobody deletes")
+bmutant("f_bk_pin", "bk_create", "PIN_SAME_ID", "InvBkTracked",
+        "pre-fix protocol, M-OP-PIN is written again with the same operation ID after an unknown outcome and a changed "
+        "gc_horizon: a late M-GC-OP-CLEANUP of the first record removes the second one, and GC cannot find the backup")
+bmutant("f_bk_start", "bk_restore_basis", "START_SAME_ID", "InvBkNoCommitAfterAbandon",
+        "pre-fix: a lost M-OP-START is re-issued with the same operation ID; its late copy creates the record again after GC "
+        "abandoned and removed it, and the zombie restore commits a batch")
+bmutant("f_bk_finish", "bk_create", "FINISH_ONLY", "InvBkNoViolation",
+        "pre-fix: M-OP-FINISH right after M-BACKUP-ACTIVATE; a late copy of M-OP-REF created a converted batch again, so it "
+        "fails with ZNOTEMPTY")
+
+bmutant("mut_bk_no_backup_ref", "bk_create", "NO_BACKUP_REF", "InvBkNoDeleteReachable",
+        "M-OP-BACKUP-CONVERT does not create refs/backup-<id>: GC deletes the blobsets of an active backup")
+bmutant("mut_bk_no_source_ref", "bk_restore", "RESTORE_NO_SOURCE_REF", "InvBkNoDeleteReachable",
+        "a restored part does not reference the blobsets of its source: GC deletes them after the backup is deleted")
+bmutant("mut_bk_no_batch_guard", "bk_restore_fresh", "NO_BATCH_GUARD", "InvBkBatchOnce",
+        "M-RESTORE-ATTACH without the batch guard: a batch is committed twice")
+bmutant("mut_bk_restore_any_version", "bk_restore", "RESTORE_ANY_VERSION", "InvBkNoCommitAfterAbandon",
+        "the batch guard sets the restore record with any version: a zombie restore commits after GC abandoned it")
+bmutant("mut_bk_activate_any_version", "bk_create", "ACTIVATE_ANY_VERSION", "InvBkNoCommitAfterAbandon",
+        "M-BACKUP-ACTIVATE sets the operation record with any version: a backup is activated after GC abandoned it")
+bmutant("mut_bk_no_fence_check", "bk_restore_basis", "RESTORE_NO_FENCE_CHECK", "InvBkRestoreBasis",
+        "M-RESTORE-ATTACH without FENCE-CHECK: restored parts appear after a DROP PARTITION committed during the restore")
+bmutant("mut_bk_no_layout_check", "bk_restore_basis", "RESTORE_NO_LAYOUT_CHECK", "InvBkRestoreBasis",
+        "M-RESTORE-ATTACH without LAYOUT-CHECK: restored parts appear after a layout-changing ALTER")
+bmutant("mut_bk_no_resolve", "bk_restore", "NO_RESOLVE", "InvBkOutcome",
+        "a lost answer of M-RESTORE-ATTACH is taken as not applied")
+bmutant("mut_bk_gc_deletes_active", "bk_create", "GC_DELETES_ACTIVE", "InvBkActiveKept",
+        "GC deletes the backup of an abandoned operation whatever its state: an active backup is lost")
+bmutant("mut_bk_release_no_record", "bk_delete", "RELEASE_NO_RECORD", "InvBkTracked",
+        "M-BACKUP-RELEASE without R/gc/released: nothing leads GC to the released blobsets")
+bmutant("mut_bk_released_too_early", "bk_delete", "RELEASED_TOO_EARLY", "InvBkTracked",
+        "M-GC-RELEASED before the blobsets are referenced or deleted completely")
+bmutant("mut_bk_convert_no_batch", "bk_create", "CONVERT_NO_BATCH", "InvBkTracked",
+        "M-OP-BACKUP-CONVERT without the batch of the backup: nothing leads its deletion to the reference")
+bmutant("mut_bk_cleanup_record_first", "bk_create", "CLEANUP_RECORD_FIRST", "InvBkTracked",
+        "M-GC-OP-CLEANUP removes the operation record before the writing backup is deleted: nothing leads GC to the backup")
+bmutant("mut_bk_no_gc_fence", "bk_delete", "NO_GC_FENCE", "InvBkLeaderTerms",
+        "GC's writes without GC-FENCE: a zombie leader writes after a newer one")
+bmutant("mut_bk_no_backup_check", "bk_restore", "RESTORE_NO_BACKUP_CHECK", "InvBkNoViolation",
+        "M-RESTORE-ATTACH without the check of the backup: it refers to a blobset that is deleted (ZNONODE, R3)")
+bmutant("mut_bk_convert_no_check", "bk_create", "CONVERT_NO_CHECK", "InvBkNoViolation",
+        "M-OP-BACKUP-CONVERT without the check of the operation record: it races GC's cleanup")
+bmutant("mut_bk_no_completion", "bk_live_delete", "GC_NO_COMPLETION", "liveness",
+        "GC does not continue a deletion that the user started and did not finish")
+bmutant("mut_bk_live_no_record", "bk_live_delete", "RELEASE_NO_RECORD", "liveness",
+        "M-BACKUP-RELEASE without R/gc/released: the blobsets of a deleted backup stay forever")
+
+bwitness("w_bk_active", "bk_create", "WitBkActive", "a backup becomes active")
+bwitness("w_bk_abandoned", "bk_create", "WitBkAbandoned", "GC deletes the backup of an abandoned operation completely")
+bwitness("w_bk_committed_abandoned", "bk_create", "WitBkCommittedAbandoned",
+         "GC abandons the committed operation of an active backup, which stays active")
+bwitness("w_bk_restored", "bk_restore", "WitBkRestored", "a restore commits both batches")
+bwitness("w_bk_restore_partial", "bk_restore", "WitBkRestorePartial",
+         "a restore stops after its first batch because the backup was deleted")
+bwitness("w_bk_restore_fenced", "bk_restore_basis", "WitBkRestoreFenced", "a restore fails after a DROP PARTITION")
+bwitness("w_bk_completed", "bk_delete", "WitBkCompleted", "GC writes, and the deletion that the user started is completed")
+bwitness("w_bk_purged", "bk_delete", "WitBkPurged", "the source is purged completely under an active backup")
+bwitness("w_bk_destroyed", "bk_delete", "WitBkDestroyed", "a blobset that outlived its source is deleted after the backup")
+
 MC = '''---- MODULE MC_{name} ----
 \\* Configuration "{name}" of the catalog protocol model, generated by gen_configs.py: {about}.
 EXTENDS SCMT
@@ -575,6 +686,26 @@ NEXT Next
 CONSTRAINT StateConstraint
 INVARIANTS
 {invariants}'''
+MCB = '''---- MODULE MC_{name} ----
+\\* Configuration "{name}" of the model of backups and restores, generated by gen_configs.py: {about}.
+EXTENDS SCMTBackup
+MCOn == {{{on}}}
+MCBugs == {{{bugs}}}
+====
+'''
+CFGB = '''\\* Configuration "{name}", generated by gen_configs.py.  Expected result: {expect}.
+CONSTANTS
+  NB = {nb}
+  Terms = {terms}
+  MaxLost = {lost}
+  On <- MCOn
+  Bugs <- MCBugs
+{spec}
+'''
+SAFETYB = '''INIT Init
+NEXT Next
+INVARIANTS
+{invariants}'''
 # A temporal property: the state space is finite without the constraint, which TLC would treat as a deadlock.
 LIVENESS = '''SPECIFICATION LSpec
 PROPERTY {prop}'''
@@ -604,6 +735,14 @@ def main():
             f.write(CFG.format(name=name, expect=c["expect"], lost=c["lost"], retries=c["retries"], maxlog=c["maxlog"],
                                spec=spec))
         tsv.append("%s\t%s\t%s" % (name, c["expect"], c["about"]))
+    for name, b in B.items():
+        with open(os.path.join(HERE, "MC_%s.tla" % name), "w") as f:
+            f.write(MCB.format(name=name, about=b["about"], on=", ".join(map(q, b["on"])), bugs=", ".join(map(q, b["bugs"]))))
+        spec = (LIVENESS.format(prop=b["prop"]) if b["prop"]
+                else SAFETYB.format(invariants="\n".join("  " + i for i in b["invariants"])))
+        with open(os.path.join(HERE, "MC_%s.cfg" % name), "w") as f:
+            f.write(CFGB.format(name=name, expect=b["expect"], nb=b["nb"], terms=b["terms"], lost=b["lost"], spec=spec))
+        tsv.append("%s\t%s\t%s" % (name, b["expect"], b["about"]))
     with open(os.path.join(HERE, "configs.tsv"), "w") as f:
         f.write("\n".join(tsv) + "\n")
 
