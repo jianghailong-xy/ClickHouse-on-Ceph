@@ -77,6 +77,7 @@
 namespace DB::FailPoints
 {
     extern const char scmt_merge_executor_idle[];
+    extern const char scmt_before_remove_outdated_parts[];
 }
 
 namespace ProfileEvents
@@ -1006,6 +1007,8 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
 void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
 {
+    /// After the parts are outdated and before they leave memory, so a test can see who still holds them.
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_before_remove_outdated_parts);
     /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
     removeOldPartsFromMemory(/*force=*/ true);
     if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}, {DataPartKind::Regular, DataPartKind::Patch}).empty())
@@ -1591,6 +1594,10 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
             "The drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
             getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
     syncWorkingSet();
+    /// `syncWorkingSet` is a no-op when the background working-set task already moved the position. That task drops
+    /// its mutex before `removeOutdatedPartsAfterSync`, so the statement would otherwise return while the outdated
+    /// parts are still in memory. Remove them on this thread before the statement returns.
+    removeOutdatedPartsAfterSync();
 
     if (!range)
         return;

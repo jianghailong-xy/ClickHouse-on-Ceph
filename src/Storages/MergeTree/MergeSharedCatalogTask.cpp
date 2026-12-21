@@ -122,6 +122,9 @@ MergeSharedCatalogTask::MergeSharedCatalogTask(
     for (const auto & item : future_part->parts)
         priority.value += item->getBytesOnDisk();
 
+    source_part_holds.track(future_part->parts, "MergeSharedCatalogTask source");
+    source_part_holds.track(future_part->patch_parts, "MergeSharedCatalogTask patch");
+
     task_context = createTaskContext();
     thread_group = ThreadGroup::createForMergeMutate(task_context, std::move(query_thread_group_));
 

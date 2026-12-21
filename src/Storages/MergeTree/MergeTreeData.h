@@ -27,6 +27,7 @@
 #include <Storages/MergeTree/MergeTreeMutationStatus.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/PartHoldRegistry.h>
 #include <Storages/MergeTree/SharedPartColumns.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreePartsMover.h>
@@ -767,6 +768,10 @@ public:
         // shared_ptr because lifetime is as long as some query still reading it
         // const because we are sharing across multiple queries, we cannot have things mutating this.
         RangesInDataPartsPtr parts;
+
+        /// Registered after `parts`, destroyed before it (members are destroyed in reverse order), so
+        /// `grabOldParts` can name this snapshot while its `shared_ptr`s are still alive.
+        PartHoldTokens part_holds;
 
         MutationsSnapshotPtr mutations_snapshot;
 
@@ -2094,6 +2099,8 @@ protected:
     mutable DataPartsVectorPtr shared_parts_list;
     /// Same as above, but this time caching a copy of RangesInDataParts
     mutable RangesInDataPartsPtr shared_ranges_in_parts;
+    /// Names the two caches above while they keep `shared_ptr`s to parts. Cleared with them.
+    mutable PartHoldTokens shared_parts_holds;
 
     /// Mutex for critical sections which alter set of parts
     /// It is like truncate, drop/detach partition
