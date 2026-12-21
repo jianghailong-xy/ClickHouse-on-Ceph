@@ -18,6 +18,9 @@ A TLA+ model of the catalog protocol specified in `design/clickhouse-on-ceph-pro
   `M-BUCKET-MAP`, and operations across tables and Keeper clusters. With it every write of the specification and every
   adversary of design section 10 is modelled; "Coverage" maps them, and the Keeper writes of the implementation, to the
   model, and states the bounds.
+- The restore commit and in-place backups (`P5.5`), in a module of their own, `SCMTBackup.tla`: see
+  ["The restore commit and in-place backups"](#the-restore-commit-and-in-place-backups). Everything between here and
+  that section is about `SCMT.tla`.
 
 Why TLA+ and not P: the protocol is a set of atomic Keeper `multi`s over a shared state, which is exactly a TLA+ action
 each; TLC explores every interleaving of a bounded configuration exhaustively, and needs only Java (P needs .NET,
@@ -43,6 +46,7 @@ took 96 minutes with 8 workers on a shared build machine, most of it in the `upd
 |------|---------|
 | `KeeperMulti.tla` | ClickHouse Keeper as the protocol relies on it (specification section 2): the `multi` interpreter |
 | `SCMT.tla` | the logs and applied states of the tables, the operation list of every write, the committers, GC and its leader elections, readers, operation owners, schedulers and workers, the node registry, Keeper backups and restores, the adversaries, the invariants, the reachability witnesses |
+| `SCMTBackup.tla` | the writes of `P5.5`: creation, restore in batches, deletion, and completion by GC of an in-place backup |
 | `gen_configs.py` | the table of configurations; generates `MC_<name>.tla`, `MC_<name>.cfg`, and `configs.tsv` (all committed) |
 | `run.sh` | the one command that checks everything |
 
@@ -822,6 +826,113 @@ section 14 looks (a stricter threshold for journal objects without a blobset nod
 writers produce). The model deletes an orphan at once; the protocol waits for `orphan_grace` (24 hours by default) and
 latches when the orphans exceed `orphan_max_fraction`, which narrows the window without closing it.
 
+## The restore commit and in-place backups
+
+`SCMTBackup.tla` models the Keeper writes of `P5.5`; specification section 9.8 maps its actions to the operation lists.
+`SCMT.tla` has an earlier form of the same writes (configuration `backup`): one restore batch without a blobset of its
+own and without `FENCE-CHECK`, and no lost answers. For these writes `SCMTBackup.tla` supersedes it. It is a separate
+module because the logs, readers and committers of `SCMT.tla` would make the state space too large to finish.
+
+The state is one source table with `NB` parts, one blobset each; one in-place backup of them; a target table with a log,
+one range fence and `layout_version`; the owner of the backup, the owner of a restore in `NB` batches, the user who deletes
+the backup, and GC in leader terms `1..Terms`. The adversaries are:
+
+- **Lost answers.** Every write of every actor, also of GC and of the user, can lose its answer, `MaxLost` times in a
+  behaviour. The request can be applied at any later time or never (K12), and the actor resolves the outcome by section 3.7.
+- **A GC leader that loses its fence.** Any earlier term can go on writing beside the current one.
+- **Abandonment at every step.** GC can declare the owner of the backup or of the restore dead at any time, and the owner
+  goes on as a zombie; every actor can also stop for good at every step. `giveup` lets the owner abandon the backup itself.
+- **The source is dropped** (`srcdrop`) and purged (`purge`) at any time.
+- **The target changes** during the restore: `DROP PARTITION` (`dstdrop`), a layout-changing `ALTER` (`alter`).
+- `user` deletes the backup. `fresh` lets a restore write a batch again with a new blobset and new part UUIDs after an
+  unknown outcome, which the specification forbids; it shows that the guard of the batch is enough on its own.
+
+Without `backup`, a behaviour starts with an `active` backup.
+
+| Invariant | Checks |
+|-----------|--------|
+| `InvBkNoDeleteReachable` | no deleted blobset is read by a part of a catalog, listed by an `active` backup, or referenced by a running backup |
+| `InvBkBatchOnce` | a batch of a restore is committed at most once |
+| `InvBkNoCommitAfterAbandon` | no batch and no activation applies after the abandonment of its operation (I-OP) |
+| `InvBkRestoreBasis` | no restored part appears after a drop or a layout change that was committed during the restore |
+| `InvBkOutcome` | what a `BACKUP` or `RESTORE` reports is true; a `BACKUP` that failed leaves no `active` backup |
+| `InvBkActiveKept` | only its user deletes an `active` backup |
+| `InvBkTracked` | GC can find every reference, blobset and `writing` backup that has to be released |
+| `InvBkLeaderTerms` | no write of an earlier GC leader applies after one of a later leader |
+| `InvBkNoViolation` | nobody meets a failure that the specification calls a violation |
+| `LBkReleased` (liveness) | a backup in state `deleting` goes away with its references, and in the end every blobset is gone or in use |
+
+`LBkReleased` assumes only that the current GC leader goes on. It is stated with "GC is idle again and again" instead of
+weak fairness, because TLC evaluates `ENABLED` of a `multi` in time exponential in its length. The two are the same here,
+because every behaviour stops changing, which the configurations `bk_stops_*` check (`LBkStops`).
+
+### Results of the backup model
+
+Run of 2026-12-22 at commit `d20d58eea86` with TLC 2.19: all 43 configurations gave the expected result. The state space of
+every configuration below was explored completely, with no violation. "Lost" is `MaxLost`, "Terms" the GC leader terms.
+
+| Configuration | Switches | `NB` | Terms | Lost | Distinct states | Depth | Seconds |
+|---------------|----------|------|-------|------|-----------------|-------|---------|
+| `bk_create` | `backup`, `giveup`, `srcdrop`, `purge` | 2 | 1 | 2 | 4,974,082 | 32 | 241 |
+| `bk_restore` | `restore`, `user`, `srcdrop` | 2 | 1 | 1 | 834,638 | 29 | 88 |
+| `bk_restore_basis` | `restore`, `dstdrop`, `alter` | 2 | 1 | 2 | 2,656,375 | 28 | 186 |
+| `bk_restore_fresh` | `restore`, `fresh` | 2 | 1 | 2 | 60,402 | 24 | 11 |
+| `bk_delete` | `user`, `srcdrop`, `purge` | 2 | 3 | 2 | 8,106,867 | 23 | 486 |
+| `bk_all` | `backup`, `restore`, `user`, `srcdrop` | 1 | 2 | 1 | 1,571,298 | 31 | 130 |
+| `bk_live_create` | `backup`, `giveup`, `srcdrop`, `purge` | 1 | 1 | 1 | 13,962 | 21 | 7 |
+| `bk_live_restore` | `restore`, `user`, `srcdrop` | 1 | 1 | 1 | 41,129 | 23 | 14 |
+| `bk_live_delete` | `user`, `srcdrop`, `purge` | 2 | 2 | 1 | 125,907 | 20 | 52 |
+
+`bk_stops_create`, `bk_stops_restore` and `bk_stops_delete` have the state spaces of the `bk_live_*` configurations. The times
+are with five configurations at once on a shared machine. To run several at a time:
+
+```
+printf '%s\n' bk_create bk_restore bk_delete | xargs -P 3 -n 1 utils/scmt-model/run.sh
+```
+
+Every invariant is violated by at least one of these. The first four are forms that the specification had, and that this
+model found to be wrong (specification section 14); the others leave out one part of a write:
+
+| Configuration | Change | Violated |
+|---------------|--------|----------|
+| `f_bk_activate` | an unknown outcome of `M-BACKUP-ACTIVATE` is resolved by the operation's record alone | `InvBkOutcome` |
+| `f_bk_pin` | `M-OP-PIN` is written again with the same operation ID after an unknown outcome and a changed `gc_horizon` | `InvBkTracked` |
+| `f_bk_start` | a lost `M-OP-START` is re-issued with the same operation ID | `InvBkNoCommitAfterAbandon` |
+| `f_bk_finish` | `M-OP-FINISH` directly after `M-BACKUP-ACTIVATE` | `InvBkNoViolation` |
+| `mut_bk_no_backup_ref` | `M-OP-BACKUP-CONVERT` does not create `refs/backup-<id>` | `InvBkNoDeleteReachable` |
+| `mut_bk_no_source_ref` | a restored part does not reference the blobsets of its source | `InvBkNoDeleteReachable` |
+| `mut_bk_no_batch_guard` | `M-RESTORE-ATTACH` without the guard of the batch | `InvBkBatchOnce` |
+| `mut_bk_restore_any_version` | the guard of the batch with any version | `InvBkNoCommitAfterAbandon` |
+| `mut_bk_activate_any_version` | `M-BACKUP-ACTIVATE` sets the operation's record with any version | `InvBkNoCommitAfterAbandon` |
+| `mut_bk_no_fence_check` | `M-RESTORE-ATTACH` without `FENCE-CHECK` | `InvBkRestoreBasis` |
+| `mut_bk_no_layout_check` | `M-RESTORE-ATTACH` without `LAYOUT-CHECK` | `InvBkRestoreBasis` |
+| `mut_bk_no_resolve` | a lost answer of `M-RESTORE-ATTACH` is taken as not applied | `InvBkOutcome` |
+| `mut_bk_gc_deletes_active` | GC deletes the `active` backup of an abandoned operation | `InvBkActiveKept` |
+| `mut_bk_release_no_record` | `M-BACKUP-RELEASE` without `R/gc/released` | `InvBkTracked` |
+| `mut_bk_released_too_early` | `M-GC-RELEASED` before the blobsets are referenced again or gone | `InvBkTracked` |
+| `mut_bk_convert_no_batch` | `M-OP-BACKUP-CONVERT` without the batch of the backup | `InvBkTracked` |
+| `mut_bk_cleanup_record_first` | GC removes the operation's record before its `writing` backup | `InvBkTracked` |
+| `mut_bk_no_gc_fence` | writes of GC without `GC-FENCE` | `InvBkLeaderTerms` |
+| `mut_bk_no_backup_check` | `M-RESTORE-ATTACH` without the check of the backup | `InvBkNoViolation` |
+| `mut_bk_convert_no_check` | `M-OP-BACKUP-CONVERT` without the check of the operation | `InvBkNoViolation` |
+| `mut_bk_no_completion` | GC does not continue a deletion that the user started | `LBkReleased` |
+| `mut_bk_live_no_record` | `M-BACKUP-RELEASE` without `R/gc/released`, liveness | `LBkReleased` |
+
+The witnesses show that the interesting cases are reached: `w_bk_active`, `w_bk_abandoned`, `w_bk_committed_abandoned`, `w_bk_restored`, `w_bk_restore_partial`, `w_bk_restore_fenced`, `w_bk_completed`, `w_bk_purged`, `w_bk_destroyed`.
+
+### Bounds and abstractions of the backup model
+
+- One backup, one restore at a time, two parts and two batches (one in `bk_all`, `bk_live_create` and `bk_live_restore`), one
+  blobset per part and per batch. The adversaries are split over the configurations; `bk_all` combines creation, restore and
+  deletion with one blobset. With every adversary at once
+  the runs were stopped before they finished.
+- An owner whose `M-OP-PIN` ends without a usable operation ID stops. A new pin with new IDs is a new behaviour of the model.
+- The horizon of the source has two positions, before and after the drop of its parts. How it is computed from pins, readers
+  and snapshots is in `SCMT.tla` (`gc`, `reader`, `trunc`).
+- The self-cleanup of a live owner (8.3) is the abandonment by GC, which can happen at any time.
+- Objects, manifests and the files at the backup's destination are not modelled, nor are copying backups
+  (`M-ATTACH-COPY`).
+
 ## Coverage
 
 ### Writes of the specification
@@ -832,7 +943,7 @@ why nothing is lost:
 
 - the time of `M-GC-CLOCK` and every hygiene timeout (K10): GC acts at any time instead;
 - the batching of `M-READER-UPDATE` (10.4.1): one update per step, the same for safety;
-- copying backups: the two sides of `op_copy`, without a check of their own;
+- copying backups: the two sides of `op_copy`, without a check of their own (in-place backups: `SCMTBackup.tla`);
 - assignments of whole-part TTL drops and of the removal of obsolete patch parts: their assignment removal is
   `M-MERGE`'s, their commit `M-PART-DROP`'s;
 - resigning a leader: it removes the candidate, as a session loss does;
