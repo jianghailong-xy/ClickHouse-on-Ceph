@@ -244,7 +244,7 @@ copy impossible (by re-issuing the write, or by a change of the guarded node).
 | `M-RELEASE`, `M-ABANDON-OWN` | the blobset's `v0` | Read the blobset: `abandoned` means applied (or GC abandoned it: done either way); `committed` means the commit applied (section 3.6). |
 | `M-OP-PIN` | `create` of a new operation ID; the same-value `set` of `T_s/gc_horizon` | Read the record: it exists means applied. Otherwise re-issue the identical write until its outcome is known: it succeeds; or it fails on the `create` because the lost one applied; or it fails on a same-value `set` whose version moved, or on the check of `T_s/log`. In the last two cases the lost one cannot apply any more, but it may have applied before, and GC may have abandoned the operation and removed its records. So the issuer never uses the operation ID again: it starts with a new one, and an in-place backup, whose record is named after the `BACKUP` query, fails. An issuer that no longer wants the operation ends a record that exists with `M-OP-ABANDON-OWN`. |
 | `M-OP-START` | none: GC can remove the record, and then the `create` succeeds again | Do not retry with the same operation ID: start again with a new one, as for `M-INTENT`. A lost record that is created later is an operation the process does not track, and its self-cleanup abandons it (section 8.3). |
-| `M-OP-REF`, `M-OP-BACKUP-CONVERT` | the operation's version; creates and removes are repeated as `create-if-absent` and as removals of what still exists | Re-issue in that form. |
+| `M-OP-REF`, `M-OP-BACKUP-CONVERT` | the operation's version; creates and removes are repeated as `create-if-absent` and as removals of what still exists | Re-issue in that form. While the operation's version is unchanged, the batch of the backup tells whether `M-OP-BACKUP-CONVERT` applied: it exists means applied, even if a late `M-OP-REF` created the operation's batch again (section 9.7). |
 | `M-BACKUP-ACTIVATE` | the operation's version | Read the operation's record: `committed` at `w + 1` means applied; unchanged means re-issue. Otherwise GC abandoned the operation, before the write or after it (section 9.6 also abandons a `committed` operation), and the operation's record cannot tell which: read `R/backups/<id>`. `active` means applied, and the `BACKUP` succeeds; anything else means not applied, and it never will be. |
 | `M-OP-DONE`, `M-OP-ABANDON-OWN`, `M-BACKUP-DELETE` | the record's version | Read the record: the new state with the version we would have written means applied; a different state means someone else (GC) changed it. A `ZBADVERSION` on re-issue is resolved the same way, never by assuming that GC abandoned the operation. |
 | `M-OP-RELEASE`, `M-OP-FINISH`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH`, `M-GC-OP-CLEANUP` | removals; the release record (section 8.7) is created only once | Read what still exists and re-issue for that. |
@@ -2071,8 +2071,8 @@ For the model (`P0.2`–`P0.4`):
   process per record, as before, and owners are judged by the record (section 8.4).
 
 Found by the model of the restore commit and of in-place backups (`P5.5` follow-up, 2026-12-22, section 9.8). The rules
-above are corrected; none of the corrections weakens a check. **The implementation still has the earlier rules**, which the
-configurations named here keep:
+above are corrected, and the implementation follows them (`MultiStepOperation`, gtests `LostOperationAnswers.*`); none of the
+corrections weakens a check. The configurations named here keep the earlier rules:
 
 - `M-BACKUP-ACTIVATE` was resolved by the operation's record alone. If it applied, its answer was lost, and GC abandoned the
   `committed` operation of a dead or silent owner, the `BACKUP` query reported a failure, and an `active` backup stayed that
@@ -2087,6 +2087,9 @@ configurations named here keep:
 - `M-OP-FINISH` followed `M-BACKUP-ACTIVATE` directly, and failed when a late copy of `M-OP-REF` had created a converted batch
   again (`f_bk_finish`). The backup is `active` and GC would clean the operation up, but section 9.5 calls the failure a
   violation. Section 9.7 now releases such batches first.
+- Found by reading the implementation, not by the model: a lost answer of `M-OP-BACKUP-CONVERT` was resolved by the operation's
+  batch, which a late copy of `M-OP-REF` can create again. The re-issues then failed on the batch of the backup until the
+  retries were used up, and the `BACKUP` failed. Section 3.7 now goes by the batch of the backup.
 - Section 9.6 did not say that GC deletes a `writing` backup before it removes the operation's record. The implementation
   does so; the other order leaves the backup behind (`mut_bk_cleanup_record_first`).
 

@@ -1714,6 +1714,22 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in the `P5.5` follow-up (lost Keeper answers in `MultiStepOperation`, 2026-12-22)
+
+- **The implementation follows the corrected rules** of protocol sections 3.7, 9.2, 9.4 and 9.7, which the model in the entry
+  below found:
+  - `MultiStepOperation::activateBackup` reads the backup's record if GC abandoned the operation: `active` means that the
+    `BACKUP` succeeded.
+  - `start` and `pin` never write new values with an operation ID whose write may have applied. They continue with a new ID,
+    which is tracked before it is sent, and ask for a self-cleanup, which abandons the record of the old one. The pin of an
+    in-place backup, whose record is named after the `BACKUP` query, fails with the retryable `ABORTED` instead.
+  - `activateBackup` releases the batches that a late copy of `M-OP-REF` created again, and then finishes the operation.
+- **One more bug**, found by reading the code: such a batch also made `convertToBackup` use up its retries when the answer of
+  `M-OP-BACKUP-CONVERT` was lost. The batch of the backup now tells whether the conversion applied (protocol section 3.7).
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon are unchanged.
+- **Verification.** Gtests `LostOperationAnswers.*` lose the answer of each write and let GC abandon the operation, or a copy
+  of the write apply late, before the owner looks.
+
 ### Changes in the `P5.5` follow-up (model of the restore commit and of in-place backups, 2026-12-22)
 
 - **Model.** `utils/scmt-model/SCMTBackup.tla` covers the Keeper writes of `P5.5`; protocol section 9.8 maps its actions to
@@ -1721,8 +1737,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Four rules of the protocol were wrong** and are corrected in protocol sections 3.7, 9.2, 9.4 and 9.7: an operation ID is
   never written again after an unknown outcome (`M-OP-START`, and `M-OP-PIN` whose re-issue failed on `gc_horizon`); a lost
   `M-BACKUP-ACTIVATE` is resolved by the backup's record when GC abandoned the operation; and batches that a late `M-OP-REF`
-  created again are released before `M-OP-FINISH`. Protocol section 14 has the scenarios. The implementation does not
-  follow the corrected rules yet.
+  created again are released before `M-OP-FINISH`. Protocol section 14 has the scenarios.
 - **No check was weakened.** The corrections change what an owner does after a lost answer. Commit checks, fences, the
   `refs` rule (R1) and the GC horizon are unchanged.
 
