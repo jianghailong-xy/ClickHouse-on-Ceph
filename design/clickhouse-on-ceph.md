@@ -1722,10 +1722,11 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Record of a backup.** It has the UUID and the ID of the `BACKUP` query, by which the user names it, instead of the
   destination, which can hold credentials.
 - **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
-- **Verification.** Gtests `CatalogBackup.*` and `SharedCatalogAttachCommit.*`; the stateless tests `06318_scmt_backup_restore`,
+- **Verification.** Gtests `CatalogBackup.*` and `SharedCatalogAttachCommit.*`; the stateless tests `06325_scmt_backup_restore`,
   `06319_scmt_backup_restore_replicated_database`, `06320_scmt_backup_refused`, `06321_scmt_backup_in_place`,
   `06322_scmt_backup_restore_keeper_faults`, `06323_scmt_backup_restore_concurrency`, which write to a
-  `local_blob_storage` disk. The restore of broken parts as detached ones is left to `P5.3`.
+  `local_blob_storage` disk. The `Backup` database engine reads a copying backup.
+  The TLA+ models do not cover the new writes yet, and backups to S3 copy through the server; both have follow-up tasks. The restore of broken parts as detached ones is left to `P5.3`.
 
 ### Changes in `P2.7` (catalog-authoritative `ALTER`, 2026-12-21)
 
