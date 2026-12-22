@@ -9,6 +9,7 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+#include <Common/quoteString.h>
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Defines.h>
 #include <Core/Settings.h>
@@ -269,6 +270,27 @@ std::optional<SharedCatalog::AlterPlan> StorageSharedCatalogMergeTree::planAlter
     }
 }
 
+void StorageSharedCatalogMergeTree::checkSortingKeyColumnsAreKept(
+    const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata) const
+{
+    if (merging_params.mode == MergingParams::Ordinary)
+        return;
+
+    /// Rows that differ only in a removed column get equal keys. A part merged with the old key has a non-zero level, so `FINAL`
+    /// and the merges would trust it to have no such rows and would not collapse them. The level is in the catalog record of the
+    /// part, and an `ALTER` does not change the records.
+    const auto new_columns = new_metadata.getSortingKeyColumns();
+    for (const auto & column : old_metadata.getSortingKeyColumns())
+    {
+        if (!std::ranges::contains(new_columns, column))
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Cannot remove {} from the sorting key of a {} table: the parts that were already merged with the old sorting key "
+                "can have several rows with the same new key, and `FINAL` and merges would not collapse them. "
+                "Create a new table with the wanted sorting key and copy the data into it with `INSERT SELECT`",
+                backQuote(column), getName());
+    }
+}
+
 SharedCatalog::AlterPlan StorageSharedCatalogMergeTree::planAlterOfMetadata(
     const AlterCommands & commands, const SharedCatalog::CatalogState & state, const StorageMetadataPtr & metadata_snapshot,
     const ContextPtr & query_context)
@@ -306,6 +328,7 @@ SharedCatalog::AlterPlan StorageSharedCatalogMergeTree::planAlterOfMetadata(
     prepared.apply(new_metadata, query_context, share_nested_offsets, settings_defaults.get());
     addImplicitStatistics(new_metadata.columns, getNewImplicitStatisticsTypes(new_metadata, *old_settings).first);
 
+    checkSortingKeyColumnsAreKept(*metadata_snapshot, new_metadata);
     if (!query_settings[Setting::allow_suspicious_primary_key] && sortingKeyChanged(metadata_snapshot->sorting_key, new_metadata.sorting_key))
         verifySortingKey(new_metadata.sorting_key);
     if (const auto settings_changes = new_metadata.getSettingsChanges())

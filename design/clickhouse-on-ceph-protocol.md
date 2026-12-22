@@ -455,9 +455,16 @@ there, except for detached parts. By source:
 - **another table or a copy of it** (section 9.4): the rule of upstream `MergeTreeData::getLevelForAdoptedPart`, which
   compares the merging parameters of both tables (their sorting keys have to be equal);
 - **detached parts** (section 7.6, not implemented yet): a node that applies the group takes the level from the detached
-  record, not from the part node. Upstream resets it to 0, because the part may have been merged under other semantics:
-  `ALTER ... MODIFY ORDER BY` can remove a column from the end of the sorting key. `P5.3` has to do the same for tables
-  that merge parts, and to take the level from the part node here too.
+  record, not from the part node. Upstream resets it to 0, because the part may have been merged under other semantics.
+  `P5.3` has to do the same for tables that merge parts, and to take the level from the part node here too. The rule about
+  the sorting key below does not replace the reset: the rollup rules of `Graphite` come from the server config and can
+  change while a part is detached.
+
+The level of an **active** part never changes, so no `ALTER` may make it wrong. An `ALTER ... MODIFY ORDER BY` that removes a
+column from the sorting key would: rows that differ only in that column get equal keys, also inside a part that was
+already merged. The node that plans the `ALTER` therefore refuses it before `M-ALTER`, on each basis it plans on, for every
+merging mode except `Ordinary`, which collapses nothing. Adding columns is allowed: rows with equal new keys had equal old
+keys.
 
 ### 5.2 Part node
 

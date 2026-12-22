@@ -1562,6 +1562,9 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
   table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
   `session_loss_query_grace` is read at activation, so a change is in effect from the next start of a node.
+- **Sorting key.** If merges of the table collapse or combine rows (every engine variant except `SharedCatalogMergeTree`
+  itself), `MODIFY ORDER BY` cannot remove columns from the sorting key: `FINAL` and merges trust a part with a non-zero
+  level to have no rows with equal keys, which is not true for the shorter key (protocol section 5.1).
 - Layout-changing `ALTER`s bump `layout_version` (versioned `set`, new version recorded in the header) and
   `mutation_fence` (section 9.3) in the same `multi`.
 - **Fail-closed classification.** Only an explicit allow-list of `ALTER` kinds is metadata-only: `COMMENT`,
@@ -1715,6 +1718,18 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P2.7` follow-up (`MODIFY ORDER BY` that removes columns, 2026-12-22)
+
+- **`ALTER ... MODIFY ORDER BY` that removes a column of the sorting key is refused** for the engine variants whose merges
+  collapse or combine rows. Before, a part merged with the longer key kept its non-zero level, so `FINAL` and
+  `OPTIMIZE ... FINAL` left rows with the same new key uncollapsed. The way out is a new table with the wanted key and
+  `INSERT SELECT`. `SharedCatalogMergeTree` itself still allows it, and adding columns is allowed for all variants.
+- **Fail closed, no protocol change.** Trusting the level only of parts written after the last change of the key would need
+  a version of the sorting key in the part record; the refusal can be relaxed later.
+- **The upstream engines are unchanged.** They have the same defect, which is known upstream and open:
+  https://github.com/ClickHouse/ClickHouse/issues/136284 (also https://github.com/ClickHouse/ClickHouse/issues/70667).
+- **Verification.** The stateless test `06329_scmt_modify_order_by_remove_column`.
 
 ### Changes in the `P5.5` follow-up (level of restored parts, 2026-12-22)
 
