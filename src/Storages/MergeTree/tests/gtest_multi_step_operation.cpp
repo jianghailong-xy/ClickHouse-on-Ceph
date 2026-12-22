@@ -539,7 +539,9 @@ TEST(CatalogGarbageCollector, StopEndsTheRoundAndTheNextLeaderResumes)
     const auto stats = env.gcRound();
     EXPECT_TRUE(stats.leader);
     EXPECT_EQ(stats.errors, 0u);
-    EXPECT_EQ(stats.tables_purged, 1u);
+    /// The stopped round purged the table already; the release record still names both blobsets.
+    EXPECT_EQ(stats.released_records_processed, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 2u);
     for (const auto & blobset : {first, second})
     {
         EXPECT_FALSE(env.blobExists(blobset));
