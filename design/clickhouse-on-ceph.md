@@ -1727,12 +1727,14 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 
-- **1,181 tests left the allow-list** (2,770 entries before, 1,589 after), and the phases `P2.6`, `P2.7`, and `P2.8` are gone.
+- **1,179 tests left the allow-list**, and the phases `P2.6`, `P2.7`, and `P2.8` are gone. The run of the whole suite found 86
+  tests, most of them from the upstream merges, that fail only with this engine and were not listed: 2,770 entries before, 1,677 after.
   Every remaining entry of these phases failed in a run and has the reason of its own failure: a phase that will make it pass,
   or a difference that stays (part names and block numbers, two replicas of one Keeper path, failpoints of `MergeTree`).
 - **The new phase `P5.7`** has the gaps found here that no other item owns: `table_readonly`, pruning of the partitions of a
   mutation, `affected_rows` of `system.mutations`, empty parts, times of the last TTL merges, cleanup of finished mutations,
-  prewarming of the mark cache at startup, and a few single tests.
+  prewarming of the mark cache at startup, the finalization of the parts of an `INSERT` one by one (slow with many partitions
+  on object storage), and a few single tests.
 - **An `ALTER` waits for the mutations that it cannot overtake** (section 9.2). Before, `RENAME COLUMN` over a pending mutation
   of another column lost the values of the renamed column, and `RENAME`, `DROP` and `ADD` of one name left a mutation that
   never finished.

@@ -144,7 +144,8 @@ Exit:
       abort merges) (`P2.10`: `test_long_merge_under_inserts`).
 - [x] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
       exception; `alter_sync = 2` waits on applied positions (`P2.10`: `test_alter_during_merges`; `P2.7`).
-- [ ] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list).
+- [x] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list) (`P2.11`; the
+      entries that remain need a later phase or assert internals of the other engines, each with its reason).
 - [x] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
 - [x] Any protocol deviation from P0 is reflected in the model and re-checked (`P2.9`: the table "Keeper writes of the
       implementation" in [`utils/scmt-model/README.md`](../utils/scmt-model/README.md); all 251 configurations gave the
@@ -300,7 +301,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P2.8 | Lightweight updates: patch version `2P + 1`, patch fences, `mutation_fence` and range-fence checks, recompute on conflict, range drops covering patch partitions | `src/Storages/MergeTree/PatchParts/`, `MergeTreeSinkPatch.cpp`, new sink for the engine | P2.6 | L, 3 | `sql`, `utils/lightweight_updates_stress.py` |
 | P2.9 | Model and fault-injection update for merge, mutation, `ALTER`, and patch commits | `utils/scmt-model/`, failpoints | P2.3, P2.6, P2.7, P2.8 | S, 1 | model, `sql` |
 | P2.10 | Merge service test: `kill -9` of workers and scheduler, merge longer than 10 minutes under continuous inserts, `ALTER` during merges (reuses the `P1.24` cluster module). As done: `P1.24` had not started, so this item created the module (two query nodes, two merge workers, background GC), and `P1.24` adds its tests to it | `tests/integration/test_shared_catalog/` | P2.4, P2.7 | M, 2.5 | `integration` |
-| P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates. As done: 1,181 of 2,770 entries removed; also the wait of an `ALTER` for the mutations it cannot overtake, and `SYSTEM SYNC REPLICA`; gaps without an owner moved to `P5.7` | `tests/clickhouse-test`, allow-list, `StorageSharedCatalogMergeTreeAlter.cpp`, `SystemCommandsReplication.cpp` | P2.6, P2.7, P2.8 | M, 2 | suite run |
+| P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates. As done: 1,179 of 2,770 entries removed, and 86 tests that the full suite run found added; also the wait of an `ALTER` for the mutations it cannot overtake, and `SYSTEM SYNC REPLICA`; gaps without an owner moved to `P5.7` | `tests/clickhouse-test`, allow-list, `StorageSharedCatalogMergeTreeAlter.cpp`, `SystemCommandsReplication.cpp` | P2.6, P2.7, P2.8 | M, 2 | suite run |
 
 ### P3
 
