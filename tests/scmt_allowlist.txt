@@ -452,6 +452,7 @@
 02888_attach_partition_from_different_tables  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 02888_replicated_merge_tree_creation  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 02889_parts_columns_filenames  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
+02897_alter_partition_parameters  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
 02898_parallel_replicas_progress_bar  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 02899_restore_parts_replicated_merge_tree  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02903_rmt_retriable_merge_exception  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
@@ -598,6 +599,7 @@
 03255_merge_mutation_start_entry_in_the_part_log  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03255_parallel_replicas_join_algo_and_analyzer_4  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 03257_reverse_sorting_key_zookeeper  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+03261_delayed_streams_memory  # [P5.7 | insert-delayed-streams] the parts of an INSERT are finalized one by one (max_insert_delayed_streams_for_parallel_write has no effect), so an INSERT into many partitions is slow on object storage
 03262_const_adaptive_index_granularity  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 03268_system_parts_index_granularity  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03271_parse_sparse_columns_defaults  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
@@ -715,6 +717,7 @@
 03800_use_const_adaptive_granularity_vertical_merge  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
 03801_merge_tree_on_readonly_disk  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 03803_transaction_mutation_race  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+03811_inconsistent_formatting_ttl_where_alias  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
 03820_plain_rewritable_over_another_disk_with_same_path  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 03822_attach_with_unknown_projection  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 03823_lazy_load_tables  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
@@ -777,6 +780,7 @@
 04061_pr_view_union_tables  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04062_table_readonly_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04063_table_readonly_on_cluster  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
+04065_leader_election_basic  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 04066_pr_view_non_simple_views  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04073_parallel_replicas_in_order_splits  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04074_columns_cache_correctness  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
@@ -798,6 +802,7 @@
 04146_stop_pulling_replication_log_blocks_mutations  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04148_minmax_block_number_offset_in_index_table  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 04149_minmax_block_number_partition_filtering  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+04150_drop_detached_part_like  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 04150_move_partition_inconsistent_granularity  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 04155_unique_key_delete  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 04157_unique_key_bitmap_lifecycle  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
@@ -895,6 +900,7 @@
 04338_replace_partition_no_resurrect_after_restart  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 04339_ast_fuzzer_replicated_ddl_metadata_transaction  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE are not executed through the DDL log (design section 9.2): the catalog brings the change to every node
 04339_implicit_transaction_ast_fuzzer_commit  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+04339_leader_election_rename_database  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 04340_timeseries_rename_digest_mismatch  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 04341_dynamic_mutation_variant_discr_streams  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
 04342_dynamic_mutation_dummy_placeholder_stream  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
@@ -966,6 +972,7 @@
 04627_mutation_in_partition_query_parameter_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04627_streaming_queries_unordered  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 04627_system_replicas_killed_query_keeps_no_table_reference  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+04628_lwu_patch_only_column_expired_on_merge  # [P6.1 | part-log] part_log has no merge algorithm for merges without MergeTask, or misses profile events of the task
 04628_mutation_stale_tmp_dir_reclaim  # [non-goal | manifest-part-storage] a mutation writes no tmp_mut_ directory that a restart could leave behind: SharedCatalogMergeTree uses FromManifest part storage
 04628_rmv_non_append_fresh_definition_engine_validation  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 04628_system_replicas_dots_in_names  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
@@ -1059,6 +1066,7 @@
 04873_running_concurrency_replicated_mutation  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 04887_refreshable_mv_cleanup_drop_not_ignored  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 04891_streaming_queries_watermark_simple  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+04901_dedup_stale_cache_after_drop_partition  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04907_mutation_parts_to_do_deprecated_syntax  # [non-goal | extended-syntax-required] SharedCatalogMergeTree requires extended ORDER BY / PARTITION BY syntax (no legacy positional arguments)
 04909_max_table_size_settings_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 04909_pr_plan_based_window_partition_sort  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1073,6 +1081,12 @@
 04935_text_index_lazy_alter_conversion  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 04947_modify_order_by_reverse_key_direction  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 04949_distributed_plan_runtime_filter_receiver_no_lingering  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+04952_dedup_stale_cache_after_window_rollover  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04953_dedup_vanished_node_sync_insert  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04954_dedup_vanished_node_commit_conflict  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04955_dedup_vanished_node_retry_bound  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04956_dedup_vanished_node_cache_republish  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04991_patch_join_cache_structure_mismatch  # [non-goal | manual-merge-selector] test schedules merges of given parts with SYSTEM SCHEDULE MERGE and merge_selector_algorithm = Manual
 05019_time_series_recent_samples_table  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
 05024_hypothetical_projection_ddl  # [P5.1 | projections] Projections on SharedCatalogMergeTree are deferred to work item P5.1
 05024_max_table_size_attach_partition  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
@@ -1092,6 +1106,7 @@
 05043_transactional_count_duplicate_sparsity  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05044_clear_column_materialized_by_merge  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+05045_leader_election_shared_snapshot_and_dry_run  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05045_merge_tree_analyze_indexes_unknown_optimization  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 05045_parallel_replicas_join_runtime_filter_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05046_creating_set_deduplication_abandoning_event  # [P1.10 | async-insert] async insert / multi-block deduplication behavior awaits P1.10
@@ -1151,6 +1166,7 @@
 05202_mutation_of_attached_part_with_dropped_column  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05210_materialize_ttl_of_attached_part_with_dropped_column  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05210_readonly_settings_rollback  # [P5.7 | table-readonly] the setting table_readonly is refused: there is no way yet to make a table of the catalog read-only on every node
+05211_parallel_replicas_analyze_indexes_correlated_subquery  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05211_prewhere_column_sizes_pinned_block_numbers  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05212_readonly_storage_policy_toggle_rollback  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05213_pr_plan_based_insert_select  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1236,6 +1252,7 @@
 05258_rolled_back_empty_part_not_held_by_covered_parts  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05259_mutation_of_part_without_table_columns  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05259_replace_partition_covers_outdated_parts_replicated  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05259_replicated_queue_num_tries_on_schedule_reject  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05260_streaming_queries_shared_lambda  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05260_ttl_constant_delete_where_non_uint8_condition  # [P5.2 | ttl] TTL merges, TTL infos, or recompression on SharedCatalogMergeTree await P5.2
 05272_streaming_queries_parallel_replicas_final_table_function  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
@@ -1265,6 +1282,7 @@
 05306_json_shared_typed_paths_uncompressed_cache  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 05314_ttl_merge_keeps_rows_without_rows_ttl_info  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05315_blob_storage_log_copy_event  # [non-goal | manifest-part-storage] finds the source objects in system.remote_data_paths, which lists only objects of disk metadata files; SharedCatalogMergeTree names its objects in part manifests (the Copy events themselves pass)
+05315_group_by_limit_dynamic_filter_block_dependent  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 05315_plain_rewritable_part_removal_without_copies  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05315_projection_order_by_single_element_tuple  # [P5.1 | projections] Projections on SharedCatalogMergeTree are deferred to work item P5.1
 05315_projection_unloaded_after_fetch_rebuilt  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
@@ -1275,6 +1293,7 @@
 05317_lwu_copy_patch_partition_to_another_table  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05317_sync_merges_waits_for_commit  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05318_projection_positional_arguments_remote_insert  # [non-goal | metadata-text] metadata is rebuilt from the text in the catalog without the settings of the query and with normalized expressions, as by ReplicatedMergeTree
+05319_exclude_materialize_statistics_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05320_materialize_ttl_only_drop_parts_wide  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05320_statistics_cache_prewarm  # [P5.3 | detach-attach-part] cold statistics loading after DETACH/ATTACH TABLE and prewarm assertions await P5.3
 05321_column_ttl_merge_keeps_values_without_ttl_info  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
@@ -1283,6 +1302,7 @@
 05321_transaction_rollback_forgets_insert_deduplication  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05322_hypothetical_projection_mark_type_from_table  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05323_hypothetical_projection_fixed_granularity_replica  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+05325_rename_dictionary_requires_dictionary_privileges  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
 05325_rolled_back_empty_part_of_move_partition_removed  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05330_refreshable_view_sql_security_parallel_replicas  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05331_async_insert_quota_keyed_by_address  # [P1.10 | async-insert] async insert sub-insert deduplication and block ID cleanup are deferred to P1.10
@@ -1316,6 +1336,7 @@
 05353_table_readonly_attach_partition_source  # [P5.7 | table-readonly] the setting table_readonly is refused: there is no way yet to make a table of the catalog read-only on every node
 05355_replicated_pending_mixed_partition_scopes  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05361_force_primary_key_reverse_order_time_series_view  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
+05361_streaming_queries_spilled_round_teardown  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05362_force_primary_key_reverse_order_clone_as  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05366_packed_part_spill_to_temporary_data  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05366_pr_local_plan_computed_output_condition  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1333,6 +1354,7 @@
 05394_vertical_merge_packed_part  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
 05395_vertical_merge_packed_part_empty_result  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Packed S3/local parts
 05396_merge_tree_text_index_postings  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
+05401_leader_election_unique_key_rejected  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05401_lwd_rebuild_projection_part_offset_multi_block  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05401_parallel_replicas_follower_skip_index_primary_key  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05401_positional_arguments_in_queries_analyzed_by_remote_replica  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1370,6 +1392,7 @@
 05452_refreshable_mv_subcolumn_codecs  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 05454_statistics_min_max_stale_part_type  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 05457_text_index_projection_merge_drops_edge_cases  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
+05459_leader_election_attach_as_replicated_rejected  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05459_text_index_merge_delete_only_pending_rename  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05460_text_index_merge_delete_only_positionless_source  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05480_autopr_plan_based_group_by_order_by_top_k  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1377,6 +1400,7 @@
 05480_replicated_deduplication_window_cleanup_batches  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05481_ordered_insert_sinks_zookeeper  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05483_check_all_tables_alias_access  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
+05483_s3queue_ordered_commit_order  # [P1.10 | async-insert] a part with several deduplication hashes (sub-inserts of an asynchronous insert) is refused until P1.10
 05484_hypothetical_aggregate_projection_group_limit  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 05493_join_runtime_filters_index_analysis_global_row_index  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 05493_merge_prefetch_limits  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
@@ -1393,6 +1417,8 @@
 05498_replicated_wait_for_queue_cancellable  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05498_truncate_keeps_parts_for_old_parts_lifetime  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05499_truncate_keeps_parts_for_old_parts_lifetime_transaction  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+05502_create_or_replace_view_over_table  # [non-goal | ordinary-database] SharedCatalogMergeTree needs a table UUID (Atomic or Replicated database)
+05502_create_or_replace_view_over_table_race  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
 05507_mv_source_merge_loop_executable_crash  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05507_part_move_to_shard_after_unpulled_insert  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05508_ubsan_unsigned_overflow_review_cases_6  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1407,6 +1433,8 @@
 05556_freeze_metadata_replicated_unfreeze  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05564_custom_disk_source_grant  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05564_fetch_partition_source_grant  # [P5.4 | attach-replace-move-partition] FETCH PARTITION and ATTACH PARTITION are not implemented yet for SharedCatalogMergeTree
+05565_check_table_no_keeper  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
+05565_merge_tree_optimize_final_wait_cancellable  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05565_part_move_to_shard_source_part_removed  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05568_restore_temporary_object_grants  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 05571_adaptive_write_buffer_memory_ratio_replicated_merge  # [P5.7 | merge-write-buffers] test asserts the memory of merge write buffers on a disk that this engine writes differently
@@ -1428,8 +1456,10 @@
 05618_zero_copy_compatible_mode_hardlinks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05619_reattach_tables_before_query_refreshable_view  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 05620_merge_subcolumn_of_child_without_subcolumns  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
+05620_packed_part_file_read_settings  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05620_s3queue_ordered_migrate_from_one_bucket  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05620_truncate_retry_for_temporarily_locked_part_is_cancellable  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+05621_check_constraint_set_table_access  # [non-goal | access-check-order] the statement is refused for this engine before the privilege that the test expects is checked
 05621_fresh_definition_attach_validation  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 05624_hypothetical_objects_on_temporary_table_without_grants  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 05626_running_concurrency_index_stored_definition  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1451,6 +1481,7 @@
 05813_refreshable_materialized_view_refresh_keeps_caches  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 05813_ttl_recompression_merge_timeout_after_restart  # [P5.2 | ttl] TTL merges, TTL info propagation, and recompression on SharedCatalogMergeTree await P5.2
 05814_parallel_replicas_insert_select_grouping  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
+05814_single_replica_auto_quorum_finalize  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05814_ttl_merge_timeout_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05816_query_condition_cache_part_name_reused_after_attach  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05816_streaming_queries_lazy_load_source  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
@@ -1462,18 +1493,22 @@
 05830_replicated_database_partition_command_bare_table_name  # [P5.4 | attach-replace-move-partition] MOVE PARTITION TO TABLE and REPLACE PARTITION are not implemented yet for SharedCatalogMergeTree
 05832_force_primary_key_reverse_order_drop_database_replica  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05832_projection_insert_ignores_query_settings  # [P5.1 | projections] Projections on SharedCatalogMergeTree are deferred to work item P5.1
+05836_parallel_replicas_array_join_then_join  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05836_streaming_queries_explain_substrait_rejected  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05836_unique_key_preserves_insert_order  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 05838_merge_batch_sorting_queue_row_changing_merges  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05838_merge_batch_sorting_queue_row_changing_merges_ttl  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05839_create_table_engine_before_as_table_query_settings  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
 05839_drop_database_refuses_concurrent_rename  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05839_insert_format_serialization_hints_concurrent_alter  # [non-goal | insert-retry-after-alter] an INSERT concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
 05839_replicated_database_partition_value_subquery  # [P5.4 | attach-replace-move-partition] MOVE PARTITION TO TABLE, REPLACE PARTITION, and ALTER are not implemented yet for SharedCatalogMergeTree
 05839_system_tables_owner_table  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+05840_on_cluster_partition_value_without_initiator_user  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
 05840_prewhere_subcolumn_sizes_of_parts_in_parallel  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05840_query_condition_cache_full_definition_attach_on_cluster  # [non-goal | attach-without-catalog] ATTACH TABLE with explicit UUID of a just-dropped table reuses the pre-GC catalog entry with mismatched randomized metadata (design section 5.2)
 05842_part_move_to_shard_source_part_mutated  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05843_columns_cache_killed_rename_mutation  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
+05843_leader_election_read_only_disk_rejected  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05843_wait_for_outdated_parts_is_cancellable  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05871_column_shadowing_subcolumn_keys_after_merge  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage: no Full or Packed parts, no packed skip index archive, and a uuid.txt in each part
 05871_encrypted_disk_s3_requests_like_plain  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1490,12 +1525,14 @@
 05874_column_ttl_expired_column_files_on_object_storage  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
 05874_replicated_part_fetch_events  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05875_clear_block_columns_patch_guards  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+05875_merge_rebuilds_statistics_of_dropped_column  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05875_parallel_replicas_n_way_join_global_side  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05875_refreshable_mv_replaced_temp_table  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 05876_alter_table_rewrite_parts_serialization_kind  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
 05876_async_insert_dedup_cache_disabled  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05876_backup_num_entries_checksum_generator  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05876_key_expression_collision_full_definition_attach  # [P5.3 | detach-attach-part] DETACH/ATTACH PART or table re-attach semantics await P5.3
+05876_lwu_cancel_wait_for_committing_ops  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05876_mergetree_index_size_total_restored_after_wrap  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05876_query_condition_cache_part_name_reused_after_forget_partition  # [non-goal | forget-partition] FORGET PARTITION does not apply to SharedCatalogMergeTree
 05876_remove_unused_join_unique_key  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
@@ -1512,16 +1549,27 @@
 05894_remote_database_table_name_hint_at_load  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05895_pr_allow_in_with_subquery_off  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05896_azure_disk_unlimited_unexpected_write_error_retries  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+05898_fetch_part_reports_transfer_error  # [non-goal | fetch-partition] FETCH PARTITION copies parts between ReplicatedMergeTree replicas
+05898_mutation_nested_table_lock_queued_writer  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
+05898_quorum_insert_during_drop_partition  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+05898_replace_partition_clears_quorum_last_part  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05898_unfreeze_zero_copy_auxiliary_zookeeper  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+05899_fetch_partition_fetches_covering_part_once  # [non-goal | fetch-partition] FETCH PARTITION copies parts between ReplicatedMergeTree replicas
+05899_lwu_replicated_patch_fetched_before_base_part  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05899_move_partition_to_table_auxiliary_zookeeper  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05900_transaction_log_cleanup_malformed_replica_nodes  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05902_parallel_quorum_timeout_while_sequential_quorum_pending  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05903_async_parallel_quorum_unsatisfied_insert_retry  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05904_streaming_queries_stream_settings_equality  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+05908_rmt_rejected_detach_partition_keeps_deduplication  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
+05910_attach_partition_projection_key_column_order  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05912_drop_partition_unfinished_clears_quorum_last_part  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05960_rmt_drop_partition_dedup_batch_partial_removal  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 05961_mutation_postpone_reason_for_merged_or_mutated_part  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05961_mutations_affected_rows_setting  # [P5.7 | mutation-affected-rows] affected_rows of system.mutations is not counted
 05961_replicated_partition_commands_on_readonly_replica  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05961_rmt_rejected_replace_move_partition_keeps_deduplication  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+05961_row_policy_after_exchange_during_query  # [non-goal | refreshable-mv-non-replicated-db] a refreshable materialized view without APPEND into a table of the catalog needs a Replicated database
 05962_attach_partition_from_more_granular_partition_key  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05962_pr_plan_based_subquery_compatibility  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05963_attach_partition_from_more_granular_partition_key_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
@@ -1531,6 +1579,7 @@
 05981_replicated_database_rmt_explicit_arguments_full_definition  # [non-goal | replicated-mergetree-internals] test asserts the explicit arguments of ReplicatedMergeTree in a Replicated database
 05982_streaming_parses_as_definer  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05984_insert_exchange_tables_keeps_materialized_views  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
+05995_lightweight_update_reserved_column_added_during_update  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05995_lightweight_update_reserved_column_names  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 05995_part_move_to_shard_zero_copy  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 05998_min_bytes_for_full_part_storage_on_object_storage  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1544,10 +1593,15 @@
 06004_drop_partition_keeps_parts_for_old_parts_lifetime  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 06005_drop_partition_keeps_parts_for_old_parts_lifetime_transaction  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 06016_expressions_in_ast_children  # [P5.6 | check-table] CHECK TABLE query is not yet supported for SharedCatalogMergeTree
+06016_time_series_selector_tags_one_row_per_series  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
+06017_check_table_projection_deleted_rows  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
+06017_merge_tree_deduplication_window_shrink_reattach  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
 06017_streaming_queries_read_limits  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06018_streaming_queries_watermark_columns_require_select  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06019_gcs_read_big_at_unique_key_sst  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 06020_gcs_native_read_stream_truncated_download  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+06022_alter_on_cluster_disk_cache_name_needs_named_collection_grant  # [non-goal | access-check-order] the statement is refused for this engine before the privilege that the test expects is checked
+06024_on_cluster_parameterless_disk_index_type  # [non-goal | access-check-order] the statement is refused for this engine before the privilege that the test expects is checked
 06037_encryption_header_cache_kept_after_drop_without_uuid  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06045_join_get_distributed_current_database  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06048_parallel_replicas_read_in_order_task_size  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1562,19 +1616,27 @@
 06066_streaming_queries_watermark_time_attribute_name_taken  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06069_refreshable_mv_allow_refresh  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 06069_statistics_estimator_reads_used_columns  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+06070_check_table_projection_not_repeatable  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
 06070_pr_transaction_reads_on_initiator  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 06070_streaming_queries_cursor_before_first_snapshot  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+06070_unique_key_merge_rolls_back_before_publish  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
+06071_check_table_projection_aggregates  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
+06071_distributed_plan_read_inside_transaction  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 06071_pr_insert_select_from_aggregating_view  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06071_streaming_queries_watermark_expression_rejected  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06073_leader_election_old_leaders  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
+06074_refreshable_mv_quantized_codec  # [non-goal | refreshable-mv-non-replicated-db] a refreshable materialized view without APPEND into a table of the catalog needs a Replicated database
 06074_text_index_merge_delete_only_vertical  # [P5.6 | check-table] CHECK TABLE is not yet supported for SharedCatalogMergeTree
 06076_column_shadowing_subcolumn_tuple_widened_next_to_map  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06077_text_index_merge_delete_only_collapsing_states  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 06078_text_index_merge_delete_only_replicated  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06134_restore_into_table_readonly  # [P5.7 | table-readonly] the setting table_readonly is refused: there is no way yet to make a table of the catalog read-only on every node
+06134_streaming_queries_watermark_constant_set_in  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06136_statistics_load_profile_events  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 06136_system_replication_queue_show_tables_grant  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06138_skip_index_stale_type_conversion_pairs  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
+06138_system_skip_logs_hidden_objects  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06138_transaction_own_csn_without_keeper  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 06139_column_shadowing_subcolumn_tuple_widened_next_to_json  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06139_replicated_attach_keeper_noauth_retry  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06141_part_moves_between_shards_show_tables_access  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
@@ -1584,24 +1646,49 @@
 06145_leader_election_old_leader_restart_replica  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06155_alter_modify_sample_by_select_access  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE are not executed through the DDL log (design section 9.2): the catalog brings the change to every node
 06155_create_as_masked_definition_row_policy  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
+06155_streaming_queries_text_index_tokenizer_outside_prewhere  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06158_replicated_queue_stopped_while_selecting_entry  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06163_text_index_doc_lengths_name_of_another_index  # [P5.6 | check-table] CHECK TABLE is not supported for SharedCatalogMergeTree storage
 06169_shared_storage_snapshot_in_query  # [P5.6 | snapshot-reads] intra-query shared storage snapshot reuse awaits P5.6 snapshot reads
 06169_storage_alias_partition_commands_target_grant  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 06169_system_merges_optimize_waiting_for_pool_slot  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06170_system_merges_replicated_waiting_for_pool_slot  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06182_partition_commands_refused_under_row_policy  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE are not executed through the DDL log (design section 9.2): the catalog brings the change to every node
+06185_clone_as_refused_under_row_policy  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+06186_quorum_insert_precondition_in_writing_sinks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06186_quorum_insert_retry_deduplicated_against_lost_quorum  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 06191_database_backup_recreated_reads_its_backups  # [non-goal | part-naming] test asserts the part name all_1_1_0; the data that it reads from the backups is right
 06191_hypothetical_object_lives_as_long_as_its_table  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
+06191_insert_returning_concurrent_alter  # [non-goal | retry-after-alter] an INSERT or OPTIMIZE concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
 06191_streaming_queries_tail  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+06192_pull_logs_without_get_of_log  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06198_partition_share_nested_offsets_mismatch  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 06200_refresh_of_materialized_view_with_row_policy_on_target  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 06205_rename_of_view_with_inner_table_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06206_rename_of_time_series_with_inner_tables_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06207_rename_of_dictionary_with_row_policy_on_its_name  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 06208_rename_of_view_with_time_series_inner_table_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
+06210_incremental_refreshable_mv_limit  # [non-goal | incremental-refresh-mv] an incremental refresh reads its source as a stream, which SharedCatalogMergeTree does not support
 06210_rewrite_aggregate_function_or_null  # [P4 | parallel-replicas] Query-based parallel replicas are disabled on SharedCatalogMergeTree (Code: 344)
+06210_system_parts_condition_hidden_databases  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
+06211_incremental_refreshable_mv_timeout_break  # [non-goal | incremental-refresh-mv] an incremental refresh reads its source as a stream, which SharedCatalogMergeTree does not support
+06212_streaming_queries_incremental_refreshable_mv_dependent_view  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06213_unique_key_truncate_drops_bitmap_links  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 06238_replicated_database_secondary_create_metadata_mismatch  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06251_backup_of_many_files_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06252_explain_whatif_full_report  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
+06254_backup_of_many_small_replicated_tables_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+06254_unique_key_outdated_parts_leave_the_part_set  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
 06269_named_collections_of_create_database_on_cluster  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
+06297_temporary_tables_of_other_sessions_not_reachable  # [non-goal | temporary-table-engine] temporary tables cannot be created with SharedCatalogMergeTree
+06300_encrypted_disk_empty_current_key  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+06300_part_of_an_uncommitted_transaction_is_not_moved  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+06300_vector_search_quantized_codes_parallel_replicas  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
+06301_unique_key_merge_rolls_back_after_a_move_of_its_source  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
+06314_cascades_top_n_local_limit  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
+06321_leader_election_block_numbers_not_reused  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
+06321_unique_key_unsupported_types  # [non-goal | unique-key] UNIQUE KEY clause is out of scope for SharedCatalogMergeTree (design section 1)
+06321_unknown_replication_log_entry_type  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06322_parallel_quorum_pending_while_covering_part_exists  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06323_parallel_replicas_correlated_subquery_settings  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 4061_truncate_many_dedup_blocks  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
