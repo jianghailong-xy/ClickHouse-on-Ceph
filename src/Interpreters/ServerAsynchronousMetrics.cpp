@@ -581,8 +581,6 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
 
                     // only fetch the parts which are in active state
                     auto all_parts = table_merge_tree->getDataPartsVectorForInternalUsage();
-                    PartHoldTokens part_holds;
-                    part_holds.track(all_parts, "asynchronous metrics");
 
                     for (const auto & part : all_parts)
                     {

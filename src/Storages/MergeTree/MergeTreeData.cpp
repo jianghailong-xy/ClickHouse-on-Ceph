@@ -182,7 +182,6 @@
 #include <base/getThreadId.h>
 
 #include <iterator>
-#include <list>
 #include <unordered_map>
 #include <Common/Increment.h>
 #include <base/sleep.h>
@@ -880,8 +879,6 @@ DataPartsLock::~DataPartsLock()
 {
     if (data)
     {
-        /// Before the vectors: the registry names their `shared_ptr`s, and those pointers must still be alive.
-        data->shared_parts_holds.clear();
         data->shared_parts_list.reset();
         data->shared_ranges_in_parts.reset();
     }
@@ -5473,108 +5470,6 @@ void MergeTreeData::throwBecausePartsAreNotOnDisks(const char * operation) const
         operation, getStorageID().getNameForLogs(), getName());
 }
 
-namespace
-{
-
-struct PartHoldRecord
-{
-    const char * site = nullptr;
-    String thread_name;
-    String query_id;
-};
-
-std::mutex & partHoldsMutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::unordered_map<const IMergeTreeDataPart *, std::list<PartHoldRecord>> & partHolds()
-{
-    static std::unordered_map<const IMergeTreeDataPart *, std::list<PartHoldRecord>> holds;
-    return holds;
-}
-
-}
-
-struct PartHoldToken::State
-{
-    const IMergeTreeDataPart * part = nullptr;
-    std::list<PartHoldRecord>::iterator it;
-};
-
-PartHoldToken::PartHoldToken(std::unique_ptr<State> state_) noexcept
-    : state(std::move(state_))
-{
-}
-
-PartHoldToken::PartHoldToken(PartHoldToken && other) noexcept
-    : state(std::move(other.state))
-{
-}
-
-PartHoldToken & PartHoldToken::operator=(PartHoldToken && other) noexcept
-{
-    if (this != &other)
-        state.swap(other.state);
-    return *this;
-}
-
-PartHoldToken::~PartHoldToken()
-{
-    if (!state)
-        return;
-    std::lock_guard lock(partHoldsMutex());
-    auto & holds = partHolds();
-    auto found = holds.find(state->part);
-    if (found == holds.end())
-        return;
-    found->second.erase(state->it);
-    if (found->second.empty())
-        holds.erase(found);
-}
-
-void PartHoldTokens::track(const std::vector<std::shared_ptr<const IMergeTreeDataPart>> & parts, const char * site)
-{
-    const String thread_name{toString(getThreadName())};
-    const String query_id{CurrentThread::getQueryId()};
-    for (const auto & part : parts)
-    {
-        if (!part)
-            continue;
-        auto state = std::make_unique<PartHoldToken::State>();
-        state->part = part.get();
-        {
-            std::lock_guard lock(partHoldsMutex());
-            auto & holds = partHolds()[part.get()];
-            holds.push_back(PartHoldRecord{site, thread_name, query_id});
-            state->it = std::prev(holds.end());
-        }
-        tokens.emplace_back(PartHoldToken(std::move(state)));
-    }
-}
-
-void PartHoldTokens::clear()
-{
-    tokens.clear();
-}
-
-String describePartHolds(const IMergeTreeDataPart & part)
-{
-    std::lock_guard lock(partHoldsMutex());
-    const auto found = partHolds().find(&part);
-    if (found == partHolds().end() || found->second.empty())
-        return "none registered";
-    String description;
-    for (const auto & hold : found->second)
-    {
-        if (!description.empty())
-            description += "; ";
-        description += fmt::format("{} on thread {} query_id '{}'", hold.site, hold.thread_name, hold.query_id);
-    }
-    return description;
-}
-
 size_t MergeTreeData::removeOldPartsFromMemory(bool force)
 {
     if (removesPartsFromDisks())
@@ -5655,7 +5550,11 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
     /// If the method is already called from another thread, then we don't need to do anything.
     std::unique_lock lock(grab_old_parts_mutex, std::defer_lock);
     if (!lock.try_lock())
+    {
+        if (!removesPartsFromDisks())
+            LOG_DEBUG(log, "Outdated parts stay in memory on thread {}: grabOldParts is already running", toString(getThreadName()));
         return res;
+    }
 
     /// Concurrent parts removal is disabled for "zero-copy replication" (a non-production feature),
     /// because parts removal involves hard links and concurrent hard link operations don't work correctly
@@ -5733,8 +5632,7 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
                 part->removal_state.store(DataPartRemovalState::NON_UNIQUE_OWNERSHIP, std::memory_order_relaxed);
                 if (!removesPartsFromDisks())
                     retained_outdated_parts.push_back(fmt::format(
-                        "part {} has {} references, retained by {}",
-                        part->name, part.use_count(), describePartHolds(*part)));
+                        "part {} has {} references", part->name, part.use_count()));
                 skipped_parts.push_back(part->info);
                 continue;
             }
@@ -12850,14 +12748,6 @@ MergeTreeData::getPossiblySharedVisibleDataPartsRanges(ContextPtr local_context)
                 auto parts = getDataPartsVectorForInternalUsage({DataPartState::Active}, *lock_holder);
                 shared_ranges_in_parts = std::make_shared<const RangesInDataParts>(parts);
                 shared_parts_list = std::make_shared<const DataPartsVector>(std::move(parts));
-                shared_parts_holds.clear();
-                shared_parts_holds.track(*shared_parts_list, "shared_parts_list");
-                DataPartsVector ranges;
-                ranges.reserve(shared_ranges_in_parts->size());
-                for (const auto & range : *shared_ranges_in_parts)
-                    if (range.data_part)
-                        ranges.push_back(range.data_part);
-                shared_parts_holds.track(ranges, "shared_ranges_in_parts");
             }
         }
         return std::make_tuple(shared_ranges_in_parts, shared_parts_list);
@@ -17520,15 +17410,6 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
     else
         std::tie(query_ranges, query_parts) = getPossiblySharedVisibleDataPartsRanges(query_context);
     snapshot_data->parts = query_ranges;
-    if (snapshot_data->parts)
-    {
-        DataPartsVector held;
-        held.reserve(snapshot_data->parts->size());
-        for (const auto & range : *snapshot_data->parts)
-            if (range.data_part)
-                held.push_back(range.data_part);
-        snapshot_data->part_holds.track(held, "storage snapshot");
-    }
 
     auto parts_info = getPartsSnapshotInfo(*query_parts);
 

@@ -77,7 +77,6 @@
 namespace DB::FailPoints
 {
     extern const char scmt_merge_executor_idle[];
-    extern const char scmt_before_remove_outdated_parts[];
 }
 
 namespace ProfileEvents
@@ -1007,8 +1006,6 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
 
 void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
 {
-    /// After the parts are outdated and before they leave memory, so a test can see who still holds them.
-    FailPointInjection::pauseFailPoint(FailPoints::scmt_before_remove_outdated_parts);
     /// Destroy unreferenced outdated parts immediately so their cache entries are evicted on `TRUNCATE`, `DROP`, and merges.
     removeOldPartsFromMemory(/*force=*/ true);
     if (working_set_task && !getDataPartsVectorForInternalUsage({DataPartState::Outdated}, {DataPartKind::Regular, DataPartKind::Patch}).empty())

@@ -459,8 +459,6 @@ private:
     MergeTreeData::DataPartStateVector parts_states;
     /// Keeps the parent parts of projection parts alive.
     MergeTreeData::DataPartsVector parent_parts;
-    /// Destroyed before `parts` and `parent_parts` (reverse member order) so the registry can name this source.
-    PartHoldTokens part_holds;
     size_t next_part = 0;
     /// For `RowSource::Storage`: the rows of the current storage are not appended yet.
     bool storage_rows_pending = false;
@@ -569,9 +567,6 @@ bool SystemPartsSource::nextStorage()
             }
         }
 
-        part_holds.clear();
-        part_holds.track(parts, "system.parts");
-        part_holds.track(parent_parts, "system.parts parent");
         if (!parts.empty())
             return true;
     }
@@ -579,7 +574,6 @@ bool SystemPartsSource::nextStorage()
 
 void SystemPartsSource::releaseStorage()
 {
-    part_holds.clear();
     parts.clear();
     parts_states.clear();
     parent_parts.clear();

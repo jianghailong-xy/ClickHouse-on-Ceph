@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Storages/MergeTree/IExecutableTask.h>
-#include <Storages/MergeTree/PartHoldRegistry.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTask.h>
 #include <Storages/MergeTree/MutateTask.h>
@@ -155,8 +154,6 @@ private:
     SharedCatalogMergeEntryPtr merge_entry;
     TableLockHolder table_lock_holder;
     FutureMergedMutatedPartPtr future_part;
-    /// Destroyed before `future_part` so the source parts it names are still alive.
-    PartHoldTokens source_part_holds;
     ContextPtr keeper_context;
 
     Priority priority;
