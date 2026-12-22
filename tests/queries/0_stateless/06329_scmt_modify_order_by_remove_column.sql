@@ -61,9 +61,11 @@ CREATE TABLE t_collapsing (k UInt64, g UInt64, s Int8) ENGINE = SharedCatalogCol
 PRIMARY KEY k ORDER BY (k, g) SETTINGS disk = 'local_disk_2';
 ALTER TABLE t_collapsing MODIFY ORDER BY k; -- { serverError NOT_IMPLEMENTED }
 
+-- The version is a part of the sorting key also if the key does not name it. Here it does: otherwise its position changes, and the
+-- `ALTER` is refused for that reason.
 CREATE TABLE t_versioned (k UInt64, g UInt64, s Int8, ver UInt64) ENGINE = SharedCatalogVersionedCollapsingMergeTree(s, ver)
-PRIMARY KEY k ORDER BY (k, g) SETTINGS disk = 'local_disk_2';
-ALTER TABLE t_versioned MODIFY ORDER BY k; -- { serverError NOT_IMPLEMENTED }
+PRIMARY KEY k ORDER BY (k, ver, g) SETTINGS disk = 'local_disk_2';
+ALTER TABLE t_versioned MODIFY ORDER BY (k, ver); -- { serverError NOT_IMPLEMENTED }
 
 CREATE TABLE t_graphite (Path String, Time DateTime('UTC'), Value Float64, Version UInt32, g UInt64)
 ENGINE = SharedCatalogGraphiteMergeTree('graphite_rollup')
