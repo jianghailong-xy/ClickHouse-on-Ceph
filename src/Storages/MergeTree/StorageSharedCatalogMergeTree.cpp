@@ -806,7 +806,8 @@ void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
 {
     /// `M-READER-UNREGISTER`. A shutdown for a drop does not mark the catalog `dropped`: most drops are local to the
     /// node (the recovery of a lost replica of a `Replicated` database, the drop of one replica of it), and the
-    /// catalog is shared by every node that has the table. `DROP TABLE` marks it with `markDroppedInCatalog` first.
+    /// catalog is shared by every node and database that has the table. `DROP TABLE` releases the attachment with
+    /// `markDroppedInCatalog` first; the last replica removed by `DatabaseReplicated` does it from the Keeper stubs.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::shutdown");
     if (activation_task)
         activation_task->deactivate();

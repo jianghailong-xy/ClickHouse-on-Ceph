@@ -2733,7 +2733,7 @@ void DatabaseReplicated::dropReplica(
     {
         /// It was the last replica: remove this database's attachments before removing the metadata that named them.
         dropSharedCatalogTablesOfLastReplica(
-            Context::getGlobalContextInstance(), database ? database->getDatabaseName() : "", zookeeper_name,
+            Context::getGlobalContextInstance(), database ? database->getDatabaseName() : "_", zookeeper_name,
             database_zookeeper_path, zookeeper, getLogger("DatabaseReplicated"));
         zookeeper->tryRemoveRecursive(database_zookeeper_path);
     }
