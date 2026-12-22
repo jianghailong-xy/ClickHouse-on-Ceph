@@ -72,7 +72,7 @@ String serializeGcGeneration(UInt64 generation)
     return out.str();
 }
 
-/// The fence failed, or the session is gone: the round must stop, never retry.
+/// The fence failed, the session is gone, or a stop was requested: the round must stop, never retry.
 bool isRoundEnding(const Exception & e)
 {
     return e.code() == ErrorCodes::ABORTED;
@@ -169,6 +169,10 @@ Coordination::Requests GarbageCollector::fence(const Round & round) const
 Coordination::Error GarbageCollector::fencedMulti(
     Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses_out)
 {
+    /// Every step of a round writes through here, and a round may end between any two writes.
+    if (stop_requested.load())
+        throw Exception(ErrorCodes::ABORTED, "The GC round stops before {}: this catalog node shuts down", catalogWriteName(write_id));
+
     Coordination::Requests all = fence(round);
     const size_t fence_size = all.size();
     all.insert(all.end(), ops.begin(), ops.end());
