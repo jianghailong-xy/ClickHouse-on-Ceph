@@ -7,8 +7,9 @@
 # P2.9: the writes of the merge queue with an unknown outcome (protocol sections 3.6, 8.3, 11.5; fault-injection test plan,
 # section 3.5). The failpoints `*_before` and `*_after` lose the connection before and after the `multi` is applied. The
 # scheduler does not resolve `M-ASSIGN` and `M-CANCEL`: its next round reads the queue again, and must neither assign the
-# parts of a queued merge twice nor leave a stale assignment behind. `M-CLAIM` and `M-RELEASE` are resolved by the version of
-# the assignment. In all cases the merge commits once and the queue drains.
+# parts of a queued merge twice nor leave a stale assignment behind. `M-CLAIM` is resolved by the owner in the assignment: the
+# worker keeps a claim that was applied. `M-RELEASE` is not repeated by the merge: the self-cleanup of the process finds the
+# claim that nobody uses, or finds it released. In all cases the merge commits once and the queue drains.
 
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -106,7 +107,7 @@ for failpoint in scmt_m_assign_before scmt_m_assign_after; do
     merged $partition
 done
 
-echo "-- M-CLAIM: resolved by the version of the assignment"
+echo "-- M-CLAIM: resolved by the owner in the assignment, no claim is given up"
 for failpoint in scmt_m_claim_before scmt_m_claim_after; do
     partition=$((partition + 1))
     insert_parts $partition
@@ -114,6 +115,8 @@ for failpoint in scmt_m_claim_before scmt_m_claim_after; do
     q "SYSTEM START MERGES scmt_mqf"
     echo "${failpoint}: triggered $(wait_for "triggered ${failpoint}" 1)"
     merged $partition
+    # A claim that its worker did not recognize would be released by the self-cleanup, which abandons the blobset.
+    echo "blobsets given up: $(q "SELECT countIf(state NOT IN ('writing', 'committed')) FROM system.scmt_blobsets WHERE table = '${uuid}' AND kind = 'merge'")"
 done
 
 echo "-- M-RELEASE: the claim of a failed merge is released once"
