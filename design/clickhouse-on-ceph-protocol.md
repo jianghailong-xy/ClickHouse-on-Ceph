@@ -261,8 +261,8 @@ copy impossible (by re-issuing the write, or by a change of the guarded node).
 | `M-LEADER-CANDIDATE` | none | In the same session, list the candidates and find ours by node, incarnation, and process ID; remove extra ones. A candidate created by a lost session disappears with it (K11). |
 | `M-ASSIGN` | none | List the queue. A duplicate assignment is harmless (at most one of the commits that consume the same sources succeeds), and the scheduler cancels it (`M-CANCEL`). |
 | `M-REASSIGN`, `M-CANCEL` | the assignment's version | Read the assignment and decide again. |
-| `M-BOOTSTRAP`, `M-TABLE-CREATE` | `create` of `R/cluster_id`, of `T` | Read: it exists means done (by us or by another node). |
-| `M-TABLE-DROP`, `M-TABLE-UNDROP`, `M-TABLE-PURGE` step 1 | `T/dropped`'s version, and its `entry` | Read: the state and `entry` we would have written means applied. |
+| `M-BOOTSTRAP`, `M-TABLE-CREATE` | `create` of `R/cluster_id`, of `T`; attachment registration also has the versions of `T/attachments` and `T/dropped`, and the `create` of its owner | Read: the root exists means initialized (by us or by another node); after an attachment write, the owner and `T/dropped` decide the outcome as section 11.4 describes. |
+| `M-TABLE-DROP`, `M-TABLE-UNDROP`, `M-TABLE-PURGE` step 1 | `T/dropped`'s version, and its `entry`; an attachment-removing drop also has `T/attachments`'s version | Read: the state and `entry` we would have written means applied; after an attachment write, read the remaining owners too and decide again. |
 | `M-BUCKET-MAP` | the map node's version | `sync` and read: our `change_id` in the node means applied; anything else means not applied (fail; never re-issue the same `set`). |
 | `M-BUCKET-MAP-SHARED-CREATE` | `create` | Issue it again: `ZNODEEXISTS` means done. |
 
@@ -323,6 +323,8 @@ are in section 12.3.
                     <hash>                 insert deduplication
             readers/
                 <reader_id>                ephemeral: pinned, applied, bucket-map epoch
+            attachments/
+                <owner>                    persistent: logical database that has this table attached
             ops/
                 <op_id>                    multi-step operation; data version = operation version
                     batches/
@@ -375,6 +377,8 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/dedup/<q>` | persistent | — | — | `M-INSERT` (`create-if-absent`) | never | `M-DEDUP-CLEANUP` (when empty), `M-TABLE-PURGE` |
 | `T/dedup/<q>/<hash>` | persistent | `blobset`, `part` | — | `M-INSERT` | never | `M-DEDUP-CLEANUP`, `M-DEDUP-CLEAR`, `M-TABLE-PURGE` |
 | `T/readers/<r>` | ephemeral | `node`, `incarnation`, `pinned`, `applied`, `bucket_map_epoch` | — | `M-READER-REGISTER` | `M-READER-UPDATE` | session end, `M-READER-UNREGISTER`, `M-TABLE-PURGE` |
+| `T/attachments` | persistent | — | serializes attachment registration and removal with the last-user drop | `M-TABLE-CREATE` | `M-TABLE-CREATE`, `M-TABLE-DROP` (same value) | `M-TABLE-PURGE` |
+| `T/attachments/<owner>` | persistent | `catalog_format` | — | `M-TABLE-CREATE` (attach) | never | `M-TABLE-DROP`, `M-TABLE-PURGE` |
 | `T/ops/<o>` | persistent | `kind`, `state`, `owner` (`node`, `incarnation`, `process`), `pinned`, `target`, `backup`, `batch` (restore progress) | operation version | `M-OP-PIN`, `M-OP-START` | `M-OP-COMMIT-*`, `M-OP-DONE`, `M-OP-ABANDON-OWN`, `M-BACKUP-ACTIVATE`, `M-RESTORE-ATTACH`, `M-ATTACH-COPY`, `M-GC-OP-ABANDON` | `M-OP-FINISH`, `M-GC-OP-CLEANUP` |
 | `T/ops/<o>/batches/<k>` | persistent | `blobsets` | — | `M-OP-REF` | never | `M-OP-RELEASE`, `M-OP-BACKUP-CONVERT`, `M-GC-OP-CLEANUP` |
 | `T/bucket_map` | persistent | own map: `epoch`, `change_id`, `shards` (name, replica node IDs), `assignment` (bucket → shard); or a reference: `shared` (name), `bucket_count` | own map: serializes map changes; a reference never changes | `M-TABLE-CREATE` | `M-BUCKET-MAP` (own map only) | `M-TABLE-PURGE` |
@@ -408,7 +412,7 @@ that creates their parent (`M-BOOTSTRAP`, `M-NODE-START`, `M-TABLE-CREATE`, `M-O
 
 New: `gc/clock`, `gc/latch`, `gc/released/<release_id>`; the candidate nodes of design §5.16 (named there, missing
 from §5.2); `nodes/<n>/attempts/<b>`; `backups/<id>` with `batches/<k>`; `ops/<o>/batches/<k>`; `dropped`;
-`dedup/<q>` as a node of its own. Defined: the data of every node; that the versions of `metadata`,
+`attachments/<owner>`; `dedup/<q>` as a node of its own. Defined: the data of every node; that the versions of `metadata`,
 `layout_version`, `mutation_fence`, `table_fence`, `fences/<q>`, and `patch_fences/<q>` are their Keeper data
 versions; that a part record's version encodes active or detached; the initial state of every node (sections 11.3,
 11.4). Reasons are in section 13.
@@ -1717,8 +1721,8 @@ Once per Keeper cluster, by any node, idempotent:
    parent, its first child).
 5. `create T/snapshot {position: 0, root: none, checksum: none, truncated_below: 0}`,
    `create T/gc_horizon {position: 0}`.
-6. `create T/parts {}`, `T/fences`, `T/patch_fences`, `T/dedup`, `T/readers`, `T/ops`, `T/merges`, `T/merges/queue`,
-   `T/leaders`, `T/leaders/scheduler`.
+6. `create T/parts {}`, `T/fences`, `T/patch_fences`, `T/dedup`, `T/readers`, `T/attachments`, `T/ops`, `T/merges`,
+   `T/merges/queue`, `T/leaders`, `T/leaders/scheduler`.
 7. `create T/bucket_map {epoch: 1, map}`: the initial map, every bucket on the single shard `all` with no replica list
    (served by every query node until the first rebalance names shards). For a table with `shared_bucket_map = <name>`
    instead `check R/bucket_maps/<name>` (exists; created by `M-BUCKET-MAP-SHARED-CREATE` before this `multi`) and
@@ -1727,22 +1731,53 @@ Once per Keeper cluster, by any node, idempotent:
 On failure: 1, `ZNODEEXISTS`: another node (or an earlier attempt) initialized the catalog. Attach to it; never
 initialize it again.
 
+**Attachment owners.** `<owner>` is the escaped identity of a logical database: the Keeper name and path of a
+`Replicated` database, shared by all its replicas, or the UUID of another database. Creating a table and activating an
+attached table register the owner, which persists while its server is stopped. With `a` the data version of
+`T/attachments`, and `x` the version of `T/dropped` if it exists, the attach part of `M-TABLE-CREATE` is:
+
+1. If the owner already exists: nothing. If `T/attachments` does not exist, the catalog predates this registry: nothing
+   is written, and automatic last-replica database-drop cleanup is forbidden for this catalog.
+2. Read `T/attachments` and `T/dropped` after `sync`. A `dropped` or `purging` state refuses the attachment.
+3. `set T/attachments v<a> {unchanged}`; `create T/attachments/<owner> {catalog_format}`; and either
+   `check T/dropped v<x>` when its state is `live`, or `check-not-exists T/dropped` when it is absent.
+
+`ZNODEEXISTS` on the owner means another replica of the same logical database registered it and is success. A version
+conflict is re-read and evaluated again. The same-value `set` serializes registration with the last-user drop below;
+the check of `T/dropped` prevents registration after the drop won that race. An unknown outcome is resolved by reading
+the owner and `T/dropped` after `sync`.
+
 `T/dropped` is written by every node that executes a `DROP TABLE` or `UNDROP TABLE` entry of the `Replicated`
 database, and nodes execute those entries at different times. Its `entry` field names the database log entry that set
 the state, so that a node that lags behind does not undo a later entry. Entries are compared by their parsed sequence
 number. A `DROP TABLE` or `UNDROP TABLE` in a database without a DDL log writes an empty `entry`, which an entry of a
 log replaces and which never replaces one (fail closed); an `entry` that does not parse is never newer. A drop local
-to one node (`DROP DATABASE` of one replica of the database, the recovery of a lost replica, a shutdown) never writes
-`T/dropped`: other nodes still serve the table (`P1.19`). With `x` the version read:
+to one replica that is not the last, the recovery of a lost replica, or a shutdown never writes `T/dropped` and never
+removes the attachment owner (`P1.19`). When the last replica is removed, `DatabaseReplicated::drop` and `dropReplica`
+collect the UUIDs of the `SharedCatalogMergeTree` stubs from `<zookeeper_path>/metadata` before removing that subtree
+and issue the drop below for each of them. With `x` the version read:
 
-`M-TABLE-DROP`, executing `DROP TABLE` entry `e`:
+`M-TABLE-DROP`, executing `DROP TABLE` entry `e` for attachment owner `o`:
 
-1. If `T/dropped` does not exist: `create T/dropped {state: dropped, entry: e}`. If it exists with an `entry` below
-   `e`: `set T/dropped v<x> {state: dropped, entry: e}`. Otherwise (this entry or a later one was applied): nothing.
+1. Read `T/attachments` after `sync`, with its data version `a` and children. If another owner remains after `o` is
+   excluded: `set T/attachments v<a> {unchanged}` and `remove T/attachments/<o>` in one `multi`; do not write
+   `T/dropped`. If `<o>` is already absent, no write is needed.
+2. If `o` is the only owner: in the same `multi`, `set T/attachments v<a> {unchanged}`, `remove T/attachments/<o>`,
+   and either `create T/dropped {state: dropped, entry: e}` if it does not exist, or `set T/dropped v<x>
+   {state: dropped, entry: e}` if it exists with an `entry` below `e`. Otherwise (this entry or a later one was
+   applied): nothing. The first operation is omitted if `<o>` was already absent, but its version guard still applies.
+3. On `ZNODEEXISTS` or `ZBADVERSION`, another attachment or lifecycle write raced the decision: re-read and decide
+   again. On an unknown outcome, read `T/attachments` and `T/dropped` after `sync` and decide again. The attachment
+   version guard means that a registration which applies after the decision makes this write fail; if this write
+   applies first, that registration fails its own version guard and then sees `T/dropped`.
+4. For an explicit `DROP TABLE` of a legacy catalog without `T/attachments`, only the `T/dropped` operation above
+   applies, as before this registry. Automatic cleanup by the last database replica leaves such a legacy catalog live:
+   its complete owner set is unknown.
 
 `M-TABLE-UNDROP`, executing `UNDROP TABLE` entry `e`, with `state: dropped` and an `entry` below `e`:
 
 1. `set T/dropped v<x> {state: live, entry: e}`.
+2. When the table is activated again, register its attachment owner as above before it serves.
 
 On failure (`ZNODEEXISTS`, `ZBADVERSION`): another node wrote it meanwhile; re-read and re-evaluate. `UNDROP` fails if
 the state is `purging`.
