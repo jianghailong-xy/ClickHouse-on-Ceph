@@ -1062,6 +1062,27 @@ TEST(CatalogLogTailer, RegisteredCommitIdResolutionAndDefenseInDepthSkip)
     EXPECT_TRUE(state_a.sharedStateEquals(state_b));
     EXPECT_EQ(state_a.checksum(), state_b.checksum());
 }
+/// The conversion of an `ALTER` without parts to convert is done at once, and the query that waits for it must see that (`P2.11`).
+TEST(CatalogState, ConversionWithoutParts)
+{
+    CatalogState state;
+    auto create_hdr = makeHeader(CatalogLogGroupType::CreateTable, "c0");
+    create_hdr.metadata = "CREATE TABLE t (x UInt64) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    state.applyGroup(0, create_hdr);
+
+    auto alter = makeHeader(CatalogLogGroupType::AlterMetadata, "c1");
+    alter.alter_metadata = "CREATE TABLE t (x UInt64, y UInt8) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    alter.new_metadata_version = 1;
+    alter.new_layout_version = 1;
+    alter.alter_mutation_fence_version = 1;
+    alter.conversion_commands = "MATERIALIZE TTL";
+    state.applyGroup(1, alter);
+
+    EXPECT_EQ(state.lastConversionLayout(), 1ULL);
+    EXPECT_TRUE(state.pendingMutations().empty());
+    EXPECT_EQ(state.mutationStatus(2), CatalogMutationStatus::Done);
+}
+
 #endif
 
 TEST(CatalogLogTailer, FaultInjectionUnderKeeperErrorsAndMidGroupDisconnects)

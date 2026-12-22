@@ -993,6 +993,8 @@ void CatalogState::applyGroup(
                 };
                 if (isMutationStillPending(conversion))
                     staged_mutations.emplace(conversion.version, std::move(conversion));
+                else
+                    addFinishedMutation(std::move(conversion), header.wall_time_sec, /*is_killed=*/ false);
             }
 
             table_metadata = std::move(staged_metadata);
