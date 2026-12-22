@@ -1,0 +1,16 @@
+<clickhouse>
+    <!-- A merge node. It serves no client queries: its only native protocol listener is an introspection port, on port 9000,
+         which the test harness connects to. -->
+    <merge_worker>1</merge_worker>
+    <protocols>
+        <introspection_native>
+            <type>tcp</type>
+            <introspection>true</introspection>
+            <description>introspection native protocol (tcp)</description>
+            <port>9000</port>
+        </introspection_native>
+    </protocols>
+    <shared_catalog>
+        <gc_leader_eligible>false</gc_leader_eligible>
+    </shared_catalog>
+</clickhouse>
