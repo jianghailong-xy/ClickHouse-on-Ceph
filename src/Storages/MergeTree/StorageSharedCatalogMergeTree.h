@@ -191,6 +191,10 @@ public:
     /// Also refuses to change the settings that are part of the identity of the table (`bucket_count`, `disk`, ...).
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
 
+    /// `SYSTEM SYNC REPLICA`: when it returns, the queries of this node see everything that any node committed before the call.
+    /// It does not wait for merges and mutations: they are assigned in the catalog, not to a replica.
+    void syncReplica();
+
     /// Applies the log to its tip, so that an `ALTER` is validated against the metadata and the mutations of the catalog, which
     /// another node may have changed.
     void syncMetadataForAlter();

@@ -12,6 +12,7 @@
 #include <Interpreters/TransactionManager.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageProxy.h>
@@ -610,6 +611,15 @@ bool trySyncReplica(StoragePtr table, SyncReplicaMode sync_replica_mode, const s
                 table_id_.getNameForLogs());
         }
         LOG_TRACE(log, "SYNC REPLICA {}: OK", table_id_.getNameForLogs());
+    }
+    else if (auto * storage_shared_catalog = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load).get())
+    {
+        /// The nodes share the parts, so there is no queue of a replica to wait for: every mode applies the log of the catalog.
+        if (!src_replicas.empty())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "SYSTEM SYNC REPLICA of a {} table does not support FROM: the table has no replicas with their own parts", table->getName());
+        context_->onQueryExecutionStarted();
+        storage_shared_catalog->syncReplica();
     }
     else
         return false;

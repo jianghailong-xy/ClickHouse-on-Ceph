@@ -1528,6 +1528,12 @@ void StorageSharedCatalogMergeTree::syncWorkingSetToCatalogTip()
     syncWorkingSetForQuery();
 }
 
+void StorageSharedCatalogMergeTree::syncReplica()
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::syncReplica");
+    syncWorkingSetToCatalogTip();
+}
+
 std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::makeCatalogZooKeeperGetter(
     const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const
 {
