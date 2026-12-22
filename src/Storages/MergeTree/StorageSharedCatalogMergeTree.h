@@ -385,6 +385,10 @@ private:
         const AlterCommands & commands, const SharedCatalog::CatalogState & state, const StorageMetadataPtr & metadata_snapshot,
         const ContextPtr & query_context);
 
+    /// Throws if an `ALTER` removes columns from the sorting key of a table whose merges collapse or combine rows (protocol
+    /// section 5.1).
+    void checkSortingKeyColumnsAreKept(const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata) const;
+
     /// The metadata of the table from the text in the catalog, as any node builds it.
     StorageInMemoryMetadata buildMetadataFromCatalog(
         const SharedCatalog::CatalogTableMetadataText & text, UInt64 metadata_version, const StorageInMemoryMetadata & old_metadata) const;
