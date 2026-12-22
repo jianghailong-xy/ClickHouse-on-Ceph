@@ -1753,7 +1753,8 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Verification.** `test_drop_last_database_replica` checks a non-last replica drop, the final `T/dropped` mark and GC
   purge. `test_drop_last_database_replica_with_another_attachment` stops the server of a second `Atomic` attachment before
   the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment still reads
-  its rows after restart. `CatalogTableLifecycle` covers owner registration, removal and legacy fail-closed behavior.
+  its rows after restart. `CatalogAttachments` covers owner registration, removal and legacy fail-closed behavior.
+
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 
 - **1,179 tests left the allow-list**, and the phases `P2.6`, `P2.7`, and `P2.8` are gone. The run of the whole suite found 86
