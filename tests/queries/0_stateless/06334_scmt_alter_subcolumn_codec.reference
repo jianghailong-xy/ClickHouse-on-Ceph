@@ -1,0 +1,2 @@
+`t` Tuple(a UInt64, b Float64, c Tuple(d UInt64, e String)), CODEC `t.a` (T64, LZ4), CODEC `t.b` (Gorilla(8), LZ4), CODEC `t.c.d` (Delta(8), LZ4)
+`t` Tuple(a UInt64, b Float64, c Tuple(d UInt64, e String)), CODEC `t.b` (Gorilla(8), LZ4), CODEC `t.c.d` (Delta(8), LZ4)

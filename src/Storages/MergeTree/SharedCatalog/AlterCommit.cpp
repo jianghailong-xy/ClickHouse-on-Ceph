@@ -72,9 +72,9 @@ bool AlterCommit::buildOnAppliedState()
         auto planned = plan_on_state(state);
         if (!planned)
         {
-            /// Another `ALTER` was applied since the state was taken.
+            /// Another `ALTER` was applied since the state was taken, or the `ALTER` waited for a mutation.
             if (attempt >= max_retries)
-                throw Exception(ErrorCodes::ABORTED, "The `ALTER` {} on {} found the metadata changed by other `ALTER`s {} times; issue it again",
+                throw Exception(ErrorCodes::ABORTED, "The `ALTER` {} on {} found the table changed by other `ALTER`s and mutations {} times; issue it again",
                     request.commit_id, paths.root, attempt + 1);
             continue;
         }
