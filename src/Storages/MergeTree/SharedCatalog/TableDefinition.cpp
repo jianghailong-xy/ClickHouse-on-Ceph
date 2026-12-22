@@ -14,11 +14,12 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <Interpreters/Context.h>
-#include <Interpreters/StorageID.h>
+#include <Interpreters/CreateQueryUUIDs.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ParserCreateQuery.h>
+#include <Parsers/StorageID.h>
 #include <Parsers/parseQuery.h>
 
 #include <mutex>
@@ -95,7 +96,7 @@ String TableDefinition::fromCreateQuery(const ASTCreateQuery & create)
     definition.reset(definition.database);
     definition.setTable(TABLE_WITH_UUID_NAME_PLACEHOLDER);
     /// The UUID names the catalog: the definition is the same on every node, under any name.
-    definition.resetUUIDs();
+    resetUUIDs(definition);
 
     /// With secrets: the definition is replayed on other nodes (an inline `disk` can carry credentials), as the
     /// statement of a `Replicated` database in Keeper is.

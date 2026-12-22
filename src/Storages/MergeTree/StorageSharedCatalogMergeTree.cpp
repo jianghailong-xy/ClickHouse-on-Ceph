@@ -140,6 +140,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 bucket_count;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
+    extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
@@ -250,6 +251,13 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
     if (metadata_.hasUniqueKey())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support `UNIQUE KEY`", getName());
+
+    /// `leader_election` coordinates nodes that share the directories of a `MergeTree` table: `MergeTreeData` then rescans them and
+    /// forgets the parts it does not find. The parts of this engine are in the catalog, which every node may write.
+    if ((*getSettings())[MergeTreeSetting::leader_election])
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The `leader_election` setting is only supported on the `MergeTree` engine, not on {}: the nodes of its tables coordinate "
+            "through the shared catalog", getName());
 
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
@@ -1462,7 +1470,7 @@ size_t StorageSharedCatalogMergeTree::getMaxOutdatedPartsCountForPartition() con
     return 0;
 }
 
-std::string StorageSharedCatalogMergeTree::getPostfixForTempInsertName() const
+std::string StorageSharedCatalogMergeTree::getPostfixForTempPartName() const
 {
     /// The catalog assigns block numbers at commit, so concurrent writes to a partition have the same provisional part name.
     return toString(UUIDHelpers::generateV4());

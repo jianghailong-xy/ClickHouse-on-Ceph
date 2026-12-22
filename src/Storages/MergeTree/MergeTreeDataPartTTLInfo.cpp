@@ -105,6 +105,7 @@ void MergeTreeDataPartTTLInfos::read(ReadBuffer & in)
         for (auto col : columns) // NOLINT
         {
             MergeTreeDataPartTTLInfo ttl_info;
+            /// A TTL before 1970 is negative.
             ttl_info.min = col["min"].getInt();
             ttl_info.max = col["max"].getInt();
 

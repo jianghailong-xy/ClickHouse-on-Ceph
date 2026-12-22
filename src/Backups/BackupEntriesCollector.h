@@ -5,7 +5,7 @@
 #include <Backups/BackupSettings.h>
 #include <Core/QualifiedTableName.h>
 #include <Databases/DDLRenamingVisitor.h>
-#include <Interpreters/StorageID.h>
+#include <Parsers/StorageID.h>
 #include <Parsers/ASTBackupQuery.h>
 #include <Storages/IStorage_fwd.h>
 #include <Storages/TableLockHolder.h>
@@ -79,6 +79,10 @@ public:
     void addCompletionHook(BackupCompletionHookPtr hook);
     /// The hooks added by the tables, for the caller of `run`.
     [[nodiscard]] BackupCompletionHooks takeCompletionHooks();
+
+    /// Counts the backup entries that a table keeps until its post task adds them, so that the memory limit is checked
+    /// while the tables are collected, as for the entries added right away.
+    void countBackupEntriesHeldByPostTask(size_t num_entries);
 
 private:
     /// Returns true if the table's data is excluded via EXCEPT DATA FROM TABLE. Used internally
@@ -268,6 +272,7 @@ private:
     /// Before `post_tasks`: a task may hold what its hook releases.
     BackupCompletionHooks completion_hooks;
     std::queue<std::function<void()>> post_tasks;
+    size_t num_backup_entries_held_by_post_tasks = 0;
 
     ThreadPool & threadpool;
     std::mutex mutex;

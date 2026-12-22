@@ -499,7 +499,7 @@ void DataPartStorageFromManifest::remove(
 }
 
 std::optional<String> DataPartStorageFromManifest::getRelativePathForPrefix(
-    LoggerPtr, const String &, bool, bool) const
+    LoggerPtr, const String &, bool, bool, const NameTakenChecker &) const
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED,
         "SharedCatalogMergeTree parts are not placed under prefixes on a local disk; attach and detach are catalog operations (design section 5.3)");
@@ -541,6 +541,7 @@ void DataPartStorageFromManifest::backup(
     const String & path_in_backup,
     const BackupSettings &,
     bool make_temporary_hard_links,
+    const std::shared_ptr<const void> & files_holder,
     BackupEntries & backup_entries,
     TemporaryFilesOnDisks *,
     bool is_projection_part,
@@ -586,7 +587,7 @@ void DataPartStorageFromManifest::backup(
                     .disk = source_disk, .key = it->second.blob_key, .objects_namespace = it->second.blob_namespace, .size = it->second.size};
         }
         backup_entries.emplace_back(
-            joinBackupPath(part_path_in_backup, name), std::make_shared<BackupEntryFromPartStorage>(storage, name, hash, std::move(source_object)));
+            joinBackupPath(part_path_in_backup, name), std::make_shared<BackupEntryFromPartStorage>(storage, files_holder, name, hash, std::move(source_object)));
     }
 }
 

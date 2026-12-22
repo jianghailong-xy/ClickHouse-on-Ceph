@@ -64,6 +64,7 @@ std::shared_ptr<PlainRewritableMetrics> createPlainRewritableMetrics(ObjectStora
         case ObjectStorageType::None:
         case ObjectStorageType::GCS:
         case ObjectStorageType::HDFS:
+        case ObjectStorageType::SFTP:
         case ObjectStorageType::Web:
         /// `plain_rewritable` relies on prefix listing, which `rados` does not have (design section 4.6).
         case ObjectStorageType::Rados:

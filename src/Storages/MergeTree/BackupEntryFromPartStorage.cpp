@@ -13,8 +13,13 @@ namespace ErrorCodes
 }
 
 BackupEntryFromPartStorage::BackupEntryFromPartStorage(
-    DataPartStoragePtr storage_, String file_name_, std::optional<UInt128> checksum_, std::optional<SourceObject> source_object_)
-    : storage(std::move(storage_))
+    DataPartStoragePtr storage_,
+    std::shared_ptr<const void> files_holder_,
+    String file_name_,
+    std::optional<UInt128> checksum_,
+    std::optional<SourceObject> source_object_)
+    : files_holder(std::move(files_holder_))
+    , storage(std::move(storage_))
     , file_name(std::move(file_name_))
     , size(storage->getFileSize(file_name))
     , checksum(checksum_)
