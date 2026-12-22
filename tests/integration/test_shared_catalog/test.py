@@ -309,7 +309,9 @@ def test_alter_during_merges(started_cluster):
         node1.query(f"ALTER TABLE {table.name} MODIFY COMMENT 'altered'", settings=everywhere)
         for node in QUERY_NODES + WORKERS:
             assert node.query(f"SELECT comment FROM system.tables WHERE uuid = '{table.uuid}'") == "altered\n", node.name
-        assert table.assignments(f"assignment = '{assignment}'")[assignment][2] == "0"
+        # The claim is still there, in its first attempt.
+        claims = table.assignments(f"assignment = '{assignment}'").values()
+        assert [attempts for _, _, attempts in claims] == ["0"]
         resume_merges(paused_worker)
         wait_until("the merge ends", lambda: table.executions(paused_worker, part))
         assert [error for error, _ in table.executions(paused_worker, part)] == [0]
