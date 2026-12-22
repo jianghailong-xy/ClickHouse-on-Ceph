@@ -1,0 +1,24 @@
+-- M-ASSIGN: the next round does not assign the parts of a queued merge again
+scmt_m_assign_before: triggered 1, assigned 1
+still assigned: 1, attempts 0
+queue 0, rows 6 21, merged 1 6
+scmt_m_assign_after: triggered 1, assigned 1
+still assigned: 1, attempts 0
+queue 0, rows 6 21, merged 1 6
+-- M-CLAIM: resolved by the version of the assignment
+scmt_m_claim_before: triggered 1
+queue 0, rows 6 21, merged 1 6
+scmt_m_claim_after: triggered 1
+queue 0, rows 6 21, merged 1 6
+-- M-RELEASE: a failed merge is released once, and merged by a later attempt
+scmt_m_release_after: triggered 1
+queue 0, rows 6 21, merged 1 6
+-- M-CANCEL: the next round removes the assignment, or finds it removed
+assigned 1
+scmt_m_cancel_before: triggered 1, queue 0
+queue 0, rows 6 21, merged 1 6
+assigned 1
+scmt_m_cancel_after: triggered 1, queue 0
+queue 0, rows 6 21, merged 1 6
+-- the merge blobsets of the failed attempts are abandoned, and the catalog is consistent
+0
