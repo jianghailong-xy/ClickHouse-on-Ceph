@@ -2,7 +2,12 @@
 attempts at least 1: 1
 1	1	1
 MergeQueueDepth while queued: 1
+partition 2 failed: 1
+1	1
+2	1
+MergeQueueDepth after drop: 0
 -- 2. after max_merge_attempts the assignment is cancelled and the partition stays unmerged
+attempts at least 2: 1
 queue empty: 0
 6	0
 6	21
