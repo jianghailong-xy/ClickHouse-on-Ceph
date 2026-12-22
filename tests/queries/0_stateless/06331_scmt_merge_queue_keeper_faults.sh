@@ -116,14 +116,21 @@ for failpoint in scmt_m_claim_before scmt_m_claim_after; do
     merged $partition
 done
 
-echo "-- M-RELEASE: a failed merge is released once, and merged by a later attempt"
-partition=$((partition + 1))
-insert_parts $partition
-q "SYSTEM ENABLE FAILPOINT scmt_merge_after_blob_write"
-q "SYSTEM ENABLE FAILPOINT scmt_m_release_after"
-q "SYSTEM START MERGES scmt_mqf"
-echo "scmt_m_release_after: triggered $(wait_for "triggered scmt_m_release_after" 1)"
-merged $partition
+echo "-- M-RELEASE: the claim of a failed merge is released once"
+for failpoint in scmt_m_release_before scmt_m_release_after; do
+    partition=$((partition + 1))
+    q "SYSTEM ENABLE FAILPOINT scmt_merge_executor_idle"
+    insert_parts $partition
+    q "SYSTEM START MERGES scmt_mqf"
+    echo "assigned $(wait_for "queued $partition" 1)"
+    q "SYSTEM ENABLE FAILPOINT scmt_merge_after_blob_write"
+    q "SYSTEM ENABLE FAILPOINT ${failpoint}"
+    # `OPTIMIZE` executes the queued assignment, and its merge fails.
+    q "OPTIMIZE TABLE scmt_mqf PARTITION ${partition} FINAL" 2>&1 | grep -o -m1 "ABORTED"
+    echo "${failpoint}: triggered $(triggered ${failpoint}), owner $(wait_for "field $partition 'owner node'" none), attempts $(field $partition attempts)"
+    q "SYSTEM DISABLE FAILPOINT scmt_merge_executor_idle"
+    merged $partition
+done
 
 echo "-- M-CANCEL: the next round removes the assignment, or finds it removed"
 for failpoint in scmt_m_cancel_before scmt_m_cancel_after; do

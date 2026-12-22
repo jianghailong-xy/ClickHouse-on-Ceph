@@ -10,8 +10,14 @@ scmt_m_claim_before: triggered 1
 queue 0, rows 6 21, merged 1 6
 scmt_m_claim_after: triggered 1
 queue 0, rows 6 21, merged 1 6
--- M-RELEASE: a failed merge is released once, and merged by a later attempt
-scmt_m_release_after: triggered 1
+-- M-RELEASE: the claim of a failed merge is released once
+assigned 1
+ABORTED
+scmt_m_release_before: triggered 1, owner none, attempts 1
+queue 0, rows 6 21, merged 1 6
+assigned 1
+ABORTED
+scmt_m_release_after: triggered 1, owner none, attempts 1
 queue 0, rows 6 21, merged 1 6
 -- M-CANCEL: the next round removes the assignment, or finds it removed
 assigned 1
