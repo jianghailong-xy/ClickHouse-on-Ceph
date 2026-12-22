@@ -184,6 +184,8 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/ErrnoException.h>
 #include <Common/FailPoint.h>
+#include <base/getThreadId.h>
+
 #include <Common/Increment.h>
 #include <base/sleep.h>
 #include <Common/Jemalloc.h>
@@ -479,6 +481,8 @@ namespace FailPoints
     /// already queued in the thread pool and check that none of them runs.
     extern const char mt_pause_before_loading_queued_outdated_part[];
     extern const char slowdown_system_parts_enumeration[];
+    /// `removeOldPartsFromMemory` returns without moving outdated parts out of the index.
+    extern const char scmt_skip_remove_outdated_parts[];
 }
 
 namespace ErrorCodes
@@ -5894,6 +5898,12 @@ size_t MergeTreeData::removeOldPartsFromMemory(bool force)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "removeOldPartsFromMemory is called for table {}, which removes its parts from its disks",
             getStorageID().getNameForLogs());
 
+    /// Negative control for a test that waits out a short reference: with this armed, an outdated part stays.
+    fiu_do_on(FailPoints::scmt_skip_remove_outdated_parts,
+    {
+        return 0;
+    });
+
     /// The parts move to `Deleting` and leave the working set, nothing in storage is touched.
     auto parts = grabOldParts(force);
     removePartsFinally(parts);
@@ -5962,7 +5972,11 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
     /// If the method is already called from another thread, then we don't need to do anything.
     std::unique_lock lock(grab_old_parts_mutex, std::defer_lock);
     if (!lock.try_lock())
+    {
+        if (!removesPartsFromDisks())
+            LOG_DEBUG(log, "Outdated parts stay in memory on thread {}: grabOldParts is already running", toString(getThreadName()));
         return res;
+    }
 
     /// Concurrent parts removal is disabled for "zero-copy replication" (a non-production feature),
     /// because parts removal involves hard links and concurrent hard link operations don't work correctly
@@ -6002,6 +6016,8 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
     };
 
     auto time_now = time(nullptr);
+    /// Filled for tables whose parts are not on disk, where a skipped part is visible in `system.parts` at once.
+    VectorWithMemoryTracking<String> retained_outdated_parts;
 
     {
         auto removal_limit = (*getSettings())[MergeTreeSetting::simultaneous_parts_removal_limit];
@@ -6036,6 +6052,9 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
             if (!isSharedPtrUnique(part))
             {
                 part->removal_state.store(DataPartRemovalState::NON_UNIQUE_OWNERSHIP, std::memory_order_relaxed);
+                if (!removesPartsFromDisks())
+                    retained_outdated_parts.push_back(fmt::format(
+                        "part {} has {} references", part->name, part.use_count()));
                 skipped_parts.push_back(part->info);
                 continue;
             }
@@ -6093,6 +6112,9 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
     if (!res.empty())
         LOG_TRACE(log, "Skipped {} old parts, found {} old parts to remove. Parts: [{}]",
                   skipped_parts.size(), res.size(), fmt::join(getPartsNames(res), ", "));
+
+    for (const auto & retained : retained_outdated_parts)
+        LOG_DEBUG(log, "Outdated part stays in memory on thread {}: {}", toString(getThreadName()), retained);
 
     return res;
 }

@@ -1599,6 +1599,10 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
             "The drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
             getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
     syncWorkingSet();
+    /// `syncWorkingSet` is a no-op when the background working-set task already moved the position. That task drops
+    /// its mutex before `removeOutdatedPartsAfterSync`, so the statement would otherwise return while the outdated
+    /// parts are still in memory. Remove them on this thread before the statement returns.
+    removeOutdatedPartsAfterSync();
 
     if (!range)
         return;

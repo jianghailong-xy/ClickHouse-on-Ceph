@@ -166,6 +166,7 @@ namespace DB
     ONCE(scmt_merge_after_blob_write) \
     ONCE(scmt_merge_after_manifest_write) \
     REGULAR(scmt_merge_executor_idle) \
+    REGULAR(scmt_skip_remove_outdated_parts) \
     REGULAR(scmt_merge_execute_fail) \
     REGULAR(scmt_node_heartbeat_skip) \
     PAUSEABLE_ONCE(scmt_merge_after_claim) \
