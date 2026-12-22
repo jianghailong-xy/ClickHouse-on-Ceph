@@ -36,6 +36,10 @@ INST = lambda tb, q, *subs: INS(q, *subs)[:-1] + ', tb |-> "%s"]' % tb
 MERGE_S = '[t |-> "merge", by |-> "sched"]'
 DROPPART_S = '[t |-> "dropPart", by |-> "sched"]'
 WORKER = '[t |-> "worker"]'
+# P2.9: the local executor (merges_executor = 'local'): a worker that commits in the scheduler's role.
+WORKER_S = '[t |-> "worker", by |-> "sched"]'
+# A request that starts once client c is done.
+AFTER = lambda c, request: request[:-1] + ', after |-> "%s"]' % c
 BOOT = '[t |-> "boot"]'
 CREATE = lambda tb: '[t |-> "create", tb |-> "%s"]' % tb
 REBAL = '[t |-> "rebalance"]'
@@ -45,7 +49,7 @@ def TUNDROP(tb, e, after=None):
     return '[t |-> "tundrop", tb |-> "%s", e |-> %d%s]' % (tb, e, ', after |-> "%s"' % after if after else "")
 
 ALL = ["TypeOK", "InvLogWellFormed", "InvNoSkippedGroup", "InvKeeperCoupled", "InvExactlyOnce", "InvNoViolation",
-       "InvBlockNumbers", "InvPatchOrder", "InvRows", "InvLayout", "InvDedup", "InvR1R2",
+       "InvBlockNumbers", "InvPatchOrder", "InvPatchSpan", "InvRows", "InvLayout", "InvDedup", "InvR1R2",
        # part 2 (P0.3)
        "InvBlobsets", "InvNoCommitAfterAbandon", "InvNoDeleteReachable", "InvNoDeleteReadable", "InvH1", "InvT1",
        "InvNoServeTruncated", "InvOps", "InvGCSound",
@@ -434,6 +438,44 @@ cfg("live_stale", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
     "registration of a closed session created (K11) is eventually removed, so it cannot hold the GC horizon back "
     "forever", lost=0, on=["gc", "rdLoss"], readers=["r1"], lim=dict(reg=2, ses=1, q=1), prop="LStaleRemoved")
 
+# --- P2.9: merges of patch parts, planning in steps, assignments that write no data, the local executor. ---
+PM_CLIENTS = {"i1": INS("q1", "a"), "u1": AFTER("i1", UPD("q1")), "u2": AFTER("u1", UPD("q1")),
+              "w1": AFTER("u1", WORKER), "w2": AFTER("u1", WORKER)}
+cfg("patch_merge", ["q1"], PM_CLIENTS,
+    "merges that apply patch parts, merges of patch parts, and DROP_PATCHES assignments, planned in steps by the "
+    "scheduler's round and an OPTIMIZE while an update commits: the version of T/merges/queue in M-ASSIGN, the state at "
+    "the tip after the listing, the patch parts and result versions of the queued assignments",
+    lost=0, on=["plan", "opt", "single", "dropPatches"], scheds=["s1"], lim=dict(cand=1, asg=2))
+cfg("patch_mutate", ["q1"], {"i1": INS("q1", "a"), "u1": AFTER("i1", UPD("q1")), "mu1": AFTER("u1", MUT("q1")),
+                             "u2": AFTER("mu1", UPD("q1")), "k1": AFTER("u2", KILL),
+                             "w1": AFTER("u2", WORKER), "w2": AFTER("u2", WORKER)},
+    "updates before and after a mutation that is killed while its MUTATE assignment is queued or claimed: merges of "
+    "patch parts do not span the version of the pending mutation or of the queued result; M-CANCEL of a killed "
+    "mutation", lost=0, on=["plan", "single"], scheds=["s1"], lim=dict(cand=1, asg=2))
+cfg("patch_sides", ["q1"], {"i1": INS("q1", "a"), "u1": AFTER("i1", UPD("q1")), "u2": AFTER("u1", UPD("q1")),
+                            "i2": INS("q1", "b"),
+                            "w1": AFTER("u2", WORKER), "w2": AFTER("w1", WORKER), "w3": AFTER("w1", WORKER)},
+    "two parts, one of which got the updates, merged while the patch parts are being merged: parts on different sides "
+    "of an update that the merge does not apply", lost=0, on=["plan", "single"], scheds=["s1"], lim=dict(cand=1, asg=3))
+cfg("assign_drop", ["q1"], {"i1": INS("q1", "a"), "w1": WORKER, "w2": WORKER, "d1": DROP("q1")},
+    "whole-part TTL drops through assignments without a blobset (M-CLAIM without M-INTENT, M-PART-DROP removing the "
+    "assignment), racing DROP PARTITION; M-CANCEL of stale, duplicate, and exhausted assignments, M-REASSIGN, a lost "
+    "response", on=["ttl", "zombie", "wkFail", "maxAtt"], scheds=["s1"], lim=dict(cand=1, asg=2))
+cfg("assign_empty", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "w1": WORKER, "d1": DROP("q1")},
+    "an assigned TTL merge that is left without rows: M-PART-DROP of its sources, which removes the assignment, then "
+    "M-ABANDON-OWN of its blobset; DROP PARTITION, M-CANCEL, M-REASSIGN, a lost response",
+    on=["ttlEmpty", "zombie", "wkFail"], scheds=["s1"], lim=dict(cand=1, asg=1))
+cfg("assign_local", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "w1": WORKER_S},
+    "the local executor: a worker that commits its assignment with SCHED-FENCE and the removal of the assignment, a "
+    "session loss of the scheduler leader, a late candidate create, a lost response",
+    on=["leadLoss", "ttl", "ttlEmpty"], scheds=["s1"], lim=dict(cand=2, lses=1, asg=1))
+
+# Not a mutant: the property holds without the check, so no invariant can be expected to fail.
+cfg("patch_no_applied_check", C["patch_merge"]["parts"], C["patch_merge"]["clients"],
+    "patch_merge without the checks of the applied patch parts in M-MERGE (operation 4): they are defence in depth, "
+    "because no other write removes a patch part that a queued merge applies", bugs=["NO_APPLIED_CHECK"],
+    lost=0, on=C["patch_merge"]["on"], scheds=["s1"], lim=dict(cand=1, asg=2))
+
 # --- Part 3 mutants: the expected invariant is checked first. ---
 def mutant3(name, base, bug, invariant, about):
     b = C[base]
@@ -485,6 +527,36 @@ mutant3("mut_bmap_any_version", "bucket_map", "BMAP_ANY_VERSION", "InvBucketMap"
         "M-BUCKET-MAP with any version: a concurrent rebalance is lost")
 mutant3("mut_no_reexpire", "live_stale", "NO_REEXPIRE", "liveness",
         "the server never closes a re-registered session: a stale reader node stays forever")
+
+# --- P2.9 mutants and witnesses. ---
+mutant3("mut_alter_no_mfence_check", "alter", "ALTER_NO_MFENCE_CHECK", "InvNoSkippedGroup",
+        "a metadata-only ALTER without the check of mutation_fence: its header names a version that a mutation "
+        "committed meanwhile moved")
+mutant3("mut_assign_no_queue_version", "patch_merge", "NO_QUEUE_VERSION", "InvPatchSpan",
+        "M-ASSIGN without the version of T/merges/queue: a round and an OPTIMIZE that do not see each other's "
+        "assignment assign a merge that applies one update and a merge of its patch part with the next")
+mutant3("mut_plan_state_first", "patch_merge", "PLAN_STATE_FIRST", "InvPatchSpan",
+        "the planner takes its state before it lists the queue: a merge that committed in between is in neither")
+mutant3("mut_plan_no_usage", "patch_merge", "PLAN_NO_USAGE", "InvPatchSpan",
+        "merges of patch parts ignore the patch parts that queued merges apply and the versions of their results")
+mutant3("mut_plan_no_part_versions", "patch_merge", "PLAN_NO_PART_VERSIONS", "InvPatchSpan",
+        "merges of patch parts ignore the data versions of the active parts")
+mutant3("mut_plan_no_result_versions", "patch_mutate", "PLAN_NO_RESULT_VERSIONS", "InvPatchSpan",
+        "merges of patch parts ignore the versions of queued results: a MUTATE of a killed mutation still commits")
+mutant3("mut_plan_no_pending_versions", "patch_mutate", "PLAN_NO_PENDING_VERSIONS", "InvPatchSpan",
+        "merges of patch parts ignore the versions of pending mutations")
+mutant3("mut_plan_across_unapplied", "patch_sides", "PLAN_ACROSS_UNAPPLIED", "InvRows",
+        "a merge of parts on different sides of an update that it does not apply: the result has the version of the "
+        "update, and some of its rows never get it")
+witness("w_patches_merged", "patch_merge", "WitPatchesMerged", "a merge of patch parts commits")
+witness("w_merged_patch_applied", "patch_sides", "WitMergedPatchApplied", "a merge applies a merged patch part")
+witness("w_queue_conflict", "patch_merge", "WitQueueConflict", "a planner is about to fail on the version of the queue")
+witness("w_patches_dropped", "patch_merge", "WitPatchesDropped", "a worker commits a DROP_PATCHES assignment")
+witness("w_ttl_dropped", "assign_drop", "WitTTLDropped", "a worker commits a whole-part TTL drop")
+witness("w_ttl_empty", "assign_empty", "WitTTLEmpty", "a TTL merge without rows commits M-PART-DROP and abandons")
+witness("w_assignment_gone", "assign_drop", "WitAssignmentGone", "a commit fails on its cancelled assignment")
+witness("w_local_fenced", "assign_local", "WitSchedFenced", "a commit of the local executor fails SCHED-FENCE")
+witness("w_alter_mutation_fence", "alter", "WitAlterMutationFence", "a metadata-only ALTER fails on mutation_fence")
 
 # --- Part 3 reachability witnesses. ---
 witness("w_gc_failover", "gc_failover", "WitGCFailover", "two GC processes each lead a round whose writes apply")

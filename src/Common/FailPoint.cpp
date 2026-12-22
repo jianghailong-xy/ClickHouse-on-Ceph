@@ -179,6 +179,9 @@ namespace DB
     PAUSEABLE_ONCE(scmt_m_insert_late) \
     PAUSEABLE_ONCE(scmt_m_merge_late) \
     PAUSEABLE_ONCE(scmt_m_patch_late) \
+    PAUSEABLE_ONCE(scmt_m_part_drop_late) \
+    PAUSEABLE_ONCE(scmt_m_mutation_late) \
+    PAUSEABLE_ONCE(scmt_m_alter_late) \
     PAUSEABLE_ONCE(scmt_m_drop_range_late) \
     PAUSEABLE_ONCE(scmt_drop_range_before_late_copy) \
     PAUSEABLE_ONCE(scmt_drop_after_basis) \

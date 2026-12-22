@@ -130,6 +130,13 @@ dedup_cleanup	pass	M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at a
 bucket_map	pass	two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version
 boot	pass	two nodes bootstrapping one Keeper cluster (M-BOOTSTRAP) with lost responses
 live_stale	pass	liveness, with weak fairness of the server closing a re-registered session: a reader node that a late registration of a closed session created (K11) is eventually removed, so it cannot hold the GC horizon back forever
+patch_merge	pass	merges that apply patch parts, merges of patch parts, and DROP_PATCHES assignments, planned in steps by the scheduler's round and an OPTIMIZE while an update commits: the version of T/merges/queue in M-ASSIGN, the state at the tip after the listing, the patch parts and result versions of the queued assignments
+patch_mutate	pass	updates before and after a mutation that is killed while its MUTATE assignment is queued or claimed: merges of patch parts do not span the version of the pending mutation or of the queued result; M-CANCEL of a killed mutation
+patch_sides	pass	two parts, one of which got the updates, merged while the patch parts are being merged: parts on different sides of an update that the merge does not apply
+assign_drop	pass	whole-part TTL drops through assignments without a blobset (M-CLAIM without M-INTENT, M-PART-DROP removing the assignment), racing DROP PARTITION; M-CANCEL of stale, duplicate, and exhausted assignments, M-REASSIGN, a lost response
+assign_empty	pass	an assigned TTL merge that is left without rows: M-PART-DROP of its sources, which removes the assignment, then M-ABANDON-OWN of its blobset; DROP PARTITION, M-CANCEL, M-REASSIGN, a lost response
+assign_local	pass	the local executor: a worker that commits its assignment with SCHED-FENCE and the removal of the assignment, a session loss of the scheduler leader, a late candidate create, a lost response
+patch_no_applied_check	pass	patch_merge without the checks of the applied patch parts in M-MERGE (operation 4): they are defence in depth, because no other write removes a patch part that a queued merge applies
 mut_gc_fence_by_owner	InvLeaderTerms	mutant of configuration gc_failover: GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create (K11) restores its leadership, and it starts a round after the newer leader's
 mut_gc_fence_no_candidate	InvLeaderTerms	mutant of configuration gc_failover: GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer leader's
 mut_gc_fence_no_generation	InvRestoreSafe	mutant of configuration restore_a: GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point before its M-GC-GENERATION
@@ -147,6 +154,23 @@ mut_op_pin_no_log_check	InvNoDeleteReadable	mutant of configuration purge_shared
 mut_boot_if_absent	InvBoot	mutant of configuration boot: M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster
 mut_bmap_any_version	InvBucketMap	mutant of configuration bucket_map: M-BUCKET-MAP with any version: a concurrent rebalance is lost
 mut_no_reexpire	liveness	mutant of configuration live_stale: the server never closes a re-registered session: a stale reader node stays forever
+mut_alter_no_mfence_check	InvNoSkippedGroup	mutant of configuration alter: a metadata-only ALTER without the check of mutation_fence: its header names a version that a mutation committed meanwhile moved
+mut_assign_no_queue_version	InvPatchSpan	mutant of configuration patch_merge: M-ASSIGN without the version of T/merges/queue: a round and an OPTIMIZE that do not see each other's assignment assign a merge that applies one update and a merge of its patch part with the next
+mut_plan_state_first	InvPatchSpan	mutant of configuration patch_merge: the planner takes its state before it lists the queue: a merge that committed in between is in neither
+mut_plan_no_usage	InvPatchSpan	mutant of configuration patch_merge: merges of patch parts ignore the patch parts that queued merges apply and the versions of their results
+mut_plan_no_part_versions	InvPatchSpan	mutant of configuration patch_merge: merges of patch parts ignore the data versions of the active parts
+mut_plan_no_result_versions	InvPatchSpan	mutant of configuration patch_mutate: merges of patch parts ignore the versions of queued results: a MUTATE of a killed mutation still commits
+mut_plan_no_pending_versions	InvPatchSpan	mutant of configuration patch_mutate: merges of patch parts ignore the versions of pending mutations
+mut_plan_across_unapplied	InvRows	mutant of configuration patch_sides: a merge of parts on different sides of an update that it does not apply: the result has the version of the update, and some of its rows never get it
+w_patches_merged	WitPatchesMerged	reachability in configuration patch_merge: a merge of patch parts commits
+w_merged_patch_applied	WitMergedPatchApplied	reachability in configuration patch_sides: a merge applies a merged patch part
+w_queue_conflict	WitQueueConflict	reachability in configuration patch_merge: a planner is about to fail on the version of the queue
+w_patches_dropped	WitPatchesDropped	reachability in configuration patch_merge: a worker commits a DROP_PATCHES assignment
+w_ttl_dropped	WitTTLDropped	reachability in configuration assign_drop: a worker commits a whole-part TTL drop
+w_ttl_empty	WitTTLEmpty	reachability in configuration assign_empty: a TTL merge without rows commits M-PART-DROP and abandons
+w_assignment_gone	WitAssignmentGone	reachability in configuration assign_drop: a commit fails on its cancelled assignment
+w_local_fenced	WitSchedFenced	reachability in configuration assign_local: a commit of the local executor fails SCHED-FENCE
+w_alter_mutation_fence	WitAlterMutationFence	reachability in configuration alter: a metadata-only ALTER fails on mutation_fence
 w_gc_failover	WitGCFailover	reachability in configuration gc_failover: two GC processes each lead a round whose writes apply
 w_gc_fenced	WitGCFenced	reachability in configuration gc_failover: a write of a zombie GC leader fails GC-FENCE
 w_gc_late_candidate	WitLateCandidate	reachability in configuration gc_failover: a late candidate create of a closed session exists while a newer leader holds the lowest candidate

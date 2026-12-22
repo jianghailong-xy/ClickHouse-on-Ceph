@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-checks the catalog protocol model (P0.2, P0.3, P0.4; in-place backups and restores of P5.5: the configurations
+# Model-checks the catalog protocol model (P0.2, P0.3, P0.4, P2.9; in-place backups and restores of P5.5: the configurations
 # with `bk_` in their names) with TLC: every configuration of configs.tsv, or the ones
 # named on the command line. A configuration passes when TLC's result matches its expectation: "pass" means no invariant
 # (or temporal property) violated; an invariant name means TLC must report exactly that invariant as violated

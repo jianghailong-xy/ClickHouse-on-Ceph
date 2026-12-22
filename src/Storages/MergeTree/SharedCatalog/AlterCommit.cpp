@@ -16,6 +16,7 @@
 namespace DB::FailPoints
 {
     extern const char scmt_alter_after_basis[];
+    extern const char scmt_m_alter_late[];
 }
 
 namespace DB::ErrorCodes
@@ -172,6 +173,14 @@ AlterCommitResult AlterCommit::run()
     tailer.registerCommitId(request.commit_id);
     SCOPE_EXIT_SAFE(tailer.unregisterCommitId(request.commit_id));
 
+    auto result = commit();
+    if (late_copy)
+        sendLateCopy(CatalogWriteId::MAlter, *get_zookeeper(), *late_copy, request.commit_id, log);
+    return result;
+}
+
+AlterCommitResult AlterCommit::commit()
+{
     if (!buildOnAppliedState())
         return resultUnchanged();
     /// The basis is taken; another node may commit before the `multi` is sent.
@@ -234,6 +243,15 @@ AlterCommitResult AlterCommit::run()
 
             ++attempts;
             sent = true;
+            if (attempts == 1)
+            {
+                fiu_do_on(FailPoints::scmt_m_alter_late,
+                {
+                    /// The `multi` is sent, but Keeper applies it only later (K12): to the committer it is lost.
+                    late_copy = ops;
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of M-ALTER");
+                });
+            }
             code = catalogTryMulti(CatalogWriteId::MAlter, *zookeeper, ops, responses);
         }
         catch (const Coordination::Exception & e)

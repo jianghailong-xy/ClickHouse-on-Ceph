@@ -1725,6 +1725,27 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P2.9` (model and fault injection of the P2 commits, 2026-12-22)
+
+- **The model covers the P2 commits as they are implemented** (`utils/scmt-model/`): merges of patch parts, `M-ASSIGN` with
+  the version of `T/merges/queue` and planning in steps, assignments that only remove parts (`TTL`, `DROP_PATCHES`), TTL
+  merges without rows, the local executor, every reason of `M-CANCEL`, and the check of `mutation_fence` in a metadata-only
+  `M-ALTER`. Its new invariant `InvPatchSpan` is the rule of protocol section 7.2: no patch part spans the data version of an
+  active part. No invariant is violated.
+- **Every planning rule of `P2.8` is needed**: without any one of them the model finds a merged patch part that spans the
+  version of a part, or rows that lose an update. The check of the applied patch parts in `M-MERGE` is not needed on top of
+  them; it stays as a second line of defence (protocol section 7.2).
+- **The README of the model maps every Keeper write of the implementation** to the action that models it. Ten writes have an
+  identifier but no code yet (`P1.10`, `P1.16`, `P1.17`, `P5.3`, `P5.4`).
+- **Fault injection.** New failpoints `scmt_m_mutation_late`, `scmt_m_alter_late`, and `scmt_m_part_drop_late` send a late copy
+  of the commit after its outcome was resolved. The unknown outcomes of `M-ASSIGN`, `M-CLAIM`, `M-RELEASE`, `M-REASSIGN`, and
+  `M-CANCEL` are tested now.
+- **No protocol change, and no defect found.** No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.
+- **Verification.** The full run of `utils/scmt-model/run.sh`; the gtests `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`,
+  `SharedCatalogMergeTtl.PartDropLateCopy`, `SharedCatalogMergeMutations.MutationCommitAndUnknownOutcome`, and
+  `SharedCatalogAlterCommit.UnknownOutcome`; the stateless tests `06330_scmt_late_commits` and
+  `06331_scmt_merge_queue_keeper_faults`.
+
 ### Changes in the `P2.7` follow-up (`MODIFY ORDER BY` that removes columns, 2026-12-22)
 
 - **`ALTER ... MODIFY ORDER BY` that removes a column of the sorting key is refused** for the engine variants whose merges
@@ -1854,7 +1875,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Verification.** Gtests `SharedCatalogAlterCommit.*` and `ReaderRegistration.AppliedWaitsForTheMetadataInUse`; the stateless
   tests `06314_scmt_alter`, `06315_scmt_alter_concurrency`, `06316_scmt_alter_keeper_faults`,
   `06317_scmt_alter_replicated_database`; `test_alter` and `test_alter_on_cluster_is_refused_by_hosts` in
-  `test_scmt_replicated_database`. The model of `M-ALTER` is `P2.9`.
+  `test_scmt_replicated_database`. The model of `M-ALTER` as implemented: `P2.9`.
 
 ### Changes in `P2.8` (lightweight updates, 2026-12-20)
 
@@ -1873,7 +1894,7 @@ Status and evidence of each: plan section 7, "Decision record".
   update reads without the pending mutations; it reads with them.
 - **`system.merge_assignments`** has the column `applied_patches`.
 - **Range drops** cover patch parts since the applier of `P1.4`; tested on the engine now.
-- **For `P2.9`.** The model does not have merges that apply patch parts (protocol section 14).
+- **For `P2.9`.** The model did not have merges of patch parts (protocol section 14); `P2.9` added them.
 - **Verification.** Gtests `SharedCatalogPatchCommit.*` and `SharedCatalogPatchMerges.*`; the stateless tests
   `06310_scmt_lightweight_updates`, `06311_scmt_lightweight_updates_conflicts`, `06312_scmt_lightweight_updates_merges`,
   `06313_scmt_lightweight_updates_keeper_faults`; `utils/lightweight_updates_stress.py --engine SharedCatalogMergeTree`.
@@ -2634,12 +2655,13 @@ Status and evidence of each: plan section 7, "Decision record".
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
-  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); remaining writers deferred | `P2.8`, `P2.9`, `P5.4` |
-  | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); remaining commits deferred | `P2.6`, `P2.7`, `P2.9`, `P5.3`, `P5.4` |
+  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); `M-PATCH` covered (`P2.8`: `SharedCatalogPatchCommit.*`, `06313`); `M-MERGE` of patch parts covered (`P2.9`: `06330`); `M-OP-REF` of `P5.4` deferred | `P5.4` |
+  | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-MUTATION`, `M-KILL-MUTATION`, `M-ALTER` covered (`P2.6`: `06308`; `P2.7`: `06316`; late copies, also of `M-PART-DROP`, `P2.9`: `06330`, `SharedCatalogMergeMutations.*`, `SharedCatalogAlterCommit.*`, `SharedCatalogMergeTtl.PartDropLateCopy`); remaining commits deferred | `P5.3`, `P5.4` |
   | §3.3 Garbage collection (`M-HORIZON-ADVANCE` covered; `M-GC-*`, orphan scan/latch, GC leader fence, `M-LOG-DELETE`/`M-TRUNCATE` not yet implemented) | `M-HORIZON-ADVANCE` covered (`ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`); remaining GC failpoints registered | `P1.15`, `P1.16`, `P1.17` |
   | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Covered for backups and restores (`P1.20`, `P5.5`: `MultiStepOperation.*`, `CatalogBackup.*`, `06322`, `06323`); `M-OP-COMMIT-*` not yet implemented | `P5.4` |
   | §3.5 Supporting — implemented paths (`M-READER-*`, `M-NODE-*`, `scmt_node_zombie`, `M-BOOTSTRAP`, `M-TABLE-CREATE`, `M-BUCKET-MAP`, `M-BUCKET-MAP-SHARED-CREATE`) | Covered | `ScmtFaultInjection.NodeRegistryAndBootstrapFaultResolution`, `ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`, `BucketMap.*`, `05985`, `05987` |
-  | §3.5 Supporting — not yet implemented (`M-SNAPSHOT-PUBLISH`, leaders `M-LEADER-CANDIDATE`/`M-ASSIGN`/`M-CLAIM`/`M-CANCEL`/`M-REASSIGN`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered; features not yet implemented | `P1.17`, `P1.15`, `P1.19`, `P2.2`, `P2.4` |
+  | §3.5 Supporting — merge queue (`M-ASSIGN`/`M-CLAIM`/`M-RELEASE`/`M-CANCEL`/`M-REASSIGN`) | Covered | `P2.9`: `06331_scmt_merge_queue_keeper_faults`, `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`, `SharedCatalogMergeScheduler.ClaimUnknownOutcome` |
+  | §3.5 Supporting — not yet implemented in `P1.21` (`M-SNAPSHOT-PUBLISH`, `M-LEADER-CANDIDATE`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered | `P1.17`, `P1.15`, `P1.19` |
   | §4.1 `ZooKeeperWithFaultInjection` on all catalog paths (`insert_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_probability`) | Covered for insert, drop, and merge paths | `05983`, `05985`, `05994`, `06211`, `ScmtFaultInjection.ZooKeeperWithFaultInjectionBeforeAndAfterModes` |
   | §4.2–4.6 Keeper-level integration scenarios (K11 live session close for leader/node registration, Keeper restart/leader change, stale follower reads, Keeper snapshot restore + GC latch, slow Keeper timeout) | Dispatcher K11 primitive verified in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; multi-Keeper integration scenarios deferred | `P1.24`, `P1.16`, `P6.5` |
   | §5 Object-store fault paths (write error, lost write reply, read error, delete error, eventual listing; RADOS striped partial write) | Covered on `local_blob_storage`; RADOS/MinIO integration deferred | `05986`, `ScmtFaultInjection.ObjectStorageFaultPaths`; RADOS/MinIO in `P3.4` |

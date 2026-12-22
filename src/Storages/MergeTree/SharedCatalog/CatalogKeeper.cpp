@@ -3,6 +3,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/logger_useful.h>
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
 #include <base/EnumReflection.h>
@@ -178,6 +179,22 @@ Coordination::Error catalogTryMulti(
     if (code == Coordination::Error::ZOK)
         injectAfterWrite(write_id);
     return code;
+}
+
+void sendLateCopy(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const Coordination::Requests & ops,
+    const UUID & commit_id,
+    LoggerPtr log)
+{
+    Coordination::Responses responses;
+    const auto code = catalogTryMulti(write_id, zk, ops, responses);
+    if (code == Coordination::Error::ZOK)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The late copy of the {} commit {} applied after the commit was resolved",
+            catalogWriteName(write_id), commit_id);
+    LOG_INFO(log, "The late copy of the {} commit {} failed as expected: {} on {}", catalogWriteName(write_id), commit_id, code,
+        ops[zkutil::getFailedOpIndex(code, responses)]->getPath());
 }
 
 Coordination::Responses catalogMulti(

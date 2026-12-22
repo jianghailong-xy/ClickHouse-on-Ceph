@@ -88,6 +88,7 @@ public:
     AlterCommitResult run();
 
 private:
+    AlterCommitResult commit();
     /// Applies the log to its tip after `sync`, plans the `ALTER` on the applied state and builds the `multi` on it. Returns
     /// false if the plan changes nothing: there is nothing to commit.
     bool buildOnAppliedState();
@@ -114,6 +115,10 @@ private:
     size_t attempts = 0;
     size_t unknown_outcomes = 0;
     size_t new_bases = 0;
+
+    /// `scmt_m_alter_late` (fault-injection test plan, section 3.2): the first `multi`, held back as a lost copy that arrives after the
+    /// commit was resolved.
+    std::optional<Coordination::Requests> late_copy;
 };
 
 }
