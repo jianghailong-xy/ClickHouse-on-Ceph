@@ -508,7 +508,7 @@ TEST(MultiStepOperation, PurgeAbandonsOperations)
 }
 
 /// The node shuts down in the middle of a round: the round ends before its next write, and the next leader finishes it.
-TEST(GarbageCollector, StopEndsTheRoundAndTheNextLeaderResumes)
+TEST(CatalogGarbageCollector, StopEndsTheRoundAndTheNextLeaderResumes)
 {
     OpEnv env;
     const UUID first = env.committedBlobset(/*part_ref=*/ false);
