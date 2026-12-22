@@ -1714,6 +1714,29 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P2.10` (merge service test, 2026-12-22)
+
+- **`tests/integration/test_shared_catalog`**: two query nodes and two merge workers on MinIO, with background GC that takes
+  the claims and blobsets of an owner after 30 s without a heartbeat. The design did not change; `P1.24` adds its tests to
+  the same cluster, and `P3.4` runs the module on Ceph.
+- **`kill -9`** (section 8.4): of the scheduler leader, of the other worker, and of both, each with a claimed merge and under
+  inserts. The surviving worker leads the scheduler, reassigns the claims of the dead one while that is still down, and
+  commits the same assignments.
+- **A merge longer than 10 minutes** (sections 5.5 and 8.3), slowed down with `max_merges_bandwidth_for_server`: it commits in
+  its first attempt although inserts into its partition, merges of the inserted parts, and GC rounds never stop.
+- **`ALTER` during merges** (section 9.2): a metadata-only one leaves the claimed merge alone; a layout-changing one cancels it
+  and does not wait for it, and `alter_sync = 2` waits for merge workers as for query nodes.
+- **An observation, not a defect.** The scheduler leader plans nothing for the parts that its own process still merges. If a
+  layout-changing `ALTER` cancels a merge of the leader itself, the conversion of these parts starts when that merge notices the
+  lost lease: at its next step after the check interval of 5 s.
+- **A defect it found: the drop of a node's last table waited for a whole GC round.** The long merge holds `gc_horizon`, so the
+  round after it collects the parts of 10 minutes at once, which took more than 3 minutes. The last table of a node destroys its
+  `CatalogNode`, whose destructor waited for that round: `DROP DATABASE ... SYNC` timed out. Now `GarbageCollector::requestStop`
+  ends the round before its next write, as a lost fence does, and the next leader resumes it. No check or fence changed.
+- **Verification.** Each test failed on its own assertion with a deliberate break: no heartbeats of the long merge's worker, no
+  `M-REASSIGN`, inserts that bump `table_fence`, metadata-only `ALTER`s that change the layout, and `alter_sync = 2` without
+  the wait. The stop of a round is covered by the unit test `CatalogGarbageCollector.StopEndsTheRoundAndTheNextLeaderResumes`.
+
 ### Changes in the `P5.5` follow-up (lost Keeper answers in `MultiStepOperation`, 2026-12-22)
 
 - **The implementation follows the corrected rules** of protocol sections 3.7, 9.2, 9.4 and 9.7, which the model in the entry
