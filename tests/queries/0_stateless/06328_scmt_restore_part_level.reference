@@ -1,0 +1,26 @@
+one merged part: yes, FINAL: 3
+a merged part of Graphite: yes
+-- copy: the same definition
+the same level
+FINAL: 3
+-- copy: another sorting key
+1	0
+rows: 3, FINAL: 2
+1	0
+FINAL: 2
+1	2	2
+2	1	2
+-- copy: Graphite, the same definition
+1	0
+-- in_place: the same definition
+the same level
+FINAL: 3
+-- in_place: another sorting key
+1	0
+rows: 3, FINAL: 2
+1	0
+FINAL: 2
+1	2	2
+2	1	2
+-- in_place: Graphite, the same definition
+1	0
