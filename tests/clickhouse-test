@@ -1134,7 +1134,9 @@ class SharedEngineReplacer:
             visited.add(cur)
             with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
                 content = f.read()
-            low = content.lower()
+            # Neither the tag `no-replicated-database` nor the clause of `OPTIMIZE ... DEDUPLICATE` is about
+            # the deduplication of inserts.
+            low = re.sub(r"no-replicated-database|\bdeduplicate\b", "", content.lower())
             if any(
                 marker in low
                 for marker in ("replicated", "sharedcatalog", "dedup", "readonly", "system.settings")
