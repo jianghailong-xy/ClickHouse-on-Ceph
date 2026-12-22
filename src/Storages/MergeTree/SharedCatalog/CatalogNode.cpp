@@ -20,7 +20,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
-#include <Interpreters/StorageID.h>
+#include <Parsers/StorageID.h>
 
 #include <Poco/Util/AbstractConfiguration.h>
 
@@ -270,7 +270,7 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
         return existing;
 
     const auto global_context = context->getGlobalContext();
-    const auto & config = global_context->getConfigRef();
+    const auto & config = global_context->getConfigRefSlow();
     String root = rootFromConfig(global_context);
     String node_id = config.getString("shared_catalog.node_id", getFQDNOrHostName() + "-" + toString(global_context->getTCPPort()));
 
@@ -303,7 +303,7 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 
 String CatalogNode::rootFromConfig(const ContextPtr & context)
 {
-    return context->getGlobalContext()->getConfigRef().getString("shared_catalog.root", "/clickhouse/scmt");
+    return context->getGlobalContext()->getConfigRefSlow().getString("shared_catalog.root", "/clickhouse/scmt");
 }
 
 zkutil::ZooKeeperPtr CatalogNode::getZooKeeper() const
