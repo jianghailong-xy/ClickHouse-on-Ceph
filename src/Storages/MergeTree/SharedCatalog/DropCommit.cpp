@@ -19,6 +19,7 @@
 namespace DB::FailPoints
 {
     extern const char scmt_m_drop_range_late[];
+    extern const char scmt_m_part_drop_late[];
     extern const char scmt_drop_range_before_late_copy[];
     extern const char scmt_drop_after_basis[];
 }
@@ -345,8 +346,9 @@ DropCommitResult DropCommit::run()
     /// Set on a definitive failure of the drop of an assignment (work item `P5.2`): after the log check, it raises.
     std::optional<String> assignment_failure;
     const bool fixed_basis = request.assignment_basis.has_value();
-    /// `scmt_m_drop_range_late` (fault-injection test plan, section 3.2): the first `multi` is held back as a lost copy
-    /// and sent only after the commit is resolved, where it must fail on the fence it bumps.
+    /// `scmt_m_drop_range_late`, `scmt_m_part_drop_late` (fault-injection test plan, section 3.2): the first `multi` is held
+    /// back as a lost copy and sent only after the commit is resolved, where it must fail on the fence it bumps, or on the
+    /// record of the part it removes.
     std::optional<Coordination::Requests> late_copy;
 
     std::optional<DropCommitResult> result;
@@ -411,14 +413,18 @@ DropCommitResult DropCommit::run()
 
             ++attempts;
             sent = true;
-            if (request.kind == DropCommitRequest::Kind::Range && !late_copy && !lost_copy_possible)
+            if (!late_copy && !lost_copy_possible)
             {
-                fiu_do_on(FailPoints::scmt_m_drop_range_late,
+                /// The `multi` is sent, but Keeper applies it only later (K12): to the committer it is lost.
+                const auto lose = [&]
                 {
-                    /// The `multi` is sent, but Keeper applies it only later (K12): to the committer it is lost.
                     late_copy = ops;
-                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of M-DROP-RANGE");
-                });
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of a drop");
+                };
+                if (request.kind == DropCommitRequest::Kind::Range)
+                    fiu_do_on(FailPoints::scmt_m_drop_range_late, { lose(); });
+                else
+                    fiu_do_on(FailPoints::scmt_m_part_drop_late, { lose(); });
             }
             code = catalogTryMulti(write_id, *zookeeper, ops, responses);
         }
@@ -519,12 +525,7 @@ DropCommitResult DropCommit::run()
         /// The lost copy arrives now, after the commit was resolved. Its guard moved, so it must fail; if it applied,
         /// the same range would be dropped twice, the second time over parts committed after the first drop.
         FailPointInjection::pauseFailPoint(FailPoints::scmt_drop_range_before_late_copy);
-        Coordination::Responses responses;
-        const auto code = catalogTryMulti(write_id, *get_zookeeper(), *late_copy, responses);
-        if (code == Coordination::Error::ZOK)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The late copy of the drop {} applied after the drop was resolved", request.commit_id);
-        LOG_INFO(log, "The late copy of the drop {} failed as expected: {} on {}", request.commit_id, code,
-            (*late_copy)[zkutil::getFailedOpIndex(code, responses)]->getPath());
+        sendLateCopy(write_id, *get_zookeeper(), *late_copy, request.commit_id, log);
     }
 
     return *result;

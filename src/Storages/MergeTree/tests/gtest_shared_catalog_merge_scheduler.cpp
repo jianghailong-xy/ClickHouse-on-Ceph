@@ -1006,6 +1006,53 @@ TEST(SharedCatalogMergeScheduler, ReassignsClaimsOfDeadOwners)
     EXPECT_EQ(env.blobsetState(dead_claim->blobset->id()), "W");
 }
 
+/// Unknown outcomes of the scheduler's writes (protocol sections 3.7 and 11.5, work item `P2.9`): the round fails, and the
+/// next one reads the queue, issues again what did not apply, and does not repeat what did.
+TEST(SharedCatalogMergeScheduler, UnknownOutcomesOfQueueWrites)
+{
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+    for (const bool applied : {false, true})
+    {
+        const String suffix = applied ? "_after" : "_before";
+        SchedulerEnv env;
+        const auto lose_round = [&](const String & write)
+        {
+            FailPointInjection::enableFailPoint("scmt_m_" + write + suffix);
+            EXPECT_THROW(env.round(), Coordination::Exception) << write << suffix;
+        };
+
+        env.insertPart("a1", "1");
+        env.insertPart("a2", "1");
+        lose_round("assign");
+        ASSERT_EQ(env.queue().size(), applied ? 1u : 0u);
+        EXPECT_EQ(env.round().assigned, applied ? 0u : 1u);
+        ASSERT_EQ(env.queue().size(), 1u);
+
+        NodeRegistry worker(env.root, "worker-node", "worker-proc-1", "host", "merge");
+        worker.start(env.getter());
+        const auto dead_claim = env.claim(worker, env.queue()[0]);
+        ASSERT_TRUE(dead_claim.has_value());
+        NodeRegistry restarted(env.root, "worker-node", "worker-proc-2", "host", "merge");
+        restarted.start(env.getter());
+        lose_round("reassign");
+        EXPECT_EQ(env.queue().at(0).assignment.isClaimed(), !applied);
+        EXPECT_EQ(env.round().reassigned, applied ? 0u : 1u);
+        /// Once: an attempt that is counted twice would use up `max_merge_attempts`.
+        EXPECT_EQ(env.queue().at(0).assignment.attempts, 1u);
+
+        env.dropRange({"1"});
+        lose_round("cancel");
+        EXPECT_EQ(env.queue().size(), applied ? 0u : 1u);
+        EXPECT_EQ(env.round().cancelled, applied ? 0u : 1u);
+        EXPECT_TRUE(env.queue().empty());
+
+        /// The old owner finds its assignment gone and its sources dropped: it cannot commit.
+        EXPECT_ANY_THROW(env.commitClaim(*dead_claim, std::nullopt, &worker));
+        EXPECT_TRUE(env.tailer->stateSnapshot().activeParts().empty());
+        env.assertCleanCatalog();
+    }
+}
+
 /// `M-REASSIGN` on heartbeat timeout (work item `P2.3`, design section 8.3, protocol section 8.4): a claim whose owner
 /// stopped heartbeating is reassigned once its heartbeat is older than the owner timeout against the Keeper time of the
 /// last GC round; a claim whose owner heartbeats stays. Keeper time only: a clock that did not move reassigns nothing.
@@ -1707,6 +1754,34 @@ TEST(SharedCatalogMergeTtl, WholePartDropCommit)
     env.assertCleanCatalog();
 }
 
+/// Work item `P2.9`: the first `multi` of `M-PART-DROP` arrives after its re-issue committed, for `DROP PART` and for the
+/// drop of an assignment. It must fail on the record of the part, which is its guard.
+TEST(SharedCatalogMergeTtl, PartDropLateCopy)
+{
+    SchedulerEnv env;
+    env.insertPart("ttl-a", "p");
+    env.insertPart("ttl-b", "p");
+    const UUID other = env.insertPart("ttl-other", "q");
+    SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+
+    size_t entries = env.logEntries();
+    FailPointInjection::enableFailPoint("scmt_m_part_drop_late");
+    env.dropPart(other);
+    EXPECT_EQ(env.logEntries(), entries + 1);
+    EXPECT_FALSE(env.tailer->stateSnapshot().findActivePart(other));
+
+    ASSERT_EQ(ttlRound(env).assigned, 1u);
+    auto claim = env.claim(*env.registry, env.queue().at(0));
+    ASSERT_TRUE(claim.has_value());
+    entries = env.logEntries();
+    FailPointInjection::enableFailPoint("scmt_m_part_drop_late");
+    commitTTLDrop(env, *claim, env.election->candidatePath());
+    EXPECT_EQ(env.logEntries(), entries + 1);
+    EXPECT_TRUE(env.tailer->stateSnapshot().activeParts().empty());
+    EXPECT_TRUE(env.queue().empty());
+    env.assertCleanCatalog();
+}
+
 /// Work item `P5.2`, protocol section 7.3: the commit of a whole-part TTL drop checks the fences of the assignment's
 /// basis without bumping them, and every failure is definitive: a range drop after the basis, a cancelled assignment, a
 /// lost scheduler leadership, or a part merged meanwhile. Nothing is removed by a failed drop.
@@ -1890,9 +1965,17 @@ TEST(SharedCatalogMergeMutations, MutationCommitAndUnknownOutcome)
     EXPECT_TRUE(lost_response.resolved_by_log);
     EXPECT_EQ(log_entries(), entries + 1);
 
-    EXPECT_EQ(fence(), 3);
-    EXPECT_EQ(env.tailer->stateSnapshot().mutationFenceVersion(), 3u);
-    EXPECT_EQ(env.tailer->mutations().pending.size(), 3u);
+    /// The first `multi` arrives after its re-issue committed: it must fail on `mutation_fence` (work item `P2.9`).
+    entries = log_entries();
+    FailPointInjection::enableFailPoint("scmt_m_mutation_late");
+    const auto late_copy = env.mutate();
+    EXPECT_EQ(late_copy.unknown_outcomes, 1u);
+    EXPECT_EQ(late_copy.attempts, 2u);
+    EXPECT_EQ(log_entries(), entries + 1);
+
+    EXPECT_EQ(fence(), 4);
+    EXPECT_EQ(env.tailer->stateSnapshot().mutationFenceVersion(), 4u);
+    EXPECT_EQ(env.tailer->mutations().pending.size(), 4u);
     EXPECT_TRUE(env.tailer->mutations().pending.contains(lost_response.mutationVersion()));
 
     /// `M-KILL-MUTATION` (section 7.9) is issued again after an unknown outcome; a repeated group does nothing.
@@ -1900,7 +1983,7 @@ TEST(SharedCatalogMergeMutations, MutationCommitAndUnknownOutcome)
     FailPointInjection::enableFailPoint("scmt_m_kill_mutation_after");
     env.kill(lost_response.mutationVersion());
     EXPECT_EQ(log_entries(), entries + 2);
-    EXPECT_EQ(env.tailer->mutations().pending.size(), 2u);
+    EXPECT_EQ(env.tailer->mutations().pending.size(), 3u);
     EXPECT_EQ(env.tailer->stateSnapshot().mutationStatus(lost_response.mutationVersion()), CatalogMutationStatus::Killed);
     env.assertCleanCatalog();
 }
@@ -2017,10 +2100,18 @@ TEST(SharedCatalogAlterCommit, UnknownOutcome)
         EXPECT_EQ(lost_response.position, *env.tailer->appliedPosition());
         EXPECT_EQ(env.logEntries(), entries + 1);
 
-        const UInt64 moved = layout_changing ? 2 : 0;
-        EXPECT_EQ(env.alterVersions(), (AlterVersions{before[0] + 2, before[1] + moved, before[2] + moved}));
+        /// The first `multi` arrives after its re-issue committed: it must fail on `T/metadata` (work item `P2.9`).
+        entries = env.logEntries();
+        FailPointInjection::enableFailPoint("scmt_m_alter_late");
+        const auto late_copy = env.alter(" z", layout_changing);
+        EXPECT_EQ(late_copy.unknown_outcomes, 1u);
+        EXPECT_EQ(late_copy.attempts, 2u);
+        EXPECT_EQ(env.logEntries(), entries + 1);
+
+        const UInt64 moved = layout_changing ? 3 : 0;
+        EXPECT_EQ(env.alterVersions(), (AlterVersions{before[0] + 3, before[1] + moved, before[2] + moved}));
     }
-    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " x y x y");
+    EXPECT_EQ(env.tailer->stateSnapshot().metadata(), initial + " x y z x y z");
     env.assertCleanCatalog();
 }
 

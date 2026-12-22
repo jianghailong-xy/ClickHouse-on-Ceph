@@ -74,6 +74,7 @@ public:
     MutationCommitResult run();
 
 private:
+    MutationCommitResult commit();
     enum class OpKind : UInt8
     {
         MutationFenceSet,
@@ -104,6 +105,10 @@ private:
     size_t attempts = 0;
     size_t unknown_outcomes = 0;
     size_t new_bases = 0;
+
+    /// `scmt_m_mutation_late` (fault-injection test plan, section 3.2): the first `multi`, held back as a lost copy that arrives after the
+    /// commit was resolved.
+    std::optional<Coordination::Requests> late_copy;
 };
 
 /// `M-KILL-MUTATION` (protocol section 7.9): `GROUP(KILL_MUTATION {mutation version};)` and nothing else. Killing a mutation

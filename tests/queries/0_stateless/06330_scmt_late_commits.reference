@@ -1,0 +1,32 @@
+-- M-MUTATION
+scmt_m_mutation_late: triggered 1, metadata +0, layout_version +0, mutation_fence +1, table_fence +0, log entries +7
+30	1	1
+1	1
+-- M-ALTER: metadata-only, a change of the layout, a conversion
+scmt_m_alter_late: triggered 1, metadata +1, layout_version +0, mutation_fence +0, table_fence +0, log entries +1
+scmt_m_alter_late: triggered 1, metadata +1, layout_version +1, mutation_fence +1, table_fence +0, log entries +1
+scmt_m_alter_late: triggered 1, metadata +1, layout_version +1, mutation_fence +1, table_fence +0, log entries +7
+30	30	235	String
+2	1
+-- M-PART-DROP of DROP PART
+scmt_m_part_drop_late: triggered 1, metadata +0, layout_version +0, mutation_fence +0, table_fence +0, log entries +1
+0	10	45
+1	10	145
+-- M-MERGE of patch parts
+parts before: 1 2
+scmt_m_merge_before: triggered 1, metadata +0, layout_version +0, mutation_fence +0, table_fence +0, log entries +2
+parts after: 1 1, rows 10 87
+parts before: 1 2
+scmt_m_merge_after: triggered 1, metadata +0, layout_version +0, mutation_fence +0, table_fence +0, log entries +2
+parts after: 1 1, rows 10 92
+parts before: 1 2
+scmt_m_merge_late: triggered 1, metadata +0, layout_version +0, mutation_fence +0, table_fence +0, log entries +2
+parts after: 1 1, rows 10 97
+-- M-PART-DROP of a DROP_PATCHES assignment
+scmt_m_part_drop_before: triggered 1, rows 10 97, without patch parts 10 97
+scmt_m_part_drop_after: triggered 1, rows 10 98, without patch parts 10 98
+scmt_m_part_drop_late: triggered 1, rows 10 99, without patch parts 10 99
+-- M-PART-DROP of a whole-part TTL drop
+scmt_m_part_drop_before: triggered 1, rows 10 45, log entries +3
+scmt_m_part_drop_after: triggered 1, rows 10 45, log entries +3
+scmt_m_part_drop_late: triggered 1, rows 10 45, log entries +3

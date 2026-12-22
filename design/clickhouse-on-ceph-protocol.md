@@ -684,6 +684,10 @@ because the versions of the pending mutations are counted above. The commits pro
 
 A worker verifies the planned data version when it claims the assignment.
 
+The model of `P2.9` checks these rules (`patch_merge`, `patch_mutate`, `patch_sides`; invariant `InvPatchSpan`). Each rule of
+the scheduler is needed. With all of them, nothing removes a patch part that a queued assignment applies, so the check of the
+applied patch parts in operation 4 cannot fail (`patch_no_applied_check`). It stays: it holds also if a planner has a bug.
+
 ### 7.3 `M-PART-DROP`: part-level drop (`REPLACE_PARTS` without a result)
 
 Issuer: `ALTER TABLE ... DROP PART` on any node; a worker executing a `TTL` assignment that drops whole parts; the
@@ -2137,9 +2141,9 @@ For `P0.9`: the operation counts of section 12.3, and the latency of a final com
 FROM` with 10^3 and 10^4 parts. If it is too slow, `ATTACH` (not `REPLACE`, which must stay atomic) can be split into
 several `ATTACH` groups, each with a one-shot `set` of the operation record.
 
-For `P2.9`: the model has to cover the data versions of merges that apply patch parts (section 7.2): the version check of
-`M-ASSIGN`, and planning on the state at the tip after the queue was listed. Without either of them, a merge of patch parts
-can span the version of a part.
+For `P2.9`, answered (2026-12-22): the model covers the data versions of merges that apply patch parts (section 7.2). The
+version check of `M-ASSIGN` and planning on the state at the tip after the queue was listed are both needed: without either
+of them, a merge of patch parts can span the version of a part (`mut_assign_no_queue_version`, `mut_plan_state_first`).
 
 Backups and restores of partitions with patch parts stay refused while patches are unapplied (I-PATCH, `P5.5`):
 restoring patch parts would need their versions kept in order with the data versions of the restored parts.

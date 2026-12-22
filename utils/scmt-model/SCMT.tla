@@ -128,8 +128,11 @@ RT == "t1"                          \* the table that the readers serve
 (* (layout under which its data was written), bss (blobsets it reads),     *)
 (* and the abstract data: rows, a function from row IDs to the set of      *)
 (* operations (mutations, lightweight updates, conversions, by commit ID)  *)
-(* physically applied to the row; for a patch part, op (its update) and    *)
-(* tgt (the rows it updates) and P.                                        *)
+(* physically applied to the row; for a patch part, eff, a function from   *)
+(* the rows it updates to the updates it holds for them, and P.  A patch   *)
+(* part made by a merge of patch parts (P2.9) has the updates of all of    *)
+(* them, the range minB .. maxB of their versions, and maxB as its data    *)
+(* version (mut, as catalogPartInfoFromRecord).                            *)
 (***************************************************************************)
 HD == [kind |-> "H", type |-> "", k |-> 0, cid |-> "", z |-> 0, src |-> {}, rk |-> "",
        Q |-> {}, tw |-> FALSE, fv |-> EmptyFcn, tv |-> -1, F |-> {}, m |-> -1, f |-> -1,
@@ -179,6 +182,8 @@ PatchAct(S) == {u \in DOMAIN S.act : S.act[u].patch}
 RowsIn(f, U) == UNION {DOMAIN f[u].rows : u \in U}
 PartOfRow(f, U, r) == CHOOSE u \in U : r \in DOMAIN f[u].rows
 MutsAbove(S, q, d) == {m \in S.muts : q \in m.F /\ m.v > d}
+\* The updates that the patch parts Y hold for row r.
+Upd(S, Y, r) == UNION {S.act[y].eff[r] : y \in {y2 \in Y : r \in DOMAIN S.act[y2].eff}}
 AddOp(e, R, o) == [r \in DOMAIN e |-> IF r \in R THEN e[r] \cup {o} ELSE e[r]]
 
 \* Records of the part nodes of a group starting at s, block numbers resolved.
@@ -207,7 +212,7 @@ Checks(S, s, h, NA, n) ==
   \cup (IF h.type = "MUTATION" /\ (h.m # S.meta \/ h.f # S.mf + 1)
         THEN {"mutation versions"} ELSE {})
   \cup (IF h.type = "ALTER_METADATA"
-           /\ (h.m # S.meta + 1 \/ ~(\/ h.l = S.lay /\ h.f = -1
+           /\ (h.m # S.meta + 1 \/ ~(\/ h.l = S.lay /\ h.f = S.mf
                                      \/ h.l = S.lay + 1 /\ h.f = S.mf + 1))
         THEN {"alter versions"} ELSE {})
   \cup (IF h.type \in {"PATCH", "DETACH"} /\ \E q \in h.Q : h.fv[q] # Bump(S.pfen[q])
@@ -220,7 +225,7 @@ GAddParts(S, NA) ==
                                          NA[PartOfRow(NA, DOMAIN NA, r)].rows[r]])]
 
 GReplace(S, h, NA) ==
-    LET gone == IF h.rk = "drop_part" THEN RowsIn(S.act, h.src) ELSE {}
+    LET gone == IF h.rk \in {"drop_part", "ttl"} THEN RowsIn(S.act, h.src) ELSE {}
     IN [S EXCEPT !.act = Override(Restrict(S.act, DOMAIN S.act \ h.src), NA),
                  !.known = S.known \cup DOMAIN NA,
                  !.exp = Restrict(S.exp, DOMAIN S.exp \ gone)]
@@ -249,7 +254,7 @@ GKill(S, h) == [S EXCEPT !.muts = {m \in S.muts : m.cid # h.kc}, !.killed = S.ki
 
 GAlter(S, s, h) ==
     LET R == RowsIn(S.act, RegAct(S))
-    IN [S EXCEPT !.meta = h.m, !.lay = h.l, !.mf = IF h.f = -1 THEN S.mf ELSE h.f,
+    IN [S EXCEPT !.meta = h.m, !.lay = h.l, !.mf = h.f,
                  !.muts = IF h.conv
                           THEN S.muts \cup {[cid |-> h.cid, v |-> 2 * s, F |-> Partitions,
                                              conv |-> TRUE, lay |-> h.l]}
@@ -262,7 +267,7 @@ GAlter(S, s, h) ==
 \* A lightweight update linearized at P applies to the rows that were active
 \* at P (its targets); rows detached since are still owed the update.
 GPatch(S, h, NA) ==
-    LET T == UNION {NA[u].tgt : u \in DOMAIN NA}
+    LET T == UNION {DOMAIN NA[u].eff : u \in DOMAIN NA}
         o == h.cid
     IN [S EXCEPT !.act = Override(S.act, NA), !.known = S.known \cup DOMAIN NA,
                  !.pfen = [q \in Partitions |-> IF q \in h.Q THEN h.fv[q] ELSE S.pfen[q]],
@@ -392,7 +397,7 @@ Group(T, h, recs) ==
 InsRec(c, a, j, q, subs, l, b) ==
     [uuid |-> <<c, a, j>>, q |-> q, patch |-> FALSE, minB |-> -1, maxB |-> -1, lvl |-> 0,
      mut |-> 0, lay |-> l, bss |-> {b}, rows |-> [r \in {<<h, c>> : h \in subs} |-> {}],
-     op |-> "", tgt |-> {}, P |-> -1]
+     eff |-> EmptyFcn, P |-> -1]
 
 InsOps(T, c, a, b, parts, l) ==
     LET recs == [j \in 1..Len(parts) |-> InsRec(c, a, j, parts[j].q, parts[j].subs, l, b)]
@@ -407,12 +412,12 @@ InsOps(T, c, a, b, parts, l) ==
        \o MapCat(recs, LAMBDA r : AddPart(r, {b}))
        \o Group(T, [HD EXCEPT !.type = "ADD_PARTS", !.cid = c], recs)
 
-\* Merge predicate of the scheduler (design 8.2, 9.3): source sets of two or
-\* more parts of one partition, contiguous in block order, not spanning the
-\* version of a pending mutation.
-MergeSets(S) ==
+\* Merge predicate of the scheduler (design 8.2, 9.3) for regular parts:
+\* source sets of n or more parts of one partition, contiguous in block
+\* order, not spanning the version of a pending mutation.
+MergeSetsOf(S, n) ==
     { src \in SUBSET RegAct(S) :
-        /\ Cardinality(src) >= 2
+        /\ Cardinality(src) >= n
         /\ \E q \in Partitions : \A u \in src : S.act[u].q = q
         /\ LET q   == S.act[CHOOSE u \in src : TRUE].q
                lo  == Min({S.act[u].minB : u \in src})
@@ -423,28 +428,44 @@ MergeSets(S) ==
                      S.act[x].q = q => (S.act[x].maxB < lo \/ S.act[x].minB > hi)
               /\ \/ "NO_MERGE_PREDICATE" \in Bugs
                  \/ ~\E m \in S.muts : q \in m.F /\ dlo < m.v /\ m.v <= dhi }
+MergeSets(S) == MergeSetsOf(S, 2)
 
 NextMut(S, q, d) == LET vs == {m.v : m \in MutsAbove(S, q, d)} IN IF vs = {} THEN INF ELSE Min(vs)
 
-\* MERGE result, as FutureMergedMutatedPart::assign: the patches applied are
-\* those of upstream getPatchesToApplyOnMerge (above the lowest data version
-\* of the sources, below the next pending mutation); the mutation field is
-\* the maximum of the sources' and of the applied patch versions.
-MergeRes(S, c, a, b, src) ==
+\* The patch parts that a merge of the regular parts src applies: those of
+\* upstream getPatchesToApplyOnMerge (above the lowest data version of the
+\* sources, below the next pending mutation), below the version bnd (INF
+\* unless patch parts are being merged, see PatchBound).
+MergePatches(S, src, bnd) ==
     LET q   == S.act[CHOOSE u \in src : TRUE].q
         dlo == Min({DV(S.act[u]) : u \in src})
-        AP  == {y \in PatchAct(S) : S.act[y].q = q /\ DV(S.act[y]) > dlo
-                                    /\ DV(S.act[y]) < NextMut(S, q, dlo)}
+    IN {y \in PatchAct(S) : S.act[y].q = q /\ DV(S.act[y]) > dlo
+                            /\ DV(S.act[y]) < NextMut(S, q, dlo) /\ DV(S.act[y]) < bnd}
+
+\* MERGE result, as FutureMergedMutatedPart::assign, applying the patch parts
+\* AP; the mutation field is the maximum of the sources' and of the applied
+\* patch versions.
+MergeRes(S, c, a, b, src, AP) ==
+    LET q   == S.act[CHOOSE u \in src : TRUE].q
         R   == RowsIn(S.act, src)
         rowOps(r) == LET X == S.act[PartOfRow(S.act, src, r)]
-                     IN X.rows[r] \cup {S.act[y].op : y \in {y2 \in AP : r \in S.act[y2].tgt
-                                                                   /\ DV(S.act[y2]) > DV(X)}}
+                     IN X.rows[r] \cup Upd(S, {y \in AP : DV(S.act[y]) > DV(X)}, r)
     IN [uuid |-> <<c, a, 0>>, q |-> q, patch |-> FALSE,
         minB |-> Min({S.act[u].minB : u \in src}), maxB |-> Max({S.act[u].maxB : u \in src}),
         lvl |-> Max({S.act[u].lvl : u \in src}) + 1,
         mut |-> Max({S.act[u].mut : u \in src} \cup {DV(S.act[y]) : y \in AP}),
         lay |-> Min({S.act[u].lay : u \in src}), bss |-> {b},
-        rows |-> [r \in R |-> rowOps(r)], op |-> "", tgt |-> {}, P |-> -1]
+        rows |-> [r \in R |-> rowOps(r)], eff |-> EmptyFcn, P |-> -1]
+
+\* The result of a merge of the patch parts src (P2.8, P2.9).
+PatchMergeRes(S, c, a, b, src) ==
+    LET R  == UNION {DOMAIN S.act[y].eff : y \in src}
+        hi == Max({S.act[y].maxB : y \in src})
+    IN [uuid |-> <<c, a, 0>>, q |-> S.act[CHOOSE y \in src : TRUE].q, patch |-> TRUE,
+        minB |-> Min({S.act[y].minB : y \in src}), maxB |-> hi,
+        lvl |-> Max({S.act[y].lvl : y \in src}) + 1, mut |-> hi,
+        lay |-> Min({S.act[y].lay : y \in src}), bss |-> {b}, rows |-> EmptyFcn,
+        eff |-> [r \in R |-> Upd(S, src, r)], P |-> -1]
 
 \* MUTATE result up to the pending mutation mt: every pending mutation of the
 \* partition in (DV, mt.v] and every patch below mt.v is applied (MutateTask
@@ -458,18 +479,22 @@ MutateRes(S, c, a, b, u, mt) ==
                  !.bss = {b} \cup X.bss,
                  !.rows = [r \in DOMAIN X.rows |->
                               X.rows[r] \cup {m.cid : m \in AM}
-                                        \cup {S.act[y].op : y \in {y2 \in AP : r \in S.act[y2].tgt}}]]
+                                        \cup Upd(S, AP, r)]]
 
 \* M-MERGE (7.2); fen, tf, l: the versions of the basis.  pre: operation 0,
 \* SCHED-FENCE of the P1 interim path (part 3); asg: operation 5, the
-\* removal of the assignment with any version (part 3).
-MergeOps(T, c, b, src, res, kind, fen, tf, l, pre, asg) ==
+\* removal of the assignment with any version (part 3).  ap: the patch parts
+\* that a merge of regular parts applies; their records are checked with
+\* version 0 (P2.8).
+MergeOps(T, c, b, src, ap, res, kind, fen, tf, l, pre, asg) ==
     pre
     \o CommitBlobset(b)
     \o (IF "NO_FENCE_CHECK" \in Bugs THEN <<>> ELSE FenceCheck(T, fen, tf, {res.q}))
     \o LayoutCheck(T, l)
     \o MapCat(SeqOf(src), LAMBDA u :
           << Op("remove", <<"part", u>>, IF "MERGE_ANY_VERSION" \in Bugs THEN -1 ELSE 0, "", "consume") >>)
+    \o (IF "NO_APPLIED_CHECK" \in Bugs THEN <<>>
+        ELSE MapCat(SeqOf(ap), LAMBDA y : << Op("check", <<"part", y>>, 0, "", "applied") >>))
     \o asg
     \o AddPart(res, res.bss)
     \o Group(T, [HD EXCEPT !.type = "REPLACE_PARTS", !.cid = c, !.src = src, !.rk = kind], <<res>>)
@@ -479,11 +504,16 @@ MergeOps(T, c, b, src, res, kind, fen, tf, l, pre, asg) ==
 \* pre: SCHED-FENCE when the scheduler leader issues it (P1 interim path).
 Obsolete(S, y) == \A x \in RegAct(S) : S.act[x].q = S.act[y].q => DV(S.act[x]) >= DV(S.act[y])
 DropPartCands(S) == RegAct(S) \cup {y \in PatchAct(S) : Obsolete(S, y)}
-DropPartOps(T, S, c, u, pre) ==
+\* DropPartsOps is the general form: the parts src of partition q, with the
+\* basis fen, tf, the kind rk of the group ("drop_part" or "ttl"), and asg,
+\* operation 3, the removal of the assignment (P2.9).
+DropPartsOps(T, c, src, rk, fen, tf, q, pre, asg) ==
     pre
-    \o << Op("remove", <<"part", u>>, 0, "", "guard") >>
-    \o FenceCheck(T, S.fen, S.tf, {S.act[u].q})
-    \o Group(T, [HD EXCEPT !.type = "REPLACE_PARTS", !.cid = c, !.src = {u}, !.rk = "drop_part"], <<>>)
+    \o WithGuard(MapCat(SeqOf(src), LAMBDA u : << Op("remove", <<"part", u>>, 0, "", "consume") >>))
+    \o FenceCheck(T, fen, tf, {q})
+    \o asg
+    \o Group(T, [HD EXCEPT !.type = "REPLACE_PARTS", !.cid = c, !.src = src, !.rk = rk], <<>>)
+DropPartOps(T, S, c, u, pre) == DropPartsOps(T, c, {u}, "drop_part", S.fen, S.tf, S.act[u].q, pre, <<>>)
 
 \* M-DETACH (7.4): one part, or every regular part of a partition.  The
 \* validation of I-PATCH (upstream assertNoPatchesForParts).  F3: the form of
@@ -544,12 +574,17 @@ MutGi == IF "F1" \in Bugs THEN 2 ELSE 1
 \* M-KILL-MUTATION (7.9): no check, no guard.
 KillOps(T, c, kc) == Group(T, [HD EXCEPT !.type = "KILL_MUTATION", !.cid = c, !.kc = kc], <<>>)
 
-\* M-ALTER (7.10): kind "meta" (metadata-only), "layout" (layout-changing,
-\* no conversion), "conv" (with conversion commands).
+\* M-ALTER (7.10): kind "meta" (metadata-only: it checks mutation_fence, so
+\* that no mutation that was not validated against commits before it),
+\* "layout" (layout-changing, no conversion), "conv" (with conversion
+\* commands).
 AlterOps(T, S, c, kind) ==
     IF kind = "meta"
     THEN << Op("set", <<"meta", T>>, S.meta, "", "guard") >>
-         \o Group(T, [HD EXCEPT !.type = "ALTER_METADATA", !.cid = c, !.m = S.meta + 1, !.l = S.lay], <<>>)
+         \o (IF "ALTER_NO_MFENCE_CHECK" \in Bugs THEN <<>>
+             ELSE << Op("check", <<"mf", T>>, S.mf, "", "mfence") >>)
+         \o Group(T, [HD EXCEPT !.type = "ALTER_METADATA", !.cid = c, !.m = S.meta + 1, !.l = S.lay,
+                                !.f = S.mf], <<>>)
     ELSE << Op("set", <<"meta", T>>, S.meta, "", "guard"),
             Op("set", <<"lay", T>>, S.lay, "", "layout"),
             Op("set", <<"mf", T>>, S.mf, "", "mfence") >>
@@ -565,8 +600,8 @@ UpdOps(T, S, c, a, b, Q) ==
         recs == [i \in 1..Len(Qs) |->
                     [uuid |-> <<c, a, Qs[i]>>, q |-> Qs[i], patch |-> TRUE,
                      minB |-> 2 * P + 1, maxB |-> 2 * P + 1, lvl |-> 0, mut |-> 0,
-                     lay |-> S.lay, bss |-> {b}, rows |-> EmptyFcn, op |-> c,
-                     tgt |-> UpdTargets(S, Qs[i]), P |-> P]]
+                     lay |-> S.lay, bss |-> {b}, rows |-> EmptyFcn,
+                     eff |-> [r \in UpdTargets(S, Qs[i]) |-> {c}], P |-> P]]
     IN CommitBlobset(b)
        \o (IF "NO_MFENCE_CHECK" \in Bugs THEN <<>> ELSE << Op("check", <<"mf", T>>, S.mf, "", "mfence") >>)
        \o LayoutCheck(T, S.lay)
@@ -692,6 +727,10 @@ C0(c) == [CInit EXCEPT !.rq = cl[c].rq, !.att = cl[c].att + 1, !.rs = cl[c].rs]
 Send(c, k, ops) == net' = net @@ (<<c, k>> :> ops)
 
 UsesBlobset(c) == W[c].t \in {"insert", "merge", "update", "worker"}
+\* P2.9: a worker that commits M-PART-DROP (an assignment that writes no data,
+\* whose claim has no blobset, or a TTL merge without rows, whose blobset it
+\* abandons after the commit).
+IsDrop(c, C) == W[c].t = "worker" /\ C.prm.dr
 NeedsClear(c) == W[c].t = "dropRange" \/ (W[c].t = "detach" /\ W[c].whole)
 InLogT(t, c) == \E i \in 1..Len(log[t]) : log[t][i].kind = "H" /\ log[t][i].cid = c
 InLog(c) == InLogT(TB(c), c)
@@ -712,7 +751,9 @@ Done(C, o) == [C EXCEPT !.ph = "done", !.out = o]
 \* Reaction to a failure of the guard once no lost copy can apply (3.5).
 GuardReact(c, C) ==
     LET t == W[c].t IN
-    CASE t \in {"insert", "merge", "update", "worker"} -> [C EXCEPT !.ph = "decide"]
+    CASE IsDrop(c, C) -> IF C.bs = <<>> THEN Done(C, "notApplied")
+                         ELSE [C EXCEPT !.ph = "abandon", !.nxt = "notApplied"]
+      [] t \in {"insert", "merge", "update", "worker"} -> [C EXCEPT !.ph = "decide"]
       [] t \in {"dropRange", "mutation", "alter", "attach"} -> [C EXCEPT !.ph = "retry"]
       [] t \in {"boot", "create"} -> Done(C, "noop")    \* another node created it (11.3, 11.4)
       [] OTHER -> Done(C, "notApplied")   \* DROP PART, DETACH, DROP DETACHED: no such part;
@@ -722,12 +763,13 @@ GuardReact(c, C) ==
 \* guard: abandon the blobset and stop, abandon and recompute (lightweight
 \* update), retry on a new basis, or violation.  Part 3: "sfence" is
 \* operation 0 of the P1 interim path (lost leadership, definitive); "asg"
-\* operation 5 of M-MERGE (the assignment was cancelled, definitive);
+\* operation 5 of M-MERGE or 3 of M-PART-DROP (the assignment was cancelled,
+\* definitive); "applied" a patch part to apply that is gone (P2.8);
 \* "purged" a GROUP that found T/log removed by M-TABLE-PURGE (definitive:
 \* the table is gone).
 OnFail(c, C, lb) ==
     LET t == W[c].t
-        abandon(nx) == [C EXCEPT !.ph = "abandon", !.nxt = nx]
+        abandon(nx) == IF C.bs = <<>> THEN Done(C, nx) ELSE [C EXCEPT !.ph = "abandon", !.nxt = nx]
     IN CASE lb = "purged" -> IF UsesBlobset(c) THEN abandon("notApplied") ELSE Done(C, "notApplied")
          [] lb \in {"add", "group", "attempt", "refs", "guard"} -> Done(C, "violation")
          [] t = "insert" -> (CASE lb = "dedup"  -> [C EXCEPT !.ph = "dedup"]
@@ -743,8 +785,10 @@ OnFail(c, C, lb) ==
          [] t \in {"attach", "mutation", "alter", "dropRange"} -> [C EXCEPT !.ph = "retry"]
          [] OTHER -> Done(C, "violation")
 
-Applied(c, C) == [C EXCEPT !.ph = IF NeedsClear(c) THEN "clear" ELSE "done", !.out = "applied",
-                           !.unk = FALSE, !.rk = "none"]
+Applied(c, C) ==
+    IF IsDrop(c, C) /\ C.bs # <<>> THEN [C EXCEPT !.ph = "abandon", !.nxt = "applied", !.unk = FALSE]
+    ELSE [C EXCEPT !.ph = IF NeedsClear(c) THEN "clear" ELSE "done", !.out = "applied",
+                   !.unk = FALSE, !.rk = "none"]
 AfterAbandon(C) ==
     IF C.nxt = "retry" THEN [C EXCEPT !.ph = "retry", !.unk = FALSE, !.rk = "none"]
     ELSE [C EXCEPT !.ph = "done", !.out = IF C.nxt = "none" THEN "notApplied" ELSE C.nxt,
@@ -766,7 +810,8 @@ Decide(c, C) ==
         step4 == IF InLog(c) THEN Applied(c, C) ELSE GuardReact(c, [C EXCEPT !.unk = FALSE])
         C2 == [C EXCEPT !.fl = @ \cup {"gone"}]
         has(m, f, x) == m \in DOMAIN zk /\ zk[m].d[f] = x
-    IN CASE W[c].t = "boot" -> IF has(<<"cid">>, "id", c) THEN Applied(c, C) ELSE Done(C, "noop")
+    IN CASE IsDrop(c, C) -> IF C.rk = "abandon" THEN AfterAbandon(C) ELSE step4
+         [] W[c].t = "boot" -> IF has(<<"cid">>, "id", c) THEN Applied(c, C) ELSE Done(C, "noop")
          [] W[c].t = "create" -> IF has(<<"T", T>>, "by", c) THEN Applied(c, C) ELSE Done(C, "noop")
          [] W[c].t = "rebalance" -> IF <<"bmap", T>> \in DOMAIN zk /\ c \in zk[<<"bmap", T>>].d.hist
                                     THEN Applied(c, C) ELSE Done(C, "notApplied")
@@ -849,21 +894,22 @@ StartMerge(c) ==
         S == st[T]
         a == cl[c].att + 1
         b == <<c, a>>
-        go(src, res, kind, r) ==
+        go(src, ap, res, kind, r) ==
             IF "FENCE_FROM_KEEPER" \in Bugs
             THEN /\ zk' = Intent(zk, b)
                  /\ cl' = [cl EXCEPT ![c] = [C0(c) EXCEPT !.ph = "planned", !.bs = b,
-                                               !.prm = [src |-> src, res |-> res, kind |-> kind,
+                                               !.prm = [src |-> src, ap |-> ap, res |-> res, kind |-> kind,
                                                         lay |-> S.lay, s |-> r.s, k |-> r.k]]]
                  /\ UNCHANGED <<log, st, net, lost>>
             ELSE LET pre == Pre(c, r)
-                 IN StartBlob(c, b, MergeOps(T, c, b, src, res, kind, S.fen, S.tf, S.lay, pre, <<>>),
-                              Len(pre) + 1, [src |-> src, res |-> res, kind |-> kind, lay |-> S.lay,
+                 IN StartBlob(c, b, MergeOps(T, c, b, src, ap, res, kind, S.fen, S.tf, S.lay, pre, <<>>),
+                              Len(pre) + 1, [src |-> src, ap |-> ap, res |-> res, kind |-> kind, lay |-> S.lay,
                                              s |-> r.s, k |-> r.k])
     IN \E r \in Roles(c) :
-          \/ \E src \in MergeSets(S) : go(src, MergeRes(S, c, a, b, src), "merge", r)
+          \/ \E src \in MergeSets(S) : LET ap == MergePatches(S, src, INF)
+                                       IN go(src, ap, MergeRes(S, c, a, b, src, ap), "merge", r)
           \/ \E u \in RegAct(S) : \E mt \in MutsAbove(S, S.act[u].q, DV(S.act[u])) :
-                 go({u}, MutateRes(S, c, a, b, u, mt), "mutate", r)
+                 go({u}, {}, MutateRes(S, c, a, b, u, mt), "mutate", r)
 
 \* Mutant FENCE_FROM_KEEPER only: the executor of a merge planned on its
 \* basis reads the fence versions from Keeper when it commits (forbidden by
@@ -873,37 +919,45 @@ MergeSend(c) ==
     /\ LET C == cl[c]
            T == TB(c)
            fenK == [q \in Partitions |-> IF <<"fen", T, q>> \in DOMAIN zk THEN zk[<<"fen", T, q>>].v ELSE -1]
-       IN SendNew(c, C, MergeOps(T, c, C.bs, C.prm.src, C.prm.res, C.prm.kind, fenK,
+       IN SendNew(c, C, MergeOps(T, c, C.bs, C.prm.src, C.prm.ap, C.prm.res, C.prm.kind, fenK,
                                  zk[<<"tf", T>>].v, C.prm.lay, <<>>, <<>>), 1)
     /\ UNCHANGED <<log, st, zk, lost>>
 
 \* Part 3: M-CLAIM (11.5) of an assignment without owner: the set of the
-\* assignment and the operations of M-INTENT, in one multi.
+\* assignment and the operations of M-INTENT, in one multi; without a blobset
+\* (b = <<>>) for an assignment that writes no data (P2.9: a whole-part TTL
+\* drop "ttl", or DROP_PATCHES, "dropp").
+NoData(d) == d.kind \in {"ttl", "dropp"}
 ClaimOps(T, a, x, d, c, b) ==
-    << Op("set", <<"asg", T, a>>, x, [d EXCEPT !.ow = c, !.bs = b], "claim"),
-       Op("create", <<"bs", b>>, 0, [st |-> "writing"], "intent"),
-       Op("create", <<"refs", b>>, 0, [st |-> ""], "intent"),
-       Op("create", <<"att", b>>, 0, [st |-> ""], "intent") >>
+    << Op("set", <<"asg", T, a>>, x, [d EXCEPT !.ow = c, !.bs = b], "claim") >>
+    \o (IF b = <<>> THEN <<>>
+        ELSE << Op("create", <<"bs", b>>, 0, [st |-> "writing"], "intent"),
+                Op("create", <<"refs", b>>, 0, [st |-> ""], "intent"),
+                Op("create", <<"att", b>>, 0, [st |-> ""], "intent") >>)
 Assignments(T) == {n \in DOMAIN zk : n[1] = "asg" /\ n[2] = T}
 
 StartClaim(c) ==
     LET T == TB(c)
         a == cl[c].att + 1
-        b == <<c, a>>
     IN /\ a <= MaxRetries + 1
-       /\ \E n \in Assignments(T) :
+       /\ \E n \in Assignments(T) : \E r \in Roles(c) :
              /\ zk[n].d.ow = ""
-             /\ LET ops == ClaimOps(T, n[3], zk[n].v, zk[n].d, c, b)
+             /\ LET b == IF NoData(zk[n].d) THEN <<>> ELSE <<c, a>>
+                    ops == ClaimOps(T, n[3], zk[n].v, zk[n].d, c, b)
                 IN /\ Send(c, cl[c].rq + 1, ops)
                    /\ cl' = [cl EXCEPT ![c] = [C0(c) EXCEPT !.ph = "wait", !.rk = "claim", !.rq = cl[c].rq + 1,
                                                   !.ops = ops, !.gi = 1, !.bs = b,
-                                                  !.prm = [a |-> n[3], x |-> zk[n].v, d |-> zk[n].d]]]
+                                                  !.prm = [a |-> n[3], x |-> zk[n].v, d |-> zk[n].d, dr |-> FALSE,
+                                                           s |-> r.s, k |-> r.k]]]
        /\ UNCHANGED <<log, st, zk, lost>>
 
 \* M-MERGE by the worker that claimed the assignment: the basis, sources,
 \* and result are those of the assignment; operation 5 removes the
 \* assignment with any version (mutant MERGE_KEEPS_ASSIGNMENT: only checks
-\* that it exists, and leaves it).
+\* that it exists, and leaves it).  P2.9: the local executor (by = "sched")
+\* prepends SCHED-FENCE; an assignment that writes no data, and with
+\* "ttlEmpty" a merge that found every row expired, commit M-PART-DROP with
+\* the removal of the assignment as operation 3.
 WorkerCommit(c) ==
     /\ cl[c].ph = "claimed"
     /\ LET C == cl[c]
@@ -912,8 +966,15 @@ WorkerCommit(c) ==
            res == [d.res EXCEPT !.uuid = <<c, C.att, 0>>, !.bss = (@ \ {<<>>}) \cup {C.bs}]
            asg == << Op(IF "MERGE_KEEPS_ASSIGNMENT" \in Bugs THEN "check" ELSE "remove",
                         <<"asg", T, C.prm.a>>, -1, "", "asg") >>
-       IN SendNew(c, [C EXCEPT !.prm = [@ EXCEPT !.d = [d EXCEPT !.res = res]]],
-                  MergeOps(T, c, C.bs, d.src, res, d.kind, d.fen, d.tf, d.lay, <<>>, asg), 1)
+           pre == Pre(c, C.prm)
+       IN \/ /\ ~NoData(d)
+             /\ SendNew(c, [C EXCEPT !.prm = [@ EXCEPT !.d = [d EXCEPT !.res = res]]],
+                        MergeOps(T, c, C.bs, d.src, d.ap, res, IF d.kind = "mutate" THEN "mutate" ELSE "merge",
+                                 d.fen, d.tf, d.lay, pre, asg), Len(pre) + 1)
+          \/ /\ NoData(d) \/ ("ttlEmpty" \in On /\ d.kind = "merge")
+             /\ SendNew(c, [C EXCEPT !.prm.dr = TRUE],
+                        DropPartsOps(T, c, d.src, IF d.kind = "dropp" THEN "drop_part" ELSE "ttl",
+                                     d.fen, d.tf, d.q, pre, asg), Len(pre) + 1)
     /\ UNCHANGED <<log, st, zk, lost>>
 
 \* M-RELEASE (11.5) by a worker that gives up after an exception (adversary
@@ -1038,9 +1099,9 @@ DeliverC(k) ==
                    THEN [st EXCEPT ![T] = ApplyGroup(st[T], n0, res.lg[n0 + 1], SubSeq(res.lg, n0 + 2, Len(res.lg)))]
                    ELSE st
           /\ hv' = IF ~res.ok THEN hv
-                   ELSE IF sf THEN Term(hv, SR(T), net[k][1].d)
-                   ELSE IF ai # {} THEN [hv EXCEPT !.adone = @ \cup {<<T, net[k][CHOOSE i \in ai : TRUE].n[3]>>}]
-                   ELSE hv
+                   ELSE LET h1 == IF sf THEN Term(hv, SR(T), net[k][1].d) ELSE hv
+                        IN IF ai # {} THEN [h1 EXCEPT !.adone = @ \cup {<<T, net[k][CHOOSE i \in ai : TRUE].n[3]>>}]
+                           ELSE h1
           /\ IF mine THEN Post(c, React(c, [cl[c] EXCEPT !.fl = @ \cup (IF res.ok THEN {} ELSE {res.lb})], res),
                                Restrict(net, DOMAIN net \ {k}))
              ELSE /\ net' = Restrict(net, DOMAIN net \ {k})
@@ -1758,6 +1819,8 @@ GCNext(g) ==
 (*        sent so far; fd: a create's response was lost, the process will *)
 (*        list the candidates (3.7)                                        *)
 (*   nl   session losses so far                                            *)
+(*   pl   P2.9 ("plan"): the plan of the scheduler's round ("rnd") and of  *)
+(*        an OPTIMIZE ("opt"), see PlanList                                *)
 (* A session is closed by the server (LExpire), which removes its          *)
 (* candidate, and observed by the process (LDrop, LNotice), in either      *)
 (* order: between the two the process is a zombie leader (adversary 14).   *)
@@ -1765,7 +1828,8 @@ GCNext(g) ==
 (* session was closed: the node then belongs to the closed session and is  *)
 (* removed when it is closed again (ReExpireCand, K11 as P0.6 established).*)
 (***************************************************************************)
-SC0 == [ses |-> 1, k |-> -1, ld |-> FALSE, wc |-> 0, nc |-> 0, fd |-> FALSE, nl |-> 0]
+PL0 == [k |-> -1, v |-> -1, pos |-> -1, used |-> EmptyFcn]
+SC0 == [ses |-> 1, k |-> -1, ld |-> FALSE, wc |-> 0, nc |-> 0, fd |-> FALSE, nl |-> 0, pl |-> [p \in {"rnd", "opt"} |-> PL0]]
 Role(x) == IF x \in GCs THEN "gc" ELSE SR(RT)
 LeadOn(x) == IF x \in GCs THEN Elect ELSE TRUE
 LAlive(x) == <<x, sc[x].ses>> \notin dead
@@ -1886,19 +1950,145 @@ SchedDone(s, res) ==
     /\ hv' = IF res.ok THEN Term(hv, SR(RT), sc[s].k) ELSE hv
     /\ sc' = IF res.ok THEN sc ELSE [sc EXCEPT ![s].ld = FALSE]
 
-\* M-ASSIGN: SCHED-FENCE, create-seq an assignment with the sources, the
-\* basis, and the result of the merge (or MUTATE) as the scheduler planned
-\* it; the worker that claims it writes the result into its own blobset.
-AsgData(S, src, res, kind) ==
-    [src |-> src, res |-> res, kind |-> kind, fen |-> S.fen, tf |-> S.tf, lay |-> S.lay, ow |-> "", bs |-> <<>>, n |-> 0]
+\* M-ASSIGN: SCHED-FENCE, the set of T/merges/queue with the version of the
+\* listing (P2.8), create-seq an assignment with the sources, the patch
+\* parts to apply (ap), the basis, and the result of the merge (or MUTATE) as
+\* the scheduler planned it; the worker that claims it writes the result into
+\* its own blobset.  rdv: the data version of the result, if it is a regular
+\* part (-1 otherwise); bp: the basis position (with "plan").
+\* Kinds: "merge", "mutate", "pmerge" (a merge of patch parts), "ttl" (a
+\* whole-part TTL drop), "dropp" (DROP_PATCHES).
+PlanOn == "plan" \in On
+AsgData(S, src, ap, res, kind) ==
+    [src |-> src, ap |-> ap, res |-> res, kind |-> kind, q |-> S.act[CHOOSE u \in src : TRUE].q,
+     rdv |-> IF kind \in {"merge", "mutate"} THEN DV(res) ELSE -1, bp |-> IF PlanOn THEN S.pos ELSE 0,
+     fen |-> S.fen, tf |-> S.tf, lay |-> S.lay, ow |-> "", bs |-> <<>>, n |-> 0]
+NoRes(S, u) == [S.act[u] EXCEPT !.uuid = <<>>]
+AssignOps(v, d) ==
+    (IF "NO_QUEUE_VERSION" \in Bugs THEN <<>> ELSE << OpKeep("set", <<"aq", RT>>, v, "queue") >>)
+    \o << Op("cseqc", <<"aq", RT>>, -1, d, "assign") >>
+
+\* Without "plan": listing, planning, and writing are one step, and the
+\* sources of queued assignments are not excluded (a repeated or lagging
+\* assignment).  Sound for regular parts, whatever is assigned twice.
 SchedAssign(s) ==
-    /\ sc[s].ld /\ Live(RT) /\ zk[<<"aq", RT>>].d.ctr < Lim.asg
+    /\ ~PlanOn /\ sc[s].ld /\ Live(RT) /\ zk[<<"aq", RT>>].d.ctr < Lim.asg
     /\ LET S == st[RT]
-           go(d) == SchedDone(s, SchedWrite(s, << Op("cseqc", <<"aq", RT>>, -1, d, "assign") >>))
-       IN \/ \E src \in MergeSets(S) : go(AsgData(S, src, MergeRes(S, "w", 0, <<>>, src), "merge"))
+           go(d) == SchedDone(s, SchedWrite(s, AssignOps(zk[<<"aq", RT>>].v, d)))
+       IN \/ \E src \in MergeSets(S) : LET ap == MergePatches(S, src, INF)
+                                       IN go(AsgData(S, src, ap, MergeRes(S, "w", 0, <<>>, src, ap), "merge"))
           \/ \E u \in RegAct(S) : \E mt \in MutsAbove(S, S.act[u].q, DV(S.act[u])) :
-                 go(AsgData(S, {u}, MutateRes(S, "w", 0, <<>>, u, mt), "mutate"))
+                 go(AsgData(S, {u}, {}, MutateRes(S, "w", 0, <<>>, u, mt), "mutate"))
+          \/ /\ "ttl" \in On
+             /\ \E src \in MergeSetsOf(S, 1) : go(AsgData(S, src, {}, NoRes(S, CHOOSE u \in src : TRUE), "ttl"))
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, op, objs, del, ldel, dead, ms, ks, nd>>
+
+(***************************************************************************)
+(* P2.9, "plan": planning in steps, as MergeScheduler::runRound and the    *)
+(* OPTIMIZE of StorageSharedCatalogMergeTree do it, by two planners that   *)
+(* act with the same candidate: the round "rnd" and (with "opt") an        *)
+(* OPTIMIZE.  PlanList reads the queue and its version; PlanState takes    *)
+(* the applied state at the tip after that (needsStateAtTip; a state       *)
+(* without patch parts may be older than the listing); PlanWrite selects   *)
+(* on that state, minus what the listed assignments use, and writes        *)
+(* M-ASSIGN, any time later.  So a slow planner is also a late copy of an  *)
+(* M-ASSIGN whose response was lost (K12), after which the planner started *)
+(* again.  A plan: k the candidate it acts with, v the version of the      *)
+(* queue (-1: not listed), pos the position of the state (-1: not taken),  *)
+(* used the listed assignments.                                            *)
+(* Mutants: PLAN_STATE_FIRST takes the state before the listing also with  *)
+(* patch parts; NO_QUEUE_VERSION drops operation 2 of M-ASSIGN.            *)
+(***************************************************************************)
+Planners == IF PlanOn THEN {"rnd"} \cup (IF "opt" \in On THEN {"opt"} ELSE {}) ELSE {}
+Summary(d) == [src |-> d.src, ap |-> d.ap, rdv |-> d.rdv, q |-> d.q, bp |-> d.bp]
+SetPlan(s, p, pl) == /\ sc' = [sc EXCEPT ![s].pl[p] = pl]
+                     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, op, objs, del, ldel, dead, ms, ks, hv, nd>>
+PlanList(s, p) ==
+    /\ sc[s].ld /\ Live(RT) /\ sc[s].pl[p].v = -1 /\ zk[<<"aq", RT>>].d.ctr < Lim.asg
+    /\ LET pl == sc[s].pl[p]
+       IN SetPlan(s, p, IF pl.pos # -1 /\ \E n \in Assignments(RT) : zk[n].d.bp > pl.pos
+                        THEN PL0        \* the state is older than the basis of an assignment: catch up first
+                        ELSE [pl EXCEPT !.k = sc[s].k, !.v = zk[<<"aq", RT>>].v,
+                                        !.used = [i \in {n[3] : n \in Assignments(RT)} |-> Summary(zk[<<"asg", RT, i>>].d)]])
+PlanState(s, p) ==
+    /\ sc[s].ld /\ Live(RT) /\ sc[s].pl[p].pos = -1
+    /\ sc[s].pl[p].v # -1 \/ PatchAct(st[RT]) = {} \/ "PLAN_STATE_FIRST" \in Bugs
+    /\ SetPlan(s, p, [sc[s].pl[p] EXCEPT !.pos = Tip(RT)])
+
+\* What the listed assignments use (MergeQueueUsage).  Mutants: PLAN_NO_USAGE
+\* (merges of patch parts ignore the patch parts that queued merges apply and
+\* the data versions of their results), PLAN_NO_RESULT_VERSIONS (only the
+\* latter), PLAN_NO_PENDING_VERSIONS (they ignore the versions of pending
+\* mutations), PLAN_NO_PART_VERSIONS (those of the active parts).
+USrc(U) == UNION {U[i].src : i \in DOMAIN U}
+UAp(U) == UNION {U[i].ap : i \in DOMAIN U}
+\* The versions that the range of a merged patch part of partition q must not span.
+Versions(S, U, q) ==
+    (IF "PLAN_NO_PART_VERSIONS" \in Bugs THEN {} ELSE {DV(S.act[u]) : u \in {x \in RegAct(S) : S.act[x].q = q}})
+    \cup (IF Bugs \cap {"PLAN_NO_USAGE", "PLAN_NO_RESULT_VERSIONS"} # {} THEN {}
+          ELSE {U[i].rdv : i \in {j \in DOMAIN U : U[j].q = q /\ U[j].rdv # -1}})
+    \cup (IF "PLAN_NO_PENDING_VERSIONS" \in Bugs THEN {} ELSE {m.v : m \in {m2 \in S.muts : q \in m2.F}})
+PatchSets(S, U) ==
+    { src \in SUBSET (PatchAct(S) \ (USrc(U) \cup (IF "PLAN_NO_USAGE" \in Bugs THEN {} ELSE UAp(U)))) :
+        /\ Cardinality(src) >= 2
+        /\ \E q \in Partitions :
+              /\ \A y \in src : S.act[y].q = q
+              /\ LET lo  == Min({S.act[y].minB : y \in src})
+                     hi  == Max({S.act[y].maxB : y \in src})
+                     dlo == Min({DV(S.act[y]) : y \in src})
+                     dhi == Max({DV(S.act[y]) : y \in src})
+                 IN /\ \A x \in PatchAct(S) \ src : S.act[x].q = q => (S.act[x].maxB < lo \/ S.act[x].minB > hi)
+                    /\ ~\E v \in Versions(S, U, q) : dlo <= v /\ v < dhi }
+
+\* Merges of regular parts do not apply a patch part at or above the first
+\* version of the patch parts being merged (PatchBound; a patch part with
+\* several updates that reaches the bound lowers it), and do not merge parts
+\* on different sides of a version they do not apply (mutant
+\* PLAN_ACROSS_UNAPPLIED), as SharedCatalogMergePredicate.
+RECURSIVE LowerBound(_, _, _)
+LowerBound(S, Y, b) ==
+    LET X == {y \in Y : DV(S.act[y]) >= b /\ S.act[y].minB < b}
+    IN IF X = {} THEN b ELSE LowerBound(S, Y, Min({S.act[y].minB : y \in X}))
+PatchBound(S, U, q) ==
+    LET Y == {y \in PatchAct(S) : S.act[y].q = q}
+    IN LowerBound(S, Y, Min({INF} \cup {S.act[y].minB : y \in Y \cap USrc(U)}))
+SameSide(S, src, q, bnd) ==
+    \/ "PLAN_ACROSS_UNAPPLIED" \in Bugs
+    \/ \A y \in PatchAct(S) : S.act[y].q = q /\ DV(S.act[y]) >= bnd =>
+           \A u1, u2 \in src : (S.act[u1].mut >= DV(S.act[y])) <=> (S.act[u2].mut >= DV(S.act[y]))
+
+\* The assignments the planner may choose on state S with usage U.  With
+\* "single", a merge of one part that applies patch parts (OPTIMIZE FINAL).
+Choices(S, U) ==
+    LET free == RegAct(S) \ USrc(U)
+        Q(src) == S.act[CHOOSE u \in src : TRUE].q
+        AP(src) == MergePatches(S, src, PatchBound(S, U, Q(src)))
+        merges == {src \in MergeSetsOf(S, IF "single" \in On THEN 1 ELSE 2) :
+                      /\ src \subseteq free
+                      /\ SameSide(S, src, Q(src), PatchBound(S, U, Q(src)))
+                      /\ Cardinality(src) >= 2 \/ AP(src) # {}}
+        obsolete(q) == {y \in PatchAct(S) : S.act[y].q = q /\ Obsolete(S, y)} \ (USrc(U) \cup UAp(U))
+    IN {AsgData(S, src, AP(src), MergeRes(S, "w", 0, <<>>, src, AP(src)), "merge") : src \in merges}
+       \cup {AsgData(S, src, {}, PatchMergeRes(S, "w", 0, <<>>, src), "pmerge") : src \in PatchSets(S, U)}
+       \cup UNION {{AsgData(S, {u}, {}, MutateRes(S, "w", 0, <<>>, u, mt), "mutate") :
+                       mt \in MutsAbove(S, S.act[u].q, DV(S.act[u]))} : u \in free}
+       \cup (IF "dropPatches" \in On
+             THEN {AsgData(S, obsolete(q), {}, NoRes(S, CHOOSE y \in obsolete(q) : TRUE), "dropp") :
+                      q \in {q2 \in Partitions : obsolete(q2) # {}}}
+             ELSE {})
+PlanWrite(s, p) ==
+    LET pl == sc[s].pl[p]
+    IN /\ sc[s].ld /\ Live(RT) /\ pl.v # -1 /\ pl.pos # -1
+       /\ LET S  == StateAtPos(RT, pl.pos)
+              ch == Choices(S, pl.used)
+          IN IF ch = {} \/ zk[<<"aq", RT>>].d.ctr >= Lim.asg THEN SetPlan(s, p, PL0)
+             ELSE \E d \in ch :
+                    LET res == Multi(SchedFence(RT, s, pl.k) \o AssignOps(pl.v, d), zk, log[RT])
+                    IN /\ res.ok \/ res.lb \in {"sfence", "queue"}
+                       /\ zk' = res.zk
+                       /\ hv' = IF res.ok THEN Term(hv, SR(RT), pl.k) ELSE hv
+                       /\ sc' = [sc EXCEPT ![s].pl[p] = PL0, ![s].ld = @ /\ (res.ok \/ res.lb = "queue")]
+                       /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, op, objs, del, ldel, dead, ms, ks, nd>>
 
 \* M-REASSIGN, for an assignment whose owner the scheduler declares dead
 \* (adversary "zombie": any owner, at any time): SCHED-FENCE, set v<x>
@@ -1909,14 +2099,33 @@ SchedReassign(s, n) ==
                                         "reassign") >>))
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, op, objs, del, ldel, dead, ms, ks, nd>>
 
-\* M-CANCEL, for an assignment whose sources are no longer active:
-\* SCHED-FENCE, remove v<x>.
+\* M-CANCEL: SCHED-FENCE, remove v<x>.  The reasons of MergeScheduler:
+\* the assignment is stale (a source or a patch part to apply is no longer
+\* active, a fence or the layout version of its basis moved, its mutation
+\* was killed), an unclaimed duplicate of an earlier assignment, or (with
+\* "maxAtt") unclaimed after its last allowed attempt.  The round drops a
+\* cancelled assignment from the ones it listed.
+Stale(S, d) ==
+    \/ ~((d.src \cup d.ap) \subseteq DOMAIN S.act)
+    \/ d.fen[d.q] # S.fen[d.q] \/ d.tf # S.tf \/ d.lay # S.lay
+    \/ d.kind = "mutate" /\ ~\E m \in S.muts : m.v = d.res.mut
 SchedCancel(s, n) ==
-    /\ sc[s].ld /\ n \in Assignments(RT) /\ ~(zk[n].d.src \subseteq DOMAIN st[RT].act)
-    /\ SchedDone(s, SchedWrite(s, << Op("remove", n, zk[n].v, "", "cancel") >>))
+    /\ sc[s].ld /\ n \in Assignments(RT)
+    /\ LET d == zk[n].d
+       IN \/ Stale(st[RT], d)
+          \/ d.ow = "" /\ \E n2 \in Assignments(RT) : n2[3] < n[3] /\ zk[n2].d.src \cap d.src # {}
+          \/ d.ow = "" /\ "maxAtt" \in On /\ d.n >= 1 /\ d.kind # "mutate"
+    /\ LET res == SchedWrite(s, << Op("remove", n, zk[n].v, "", "cancel") >>)
+       IN /\ res.ok \/ res.lb = "sfence"
+          /\ zk' = res.zk
+          /\ hv' = IF res.ok THEN Term(hv, SR(RT), sc[s].k) ELSE hv
+          /\ sc' = IF res.ok THEN [sc EXCEPT ![s].pl["rnd"].used = Restrict(@, DOMAIN @ \ {n[3]})]
+                   ELSE [sc EXCEPT ![s].ld = FALSE]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, op, objs, del, ldel, dead, ms, ks, nd>>
 
-SchedNext(s) == SchedAssign(s) \/ \E n \in Assignments(RT) : SchedReassign(s, n) \/ SchedCancel(s, n)
+SchedNext(s) == \/ SchedAssign(s)
+                \/ \E n \in Assignments(RT) : SchedReassign(s, n) \/ SchedCancel(s, n)
+                \/ \E p \in Planners : PlanList(s, p) \/ PlanState(s, p) \/ PlanWrite(s, p)
 
 -----------------------------------------------------------------------------
 (***************************************************************************)
@@ -2882,7 +3091,12 @@ InvNoViolation == \A c \in Clients : cl[c].out # "violation"
 InvBlockNumbers ==
     \A t \in Tables : LET S == st[t] IN
     /\ \A u \in RegAct(S) : S.act[u].minB % 2 = 0 /\ S.act[u].maxB % 2 = 0 /\ S.act[u].minB <= S.act[u].maxB
-    /\ \A u \in PatchAct(S) : S.act[u].minB = 2 * S.act[u].P + 1 /\ S.act[u].maxB = S.act[u].minB
+    /\ \A u \in PatchAct(S) :
+          IF S.act[u].lvl = 0 THEN S.act[u].minB = 2 * S.act[u].P + 1 /\ S.act[u].maxB = S.act[u].minB
+          ELSE S.act[u].minB % 2 = 1 /\ S.act[u].maxB % 2 = 1 /\ S.act[u].minB < S.act[u].maxB
+    /\ \A u1, u2 \in PatchAct(S) :
+          u1 # u2 /\ S.act[u1].q = S.act[u2].q
+          => S.act[u1].maxB < S.act[u2].minB \/ S.act[u2].maxB < S.act[u1].minB
     /\ \A u1, u2 \in RegAct(S) :
           u1 # u2 /\ S.act[u1].q = S.act[u2].q
           => S.act[u1].maxB < S.act[u2].minB \/ S.act[u2].maxB < S.act[u1].minB
@@ -2900,6 +3114,16 @@ InvPatchOrder ==
          /\ log[t][i].Q \cap log[t][j].Q # {})
         => log[t][j].P >= (i - 1) + log[t][i].k
 
+\* P2.9 (7.2): no active patch part spans the data version of an active
+\* regular part of its partition: a part has either all the updates of a
+\* patch part or none.  Such a patch could be neither applied to the part nor
+\* skipped (patchHasHigherDataVersion raises an exception).
+InvPatchSpan ==
+    \A t \in Tables : \A y \in PatchAct(st[t]), u \in RegAct(st[t]) :
+        LET Y == st[t].act[y]
+            X == st[t].act[u]
+        IN Y.q = X.q /\ DV(Y) > DV(X) => Y.minB > DV(X)
+
 \* No lost rows, no duplicated rows, no lost or misapplied mutation, update,
 \* or conversion: every row of the table is in exactly one active part, every
 \* detached row in one detached part, and the operations a row has or will
@@ -2910,8 +3134,7 @@ InvPatchOrder ==
 Eff(S, u, r) ==
     LET X == S.act[u] IN
     X.rows[r] \cup {m.cid : m \in MutsAbove(S, X.q, DV(X))}
-              \cup {S.act[y].op : y \in {y2 \in PatchAct(S) : S.act[y2].q = X.q
-                                         /\ DV(S.act[y2]) > DV(X) /\ r \in S.act[y2].tgt}}
+              \cup Upd(S, {y \in PatchAct(S) : S.act[y].q = X.q /\ DV(S.act[y]) > DV(X)}, r)
 InvRows ==
     \A t \in Tables :
     LET S == st[t]
@@ -3268,6 +3491,25 @@ WitSchedResolved == ~\E c \in Clients : {"sfence", "lost"} \subseteq cl[c].fl /\
 WitWorkerCommitted == ~\E c \in Clients_("worker") : cl[c].out = "applied"
 WitWorkerLost == ~\E c \in Clients_("worker") : "consume" \in cl[c].fl
 WitClaimSkipped == ~\E c \in Clients_("worker") : "claimskip" \in cl[c].fl
+\* P2.9.  A merge of patch parts committed, and one was applied later; a
+\* planner found another planner's assignment (the version of the queue);
+\* DROP_PATCHES, a whole-part TTL drop, and a TTL merge without rows (its
+\* blobset abandoned after the commit) committed; a stale assignment whose
+\* sources are still active was cancelled under its worker; the local
+\* executor lost its leadership; a metadata-only ALTER failed on
+\* mutation_fence; a planned merge of regular parts while patch parts of the
+\* partition are being merged.
+Groups(t, k) == {i \in 1..Len(log[t]) : log[t][i].kind = "H" /\ log[t][i].type = "REPLACE_PARTS" /\ log[t][i].rk = k}
+WitPatchesMerged == ~\E y \in PatchAct(S1) : S1.act[y].lvl > 0
+WitMergedPatchApplied == ~\E i \in Groups(RT, "merge") : /\ L1[i].k = 1 /\ L1[i + 1].rec.patch
+                                                        /\ \E u \in RegAct(S1) : S1.act[u].mut >= L1[i + 1].rec.maxB
+WitQueueConflict == ~\E s \in Scheds : \E p \in Planners :
+                        LET pl == sc[s].pl[p] IN pl.v # -1 /\ pl.pos # -1 /\ sc[s].ld /\ zk[<<"aq", RT>>].v > pl.v
+WitPatchesDropped == ~\E c \in Clients_("worker") : cl[c].out = "applied" /\ cl[c].prm.dr /\ cl[c].prm.d.kind = "dropp"
+WitTTLDropped == ~\E c \in Clients_("worker") : cl[c].out = "applied" /\ cl[c].prm.dr /\ cl[c].prm.d.kind = "ttl"
+WitTTLEmpty == ~\E c \in Clients_("worker") : cl[c].out = "applied" /\ cl[c].prm.dr /\ cl[c].bs # <<>>
+WitAssignmentGone == ~\E c \in Clients_("worker") : "asg" \in cl[c].fl
+WitAlterMutationFence == ~\E c \in Clients_("alter") : W[c].kind = "meta" /\ "mfence" \in cl[c].fl
 \* A restarted process's retry was deduplicated against its old attempt's
 \* commit (adversary 6), or committed while the old attempt was abandoned.
 WitRestartDedup == ~\E c \in Clients : cl[c].rs /\ cl[c].out = "dedup"
