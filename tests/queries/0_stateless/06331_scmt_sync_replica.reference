@@ -1,0 +1,9 @@
+node 2	10
+paused
+behind	10
+synced	15	30
+-- every mode does the same, but there are no replicas to name
+STRICT: OK
+PULL: OK
+LIGHTWEIGHT: OK
+BAD_ARGUMENTS

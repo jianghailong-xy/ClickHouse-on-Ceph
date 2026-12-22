@@ -1134,7 +1134,13 @@ class SharedEngineReplacer:
             visited.add(cur)
             with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
                 content = f.read()
-            low = content.lower()
+            # Neither a `Replicated` database (the tag `no-replicated-database` and the comments about it) nor
+            # the clause of `OPTIMIZE ... DEDUPLICATE` is about the deduplication of inserts.
+            low = re.sub(
+                r"no-replicated-database|\breplicated`? databases?\b|\b(?!(?:async_)?insert_)\w*deduplicate\b",
+                "",
+                content.lower(),
+            )
             if any(
                 marker in low
                 for marker in ("replicated", "sharedcatalog", "dedup", "readonly", "system.settings")
@@ -8234,9 +8240,6 @@ VALID_SCMT_ALLOWLIST_PHASES = frozenset(
         "P1.10",
         "P1.16",
         "P1.17",
-        "P2.6",
-        "P2.7",
-        "P2.8",
         "P4",
         "P5.1",
         "P5.2",
@@ -8244,6 +8247,7 @@ VALID_SCMT_ALLOWLIST_PHASES = frozenset(
         "P5.4",
         "P5.5",
         "P5.6",
+        "P5.7",
         "P6.1",
         "non-goal",
     }

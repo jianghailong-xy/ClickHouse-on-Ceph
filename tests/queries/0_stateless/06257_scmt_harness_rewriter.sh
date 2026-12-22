@@ -206,20 +206,20 @@ valid_file = os.path.join(work_dir, "valid.txt")
 with open(valid_file, "w", encoding="utf-8") as f:
     f.write(
         "# Header\n\n"
-        "00001_test_a  # [P2.6 | mutations] ALTER UPDATE not implemented\n"
+        "00001_test_a  # [P5.7 | mutations] ALTER UPDATE not implemented\n"
         "00002_test_b  # [non-goal | ordinary-db] Explicit Ordinary database\n"
     )
 names, entries, phases, features = load_scmt_allowlist(queries_dir, "../valid.txt")
 assert names == ["00001_test_a", "00002_test_b"]
-assert phases == {"P2.6": 1, "non-goal": 1}
-assert features == {("P2.6", "mutations"): 1, ("non-goal", "ordinary-db"): 1}
-assert entries["00001_test_a"][0] == "P2.6"
+assert phases == {"P5.7": 1, "non-goal": 1}
+assert features == {("P5.7", "mutations"): 1, ("non-goal", "ordinary-db"): 1}
+assert entries["00001_test_a"][0] == "P5.7"
 
 bad_cases = [
     ("malformed", "00001_test_a  # missing brackets\n"),
     ("bad_phase", "00001_test_a  # [P9.9 | foo] invalid phase\n"),
-    ("empty_reason", "00001_test_a  # [P2.6 | mutations]    \n"),
-    ("duplicate", "00001_test_a  # [P2.6 | mutations] one\n00001_test_a  # [P2.6 | mutations] two\n"),
+    ("empty_reason", "00001_test_a  # [P5.7 | mutations]    \n"),
+    ("duplicate", "00001_test_a  # [P5.7 | mutations] one\n00001_test_a  # [P5.7 | mutations] two\n"),
 ]
 for idx, (label, content) in enumerate(bad_cases):
     fname = f"bad_{idx}_{label}.txt"
@@ -300,6 +300,18 @@ for marker_name, marker_body in [
     with open(mp, "w", encoding="utf-8") as f:
         f.write(marker_body)
     assert not SharedEngineReplacer.needs_scmt_dedup_disabled(args, mp), marker_name
+
+# A tag or a comment about `Replicated` databases, `OPTIMIZE ... DEDUPLICATE`, and a name are not about insert deduplication.
+for marker_name, marker_body in [
+    ("tag", "-- Tags: no-replicated-database\n"),
+    ("comment", "-- A `Replicated` database is not needed.\n"),
+    ("optimize", "OPTIMIZE TABLE pno FINAL DEDUPLICATE;\n"),
+    ("name", "DROP TABLE IF EXISTS t_deduplicate;\n"),
+]:
+    mp = os.path.join(work_dir, f"dedup_dis_{marker_name}.sql")
+    with open(mp, "w", encoding="utf-8") as f:
+        f.write(f"{marker_body}CREATE TABLE pno (k UInt64) {ENG} = {MT}() ORDER BY k;\n")
+    assert SharedEngineReplacer.needs_scmt_dedup_disabled(args, mp), marker_name
 
 print("scmt_harness_rewriter_ok")
 EOF

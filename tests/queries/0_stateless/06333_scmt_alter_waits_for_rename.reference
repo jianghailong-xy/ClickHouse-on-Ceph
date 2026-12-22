@@ -1,0 +1,6 @@
+--- a rename after an update of another column
+1	hello	11
+2	world	20
+--- the new name is used again after a rename
+1	0	10
+2	0	20

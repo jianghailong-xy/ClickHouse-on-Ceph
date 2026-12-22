@@ -1566,11 +1566,17 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   position only when it uses the metadata of that position (protocol section 10.4.1), so the wait covers the use of
   the metadata, not only its receipt. A node without a registration, for example one that is down, is not waited for: it
   takes the metadata of the catalog when it is activated.
+- `SYSTEM SYNC REPLICA t` applies the log of the catalog to its tip, so the node sees everything that any node committed before
+  the statement. It does not wait for merges or mutations, and `FROM` is refused: there are no source replicas.
 - **Taking metadata into use.** A node installs the metadata of the newest applied position together with its parts, in this
   order: the pending mutations of the old and the new state, the settings, the metadata with its version, the parts, the
   pending mutations of the new state alone. So no query sees a part that its metadata, or the conversions it knows, do
   not cover. A query, an insert, a merge claim, or an update whose metadata has another layout version than the state
   it works on fails with a retryable error, or is repeated with the new metadata.
+- **Waiting for mutations.** A `RENAME COLUMN` waits until no mutation is pending, and any other `ALTER`, but one of settings
+  or comments, waits for a pending `RENAME COLUMN`, as in `MergeTree`. A mutation is executed with the metadata of the table:
+  after the rename it would write a part without the column that still has the old name there, and lose its data. The wait is
+  part of the planning, so a mutation committed after the basis changes `mutation_fence` and the commit fails.
 - **Planning.** An `ALTER` is validated and planned on the applied state of each basis, also after a conflict. The plan
   fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
   table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
@@ -1748,6 +1754,29 @@ Status and evidence of each: plan section 7, "Decision record".
   purge. `test_drop_last_database_replica_with_another_attachment` stops the server of a second `Atomic` attachment before
   the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment still reads
   its rows after restart. `CatalogTableLifecycle` covers owner registration, removal and legacy fail-closed behavior.
+### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
+
+- **1,179 tests left the allow-list**, and the phases `P2.6`, `P2.7`, and `P2.8` are gone. The run of the whole suite found 86
+  tests, most of them from the upstream merges, that fail only with this engine and were not listed: 2,770 entries before, 1,677 after.
+  Every remaining entry of these phases failed in a run and has the reason of its own failure: a phase that will make it pass,
+  or a difference that stays (part names and block numbers, two replicas of one Keeper path, failpoints of `MergeTree`).
+- **The new phase `P5.7`** has the gaps found here that no other item owns: `table_readonly`, pruning of the partitions of a
+  mutation, `affected_rows` of `system.mutations`, empty parts, times of the last TTL merges, cleanup of finished mutations,
+  prewarming of the mark cache at startup, the finalization of the parts of an `INSERT` one by one (slow with many partitions
+  on object storage), and a few single tests.
+- **An `ALTER` waits for the mutations that it cannot overtake** (section 9.2). Before, `RENAME COLUMN` over a pending mutation
+  of another column lost the values of the renamed column, and `RENAME`, `DROP` and `ADD` of one name left a mutation that
+  never finished.
+- **Other defects fixed:** the finished conversion of an `ALTER` of a table without parts was not recorded; the codec of a
+  subcolumn was taken for the codec of the column when an `ALTER` was planned again; trivial `distinctJSONPaths` ignored
+  pending changes. `SYSTEM SYNC REPLICA` is supported (section 9.2).
+- **The harness** no longer takes a tag, a comment about a `Replicated` database, `OPTIMIZE ... DEDUPLICATE` or a test name for
+  a sign that the test needs insert deduplication.
+- **Known defect, not fixed:** the mutation of `RENAME a TO b, DROP b, RENAME c TO b` in one `ALTER` never finishes, in `MergeTree` too.
+- **No protocol change.** No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.
+- **Verification.** The stateless suite with `--replace-merge-tree-engine=SharedCatalogMergeTree`; the new tests
+  `06330_scmt_alter_empty_table`, `06331_scmt_sync_replica`, `06332_scmt_distinct_json_paths_pending_changes`,
+  `06333_scmt_alter_waits_for_rename`, and `06334_scmt_alter_subcolumn_codec`; the gtest `CatalogState.ConversionWithoutParts`.
 
 ### Changes in `P2.9` (model and fault injection of the P2 commits, 2026-12-22)
 

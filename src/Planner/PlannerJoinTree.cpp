@@ -2088,7 +2088,8 @@ bool canAnswerWholeTableAggregateFromMetadata(
             || storage_snapshot->metadata->hasUniqueKey())
             return false;
 
-        if (const auto * data = typeid_cast<const MergeTreeData::SnapshotData *>(storage_snapshot->data.get()))
+        /// Not `typeid_cast`: `SharedCatalogMergeTree` has a snapshot data class of its own, derived from this one.
+        if (const auto * data = dynamic_cast<const MergeTreeData::SnapshotData *>(storage_snapshot->data.get()))
         {
             /// Pending ALTERs are listed only when applied on the fly, but the read converts the column anyway.
             const auto & settings = context->getSettingsRef();
