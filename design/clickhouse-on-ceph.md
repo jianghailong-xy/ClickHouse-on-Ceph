@@ -2799,6 +2799,7 @@ Status and evidence of each: plan section 7, "Decision record".
   disk so it can verify the OSD permission exception from physical part removal. With local metadata,
   the blob remover reports that exception after the SQL command commits the local metadata change.
 
+
 ### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
 
 - Sections 4.1, 4.2 and 4.4 are implemented: `ReadBufferFromRados` (sequential reads, seeks, right-bounded and
@@ -3241,6 +3242,7 @@ Gaps found while writing the project plan:
   security, quotas, backup, system tables, verification sections.
 - Phase plan: protocol P0 first; catalog on S3/MinIO with RADOS as a parallel track; merge nodes as a server role;
   mutation and `ALTER` fences in the merge-service phase; logical-range baseline before physical buckets.
+
 
 ### Changes in `P1R.8` (pool headroom and cancelled rollback, 2026-12-07)
 
