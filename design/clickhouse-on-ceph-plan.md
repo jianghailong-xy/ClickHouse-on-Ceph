@@ -146,7 +146,9 @@ Exit:
       exception; `alter_sync = 2` waits on applied positions (`P2.10`: `test_alter_during_merges`; `P2.7`).
 - [ ] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list).
 - [x] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
-- [ ] Any protocol deviation from P0 is reflected in the model and re-checked.
+- [x] Any protocol deviation from P0 is reflected in the model and re-checked (`P2.9`: the table "Keeper writes of the
+      implementation" in [`utils/scmt-model/README.md`](../utils/scmt-model/README.md); all 251 configurations gave the
+      expected result, 2026-12-22).
 
 ### P3 — Catalog on RADOS (11 ew)
 
