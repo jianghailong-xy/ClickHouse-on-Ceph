@@ -300,7 +300,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P2.8 | Lightweight updates: patch version `2P + 1`, patch fences, `mutation_fence` and range-fence checks, recompute on conflict, range drops covering patch partitions | `src/Storages/MergeTree/PatchParts/`, `MergeTreeSinkPatch.cpp`, new sink for the engine | P2.6 | L, 3 | `sql`, `utils/lightweight_updates_stress.py` |
 | P2.9 | Model and fault-injection update for merge, mutation, `ALTER`, and patch commits | `utils/scmt-model/`, failpoints | P2.3, P2.6, P2.7, P2.8 | S, 1 | model, `sql` |
 | P2.10 | Merge service test: `kill -9` of workers and scheduler, merge longer than 10 minutes under continuous inserts, `ALTER` during merges (reuses the `P1.24` cluster module). As done: `P1.24` had not started, so this item created the module (two query nodes, two merge workers, background GC), and `P1.24` adds its tests to it | `tests/integration/test_shared_catalog/` | P2.4, P2.7 | M, 2.5 | `integration` |
-| P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates | `tests/clickhouse-test`, allow-list | P2.6, P2.7, P2.8 | M, 2 | suite run |
+| P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates. As done: 1,181 of 2,770 entries removed; also the wait of an `ALTER` for the mutations it cannot overtake, and `SYSTEM SYNC REPLICA`; gaps without an owner moved to `P5.7` | `tests/clickhouse-test`, allow-list, `StorageSharedCatalogMergeTreeAlter.cpp`, `SystemCommandsReplication.cpp` | P2.6, P2.7, P2.8 | M, 2 | suite run |
 
 ### P3
 
@@ -335,7 +335,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P5.4 | `ATTACH` / `REPLACE PARTITION FROM` as multi-step operations; copy across tenants and Keeper clusters | `MultiStepOperation.*` | P1.20, P5.3 | M, 2.5 | `sql`, failpoints |
 | P5.5 | `BACKUP` / `RESTORE`: copying backup first, then in-place with `backup-<id>` references; database backup carries the full statement. As done: in-place is the `BACKUP` setting `shared_catalog_in_place`, deleted with `SYSTEM DROP SCMT BACKUP`; a restored table always has a new catalog; unapplied patch parts and unfinished conversions of an `ALTER` are refused | `src/Backups/`, `MultiStepOperation.*`, `DatabaseReplicated.cpp` | P1.20, P2.7 | L, 4 | `sql` / `sh` with a `local_blob_storage` backup destination |
 | P5.6 | Global snapshot reads: `added_at` / `removed_at` per part, retention until `gc_horizon`, visibility filter, `scmt_snapshot_reads` | `CatalogState.*`, `StorageSharedCatalogMergeTree.cpp` | P4.4 (for multi-shard), P2 exit | L, 3 | `sql`, `integration` case in `P4.7` module |
-| P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out | allow-list | P5.1–P5.5 | S, 1 | suite run |
+| P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out, including the gaps of phase `P5.7` found by `P2.11` | allow-list | P5.1–P5.5 | S, 1 | suite run |
 
 ### P6
 

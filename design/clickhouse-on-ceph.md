@@ -1725,6 +1725,28 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
+
+- **1,181 tests left the allow-list** (2,770 entries before, 1,589 after), and the phases `P2.6`, `P2.7`, and `P2.8` are gone.
+  Every remaining entry of these phases failed in a run and has the reason of its own failure: a phase that will make it pass,
+  or a difference that stays (part names and block numbers, two replicas of one Keeper path, failpoints of `MergeTree`).
+- **The new phase `P5.7`** has the gaps found here that no other item owns: `table_readonly`, pruning of the partitions of a
+  mutation, `affected_rows` of `system.mutations`, empty parts, times of the last TTL merges, cleanup of finished mutations,
+  prewarming of the mark cache at startup, and a few single tests.
+- **An `ALTER` waits for the mutations that it cannot overtake** (section 9.2). Before, `RENAME COLUMN` over a pending mutation
+  of another column lost the values of the renamed column, and `RENAME`, `DROP` and `ADD` of one name left a mutation that
+  never finished.
+- **Other defects fixed:** the finished conversion of an `ALTER` of a table without parts was not recorded; the codec of a
+  subcolumn was taken for the codec of the column when an `ALTER` was planned again; trivial `distinctJSONPaths` ignored
+  pending changes. `SYSTEM SYNC REPLICA` is supported (section 9.2).
+- **The harness** no longer takes a tag, a comment about a `Replicated` database, `OPTIMIZE ... DEDUPLICATE` or a test name for
+  a sign that the test needs insert deduplication.
+- **Known defect, not fixed:** the mutation of `RENAME a TO b, DROP b, RENAME c TO b` in one `ALTER` never finishes, in `MergeTree` too.
+- **No protocol change.** No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.
+- **Verification.** The stateless suite with `--replace-merge-tree-engine=SharedCatalogMergeTree`; the new tests
+  `06330_scmt_alter_empty_table`, `06331_scmt_sync_replica`, `06332_scmt_distinct_json_paths_pending_changes`,
+  `06333_scmt_alter_waits_for_rename`, and `06334_scmt_alter_subcolumn_codec`; the gtest `CatalogState.ConversionWithoutParts`.
+
 ### Changes in `P2.9` (model and fault injection of the P2 commits, 2026-12-22)
 
 - **The model covers the P2 commits as they are implemented** (`utils/scmt-model/`): merges of patch parts, `M-ASSIGN` with
