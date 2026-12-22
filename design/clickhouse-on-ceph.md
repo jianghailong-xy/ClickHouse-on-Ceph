@@ -1553,11 +1553,17 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   position only when it uses the metadata of that position (protocol section 10.4.1), so the wait covers the use of
   the metadata, not only its receipt. A node without a registration, for example one that is down, is not waited for: it
   takes the metadata of the catalog when it is activated.
+- `SYSTEM SYNC REPLICA t` applies the log of the catalog to its tip, so the node sees everything that any node committed before
+  the statement. It does not wait for merges or mutations, and `FROM` is refused: there are no source replicas.
 - **Taking metadata into use.** A node installs the metadata of the newest applied position together with its parts, in this
   order: the pending mutations of the old and the new state, the settings, the metadata with its version, the parts, the
   pending mutations of the new state alone. So no query sees a part that its metadata, or the conversions it knows, do
   not cover. A query, an insert, a merge claim, or an update whose metadata has another layout version than the state
   it works on fails with a retryable error, or is repeated with the new metadata.
+- **Waiting for mutations.** A `RENAME COLUMN` waits until no mutation is pending, and any other `ALTER`, but one of settings
+  or comments, waits for a pending `RENAME COLUMN`, as in `MergeTree`. A mutation is executed with the metadata of the table:
+  after the rename it would write a part without the column that still has the old name there, and lose its data. The wait is
+  part of the planning, so a mutation committed after the basis changes `mutation_fence` and the commit fails.
 - **Planning.** An `ALTER` is validated and planned on the applied state of each basis, also after a conflict. The plan
   fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
   table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
