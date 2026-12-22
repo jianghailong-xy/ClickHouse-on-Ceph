@@ -172,6 +172,15 @@ TEST(CatalogAttachments, OnlyTheLastOwnerMarksDropped)
     EXPECT_EQ(errorCodeOf([&] { env.attach(owner_b); }), ErrorCodes::UNKNOWN_TABLE);
 }
 
+TEST(CatalogAttachments, ExistingOwnerCannotActivateDroppedCatalog)
+{
+    LifecycleEnv env;
+    const String owner = "replicated::/databases/a";
+    env.attach(owner);
+    env.setState(CatalogTableDropState::Dropped, "");
+    EXPECT_EQ(errorCodeOf([&] { env.attach(owner); }), ErrorCodes::UNKNOWN_TABLE);
+}
+
 TEST(CatalogAttachments, DatabaseCleanupRefusesLegacyCatalog)
 {
     LifecycleEnv env;

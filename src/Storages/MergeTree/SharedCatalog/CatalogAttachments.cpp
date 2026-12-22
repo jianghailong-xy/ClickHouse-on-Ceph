@@ -123,15 +123,14 @@ void registerAttachment(
                 LOG_INFO(log, "The catalog {} predates the attachment registry: no owner is registered", paths.root);
                 return;
             }
-            if (zk.exists(own_path))
-                return;
-
             String dropped_data;
             Coordination::Stat dropped_stat;
             const bool has_dropped = zk.tryGet(paths.dropped(), dropped_data, &dropped_stat);
             if (has_dropped && CatalogDroppedRecord::parse(dropped_data).state != CatalogTableDropState::Live)
                 throw Exception(ErrorCodes::UNKNOWN_TABLE,
                     "Cannot attach table to catalog {}: its drop state is not live", paths.root);
+            if (zk.exists(own_path))
+                return;
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeSetRequest(container, container_data, container_stat.version));
