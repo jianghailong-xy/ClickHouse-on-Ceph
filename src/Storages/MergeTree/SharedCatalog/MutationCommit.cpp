@@ -15,6 +15,7 @@
 namespace DB::FailPoints
 {
     extern const char scmt_mutation_after_basis[];
+    extern const char scmt_m_mutation_late[];
 }
 
 namespace DB::ErrorCodes
@@ -135,6 +136,14 @@ MutationCommitResult MutationCommit::run()
     tailer.registerCommitId(request.commit_id);
     SCOPE_EXIT_SAFE(tailer.unregisterCommitId(request.commit_id));
 
+    auto result = commit();
+    if (late_copy)
+        sendLateCopy(CatalogWriteId::MMutation, *get_zookeeper(), *late_copy, request.commit_id, log);
+    return result;
+}
+
+MutationCommitResult MutationCommit::commit()
+{
     buildOnAppliedState();
     /// The basis is taken; another node may commit before the `multi` is sent.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_mutation_after_basis);
@@ -194,6 +203,15 @@ MutationCommitResult MutationCommit::run()
 
             ++attempts;
             sent = true;
+            if (attempts == 1)
+            {
+                fiu_do_on(FailPoints::scmt_m_mutation_late,
+                {
+                    /// The `multi` is sent, but Keeper applies it only later (K12): to the committer it is lost.
+                    late_copy = ops;
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of M-MUTATION");
+                });
+            }
             code = catalogTryMulti(CatalogWriteId::MMutation, *zookeeper, ops, responses);
         }
         catch (const Coordination::Exception & e)

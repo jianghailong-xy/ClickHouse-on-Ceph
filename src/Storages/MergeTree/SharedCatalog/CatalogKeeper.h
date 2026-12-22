@@ -48,6 +48,16 @@ Coordination::Error catalogTryMulti(
     Coordination::Responses & responses,
     bool check_session_valid = false);
 
+/// Fault injection, class L (`scmt_{w}_late`, design/fault-injection-test-plan.md section 3.2): sends `ops`, a copy of the
+/// `multi` of a commit that is resolved by now, as Keeper would apply a request that was lost before (K12). The one-shot guard
+/// of the commit moved, so the copy must fail: raises a logical error if it applied.
+void sendLateCopy(
+    CatalogWriteId write_id,
+    ZooKeeperWithFaultInjection & zk,
+    const Coordination::Requests & ops,
+    const UUID & commit_id,
+    LoggerPtr log);
+
 /// Throwing variant of `catalogTryMulti`: throws on non-`ZOK` Keeper errors as `zk.multi` does.
 Coordination::Responses catalogMulti(
     CatalogWriteId write_id,
