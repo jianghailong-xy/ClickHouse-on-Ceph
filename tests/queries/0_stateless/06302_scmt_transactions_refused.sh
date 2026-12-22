@@ -20,23 +20,22 @@ $CLICKHOUSE_CLIENT -q "
     SELECT count() FROM scmt_tx;
 "
 
+# The error hint covers only the query itself: if `BEGIN TRANSACTION` is refused (for example with `NOT_IMPLEMENTED`, because
+# transactions are disabled in the server configuration), the client fails, and the test with it.
 expect_not_implemented()
 {
     local query=$1
     shift
-    if $CLICKHOUSE_CLIENT "$@" -q "$query" >/dev/null 2> "${CLICKHOUSE_TMP}/06302.err"; then
-        echo "expected NOT_IMPLEMENTED for: $query" >&2
-        exit 1
-    fi
-    if ! grep -q NOT_IMPLEMENTED "${CLICKHOUSE_TMP}/06302.err"; then
-        cat "${CLICKHOUSE_TMP}/06302.err" >&2
-        exit 1
-    fi
+    $CLICKHOUSE_CLIENT "$@" -q "
+        BEGIN TRANSACTION;
+        $query; -- { serverError NOT_IMPLEMENTED }
+        ROLLBACK;
+    "
 }
 
-expect_not_implemented "BEGIN TRANSACTION; SELECT count() FROM scmt_tx; ROLLBACK;"
-expect_not_implemented "BEGIN TRANSACTION; INSERT INTO scmt_tx VALUES (3); ROLLBACK;"
-expect_not_implemented "BEGIN TRANSACTION; INSERT INTO scmt_tx VALUES (4); ROLLBACK;" --throw_on_unsupported_query_inside_transaction=0
+expect_not_implemented "SELECT count() FROM scmt_tx"
+expect_not_implemented "INSERT INTO scmt_tx VALUES (3)"
+expect_not_implemented "INSERT INTO scmt_tx VALUES (4)" --throw_on_unsupported_query_inside_transaction=0
 
 $CLICKHOUSE_CLIENT -q "
     TRUNCATE TABLE scmt_tx;
@@ -57,5 +56,4 @@ for _ in $(seq 1 50); do
 done
 echo "$inactive"
 
-rm -f "${CLICKHOUSE_TMP}/06302.err"
 $CLICKHOUSE_CLIENT -q "DROP TABLE scmt_tx SYNC"
