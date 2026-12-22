@@ -181,8 +181,6 @@
 #include <Common/FailPoint.h>
 #include <base/getThreadId.h>
 
-#include <iterator>
-#include <unordered_map>
 #include <Common/Increment.h>
 #include <base/sleep.h>
 #include <Common/Jemalloc.h>
@@ -5595,7 +5593,7 @@ MergeTreeData::DataPartsVector MergeTreeData::grabOldParts(bool force)
 
     auto time_now = time(nullptr);
     /// Filled for tables whose parts are not on disk, where a skipped part is visible in `system.parts` at once.
-    std::vector<String> retained_outdated_parts;
+    VectorWithMemoryTracking<String> retained_outdated_parts;
 
     {
         auto removal_limit = (*getSettings())[MergeTreeSetting::simultaneous_parts_removal_limit];
