@@ -15,7 +15,8 @@ operations left: 0
 scmt_m_op_start_before: RESTORED, triggered: 1
 operations left: 0
 scmt_m_op_start_after: RESTORED, triggered: 1
-operations left: 0
+operations left: 1
+operations left after the self-cleanup and GC: 0
 scmt_m_attach_copy_before: RESTORED, triggered: 1
 operations left: 0
 scmt_m_attach_copy_after: RESTORED, triggered: 1

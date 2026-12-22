@@ -2,7 +2,7 @@
 # Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
 # no-fasttest: needs Keeper.
-# no-parallel: arms the server-global failpoints of the catalog writes.
+# no-parallel: arms the server-global failpoints of the catalog writes, and runs GC rounds.
 #
 # P5.5: `BACKUP` and `RESTORE` of a `SharedCatalogMergeTree` table when the Keeper connection is lost (protocol sections 3.6, 9.2
 # to 9.7). The failpoints `*_before` and `*_after` lose the connection before and after the `multi` is applied: the writer does
@@ -86,6 +86,16 @@ for failpoint in $restore_failpoints; do
     with_failpoint "$failpoint" "RESTORE TABLE t AS restored FROM $(backup_name scmt_m_op_ref_after)"
     [ "$(contents restored)" == "$before" ] || echo "FAIL: $(contents restored)"
     echo "operations left: $(operations restored)"
+    # `M-OP-START` applied, but its answer was lost: the `RESTORE` went on with a new operation ID (protocol section 3.7). The
+    # self-cleanup of this node, which the `RESTORE` asked for, abandons the lost record, and GC removes it.
+    if [ "$failpoint" == "scmt_m_op_start_after" ]; then
+        for _ in $(seq 1 300); do
+            $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM SCMT GC" > /dev/null 2>&1
+            [ "$(operations restored)" == "0" ] && break
+            sleep 0.1
+        done
+        echo "operations left after the self-cleanup and GC: $(operations restored)"
+    fi
     q "SYSTEM CHECK SCMT CATALOG restored"
     q "DROP TABLE restored SYNC"
 done

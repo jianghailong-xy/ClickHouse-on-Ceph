@@ -183,3 +183,46 @@ w_dedup_cleaned	WitDedupCleaned	reachability in configuration dedup_cleanup: the
 w_bmap_conflict	WitBmapConflict	reachability in configuration bucket_map: a rebalance fails on the version
 w_boot_race	WitBootRace	reachability in configuration boot: the second M-BOOTSTRAP finds the cluster bootstrapped
 w_live_stale_node	WitStaleNode	reachability in configuration live_stale: a late registration creates a node of a closed session
+bk_create	pass	an in-place backup of a table that is dropped and purged at any time, its owner abandoned, giving up, or stopping at every step, two lost answers: M-OP-PIN, M-OP-REF, M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, M-OP-FINISH, M-OP-ABANDON-OWN, and GC's deletion of an unfinished backup
+bk_restore	pass	a restore in two batches (M-OP-START, M-INTENT, M-RESTORE-ATTACH, M-OP-FINISH) against the user deleting the backup, the drop of the source, and GC abandoning the restore or a blobset of it at every step, a lost answer
+bk_restore_basis	pass	a restore in two batches against DROP PARTITION and a layout-changing ALTER of the target, two lost answers
+bk_restore_fresh	pass	a restore whose owner writes a batch again with a new blobset and new part UUIDs after an unknown outcome (more than the protocol allows), two lost answers: the batch guard alone keeps a batch from being committed twice
+bk_delete	pass	the user deleting an active backup and stopping at every step, two GC leaders losing their fence, the source dropped and purged, two lost answers: M-BACKUP-DELETE, M-BACKUP-RELEASE, M-BACKUP-FINISH
+bk_all	pass	creation, restore, and deletion of one backup together, with a GC leader losing its fence and a lost answer
+bk_live_create	pass	liveness, with fairness of the current GC leader only: once a backup is being deleted, its references and record go away, and in the end no blobset is left that no part and no active backup refers to (creation)
+bk_live_restore	pass	liveness, with fairness of the current GC leader only: once a backup is being deleted, its references and record go away, and in the end no blobset is left that no part and no active backup refers to (restore)
+bk_live_delete	pass	liveness, with fairness of the current GC leader only: once a backup is being deleted, its references and record go away, and in the end no blobset is left that no part and no active backup refers to (deletion, a GC leader losing its fence)
+bk_stops_create	pass	every behaviour stops changing, so the liveness properties are not vacuous (create)
+bk_stops_restore	pass	every behaviour stops changing, so the liveness properties are not vacuous (restore)
+bk_stops_delete	pass	every behaviour stops changing, so the liveness properties are not vacuous (delete)
+f_bk_activate	InvBkOutcome	mutant of configuration bk_create: pre-fix: a lost M-BACKUP-ACTIVATE is resolved by the operation's record alone; GC abandoned the committed operation meanwhile, so the BACKUP query fails and leaves an active backup that nobody deletes
+f_bk_pin	InvBkTracked	mutant of configuration bk_create: pre-fix protocol, M-OP-PIN is written again with the same operation ID after an unknown outcome and a changed gc_horizon: a late M-GC-OP-CLEANUP of the first record removes the second one, and GC cannot find the backup
+f_bk_start	InvBkNoCommitAfterAbandon	mutant of configuration bk_restore_basis: pre-fix: a lost M-OP-START is re-issued with the same operation ID; its late copy creates the record again after GC abandoned and removed it, and the zombie restore commits a batch
+f_bk_finish	InvBkNoViolation	mutant of configuration bk_create: pre-fix: M-OP-FINISH right after M-BACKUP-ACTIVATE; a late copy of M-OP-REF created a converted batch again, so it fails with ZNOTEMPTY
+mut_bk_no_backup_ref	InvBkNoDeleteReachable	mutant of configuration bk_create: M-OP-BACKUP-CONVERT does not create refs/backup-<id>: GC deletes the blobsets of an active backup
+mut_bk_no_source_ref	InvBkNoDeleteReachable	mutant of configuration bk_restore: a restored part does not reference the blobsets of its source: GC deletes them after the backup is deleted
+mut_bk_no_batch_guard	InvBkBatchOnce	mutant of configuration bk_restore_fresh: M-RESTORE-ATTACH without the batch guard: a batch is committed twice
+mut_bk_restore_any_version	InvBkNoCommitAfterAbandon	mutant of configuration bk_restore: the batch guard sets the restore record with any version: a zombie restore commits after GC abandoned it
+mut_bk_activate_any_version	InvBkNoCommitAfterAbandon	mutant of configuration bk_create: M-BACKUP-ACTIVATE sets the operation record with any version: a backup is activated after GC abandoned it
+mut_bk_no_fence_check	InvBkRestoreBasis	mutant of configuration bk_restore_basis: M-RESTORE-ATTACH without FENCE-CHECK: restored parts appear after a DROP PARTITION committed during the restore
+mut_bk_no_layout_check	InvBkRestoreBasis	mutant of configuration bk_restore_basis: M-RESTORE-ATTACH without LAYOUT-CHECK: restored parts appear after a layout-changing ALTER
+mut_bk_no_resolve	InvBkOutcome	mutant of configuration bk_restore: a lost answer of M-RESTORE-ATTACH is taken as not applied
+mut_bk_gc_deletes_active	InvBkActiveKept	mutant of configuration bk_create: GC deletes the backup of an abandoned operation whatever its state: an active backup is lost
+mut_bk_release_no_record	InvBkTracked	mutant of configuration bk_delete: M-BACKUP-RELEASE without R/gc/released: nothing leads GC to the released blobsets
+mut_bk_released_too_early	InvBkTracked	mutant of configuration bk_delete: M-GC-RELEASED before the blobsets are referenced or deleted completely
+mut_bk_convert_no_batch	InvBkTracked	mutant of configuration bk_create: M-OP-BACKUP-CONVERT without the batch of the backup: nothing leads its deletion to the reference
+mut_bk_cleanup_record_first	InvBkTracked	mutant of configuration bk_create: M-GC-OP-CLEANUP removes the operation record before the writing backup is deleted: nothing leads GC to the backup
+mut_bk_no_gc_fence	InvBkLeaderTerms	mutant of configuration bk_delete: GC's writes without GC-FENCE: a zombie leader writes after a newer one
+mut_bk_no_backup_check	InvBkNoViolation	mutant of configuration bk_restore: M-RESTORE-ATTACH without the check of the backup: it refers to a blobset that is deleted (ZNONODE, R3)
+mut_bk_convert_no_check	InvBkNoViolation	mutant of configuration bk_create: M-OP-BACKUP-CONVERT without the check of the operation record: it races GC's cleanup
+mut_bk_no_completion	liveness	mutant of configuration bk_live_delete: GC does not continue a deletion that the user started and did not finish
+mut_bk_live_no_record	liveness	mutant of configuration bk_live_delete: M-BACKUP-RELEASE without R/gc/released: the blobsets of a deleted backup stay forever
+w_bk_active	WitBkActive	reachability in configuration bk_create: a backup becomes active
+w_bk_abandoned	WitBkAbandoned	reachability in configuration bk_create: GC deletes the backup of an abandoned operation completely
+w_bk_committed_abandoned	WitBkCommittedAbandoned	reachability in configuration bk_create: GC abandons the committed operation of an active backup, which stays active
+w_bk_restored	WitBkRestored	reachability in configuration bk_restore: a restore commits both batches
+w_bk_restore_partial	WitBkRestorePartial	reachability in configuration bk_restore: a restore stops after its first batch because the backup was deleted
+w_bk_restore_fenced	WitBkRestoreFenced	reachability in configuration bk_restore_basis: a restore fails after a DROP PARTITION
+w_bk_completed	WitBkCompleted	reachability in configuration bk_delete: GC writes, and the deletion that the user started is completed
+w_bk_purged	WitBkPurged	reachability in configuration bk_delete: the source is purged completely under an active backup
+w_bk_destroyed	WitBkDestroyed	reachability in configuration bk_delete: a blobset that outlived its source is deleted after the backup

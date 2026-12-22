@@ -127,6 +127,8 @@ struct MultiStepOperationSettings
 ///    ends an operation whose result was committed elsewhere.
 ///  - An in-place backup (`P5.5`) calls `convertToBackup` and `activateBackup` instead (protocol section 9.7).
 ///  - A restore (`P5.5`) starts with `start` (`M-OP-START`) in its target table and commits batches (`batchGuard`).
+///  - `pin` and `start` never write new values with an operation ID whose write may have applied: they continue with a new ID,
+///    and the self-cleanup abandons the record of the old one (protocol section 3.7).
 ///  - `releaseAndFinish` (`M-OP-RELEASE` per batch, handing the blobsets to GC through `R/gc/released/<o>-<k>`, then
 ///    `M-OP-FINISH`), which releases the pin.
 ///  - `abandon` (`M-OP-ABANDON-OWN`): ends a failed or cancelled operation; GC cleans it up. The destructor abandons an
@@ -162,7 +164,9 @@ public:
         std::optional<CatalogBackupRecord> in_place_backup;
     };
 
-    /// `M-OP-PIN` (protocol section 9.2). Throws `TABLE_IS_DROPPED` if the source table is being purged.
+    /// `M-OP-PIN` (protocol section 9.2). Throws `TABLE_IS_DROPPED` if the source table is being purged, and the retryable
+    /// `ABORTED` if the pin of an in-place backup, whose record is named after the `BACKUP` query, would need a new operation ID
+    /// after an unknown outcome.
     static std::unique_ptr<MultiStepOperation> pin(
         String root,
         const UUID & table_uuid,
@@ -238,7 +242,8 @@ public:
     /// operation become references of the backup.
     void convertToBackup();
     /// `M-BACKUP-ACTIVATE` (protocol section 9.7), once the metadata of the backup is written to its destination, then
-    /// `M-OP-FINISH`. `backup` is the record passed to `pin`.
+    /// `M-OP-RELEASE` of batches that a late `M-OP-REF` created again, and `M-OP-FINISH`. `backup` is the record passed to `pin`.
+    /// Returns if the backup is `active`, also when GC abandoned the operation after the activation.
     void activateBackup(const CatalogBackupRecord & backup);
 
     /// `M-OP-DONE` (protocol section 9.5).
@@ -263,8 +268,15 @@ private:
 
     void doPin(const PinRequest & request);
     void doStart(const StartRequest & request);
+    /// Continues with a new operation ID after the write that creates the record had an unknown outcome.
+    void replaceLostOperationId(OwnRecordTracker & own_records);
     /// Reads the record after `sync`; nullopt if it is gone.
     std::optional<std::pair<OperationRecord, int32_t>> readRecord(ZooKeeperWithFaultInjection & zk) const;
+    /// Whether the final commit applied, by the record read after it: nullopt if GC abandoned the operation.
+    std::optional<bool> commitGuardApplied(const std::optional<std::pair<OperationRecord, int32_t>> & current);
+    /// Resolves an unknown outcome of `M-BACKUP-ACTIVATE`, as `resolveCommitGuard`, but by the record of the backup if GC abandoned
+    /// the operation. The state is then `Abandoned`.
+    bool resolveBackupActivation();
     [[noreturn]] void throwAbandoned(const char * write, const std::optional<std::pair<OperationRecord, int32_t>> & current);
     struct SetStateOutcome
     {
@@ -282,7 +294,8 @@ private:
     const String root;
     const UUID table_uuid;
     const CatalogTablePaths paths;
-    const String op_id;
+    /// Changes only in `pin` and `start`, before the record exists.
+    String op_id;
     const ZooKeeperGetter get_zookeeper;
     const MultiStepOperationSettings settings;
     const LoggerPtr log;
