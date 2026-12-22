@@ -251,11 +251,12 @@ public:
 
     CursorPromotersMap buildPromoters() override;
 
-    /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): marks `T/dropped` `dropped`, tagged with
-    /// the DDL entry `query-<seq>` of a `Replicated` database, or untagged (`entry` empty) for a database without a DDL
-    /// log. GC purges the catalog after `drop_delay` unless `UNDROP` comes first; other nodes keep serving the table
-    /// until then. Called by `DROP TABLE` (`InterpreterDropQuery`) before the table is shut down, so that a failure
-    /// leaves the table attached and running. Never called for a drop that is local to the node: the catalog is shared.
+    /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): removes this database's persistent
+    /// attachment and marks `T/dropped` `dropped` only if no other attachment remains. The state is tagged with the
+    /// DDL entry `query-<seq>` of a `Replicated` database, or untagged (`entry` empty) for a database without a DDL
+    /// log. GC purges the catalog after `drop_delay` unless `UNDROP` comes first. Called by `DROP TABLE`
+    /// (`InterpreterDropQuery`) before the table is shut down, so that a failure leaves the table attached and running.
+    /// Never called for a drop that is local to one replica and not the last: the catalog is shared.
     void markDroppedInCatalog(const String & entry);
 
     /// `M-TABLE-UNDROP` (work item `P1.15`; protocol section 11.4): sets `T/dropped` back to `live` before the server
@@ -320,6 +321,9 @@ private:
     /// The catalog node for a write of the table's lifecycle, also when the table is not activated: it starts the node
     /// if needed, which needs Keeper.
     std::shared_ptr<SharedCatalog::CatalogNode> getCatalogNodeForDdl() const;
+
+    /// Registers the logical database as a persistent attachment owner before the table serves.
+    void registerAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node);
 
     /// Makes the working set of parts equal to the active parts of the applied catalog state in the buckets this node
     /// serves (work items `P1.8`, `P4.5`): loads the parts that are active in the state, in a served bucket, and not in

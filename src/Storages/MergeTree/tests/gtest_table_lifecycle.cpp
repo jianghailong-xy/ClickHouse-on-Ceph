@@ -1,3 +1,4 @@
+#include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
@@ -52,6 +53,18 @@ struct LifecycleEnv
 
     void drop(const String & entry) const { TableLifecycle::markDropped(getter(), paths, entry, /*max_retries=*/ 3, log); }
     void undrop(const String & entry) const { TableLifecycle::markUndropped(getter(), paths, entry, /*max_retries=*/ 3, log); }
+
+    void attach(const String & owner) const { CatalogAttachments::registerAttachment(getter(), paths, owner, /*max_retries=*/ 3, log); }
+    void dropAttachment(const String & owner, bool allow_legacy = false) const
+    {
+        CatalogAttachments::dropAttachmentAndMarkDropped(
+            getter(), paths, owner, /*entry=*/ "", allow_legacy, /*max_retries=*/ 3, log);
+    }
+    bool hasDropRecord() const { return harness.writer_zk->exists(paths.dropped()); }
+    bool ownerExists(const String & owner) const
+    {
+        return harness.writer_zk->exists(CatalogAttachments::ownerPath(paths.root, owner));
+    }
 };
 
 const String Q3 = "query-0000000003";
@@ -131,4 +144,79 @@ TEST(CatalogTableLifecycle, UndropFailsAgainstUnorderedDrop)
 
     env.undrop(Q7);
     EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Live, Q7}));
+}
+
+TEST(CatalogAttachments, OnlyTheLastOwnerMarksDropped)
+{
+    LifecycleEnv env;
+    const String owner_a = "replicated::/databases/a";
+    const String owner_b = "database:01234567-89ab-cdef-0123-456789abcdef";
+    env.attach(owner_a);
+    env.attach(owner_b);
+
+    env.dropAttachment(owner_a);
+    EXPECT_FALSE(env.hasDropRecord());
+    EXPECT_FALSE(env.ownerExists(owner_a));
+    EXPECT_TRUE(env.ownerExists(owner_b));
+
+    env.attach(owner_a);
+    env.dropAttachment(owner_b);
+    EXPECT_FALSE(env.hasDropRecord());
+    EXPECT_TRUE(env.ownerExists(owner_a));
+    EXPECT_FALSE(env.ownerExists(owner_b));
+
+    env.dropAttachment(owner_a);
+    ASSERT_TRUE(env.hasDropRecord());
+    EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
+    EXPECT_FALSE(env.ownerExists(owner_a));
+    EXPECT_EQ(errorCodeOf([&] { env.attach(owner_b); }), ErrorCodes::UNKNOWN_TABLE);
+}
+
+TEST(CatalogAttachments, DatabaseCleanupRefusesLegacyCatalog)
+{
+    LifecycleEnv env;
+    env.harness.writer_zk->remove(CatalogAttachments::containerPath(env.paths.root));
+
+    env.dropAttachment("owner", /*allow_legacy=*/ false);
+    EXPECT_FALSE(env.hasDropRecord());
+
+    env.dropAttachment("owner", /*allow_legacy=*/ true);
+    ASSERT_TRUE(env.hasDropRecord());
+    EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
+}
+
+TEST(CatalogAttachments, CompetingRegistrationPreventsLastOwnerDrop)
+{
+    LifecycleEnv env;
+    const String owner_a = "replicated::/databases/a";
+    const String owner_b = "database:01234567-89ab-cdef-0123-456789abcdef";
+    env.attach(owner_a);
+
+    bool injected = false;
+    env.harness.writer_control->on_multi = [&](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        if (injected || std::ranges::none_of(requests, [&](const auto & request) { return request->getPath() == env.paths.dropped(); }))
+            return std::nullopt;
+        injected = true;
+        env.harness.writer_control->on_multi = {};
+
+        Coordination::Stat container_stat;
+        const String container = CatalogAttachments::containerPath(env.paths.root);
+        env.harness.writer_zk->exists(container, &container_stat);
+        Coordination::Requests competing;
+        competing.emplace_back(zkutil::makeSetRequest(container, "", container_stat.version));
+        competing.emplace_back(zkutil::makeCreateRequest(
+            CatalogAttachments::ownerPath(env.paths.root, owner_b), String(1, static_cast<char>(CATALOG_FORMAT_VERSION)),
+            zkutil::CreateMode::Persistent));
+        competing.emplace_back(zkutil::makeCheckRequest(env.paths.dropped(), -1, /*not_exists=*/ true));
+        env.harness.writer_zk->multi(competing);
+        return std::nullopt;
+    };
+
+    env.dropAttachment(owner_a);
+    env.harness.writer_control->on_multi = {};
+    EXPECT_TRUE(injected);
+    EXPECT_FALSE(env.hasDropRecord());
+    EXPECT_FALSE(env.ownerExists(owner_a));
+    EXPECT_TRUE(env.ownerExists(owner_b));
 }

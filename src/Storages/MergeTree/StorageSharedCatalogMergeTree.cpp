@@ -26,6 +26,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/QueryMetadataCache.h>
 #include <QueryPipeline/QueryPlanResourceHolder.h>
@@ -47,6 +48,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
@@ -317,6 +319,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         if (!expectsExistingState(mode))
             createCatalogIfNotExists(metadata_, context_);
         loadBucketMap(context_);
+        registerAttachmentInCatalog(catalog_node);
     }
 
     /// The definition of a table on the node is known from here on: a `Replicated` database composes the statement of the
@@ -394,6 +397,7 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
     create(paths.patchFences(), "");
     create(paths.dedup(), "");
     create(paths.readers(), "");
+    create(SharedCatalog::CatalogAttachments::containerPath(paths.root), "");
     create(paths.ops(), "");
     create(paths.root + "/merges", "");
     create(paths.mergeQueue(), "");
@@ -567,6 +571,7 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     }
     if (!bucket_map)
         loadBucketMap(nullptr);
+    registerAttachmentInCatalog(catalog_node);
 
     try
     {
@@ -1534,16 +1539,27 @@ std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::m
     return SharedCatalog::makeCatalogZooKeeperGetter(node, query_context ? query_context : getContext(), name, log.load());
 }
 
+void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node)
+{
+    node->checkNotZombie();
+    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    SharedCatalog::CatalogAttachments::registerAttachment(
+        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::registerAttachmentInCatalog"), *catalog_paths,
+        SharedCatalog::CatalogAttachments::databaseOwner(*database), getContext()->getSettingsRef()[Setting::insert_keeper_max_retries],
+        log.load());
+}
+
 void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
 {
     /// Also for a table that is not activated: the drop needs Keeper, not the applier.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::markDroppedInCatalog");
     const auto node = getCatalogNodeForDdl();
     node->checkNotZombie();
+    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
-    SharedCatalog::TableLifecycle::markDropped(
-        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths, entry,
-        max_retries, log.load());
+    SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
+        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths,
+        SharedCatalog::CatalogAttachments::databaseOwner(*database), entry, /*allow_legacy=*/ true, max_retries, log.load());
 }
 
 void StorageSharedCatalogMergeTree::undropInCatalog()
@@ -1555,6 +1571,7 @@ void StorageSharedCatalogMergeTree::undropInCatalog()
     SharedCatalog::TableLifecycle::markUndropped(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::undropInCatalog"), *catalog_paths, /*entry=*/ "",
         max_retries, log.load());
+    registerAttachmentInCatalog(node);
 }
 
 void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context)

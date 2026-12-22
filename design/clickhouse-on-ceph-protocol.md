@@ -2298,6 +2298,9 @@ Keeper memory per part low (design section 6).
 - **`T/readers/<r>`** (`P1.12`): format version, the node ID as a string, then the incarnation, `pinned`, `applied` and
   `bucket_map_epoch` as varints (section 4.2). `<r>` is the node ID, `-`, and 16 hexadecimal digits of a random
   64-bit number (section 10.3).
+- **`T/attachments/<owner>`**: format version only. The container `T/attachments` has no data; its data version is the
+  registration/removal serialization guard. `<owner>` is `replicated:<zookeeper_name>:<zookeeper_path>` for one logical
+  `Replicated` database, or `database:<database_uuid>` for another database, escaped with `escapeForFileName`.
 - **Bucket maps** (`P4.3`): `T/bucket_map` and `R/bucket_maps/<name>`. Byte 0 is the format version, byte 1 the kind.
   Kind `'M'` (a map): `epoch`, `change_id` (a UUID; nil in an initial map), the number of shards, per shard its name (string) and its replica node IDs (count, then
   strings), then `bucket_count` and per bucket the index of its shard, all integers varints. Kind `'S'` (only in

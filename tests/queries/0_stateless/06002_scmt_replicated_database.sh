@@ -9,8 +9,8 @@
 #    reading the catalog;
 #  - a `CREATE` without columns attaches a table to the catalog of its UUID, with the definition of the catalog;
 #  - `TRUNCATE` is not replicated through the DDL log: the shared catalog is truncated once;
-#  - `DROP TABLE`, through the DDL log, marks the catalog dropped, tagged with its DDL entry; `DROP DATABASE`, local to
-#    the replica, leaves the catalog live.
+#  - `DROP TABLE`, through the DDL log, removes the database's attachment and marks the catalog dropped when no other
+#    attachment remains; `DROP DATABASE` leaves the catalog live while another database has it attached.
 
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -107,14 +107,15 @@ $CLICKHOUSE_CLIENT $ddl -q "DROP TABLE ${db}.t_dict SYNC"
 last_entry=$($CLICKHOUSE_CLIENT -q "SELECT max(name) FROM system.zookeeper WHERE path = '${zk_path}/log'")
 drop_record "$uuid_dict" | sed "s/${last_entry}/<the entry of the DROP>/"
 
-echo "-- DROP DATABASE drops the replica of the database alone: the catalogs of its tables stay live"
+echo "-- a CREATE without columns attaches the table to the catalog of its UUID, with the definition of the catalog"
+$CLICKHOUSE_CLIENT $ddl -q "CREATE DATABASE ${db_2} ENGINE = Replicated('${zk_path_2}', 's1', 'r1')"
+$CLICKHOUSE_CLIENT $create_by_uuid -q "CREATE TABLE ${db_2}.t_2 UUID '${uuid}' ENGINE = SharedCatalogMergeTree"
+
+echo "-- DROP DATABASE of the last replica keeps the catalog live while another database has it attached"
 $CLICKHOUSE_CLIENT $ddl -q "DROP DATABASE ${db} SYNC"
 echo "dropped: [$(drop_record "$uuid")]"
 $CLICKHOUSE_CLIENT -q "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND name = '${uuid}'"
 
-echo "-- a CREATE without columns attaches the table to the catalog of its UUID, with the definition of the catalog"
-$CLICKHOUSE_CLIENT $ddl -q "CREATE DATABASE ${db_2} ENGINE = Replicated('${zk_path_2}', 's1', 'r1')"
-$CLICKHOUSE_CLIENT $create_by_uuid -q "CREATE TABLE ${db_2}.t_2 UUID '${uuid}' ENGINE = SharedCatalogMergeTree"
 definition_reads_from_catalog "$uuid"
 stored_statement "$zk_path_2" t_2
 $CLICKHOUSE_CLIENT --show_table_uuid_in_table_create_query_if_not_nil=0 -q "SHOW CREATE TABLE ${db_2}.t_2 FORMAT TSVRaw" | normalize

@@ -2,6 +2,8 @@
 # servers or a restart. The database stores a stub of each table, and the shared catalog of the table keeps its
 # definition. The stateless test `06002_scmt_replicated_database` covers what one server shows; this module covers:
 # - a new replica of the database, which creates the table from the stub with the definition read from the catalog;
+# - the last replica dropping a database: it marks and purges a catalog with no other attachment, while a non-last
+#   replica drop, or another attachment whose server is stopped, leaves the catalog live and readable;
 # - a lost replica that recovers: it matches the table by UUID, and its drop of a table that left the database is local
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
 # - a server that starts while Keeper is unreachable: the table loads from the stub and the node's metadata cache
@@ -174,6 +176,57 @@ def test_new_replica(started_cluster):
     node1.query("DROP TABLE new_replica.t SYNC")
     assert drop_state(uuid) == "dropped"
     node1.query("DROP DATABASE new_replica SYNC")
+
+
+def test_drop_last_database_replica(started_cluster):
+    create_database(node1, "drop_last", "r1")
+    create_database(node2, "drop_last", "r2")
+    node1.query(
+        "CREATE TABLE drop_last.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query("INSERT INTO drop_last.t SELECT number FROM numbers(10)")
+    node2.query("SYSTEM SYNC DATABASE REPLICA drop_last")
+    uuid = table_uuid(node1, "drop_last", "t")
+
+    node2.query("DROP DATABASE drop_last SYNC")
+    assert drop_state(uuid) is None
+    run_gc_round()
+    assert catalog_exists(uuid)
+    assert node1.query("SELECT count(), sum(k) FROM drop_last.t") == "10\t45\n"
+
+    node1.query("DROP DATABASE drop_last SYNC")
+    assert drop_state(uuid) == "dropped"
+    run_gc_round()
+    assert not catalog_exists(uuid)
+
+
+def test_drop_last_database_replica_with_another_attachment(started_cluster):
+    create_database(node1, "drop_attached", "r1")
+    create_database(node2, "drop_attached", "r2")
+    node1.query(
+        "CREATE TABLE drop_attached.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query("INSERT INTO drop_attached.t SELECT number FROM numbers(10)")
+    node2.query("SYSTEM SYNC DATABASE REPLICA drop_attached")
+    uuid = table_uuid(node1, "drop_attached", "t")
+
+    node2.query("DROP DATABASE drop_attached SYNC")
+    node2.query("CREATE DATABASE another_attachment ENGINE = Atomic")
+    node2.query(
+        f"CREATE TABLE another_attachment.t UUID '{uuid}' ENGINE = SharedCatalogMergeTree"
+    )
+    assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "10\t45\n"
+
+    # A persistent attachment protects the catalog also while its server is stopped: an ephemeral reader alone cannot.
+    node2.stop_clickhouse()
+    node1.query("DROP DATABASE drop_attached SYNC")
+    assert drop_state(uuid) is None
+    run_gc_round()
+    assert catalog_exists(uuid)
+
+    node2.start_clickhouse()
+    assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "10\t45\n"
+    node2.query("DROP DATABASE another_attachment SYNC")
 
 
 def test_lost_replica_recovery(started_cluster):

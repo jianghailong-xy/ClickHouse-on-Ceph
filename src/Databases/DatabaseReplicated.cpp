@@ -52,6 +52,8 @@
 #include <Parsers/parseQuery.h>
 #include <Processors/Sinks/EmptySink.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MutationCommands.h>
@@ -79,6 +81,7 @@
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/SecretString.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/thread_local_rng.h>
 #include <base/arithmeticOverflow.h>
@@ -90,6 +93,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsUInt64 database_replicated_allow_replicated_engine_arguments;
+    extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsBool database_replicated_always_detach_permanently;
     extern const SettingsUInt64 max_parser_backtracks;
     extern const SettingsUInt64 max_parser_depth;
@@ -2642,6 +2646,45 @@ ASTPtr DatabaseReplicated::parseQueryFromMetadataOnDisk(const String & table_nam
     return parseQueryFromMetadata(getContext(), getDatabaseName(), table_name, query, description);
 }
 
+static void dropSharedCatalogTablesOfLastReplica(
+    ContextPtr context,
+    const String & database_name,
+    const String & zookeeper_name,
+    const String & database_zookeeper_path,
+    const ZooKeeperPtr & current_zookeeper,
+    const LoggerPtr & log)
+{
+    const String metadata_path = database_zookeeper_path + "/metadata";
+    if (!current_zookeeper->exists(metadata_path))
+        return;
+
+    VectorWithMemoryTracking<UUID> table_uuids;
+    for (const auto & escaped_name : current_zookeeper->getChildren(metadata_path))
+    {
+        const auto query = DatabaseReplicated::parseQueryFromMetadataInZooKeeper(
+            context, database_name, database_zookeeper_path, unescapeForFileName(escaped_name),
+            current_zookeeper->get(metadata_path + "/" + escaped_name));
+        const auto & create = query->as<const ASTCreateQuery &>();
+        if (SharedCatalog::TableDefinition::isSharedCatalogTable(create))
+            table_uuids.push_back(create.uuid);
+    }
+    if (table_uuids.empty())
+        return;
+
+    const auto catalog_node = SharedCatalog::CatalogNode::get(context);
+    catalog_node->checkNotZombie();
+    auto get_zookeeper = SharedCatalog::makeCatalogZooKeeperGetter(
+        catalog_node, context, "DatabaseReplicated::dropSharedCatalogTablesOfLastReplica", log);
+    const auto owner = SharedCatalog::CatalogAttachments::replicatedDatabaseOwner(zookeeper_name, database_zookeeper_path);
+    const size_t max_retries = context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    for (const auto & table_uuid : table_uuids)
+    {
+        SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
+            get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
+            owner, /*entry=*/ "", /*allow_legacy=*/ false, max_retries, log);
+    }
+}
+
 void DatabaseReplicated::dropReplica(
     DatabaseReplicated * database,
     const String & zookeeper_name,
@@ -2688,7 +2731,10 @@ void DatabaseReplicated::dropReplica(
     zookeeper->tryRemoveRecursive(database_replica_path);
     if (zookeeper->tryRemove(database_zookeeper_path + "/replicas") == Coordination::Error::ZOK)
     {
-        /// It was the last replica, remove all metadata
+        /// It was the last replica: remove this database's attachments before removing the metadata that named them.
+        dropSharedCatalogTablesOfLastReplica(
+            Context::getGlobalContextInstance(), database ? database->getDatabaseName() : "", zookeeper_name,
+            database_zookeeper_path, zookeeper, getLogger("DatabaseReplicated"));
         zookeeper->tryRemoveRecursive(database_zookeeper_path);
     }
 }
@@ -2805,7 +2851,8 @@ void DatabaseReplicated::drop(ContextPtr context_)
     /// TODO it may leave garbage in ZooKeeper if the last node lost connection here
     if (current_zookeeper->tryRemove(zookeeper_path + "/replicas") == Coordination::Error::ZOK)
     {
-        /// It was the last replica, remove all metadata
+        /// It was the last replica: remove this database's attachments before removing the metadata that named them.
+        dropSharedCatalogTablesOfLastReplica(context_, getDatabaseName(), zookeeper_name, zookeeper_path, current_zookeeper, log);
         current_zookeeper->tryRemoveRecursive(zookeeper_path);
     }
 
