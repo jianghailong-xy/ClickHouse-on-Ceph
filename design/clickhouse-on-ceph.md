@@ -1211,6 +1211,8 @@ cluster and Keeper cluster) keeps `backup-<id>` references until the backup is d
 - **`RESTORE`** writes new parts: copied data, or, in place, new manifests that refer to the same objects (subject to R1–R3).
   A copied file that is an object goes to a key that the journal of the blobset of the batch allocates, as for any write,
   and the backup reader copies it there on the side of the storage when the backup is on the same S3 service.
+  A restored part keeps its level only if that is valid for the target table, by the rule of `MergeTree` (protocol section
+  5.1); otherwise `FINAL` would not collapse its rows.
   An in-place backup can be restored only to the disk that has its data. Every batch of a restore sets the `restore`
   operation record of the target table, checks the backup record of an in-place backup, and checks the target's
   `layout_version` and the fences of its partitions, so a batch is never committed twice or after the restore was abandoned,
@@ -1713,6 +1715,16 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P5.5` follow-up (level of restored parts, 2026-12-22)
+
+- **The level of a restored part is reset to 0** when the target table merges parts, and either `RESTORE` did not check that
+  its definition is the same as in the backup (`allow_different_table_def`) or it is a `Graphite` table. Before, the level
+  was always kept, so `FINAL` with `do_not_merge_across_partitions_select_final` returned rows that are duplicates in the
+  target table. The rule is that of `MergeTreeData::restorePartsFromBackup`, for copying and in-place backups.
+- **No protocol change.** A part node of an `ATTACH` group from a backup always carried its level; protocol section 5.1 now
+  says who decides it, also for the other sources, which `P5.3` and `P5.4` implement.
+- **Verification.** The stateless test `06328_scmt_restore_part_level`.
 
 ### Changes in the `P5.5` follow-up (lost Keeper answers in `MultiStepOperation`, 2026-12-22)
 

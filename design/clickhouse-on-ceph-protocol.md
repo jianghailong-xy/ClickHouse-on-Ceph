@@ -438,10 +438,26 @@ used by the protocol). Type-specific fields:
 `catalog_format` is fixed per table at creation; nodes that do not support it do not load the table.
 
 A part added by an `ATTACH` group or as a new part of a `DROP_RANGE` group (attached from detached, from another
-table, from a copy, or restored) gets the block range `[2 · seq(n), 2 · seq(n)]` of its part node, keeps the level of
-its source part, and has no mutation version, so its data version is `2 · seq(n)`: mutations pending in the target
-table with a lower version do not apply to it, as for an inserted part. Patch parts are never added this way
-(sections 7.4, 9.2).
+table, from a copy, or restored) gets the block range `[2 · seq(n), 2 · seq(n)]` of its part node, and has no mutation
+version, so its data version is `2 · seq(n)`: mutations pending in the target table with a lower version do not apply
+to it, as for an inserted part. Patch parts are never added this way (sections 7.4, 9.2).
+
+The **level** of such a part is the level of its source part only if the target table merges parts with the same
+semantics as the table that merged the source part; otherwise it is 0. `FINAL` treats a part with a non-zero level as
+already collapsed, so a level from a merge with another sorting key or merging mode would give wrong results. The
+committing node decides and writes the level to the part node (section 5.2); a node that applies the group takes it from
+there, except for detached parts. By source:
+
+- **a backup** (sections 9.4, 9.7), as upstream `MergeTreeData::restorePartsFromBackup`: the level is kept if the target is
+  an ordinary `SharedCatalogMergeTree`, which collapses nothing, or if `RESTORE` checked that its definition is the same
+  as in the backup. It is 0 if that was not checked (for example with `allow_different_table_def`), and always 0 for
+  `Graphite`, whose rollup rules come from the server config;
+- **another table or a copy of it** (section 9.4): the rule of upstream `MergeTreeData::getLevelForAdoptedPart`, which
+  compares the merging parameters of both tables (their sorting keys have to be equal);
+- **detached parts** (section 7.6, not implemented yet): a node that applies the group takes the level from the detached
+  record, not from the part node. Upstream resets it to 0, because the part may have been merged under other semantics:
+  `ALTER ... MODIFY ORDER BY` can remove a column from the end of the sorting key. `P5.3` has to do the same for tables
+  that merge parts, and to take the level from the part node here too.
 
 ### 5.2 Part node
 
@@ -2223,9 +2239,9 @@ Keeper memory per part low (design section 6).
   presence bytes for the optional fields (the explicit block range of a part, TTL, conversion commands, the source
   of a `REPLACE PARTITION`). When `has_explicit_range` is 0 (`ADD_PARTS`, `ATTACH`, and new parts of `DROP_RANGE`),
   `min_block`, `max_block`, and `data_version` follow from the node's sequence number and are omitted (section 3.1),
-  while `level` is stored as a varint immediately after the `has_explicit_range` byte so `optimize_on_insert = 1`
-  and `DROP_RANGE` replacement parts preserve their level. The TTL of a part node is one flags byte (`P5.2`): bit 0, the
-  table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
+  while `level` is stored as a varint immediately after the `has_explicit_range` byte so `optimize_on_insert = 1`,
+  `ATTACH` and `DROP_RANGE` replacement parts have the level that the committing node decided (section 5.1). The TTL of
+  a part node is one flags byte (`P5.2`): bit 0, the table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
   the text of its `ttl.txt`); bit 2, the part's default codec follows (a string, set only for tables with a
   `RECOMPRESS` TTL). Other bits are rejected (`CORRUPTED_DATA`). A node written before `P5.2` has the byte 0 or 1, which
   reads the same; the infos and the codec are stored only for tables with a TTL, so tables without one pay nothing.

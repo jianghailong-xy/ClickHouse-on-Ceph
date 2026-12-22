@@ -430,7 +430,8 @@ public:
         ContextPtr query_context_,
         std::optional<SharedCatalog::AttachCommitRequest::InPlaceBackup> in_place_backup_,
         VectorWithMemoryTracking<PartToRestore> parts,
-        bool restore_broken_parts_as_detached_);
+        bool restore_broken_parts_as_detached_,
+        bool reset_level_);
     ~RestoreSession();
 
     size_t numParts() const { return positions.size(); }
@@ -469,6 +470,8 @@ private:
     const ContextPtr query_context;
     const std::optional<SharedCatalog::AttachCommitRequest::InPlaceBackup> in_place_backup;
     const bool restore_broken_parts_as_detached;
+    /// The level of the parts in the backup is not valid for this table, see `restoreDataFromBackup`.
+    const bool reset_level;
     const size_t max_retries;
     const LoggerPtr log;
 
@@ -495,13 +498,15 @@ StorageSharedCatalogMergeTree::RestoreSession::RestoreSession(
     ContextPtr query_context_,
     std::optional<SharedCatalog::AttachCommitRequest::InPlaceBackup> in_place_backup_,
     VectorWithMemoryTracking<PartToRestore> parts,
-    bool restore_broken_parts_as_detached_)
+    bool restore_broken_parts_as_detached_,
+    bool reset_level_)
     : storage(std::move(storage_))
     , backup(std::move(backup_))
     , data_path_in_backup(std::move(data_path_in_backup_))
     , query_context(std::move(query_context_))
     , in_place_backup(std::move(in_place_backup_))
     , restore_broken_parts_as_detached(restore_broken_parts_as_detached_)
+    , reset_level(reset_level_)
     , max_retries(query_context->getSettingsRef()[Setting::insert_keeper_max_retries])
     , log(storage->log.load())
 {
@@ -785,7 +790,7 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
     record.bucket = source.source ? source.source->bucket : 0;
     record.kind = CatalogPartKind::Regular;
     record.has_explicit_range = false;
-    record.level = part->info.level;
+    record.level = reset_level ? 0 : part->info.level;
     record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
     record.layout_version = basis.layout_version;
     record.rows = part->rows_count;
@@ -976,9 +981,15 @@ void StorageSharedCatalogMergeTree::restoreDataFromBackup(
     if (parts.empty())
         return;
 
+    /// As `MergeTreeData::restorePartsFromBackup`: `FINAL` treats a part with a non-zero level as already collapsed, which holds
+    /// only if the part was merged with the same merge semantics. The rollup rules of `Graphite` come from the server config, not
+    /// from the table definition.
+    const bool reset_level = merging_params.mode != MergingParams::Ordinary
+        && (merging_params.mode == MergingParams::Graphite || !restorer.isTableDefinitionSameAsInBackup(*this));
+
     auto session = std::make_shared<RestoreSession>(
         std::static_pointer_cast<StorageSharedCatalogMergeTree>(shared_from_this()), backup, data_path_in_backup, restorer.getContext(),
-        in_place_backup, std::move(parts), restorer.getRestoreSettings().restore_broken_parts_as_detached);
+        in_place_backup, std::move(parts), restorer.getRestoreSettings().restore_broken_parts_as_detached, reset_level);
     for (size_t i = 0; i < session->numParts(); ++i)
     {
         restorer.addDataRestoreTask([session, i]

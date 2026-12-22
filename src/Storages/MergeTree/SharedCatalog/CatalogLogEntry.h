@@ -186,8 +186,8 @@ struct CatalogPartRecord
     /// number: for the result of a `REPLACE_PARTS` group (the range of its sources, level + 1, the max data
     /// version, or the mutation version for a mutation result) and for patch parts (`[2P + 1, 2P + 1]`, level 0,
     /// data version `2P + 1`). For parts of `ADD_PARTS`, `ATTACH` and `DROP_RANGE` groups the block range is
-    /// `[2 · seq(n), 2 · seq(n)]` of the part node, the level is the level of the source part (0 for an insert),
-    /// and the data version is `2 · seq(n)` (protocol sections 3.1 and 5.1).
+    /// `[2 · seq(n), 2 · seq(n)]` of the part node, the level is the one that the committing node stored (that of the
+    /// source part, or 0 if it is not valid for this table), and the data version is `2 · seq(n)` (protocol sections 3.1 and 5.1).
     bool has_explicit_range = false;
     UInt64 min_block = 0;
     UInt64 max_block = 0;
