@@ -1136,7 +1136,7 @@ class SharedEngineReplacer:
                 content = f.read()
             # Neither the tag `no-replicated-database` nor the clause of `OPTIMIZE ... DEDUPLICATE` is about
             # the deduplication of inserts.
-            low = re.sub(r"no-replicated-database|\bdeduplicate\b", "", content.lower())
+            low = re.sub(r"no-replicated-database|\b(?!(?:async_)?insert_)\w*deduplicate\b", "", content.lower())
             if any(
                 marker in low
                 for marker in ("replicated", "sharedcatalog", "dedup", "readonly", "system.settings")
