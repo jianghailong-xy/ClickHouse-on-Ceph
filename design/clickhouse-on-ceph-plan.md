@@ -138,11 +138,12 @@ Entry: P1 exit. `P2.1` may start during P1.
 
 Exit:
 
-- [ ] `kill -9` of workers and of the scheduler under load: part count stays bounded, results exact.
-- [ ] Continuous inserts into one partition while a merge longer than 10 minutes commits (§5.5: inserts do not
-      abort merges).
-- [ ] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
-      exception; `alter_sync = 2` waits on applied positions.
+- [x] `kill -9` of workers and of the scheduler under load: part count stays bounded, results exact (`P2.10`:
+      `test_shared_catalog`, `test_kill_workers_and_scheduler`, on MinIO; on Ceph with `P3.4`).
+- [x] Continuous inserts into one partition while a merge longer than 10 minutes commits (§5.5: inserts do not
+      abort merges) (`P2.10`: `test_long_merge_under_inserts`).
+- [x] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
+      exception; `alter_sync = 2` waits on applied positions (`P2.10`: `test_alter_during_merges`; `P2.7`).
 - [ ] Mutation, lightweight update, and lightweight delete stateless tests pass (removed from the allow-list).
 - [x] Query nodes with `merges_executor = 'service'` execute no merges (checked through `system.part_log`).
 - [ ] Any protocol deviation from P0 is reflected in the model and re-checked.
@@ -258,7 +259,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P1.21 | Fault injection: `ZooKeeperWithFaultInjection` on all catalog paths; failpoints of `P0.8` | `src/Common/ZooKeeper/ZooKeeperWithFaultInjection.h`, `src/Common/FailPoint.cpp` | P1.9 | M, 2 | `sql` / `sh` with `insert_keeper_fault_injection_probability` |
 | P1.22 | Minimal `system.scmt_catalog`, `system.scmt_blobsets`, `system.scmt_gc` (needed by the tests above) | `src/Storages/System/`, `attachSystemTables.cpp` | P1.4, P1.15 | S, 1 | `sql` |
 | P1.23 | Stateless suite on the engine: CI job, allow-list, burn-down of failures | `tests/clickhouse-test`, `ci/jobs/functional_tests.py`, `tests/config/` | P1.2, P1.13, P1.18, P1.19 | L, 3 | suite run |
-| P1.24 | 3-node correctness test: inserts, selects, merges, `kill -9`, Keeper session loss, long query under GC; one module-scoped cluster | `tests/integration/test_shared_catalog/` | P1.15, P1.17, P1.18 | M, 2 | `integration` |
+| P1.24 | 3-node correctness test: inserts, selects, merges, `kill -9`, Keeper session loss, long query under GC; one module-scoped cluster (created by `P2.10`: `test.py` has the cluster and the helpers for load and exact checks) | `tests/integration/test_shared_catalog/` | P1.15, P1.17, P1.18 | M, 2 | `integration` |
 | P1.25 | Keeper sizing measurement at 500 thousand parts (§6) | `utils/keeper-bench`, report | P1.15, P1.17 | M, 1.5 | bench |
 | P1.26 | Performance regression guard: a CI job that runs the `tests/performance` comparison of fork PRs against the `P0.11` baseline commit, for the shared code the fork changes (`MergeTreePartInfo`, `MergeTreeData`, `DatabaseReplicated`, part storage) | `tests/performance/scripts/perf.py`, `compare_perf_tsv.py`, `ci/` | P0.11 | M, 1.5 | CI job run |
 | P1.27 | New performance tests for the engine's hot paths. As `tests/performance/*.xml`: queries over many small parts (manifest-based part storage against normal parts), catalog log apply rate, part loading at startup from a snapshot. As benchmark reports (several nodes, Keeper, or Ceph): insert commit latency under concurrency, GC and orphan-scan throughput | `tests/performance/`, report | P1.4, P1.8, P1.9, P1.13, P1.16, P1.17 | M, 2.5 | `tests/performance`, bench |
@@ -296,7 +297,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P2.7 | Catalog-authoritative `ALTER`: `ALTER_METADATA` group, fail-closed allow-list, `layout_version`, `shouldReplicateQuery` exemption, `ON CLUSTER` rejection, `alter_sync = 2`, dependency re-registration, local metadata cache rewrite. As done: `ON CLUSTER` is also rejected for mutations, `DELETE` and `UPDATE`; `test_scmt_replicated_database` covers two query nodes, a worker and a restart; removing allow-list entries stays with `P2.11` | `src/Databases/DatabaseReplicated.cpp`, `src/Interpreters/InterpreterAlterQuery.cpp`, `src/Storages/AlterCommands.h`, new `SharedCatalog/AlterCommit.*`, new `StorageSharedCatalogMergeTreeAlter.cpp`, `StorageSharedCatalogMergeTree.cpp`, `ReaderRegistration.*` | P2.6, P1.19 | L, 4 | `sql`, `integration` (`P2.10`) |
 | P2.8 | Lightweight updates: patch version `2P + 1`, patch fences, `mutation_fence` and range-fence checks, recompute on conflict, range drops covering patch partitions | `src/Storages/MergeTree/PatchParts/`, `MergeTreeSinkPatch.cpp`, new sink for the engine | P2.6 | L, 3 | `sql`, `utils/lightweight_updates_stress.py` |
 | P2.9 | Model and fault-injection update for merge, mutation, `ALTER`, and patch commits | `utils/scmt-model/`, failpoints | P2.3, P2.6, P2.7, P2.8 | S, 1 | model, `sql` |
-| P2.10 | Merge service test: `kill -9` of workers and scheduler, merge longer than 10 minutes under continuous inserts, `ALTER` during merges (reuses the `P1.24` cluster module) | `tests/integration/test_shared_catalog/` | P2.4, P2.7 | M, 2.5 | `integration` |
+| P2.10 | Merge service test: `kill -9` of workers and scheduler, merge longer than 10 minutes under continuous inserts, `ALTER` during merges (reuses the `P1.24` cluster module). As done: `P1.24` had not started, so this item created the module (two query nodes, two merge workers, background GC), and `P1.24` adds its tests to it | `tests/integration/test_shared_catalog/` | P2.4, P2.7 | M, 2.5 | `integration` |
 | P2.11 | Allow-list burn-down for mutations, `ALTER`, lightweight updates | `tests/clickhouse-test`, allow-list | P2.6, P2.7, P2.8 | M, 2 | suite run |
 
 ### P3

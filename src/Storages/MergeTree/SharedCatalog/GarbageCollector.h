@@ -13,6 +13,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -136,6 +137,11 @@ public:
     /// The callback of the leader election's predecessor watch (a new election may make this process the leader).
     void setWakeCallback(std::function<void()> callback);
 
+    /// Ends the running round before its next write, with `ABORTED`, and every later round. For the owner of the collector
+    /// that is about to destroy it: a round over a large backlog takes minutes. The next leader resumes it.
+    void requestStop() noexcept { stop_requested.store(true); }
+    bool isStopRequested() const noexcept { return stop_requested.load(); }
+
     /// Removes the own candidate.
     void resign() noexcept;
 
@@ -152,7 +158,7 @@ private:
     /// Leads every `multi` of the round.
     Coordination::Requests fence(const Round & round) const;
     /// Issues `ops` after `GC-FENCE`. Returns the error and, on failure, the index in `ops` of the failing operation.
-    /// Throws `ABORTED` if the fence failed, and the Keeper exception of a hardware error.
+    /// Throws `ABORTED` if the fence failed or a stop was requested, and the Keeper exception of a hardware error.
     Coordination::Error fencedMulti(Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
     /// Throws `ABORTED` unless the round's fence still holds (read after `sync`).
     void checkFence(Round & round);
@@ -205,6 +211,8 @@ private:
     const LoggerPtr log;
 
     CatalogLeaderElection election;
+
+    std::atomic<bool> stop_requested = false;
 
     std::mutex round_mutex;
     /// GC's own appliers of the tables' logs, kept across rounds. Guarded by `round_mutex`.

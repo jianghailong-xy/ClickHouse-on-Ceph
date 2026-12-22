@@ -1,0 +1,37 @@
+<clickhouse>
+    <!-- The data of `SharedCatalogMergeTree` tables is in object storage that every node reads: MinIO. -->
+    <storage_configuration>
+        <disks>
+            <shared>
+                <type>s3</type>
+                <endpoint>http://minio1:9001/root/data/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+            </shared>
+        </disks>
+    </storage_configuration>
+
+    <!-- Background GC runs all the time and takes the claims and the blobsets of an owner without a heartbeat (every 5 s)
+         after 30 s, so that a merge which outlives these times shows that its lease and its sources are kept. -->
+    <shared_catalog>
+        <reader_position_update_interval_ms>1000</reader_position_update_interval_ms>
+        <gc>
+            <interval_ms>1000</interval_ms>
+            <blobset_owner_timeout_ms>30000</blobset_owner_timeout_ms>
+            <old_parts_lifetime_ms>5000</old_parts_lifetime_ms>
+            <drop_delay_sec>0</drop_delay_sec>
+        </gc>
+    </shared_catalog>
+
+    <!-- `ON CLUSTER` DDL creates the `Replicated` databases of the tests on the query nodes and on the merge workers. -->
+    <remote_servers>
+        <all_nodes>
+            <shard>
+                <replica><host>node1</host><port>9000</port></replica>
+                <replica><host>node2</host><port>9000</port></replica>
+                <replica><host>worker1</host><port>9000</port></replica>
+                <replica><host>worker2</host><port>9000</port></replica>
+            </shard>
+        </all_nodes>
+    </remote_servers>
+</clickhouse>

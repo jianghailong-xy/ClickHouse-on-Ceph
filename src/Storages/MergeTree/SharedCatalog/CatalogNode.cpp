@@ -242,6 +242,9 @@ CatalogNode::~CatalogNode()
     node_registry.ownRecords()->setUnknownOutcomeCallback({});
     if (self_cleanup_task)
         self_cleanup_task->deactivate();
+    /// `deactivate` waits for the running round, and the drop of the last table of the node waits for this destructor.
+    if (garbage_collector)
+        garbage_collector->requestStop();
     if (gc_task)
         gc_task->deactivate();
     if (garbage_collector)
@@ -354,7 +357,10 @@ void CatalogNode::runBackgroundGarbageCollection()
     catch (...)
     {
         /// The next round starts over: every step reads the state before it writes.
-        tryLogCurrentException(log, "GC round failed");
+        if (garbage_collector->isStopRequested())
+            LOG_INFO(log, "The GC round ended early: {}", getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        else
+            tryLogCurrentException(log, "GC round failed");
     }
     gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
 }

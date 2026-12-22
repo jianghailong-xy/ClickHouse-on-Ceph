@@ -34,6 +34,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BACKUP_NOT_FOUND;
     extern const int BAD_ARGUMENTS;
     extern const int CONCURRENT_ACCESS_NOT_SUPPORTED;
@@ -504,6 +505,49 @@ TEST(MultiStepOperation, PurgeAbandonsOperations)
 
     EXPECT_EQ(errorCodeOf([&] { op->reference({env.committedBlobset(/*part_ref=*/ true)}); }), ErrorCodes::SCMT_OPERATION_ABANDONED);
     EXPECT_EQ(errorCodeOf([&] { env.pin(/*applied=*/ 0); }), ErrorCodes::TABLE_IS_DROPPED);
+}
+
+/// The node shuts down in the middle of a round: the round ends before its next write, and the next leader finishes it.
+TEST(CatalogGarbageCollector, StopEndsTheRoundAndTheNextLeaderResumes)
+{
+    OpEnv env;
+    const UUID first = env.committedBlobset(/*part_ref=*/ false);
+    const UUID second = env.committedBlobset(/*part_ref=*/ false);
+    auto op = env.pin(/*applied=*/ 0);
+    op->reference({first, second});
+
+    CatalogDroppedRecord dropped;
+    dropped.state = CatalogTableDropState::Purging;
+    dropped.entry = "query-0000000001";
+    env.zk->create(env.paths.dropped(), dropped.serialize(), zkutil::CreateMode::Persistent);
+
+    /// The stop is requested when the round is about to delete the objects of the first blobset.
+    std::unique_ptr<GarbageCollector> stopped;
+    stopped = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(),
+        [&](const String &, const String &)
+        {
+            stopped->requestStop();
+            return BlobsetStorage{env.object_storage, env.meta_store};
+        },
+        env.gc->getSettings(), getLogger("GarbageCollectorTest"));
+    EXPECT_EQ(errorCodeOf([&] { stopped->runRound(); }), ErrorCodes::ABORTED);
+    EXPECT_NE(env.blobExists(first), env.blobExists(second));
+    EXPECT_TRUE(env.exists(CatalogPaths::blobsetPath(env.root, first)));
+    EXPECT_TRUE(env.exists(CatalogPaths::blobsetPath(env.root, second)));
+    stopped->resign();
+
+    const auto stats = env.gcRound();
+    EXPECT_TRUE(stats.leader);
+    EXPECT_EQ(stats.errors, 0u);
+    /// The stopped round purged the table already; the release record still names both blobsets.
+    EXPECT_EQ(stats.released_records_processed, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 2u);
+    for (const auto & blobset : {first, second})
+    {
+        EXPECT_FALSE(env.blobExists(blobset));
+        EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, blobset)));
+    }
+    EXPECT_FALSE(env.exists(env.paths.root));
 }
 
 /// The record tracker of the owner's self-cleanup (protocol section 8.3): a record is tracked while a copy of its
