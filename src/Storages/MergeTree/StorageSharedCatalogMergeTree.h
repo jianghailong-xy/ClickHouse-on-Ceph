@@ -381,6 +381,10 @@ private:
     /// metadata was never altered: the data format version, kept there instead of in `format_version.txt` (design section 5.3).
     void checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const;
 
+    /// The newest pending mutation that an `ALTER` has to wait for, by the rules of `StorageMergeTree::alter`: any mutation
+    /// for a `RENAME COLUMN`, because it would write a part with the new metadata and lose the column that has the old name there, and a pending `RENAME COLUMN` for any `ALTER`
+    /// but one of settings or comments, because the parts still have the old name, which the `ALTER` may use for another column.
+    std::optional<UInt64> getMutationBlockingAlter(const AlterCommands & commands, const SharedCatalog::CatalogState & state) const;
     /// What an `ALTER` changes, computed against `state` (work item `P2.7`). Returns nullopt if the table already uses newer
     /// metadata.
     std::optional<SharedCatalog::AlterPlan> planAlter(

@@ -78,7 +78,8 @@ class AlterCommit
 public:
     using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
     /// Validates the commands against the metadata of an applied state and computes the new metadata. Throws if the `ALTER`
-    /// is not valid for it. Returns nullopt if the table is already ahead of the state: a newer one is taken then.
+    /// is not valid for it. Returns nullopt if a newer state has to be taken: the table is ahead of this one, or a
+    /// mutation had to finish first.
     using Planner = std::function<std::optional<AlterPlan>(const CatalogState &)>;
 
     AlterCommit(AlterCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, Planner plan_, size_t max_retries_);

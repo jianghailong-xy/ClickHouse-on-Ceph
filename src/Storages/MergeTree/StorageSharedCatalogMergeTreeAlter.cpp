@@ -13,6 +13,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Defines.h>
 #include <Core/Settings.h>
+#include <DataTypes/NestedUtils.h>
 #include <Databases/DDLDependencyVisitor.h>
 #include <Databases/DDLLoadingDependencyVisitor.h>
 #include <Databases/DatabasesCommon.h>
@@ -45,6 +46,7 @@
 #include <Poco/Event.h>
 
 #include <algorithm>
+#include <ranges>
 #include <string_view>
 
 namespace DB
@@ -66,6 +68,7 @@ namespace Setting
     extern const SettingsBool allow_suspicious_primary_key;
     extern const SettingsUInt64 alter_sync;
     extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsBool materialize_ttl_after_modify;
     extern const SettingsInt64 replication_wait_for_inactive_replica_timeout;
     extern const SettingsUInt64 scmt_min_catalog_version;
@@ -245,6 +248,22 @@ StorageInMemoryMetadata StorageSharedCatalogMergeTree::buildMetadataFromCatalog(
     return result;
 }
 
+std::optional<UInt64> StorageSharedCatalogMergeTree::getMutationBlockingAlter(
+    const AlterCommands & commands, const SharedCatalog::CatalogState & state) const
+{
+    if (commands.isSettingsAlter() || commands.isCommentAlter())
+        return std::nullopt;
+
+    const auto & pending = state.pendingMutations();
+    const bool has_rename = std::ranges::any_of(commands, [](const AlterCommand & command) { return command.type == AlterCommand::RENAME_COLUMN; });
+    for (const auto & [version, mutation] : pending | std::views::reverse)
+    {
+        if (has_rename || parseMutationCommands(mutation)->containBarrierCommand())
+            return version;
+    }
+    return std::nullopt;
+}
+
 std::optional<SharedCatalog::AlterPlan> StorageSharedCatalogMergeTree::planAlter(
     const AlterCommands & commands, const SharedCatalog::CatalogState & state, const ContextPtr & query_context)
 {
@@ -301,14 +320,19 @@ SharedCatalog::AlterPlan StorageSharedCatalogMergeTree::planAlterOfMetadata(
     const auto old_settings = getSettings();
     const bool share_nested_offsets = (*old_settings)[MergeTreeSetting::share_nested_offsets];
 
-    /// The interpreter prepared and checked the commands for the metadata the table had then. `prepare` only adds to a
-    /// command, so what it derived from that metadata is removed first.
+    /// The interpreter prepared and checked the commands for the metadata the table had then. What `prepare` derived from
+    /// that metadata is removed first; the name of a subcolumn, which it split in two, is put together again.
     AlterCommands prepared = commands;
     for (auto & command : prepared)
     {
         command.ignore = false;
         if (command.add_enum_values)
             command.data_type = nullptr;
+        if (!command.subcolumn_name.empty())
+        {
+            command.column_name = Nested::concatenateName(command.column_name, command.subcolumn_name);
+            command.subcolumn_name.clear();
+        }
     }
     prepared.validate(shared_from_this(), query_context);
     prepared.prepare(*metadata_snapshot, share_nested_offsets);
@@ -403,9 +427,36 @@ void StorageSharedCatalogMergeTree::alter(
     request.commit_id = UUIDHelpers::generateV4();
 
     const auto & query_settings = query_context->getSettingsRef();
+
+    /// As in `StorageMergeTree::alter`, the DDL guard is not held while a mutation runs.
+    const auto wait_for_mutation_unguarded = [&](UInt64 version)
+    {
+        LOG_DEBUG(log, "The `ALTER` waits for mutation {}: columns cannot be renamed at the same time as other changes", version);
+        const bool reacquire = ddl_guard != nullptr;
+        ddl_guard.reset();
+        waitForMutation(version, MergeTreeMutationEntry::versionToFileName(version));
+        if (reacquire)
+            ddl_guard = DatabaseCatalog::instance().getDDLGuardForStorage(shared_from_this(), query_settings[Setting::lock_acquire_timeout]);
+    };
+    /// Before the commit, so that this wait is not one of its attempts.
+    if (catalog_tailer.syncAndApplyToTip() == CatalogTailerStatus::Running)
+    {
+        if (const auto version = getMutationBlockingAlter(commands, catalog_tailer.stateSnapshot()))
+            wait_for_mutation_unguarded(*version);
+    }
+
     AlterCommit commit(
         std::move(request), makeCatalogZooKeeperGetter(catalog_node, query_context, "StorageSharedCatalogMergeTree::alter"), catalog_tailer,
-        [&](const CatalogState & state) { return planAlter(commands, state, query_context); },
+        [&](const CatalogState & state) -> std::optional<AlterPlan>
+        {
+            /// A mutation committed after `state` changes the mutation fence, which the commit checks.
+            if (const auto version = getMutationBlockingAlter(commands, state))
+            {
+                wait_for_mutation_unguarded(*version);
+                return std::nullopt;
+            }
+            return planAlter(commands, state, query_context);
+        },
         query_settings[Setting::insert_keeper_max_retries]);
     const auto result = commit.run();
     if (!result.committed)
