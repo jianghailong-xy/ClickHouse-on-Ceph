@@ -85,6 +85,9 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
   mutation if the paused one changes the layout. The paused commit fails on `T/metadata` or `T/mutation_fence` and is
   validated and planned on the new metadata (`06315_scmt_alter_concurrency`). `_before` and `_after` of `M-ALTER`:
   `06316_scmt_alter_keeper_faults`.
+- `_late` for `M-MUTATION`, `M-ALTER`, and `M-PART-DROP` (`P2.9`): `scmt_m_mutation_late`, `scmt_m_alter_late`, and
+  `scmt_m_part_drop_late` keep the first `multi` back and send it after the commit is resolved. It fails on the guard, or on
+  the record of the removed part; one that applies is a `LOGICAL_ERROR` (`06330_scmt_late_commits`).
 - `_after` for `M-DETACH` with a pending patch: I-PATCH is not bypassed by the re-issue.
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
@@ -146,7 +149,7 @@ commit (atomic `REPLACE`).
 | Snapshots / truncation | `scmt_m_snapshot_publish_before/after/late`, `scmt_snapshot_between_write_and_publish` (X) | Orphan snapshot object is collected; pointer is the guard; concurrent publishers: one wins. |
 | Readers | `scmt_m_reader_register_before/after`, `scmt_m_reader_update_after`, `scmt_reader_node_vanished` (P: the reader node is removed while the node tails the log) | Registration retried until pinned; a vanished reader node leads the node to re-register or stop serving (10.6), never to read below the horizon. |
 | Node registry | `scmt_m_node_start_after`, `scmt_m_node_heartbeat_after`, `scmt_node_zombie` (P: heartbeat paused past session expiry, then resumed) | Process ID in the node decides applied/taken over (3.7, 11.1); zombie stops all catalog work. |
-| Leaders | `scmt_m_leader_candidate_after`, `scmt_leader_paused_after_win` (P), `scmt_m_assign_after`, `scmt_m_claim_after`, `scmt_m_cancel_after`, `scmt_m_reassign_after` | Duplicate candidates removed; a paused ex-leader's writes fail on its fence; duplicate assignments are harmless (one consuming commit wins). |
+| Leaders | `scmt_m_leader_candidate_after`, `scmt_leader_paused_after_win` (P), `scmt_m_assign_after`, `scmt_m_claim_after`, `scmt_m_cancel_after`, `scmt_m_reassign_after` | Duplicate candidates removed; a paused ex-leader's writes fail on its fence; duplicate assignments are harmless (one consuming commit wins). `P2.9` runs `_before` and `_after` of the writes of the merge queue: `06331_scmt_merge_queue_keeper_faults`, and with `M-REASSIGN` in `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`. |
 | Table lifecycle | `scmt_m_table_create_after`, `scmt_m_table_drop_after`, `scmt_m_table_undrop_after`, `scmt_table_purge_between_steps` (X; `REGULAR`, so that a test holds its own table in `purging` whatever other catalogs the server purges), `scmt_m_bootstrap_after`, `scmt_m_bucket_map_after` | Read-and-resolve per 3.7; purge resumes; readers of a table being purged stop (10.6, N6). |
 | Dedup | `scmt_m_dedup_cleanup_after`, `scmt_m_dedup_clear_after` | Cleanup of a node that a lost commit later wants: step 2 of 3.6's exception holds (every reaction ends in a commit of the same blobset or `M-ABANDON-OWN`). |
 
