@@ -334,12 +334,9 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
                     if (removals_it != recorded_removals.end())
                         removed_parts = state.activePartsRemovedBy(next_seq, header);
                     state.applyGroup(next_seq, header, part_records);
+                    /// Not reached for a skipped group (below), which removes nothing.
                     if (removals_it != recorded_removals.end())
-                    {
-                        /// A group that violates the defense in depth is skipped, and removes nothing.
-                        std::erase_if(removed_parts, [&](const auto & part) { return state.findActivePart(part.part_uuid) != nullptr; });
                         removals_it->second = std::move(removed_parts);
-                    }
                     auto reg_it = registered_commits.find(header.commit_id);
                     if (reg_it != registered_commits.end())
                         reg_it->second = end_seq;

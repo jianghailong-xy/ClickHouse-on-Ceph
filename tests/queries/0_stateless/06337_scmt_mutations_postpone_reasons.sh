@@ -43,10 +43,11 @@ function wait_for()
     local query=$1 expected=$2 result=""
     for _ in $(seq 1 600); do
         result=$(q "$query")
-        [ "$result" == "$expected" ] && break
+        [ "$result" == "$expected" ] && echo "$result" && return
         sleep 0.1
     done
-    echo "$result"
+    echo "$result (expected: $expected)"
+    exit 1
 }
 
 # The distinct reasons of the pending mutation number `$1` (from 1, in the order of the versions), with the number of
