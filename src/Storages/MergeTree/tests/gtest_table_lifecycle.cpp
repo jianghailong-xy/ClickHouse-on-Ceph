@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+
 /// Tests of the order of `DROP` and `UNDROP` in the shared catalog, `T/dropped` (work items `P1.15`, `P1.19`; protocol
 /// section 11.4). The order is fail-closed: a write without a DDL entry never replaces a state that an entry of a
 /// `Replicated` database recorded, so that a drop that is local to one node cannot mark a table `dropped` that the DDL
@@ -59,10 +61,13 @@ struct LifecycleEnv
     {
         CatalogAttachments::moveAttachment(getter(), paths, from_owner, to_owner, /*max_retries=*/ 3, log);
     }
-    void dropAttachment(const String & owner, bool allow_legacy = false) const
+    void dropAttachment(const String & owner) const
     {
-        CatalogAttachments::dropAttachmentAndMarkDropped(
-            getter(), paths, owner, /*entry=*/ "", allow_legacy, /*max_retries=*/ 3, log);
+        CatalogAttachments::dropAttachmentAndMarkDropped(getter(), paths, owner, /*entry=*/ "", /*max_retries=*/ 3, log);
+    }
+    bool dropAttachmentOfDatabase(const String & owner, const std::function<bool()> & is_still_dropped = [] { return true; }) const
+    {
+        return CatalogAttachments::dropAttachmentOfDroppedDatabase(getter(), paths, owner, is_still_dropped, /*max_retries=*/ 3, log);
     }
     bool hasDropRecord() const { return harness.writer_zk->exists(paths.dropped()); }
     bool ownerExists(const String & owner) const
@@ -237,12 +242,54 @@ TEST(CatalogAttachments, DatabaseCleanupRefusesLegacyCatalog)
     LifecycleEnv env;
     env.harness.writer_zk->remove(CatalogAttachments::containerPath(env.paths.root));
 
-    env.dropAttachment("owner", /*allow_legacy=*/ false);
+    EXPECT_TRUE(env.dropAttachmentOfDatabase("owner"));
     EXPECT_FALSE(env.hasDropRecord());
 
-    env.dropAttachment("owner", /*allow_legacy=*/ true);
+    env.dropAttachment("owner");
     ASSERT_TRUE(env.hasDropRecord());
     EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
+}
+
+/// Another cleanup of the database finishes, and a new database at its path registers the same owner, after this cleanup
+/// was told that the database is still dropped and before it writes.
+TEST(CatalogAttachments, DatabaseCleanupKeepsOwnerOfNewDatabase)
+{
+    const String owner = "replicated::/databases/a";
+    const String other_owner = "database:01234567-89ab-cdef-0123-456789abcdef";
+
+    LifecycleEnv env;
+    env.attach(owner);
+    env.attach(other_owner);
+
+    size_t asked = 0;
+    EXPECT_FALSE(env.dropAttachmentOfDatabase(owner, [&]
+    {
+        if (asked++)
+            return false;
+        EXPECT_TRUE(env.dropAttachmentOfDatabase(owner));
+        EXPECT_FALSE(env.ownerExists(owner));
+        env.attach(owner);
+        return true;
+    }));
+    EXPECT_EQ(asked, 2u);
+    EXPECT_TRUE(env.ownerExists(owner));
+    EXPECT_TRUE(env.ownerExists(other_owner));
+    EXPECT_FALSE(env.hasDropRecord());
+}
+
+/// The catalog stays live by the entry of the `UNDROP`, and the dropped database is no longer its owner.
+TEST(CatalogAttachments, DatabaseCleanupRemovesOwnerOfUndroppedCatalog)
+{
+    LifecycleEnv env;
+    const String owner = "replicated::/databases/a";
+    env.setState(CatalogTableDropState::Live, Q5);
+    env.attach(owner);
+
+    env.dropAttachment(owner);
+    EXPECT_TRUE(env.ownerExists(owner));
+    EXPECT_TRUE(env.dropAttachmentOfDatabase(owner));
+    EXPECT_FALSE(env.ownerExists(owner));
+    EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Live, Q5}));
 }
 
 TEST(CatalogAttachments, CompetingRegistrationPreventsLastOwnerDrop)

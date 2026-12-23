@@ -75,6 +75,13 @@ void retryHardwareErrors(const ZooKeeperGetter & get_zookeeper, size_t max_retri
     throw zkutil::KeeperException::fromPath(code, fallback_path);
 }
 
+enum class DropOutcome
+{
+    Done,
+    NoRegistry,     /// the catalog predates the attachment registry: nothing is written
+    AnotherCleanupFinished,
+};
+
 }
 
 String containerPath(const String & table_root)
@@ -224,21 +231,24 @@ void moveAttachment(
     });
 }
 
-void dropAttachmentAndMarkDropped(
+namespace
+{
+
+/// `is_still_dropped` is given by the cleanup of a dropped database only, see `dropAttachmentOfDroppedDatabase`.
+DropOutcome dropAttachment(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,
     const String & owner,
     const String & entry,
-    bool allow_legacy,
+    const std::function<bool()> & is_still_dropped,
     size_t max_retries,
     LoggerPtr log)
 {
-    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped");
     checkOwner(owner);
     const String container = containerPath(paths.root);
     const String own_name = escapeForFileName(owner);
     const String own_path = ownerPath(paths.root, owner);
-    bool legacy = false;
+    auto outcome = DropOutcome::Done;
 
     retryHardwareErrors(get_zookeeper, max_retries, log, "M-TABLE-DROP attachment", [&](ZooKeeperWithFaultInjection & zk)
     {
@@ -250,16 +260,16 @@ void dropAttachmentAndMarkDropped(
             const auto list_code = zk.tryGetChildren(container, owners, &container_stat);
             if (list_code == Coordination::Error::ZNONODE)
             {
-                if (allow_legacy)
-                {
-                    legacy = true;
-                    return;
-                }
-                LOG_WARNING(log, "Not marking catalog {} dropped by database cleanup: it predates the attachment registry", paths.root);
+                outcome = DropOutcome::NoRegistry;
                 return;
             }
             if (list_code != Coordination::Error::ZOK)
                 throw zkutil::KeeperException::fromPath(list_code, container);
+            if (is_still_dropped && !is_still_dropped())
+            {
+                outcome = DropOutcome::AnotherCleanupFinished;
+                return;
+            }
 
             const bool own_exists = std::ranges::find(owners, own_name) != owners.end();
             const bool another_owner_exists = std::ranges::any_of(owners, [&](const String & name) { return name != own_name; });
@@ -287,6 +297,7 @@ void dropAttachmentAndMarkDropped(
             Coordination::Stat dropped_stat;
             const bool has_dropped = zk.tryGet(paths.dropped(), dropped_data, &dropped_stat);
             const CatalogDroppedRecord record{CatalogTableDropState::Dropped, entry};
+            bool mark_dropped = true;
             if (has_dropped)
             {
                 const auto current = CatalogDroppedRecord::parse(dropped_data);
@@ -298,7 +309,11 @@ void dropAttachmentAndMarkDropped(
                 {
                     LOG_WARNING(log, "Not marking catalog {} dropped for DDL entry '{}': it is live by DDL entry '{}', "
                         "which is not older", paths.root, entry, current.entry);
-                    return;
+                    /// A dropped database must not leave its owner behind: a new database at its path would own the
+                    /// catalog without having registered.
+                    if (!is_still_dropped || !own_exists)
+                        return;
+                    mark_dropped = false;
                 }
             }
 
@@ -306,7 +321,9 @@ void dropAttachmentAndMarkDropped(
             ops.emplace_back(zkutil::makeSetRequest(container, "", container_stat.version));
             if (own_exists)
                 ops.emplace_back(zkutil::makeRemoveRequest(own_path, -1));
-            if (has_dropped)
+            if (!mark_dropped)
+                ops.emplace_back(zkutil::makeCheckRequest(paths.dropped(), dropped_stat.version));
+            else if (has_dropped)
                 ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), record.serialize(), dropped_stat.version));
             else
                 ops.emplace_back(zkutil::makeCreateRequest(paths.dropped(), record.serialize(), zkutil::CreateMode::Persistent));
@@ -322,8 +339,37 @@ void dropAttachmentAndMarkDropped(
         }
     });
 
-    if (legacy)
+    return outcome;
+}
+
+}
+
+void dropAttachmentAndMarkDropped(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & owner,
+    const String & entry,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped");
+    if (dropAttachment(get_zookeeper, paths, owner, entry, /*is_still_dropped=*/ {}, max_retries, log) == DropOutcome::NoRegistry)
         TableLifecycle::markDropped(get_zookeeper, paths, entry, max_retries, log);
+}
+
+bool dropAttachmentOfDroppedDatabase(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & owner,
+    const std::function<bool()> & is_still_dropped,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::dropAttachmentOfDroppedDatabase");
+    const auto outcome = dropAttachment(get_zookeeper, paths, owner, /*entry=*/ "", is_still_dropped, max_retries, log);
+    if (outcome == DropOutcome::NoRegistry)
+        LOG_WARNING(log, "Not marking catalog {} dropped by database cleanup: it predates the attachment registry", paths.root);
+    return outcome != DropOutcome::AnotherCleanupFinished;
 }
 
 }

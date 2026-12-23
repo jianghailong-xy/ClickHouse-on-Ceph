@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <ranges>
 #include <tuple>
 #include <utility>
 
@@ -154,6 +155,8 @@ namespace FailPoints
     extern const char database_replicated_drop_before_removing_keeper_failed[];
     extern const char database_replicated_drop_after_removing_keeper_failed[];
     extern const char database_replicated_drop_after_replicas_tombstone[];
+    extern const char database_replicated_drop_pause_before_removing_replica[];
+    extern const char database_replicated_pause_tombstone_cleanup[];
     extern const char database_replicated_force_metadata_digest_check[];
     extern const char database_replicated_pause_after_reading_log_pointer[];
     extern const char database_replicated_pause_after_snapshot_identity_check[];
@@ -164,6 +167,7 @@ namespace FailPoints
 
 static constexpr const char * REPLICATED_DATABASE_MARK = "DatabaseReplicated";
 static constexpr const char * DROPPED_MARK = "DROPPED";
+static constexpr const char * TOMBSTONE_PREFIX = "tombstone-";
 static constexpr const char * FIRST_REPLICA_DATABASE_NAME = "first_replica_database_name";
 
 ZooKeeperPtr DatabaseReplicated::getZooKeeper() const
@@ -2655,14 +2659,16 @@ static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsOfLastReplica(
 {
     VectorWithMemoryTracking<UUID> table_uuids;
     const String metadata_path = database_zookeeper_path + "/metadata";
-    if (!current_zookeeper->exists(metadata_path))
-        return table_uuids;
-
-    for (const auto & escaped_name : current_zookeeper->getChildren(metadata_path))
+    Strings escaped_names;
+    current_zookeeper->tryGetChildren(metadata_path, escaped_names);
+    for (const auto & escaped_name : escaped_names)
     {
+        /// Another cleanup of the database removes the nodes once it is done with the catalogs.
+        String metadata;
+        if (!current_zookeeper->tryGet(metadata_path + "/" + escaped_name, metadata))
+            continue;
         const auto query = DatabaseReplicated::parseQueryFromMetadataInZooKeeper(
-            context, database_name, database_zookeeper_path, unescapeForFileName(escaped_name),
-            current_zookeeper->get(metadata_path + "/" + escaped_name));
+            context, database_name, database_zookeeper_path, unescapeForFileName(escaped_name), metadata);
         const auto & create = query->as<const ASTCreateQuery &>();
         if (SharedCatalog::TableDefinition::isSharedCatalogTable(create))
             table_uuids.push_back(create.uuid);
@@ -2670,17 +2676,131 @@ static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsOfLastReplica(
     return table_uuids;
 }
 
-static void dropSharedCatalogTablesOfLastReplica(
+/// The descendants of `path`, each after its parent. Nodes that disappear meanwhile are skipped.
+static Strings listDescendants(const ZooKeeperPtr & current_zookeeper, const String & path)
+{
+    Strings descendants;
+    Strings level{path};
+    while (!level.empty())
+    {
+        Strings next_level;
+        for (size_t begin = 0; begin < level.size(); begin += zkutil::MULTI_BATCH_SIZE)
+        {
+            const size_t end = std::min(begin + zkutil::MULTI_BATCH_SIZE, level.size());
+            auto responses = current_zookeeper->tryGetChildren(level.begin() + begin, level.begin() + end);
+            for (size_t i = begin; i < end; ++i)
+            {
+                const auto & response = responses[i - begin];
+                if (response.error == Coordination::Error::ZNONODE)
+                    continue;
+                if (response.error != Coordination::Error::ZOK)
+                    throw zkutil::KeeperException::fromPath(response.error, level[i]);
+                for (const auto & name : response.names)
+                    next_level.push_back(level[i] + "/" + name);
+            }
+        }
+        descendants.insert(descendants.end(), next_level.begin(), next_level.end());
+        level = std::move(next_level);
+    }
+    return descendants;
+}
+
+/// Whether the `multi` failed because somebody else created or removed nodes of the same subtree.
+static bool isConcurrentChange(Coordination::Error code)
+{
+    return code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS
+        || code == Coordination::Error::ZNOTEMPTY || code == Coordination::Error::ZBADVERSION;
+}
+
+/// Removes the replica node that was marked `DROPPED`, created by the transaction `replica_czxid`. Another node can
+/// remove it first, and then even a replica of a new database can be at the same path: returns false in that case. Its
+/// node has version 0 until it is marked itself, so the version keeps the removal from a replica created meanwhile.
+static bool removeDroppedReplica(const ZooKeeperPtr & current_zookeeper, const String & database_replica_path, Int64 replica_czxid)
+{
+    for (;;)
+    {
+        Coordination::Stat stat;
+        if (!current_zookeeper->exists(database_replica_path, &stat))
+            return true;
+        if (stat.czxid != replica_czxid)
+            return false;
+
+        const auto descendants = listDescendants(current_zookeeper, database_replica_path);
+        Coordination::Requests ops;
+        for (const auto & path : descendants | std::views::reverse)
+            ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
+        ops.emplace_back(zkutil::makeRemoveRequest(database_replica_path, stat.version));
+        Coordination::Responses responses;
+        const auto code = current_zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
+            return true;
+        if (!isConcurrentChange(code))
+            throw zkutil::KeeperException::fromPath(code, database_replica_path);
+    }
+}
+
+/// If the database that was created by the transaction `database_czxid` has no replicas, marks it `DROPPED`, removes
+/// `replicas` and creates the tombstone, in one `multi`. Returns the path of the tombstone, also if somebody else created
+/// it, and nothing if the database has replicas or no longer exists.
+///
+/// The `DROPPED` node keeps a new database from being created at the same path until the cleanup is finished. The
+/// tombstone, a child with a unique name that is removed together with the database node, identifies the dropped database:
+/// any number of cleanups can run, and be repeated after a failure, as long as each write of them depends on it.
+static std::optional<String> markLastReplicaDropped(
+    const ZooKeeperPtr & current_zookeeper, const String & database_zookeeper_path, Int64 database_czxid)
+{
+    for (;;)
+    {
+        String database_mark;
+        Coordination::Stat root_stat;
+        if (!current_zookeeper->tryGet(database_zookeeper_path, database_mark, &root_stat) || root_stat.czxid != database_czxid)
+            return {};
+
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeSetRequest(database_zookeeper_path, DROPPED_MARK, root_stat.version));
+        if (database_mark == DROPPED_MARK)
+        {
+            Strings children;
+            current_zookeeper->tryGetChildren(database_zookeeper_path, children);
+            for (const auto & name : children)
+                if (name.starts_with(TOMBSTONE_PREFIX))
+                    return database_zookeeper_path + "/" + name;
+            /// Dropped by a version that did not create the tombstone.
+        }
+        else if (database_mark == REPLICATED_DATABASE_MARK || database_mark.empty())    /// Old versions did not write the mark.
+            ops.emplace_back(zkutil::makeRemoveRequest(database_zookeeper_path + "/replicas", -1));
+        else
+            return {};
+
+        const String tombstone_path = database_zookeeper_path + "/" + TOMBSTONE_PREFIX + toString(UUIDHelpers::generateV4());
+        ops.emplace_back(zkutil::makeCreateRequest(tombstone_path, "", zkutil::CreateMode::Persistent));
+        Coordination::Responses responses;
+        const auto code = current_zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
+            return tombstone_path;
+        if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNOTEMPTY)
+            return {};
+        if (code != Coordination::Error::ZBADVERSION)
+            throw zkutil::KeeperException::fromPath(code, database_zookeeper_path);
+    }
+}
+
+/// Returns false if another cleanup finished.
+static bool dropSharedCatalogTablesOfLastReplica(
     ContextPtr context,
     const String & database_name,
     const String & zookeeper_name,
     const String & database_zookeeper_path,
+    const String & tombstone_path,
     const ZooKeeperPtr & current_zookeeper,
     const LoggerPtr & log)
 {
+    /// Another cleanup may have finished before this read, and then these are the tables of a new database. The tombstone is
+    /// gone in that case, and nothing is written.
     const auto table_uuids = sharedCatalogTableUUIDsOfLastReplica(context, database_name, database_zookeeper_path, current_zookeeper);
+    FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_tombstone_cleanup);
     if (table_uuids.empty())
-        return;
+        return true;
 
     const auto catalog_node = SharedCatalog::CatalogNode::get(context);
     catalog_node->checkNotZombie();
@@ -2688,40 +2808,74 @@ static void dropSharedCatalogTablesOfLastReplica(
         catalog_node, context, "DatabaseReplicated::dropSharedCatalogTablesOfLastReplica", log);
     const auto owner = SharedCatalog::CatalogAttachments::replicatedDatabaseOwner(zookeeper_name, database_zookeeper_path);
     const size_t max_retries = context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    /// The catalogs can be in another Keeper than the database, so their `multi` cannot check the tombstone.
+    auto tombstone_exists = [&]
+    {
+        current_zookeeper->sync(tombstone_path);
+        return current_zookeeper->exists(tombstone_path);
+    };
     for (const auto & table_uuid : table_uuids)
     {
-        SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
-            get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
-            owner, /*entry=*/ "", /*allow_legacy=*/ false, max_retries, log);
+        if (!SharedCatalog::CatalogAttachments::dropAttachmentOfDroppedDatabase(
+                get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
+                owner, tombstone_exists, max_retries, log))
+            return false;
     }
+    return true;
 }
 
-static bool markLastReplicaDropped(const ZooKeeperPtr & current_zookeeper, const String & database_zookeeper_path)
+/// Removes the database node with everything below it. Each `multi` checks the tombstone, and the last one removes it.
+/// Returns false if another cleanup finished.
+static bool removeDroppedDatabase(const ZooKeeperPtr & current_zookeeper, const String & database_zookeeper_path, const String & tombstone_path)
 {
     for (;;)
     {
-        String database_mark;
-        Coordination::Stat root_stat;
-        if (!current_zookeeper->tryGet(database_zookeeper_path, database_mark, &root_stat))
-            return false;
-        if (database_mark == DROPPED_MARK)
-            return !current_zookeeper->exists(database_zookeeper_path + "/replicas");
-        if (database_mark != REPLICATED_DATABASE_MARK)
+        auto nodes = listDescendants(current_zookeeper, database_zookeeper_path);
+        if (std::erase(nodes, tombstone_path) == 0)
             return false;
 
-        Coordination::Requests ops;
-        ops.emplace_back(zkutil::makeSetRequest(database_zookeeper_path, DROPPED_MARK, root_stat.version));
-        ops.emplace_back(zkutil::makeRemoveRequest(database_zookeeper_path + "/replicas", -1));
-        Coordination::Responses responses;
-        const auto code = current_zookeeper->tryMulti(ops, responses);
+        auto code = Coordination::Error::ZOK;
+        while (code == Coordination::Error::ZOK && !nodes.empty())
+        {
+            Coordination::Requests ops{zkutil::makeCheckRequest(tombstone_path, -1)};
+            while (!nodes.empty() && ops.size() < zkutil::MULTI_BATCH_SIZE)
+            {
+                ops.emplace_back(zkutil::makeRemoveRequest(nodes.back(), -1));
+                nodes.pop_back();
+            }
+            Coordination::Responses responses;
+            code = current_zookeeper->tryMulti(ops, responses);
+        }
         if (code == Coordination::Error::ZOK)
-            return true;
-        if (code == Coordination::Error::ZNODEEXISTS || code == Coordination::Error::ZNONODE
-            || code == Coordination::Error::ZNOTEMPTY)
-            return false;
-        if (code != Coordination::Error::ZBADVERSION)
-            throw zkutil::KeeperException::fromPath(code, database_zookeeper_path + "/replicas");
+        {
+            const Coordination::Requests ops{
+                zkutil::makeRemoveRequest(tombstone_path, -1), zkutil::makeRemoveRequest(database_zookeeper_path, -1)};
+            Coordination::Responses responses;
+            code = current_zookeeper->tryMulti(ops, responses);
+            if (code == Coordination::Error::ZOK)
+                return true;
+        }
+        /// Another cleanup removes the same nodes, or has finished: list them again.
+        if (!isConcurrentChange(code))
+            throw zkutil::KeeperException::fromPath(code, database_zookeeper_path);
     }
+}
+
+/// The cleanup after the last replica. It can fail at any step, and `SYSTEM DROP DATABASE REPLICA` repeats it: the catalogs
+/// are dropped before the first node of the database is removed, and the tombstone goes last.
+static void cleanupDroppedDatabase(
+    ContextPtr context,
+    const String & database_name,
+    const String & zookeeper_name,
+    const String & database_zookeeper_path,
+    const String & tombstone_path,
+    const ZooKeeperPtr & current_zookeeper,
+    const LoggerPtr & log)
+{
+    if (!dropSharedCatalogTablesOfLastReplica(
+            context, database_name, zookeeper_name, database_zookeeper_path, tombstone_path, current_zookeeper, log)
+        || !removeDroppedDatabase(current_zookeeper, database_zookeeper_path, tombstone_path))
+        LOG_INFO(log, "Another cleanup of the dropped database at {} has finished", database_zookeeper_path);
 }
 
 void DatabaseReplicated::dropReplica(
@@ -2742,16 +2896,19 @@ void DatabaseReplicated::dropReplica(
 
     auto zookeeper = Context::getGlobalContextInstance()->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
 
+    const auto cleanup_log = getLogger("DatabaseReplicated");
+    const String database_name = database ? database->getDatabaseName() : "_";
     String database_mark;
-    bool db_path_exists = zookeeper->tryGet(database_zookeeper_path, database_mark);
+    Coordination::Stat database_stat;
+    bool db_path_exists = zookeeper->tryGet(database_zookeeper_path, database_mark, &database_stat);
     if (!db_path_exists && !throw_if_noop)
         return;
     if (database_mark == DROPPED_MARK && !zookeeper->exists(database_zookeeper_path + "/replicas"))
     {
-        dropSharedCatalogTablesOfLastReplica(
-            Context::getGlobalContextInstance(), database ? database->getDatabaseName() : "_", zookeeper_name,
-            database_zookeeper_path, zookeeper, getLogger("DatabaseReplicated"));
-        zookeeper->tryRemoveRecursive(database_zookeeper_path);
+        if (const auto tombstone_path = markLastReplicaDropped(zookeeper, database_zookeeper_path, database_stat.czxid))
+            cleanupDroppedDatabase(
+                Context::getGlobalContextInstance(), database_name, zookeeper_name, database_zookeeper_path, *tombstone_path,
+                zookeeper, cleanup_log);
         return;
     }
     if (database_mark != REPLICATED_DATABASE_MARK)
@@ -2770,21 +2927,22 @@ void DatabaseReplicated::dropReplica(
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica {} is active, cannot drop it (database path: {})",
                         full_replica_name, database_zookeeper_path);
 
-    zookeeper->set(database_replica_path, DROPPED_MARK, -1);
+    Coordination::Stat replica_stat;
+    zookeeper->set(database_replica_path, DROPPED_MARK, -1, &replica_stat);
     /// Notify other replicas that cluster configuration was changed (if we can)
     if (database)
         database->createEmptyLogEntry(zookeeper);
 
-    zookeeper->tryRemoveRecursive(database_replica_path);
-    if (markLastReplicaDropped(zookeeper, database_zookeeper_path))
+    if (!removeDroppedReplica(zookeeper, database_replica_path, replica_stat.czxid))
+        return;
+    if (const auto tombstone_path = markLastReplicaDropped(zookeeper, database_zookeeper_path, database_stat.czxid))
     {
         fiu_do_on(FailPoints::database_replicated_drop_after_replicas_tombstone, {
             throw Exception(ErrorCodes::KEEPER_EXCEPTION, "Injecting failure after removing the last replica set");
         });
-        dropSharedCatalogTablesOfLastReplica(
-            Context::getGlobalContextInstance(), database ? database->getDatabaseName() : "_", zookeeper_name,
-            database_zookeeper_path, zookeeper, getLogger("DatabaseReplicated"));
-        zookeeper->tryRemoveRecursive(database_zookeeper_path);
+        cleanupDroppedDatabase(
+            Context::getGlobalContextInstance(), database_name, zookeeper_name, database_zookeeper_path, *tombstone_path,
+            zookeeper, cleanup_log);
     }
 }
 
@@ -2886,7 +3044,10 @@ void DatabaseReplicated::drop(ContextPtr context_)
     waitDatabaseStarted();
 
     auto current_zookeeper = getZooKeeper();
-    current_zookeeper->set(replica_path, DROPPED_MARK, -1);
+    Coordination::Stat database_stat;
+    Coordination::Stat replica_stat;
+    current_zookeeper->exists(zookeeper_path, &database_stat);
+    current_zookeeper->set(replica_path, DROPPED_MARK, -1, &replica_stat);
     createEmptyLogEntry(current_zookeeper);
 
     DatabaseAtomic::drop(context_);
@@ -2896,14 +3057,17 @@ void DatabaseReplicated::drop(ContextPtr context_)
         throw Exception(ErrorCodes::KEEPER_EXCEPTION, "Injecting fault when before removing keeper path from '{}'", replica_path);
     });
 
-    current_zookeeper->tryRemoveRecursive(replica_path);
-    if (markLastReplicaDropped(current_zookeeper, zookeeper_path))
+    FailPointInjection::pauseFailPoint(FailPoints::database_replicated_drop_pause_before_removing_replica);
+
+    std::optional<String> tombstone_path;
+    if (removeDroppedReplica(current_zookeeper, replica_path, replica_stat.czxid))
+        tombstone_path = markLastReplicaDropped(current_zookeeper, zookeeper_path, database_stat.czxid);
+    if (tombstone_path)
     {
         fiu_do_on(FailPoints::database_replicated_drop_after_replicas_tombstone, {
             throw Exception(ErrorCodes::KEEPER_EXCEPTION, "Injecting failure after removing the last replica set");
         });
-        dropSharedCatalogTablesOfLastReplica(context_, getDatabaseName(), zookeeper_name, zookeeper_path, current_zookeeper, log);
-        current_zookeeper->tryRemoveRecursive(zookeeper_path);
+        cleanupDroppedDatabase(context_, getDatabaseName(), zookeeper_name, zookeeper_path, *tombstone_path, current_zookeeper, log);
     }
 
     fiu_do_on(FailPoints::database_replicated_drop_after_removing_keeper_failed,

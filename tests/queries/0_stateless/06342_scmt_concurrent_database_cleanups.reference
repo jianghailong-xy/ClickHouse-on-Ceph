@@ -1,0 +1,32 @@
+-- two cleanups of one tombstone, and a new database in between
+t	['database','replicated']	live
+tombstone: DROPPED	0	1
+after the fast cleanup: 	0	0
+t	['database']	live
+slow cleanup: exit code 0
+new database: DatabaseReplicated	1	2
+t	['database','replicated']	live
+own	['replicated']	live
+8	5
+later
+own
+t
+-- the new database is dropped too, and its cleanup failed: the slow cleanup leaves its tombstone, which is cleaned later
+own	[]	dropped
+Injecting failure after removing the last replica set
+slow cleanup: exit code 0
+second tombstone: DROPPED	0	1
+t	['database']	live
+own	['replicated']	live
+after the repeated cleanup: 	0	0
+t	['database']	live
+own	[]	dropped
+-- a DROP DATABASE that has not removed its replica yet, when another node removes it and creates a new database
+slow cleanup: exit code 0
+new database: DatabaseReplicated	1	1
+own	['replicated']	live
+5
+-- the other node kept the catalog of its table
+own	[]	dropped
+8	313
+t	[]	dropped

@@ -154,7 +154,7 @@ void StorageSharedCatalogTableStub::markDroppedInCatalog(const String & entry) c
     CatalogAttachments::dropAttachmentAndMarkDropped(
         makeCatalogZooKeeperGetter(node, getContext(), "StorageSharedCatalogTableStub::markDroppedInCatalog", log),
         CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), CatalogAttachments::databaseOwner(*database), entry,
-        /*allow_legacy=*/ true, getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
+        getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
 }
 
 void StorageSharedCatalogTableStub::undropInCatalog() const
