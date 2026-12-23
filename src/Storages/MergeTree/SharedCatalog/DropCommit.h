@@ -158,6 +158,27 @@ public:
         LoggerPtr log,
         const Coordination::Requests & fence_ops = {});
 
+    /// `M-DEDUP-CLEAR` by the issuer of an `M-DETACH` of whole partitions (work item `P5.3`). A detach removes the parts it
+    /// chose at its basis and, unlike a range drop, not everything committed before its header: the hash of an insert between
+    /// the two belongs to a part that stays active, and clearing it would let a retry of the insert duplicate its rows. So
+    /// the issuer takes the `czxid` of the newest hash before it applies the log to its tip for the first basis, which
+    /// then contains the parts of all hashes up to it, and after the detach clears only those.
+    static Int64 newestDeduplicationHash(
+        const ZooKeeperGetter & get_zookeeper,
+        const CatalogTablePaths & paths,
+        bool table_wide,
+        const VectorWithMemoryTracking<String> & partitions,
+        size_t max_retries,
+        LoggerPtr log);
+    static size_t clearDeduplicationUpTo(
+        const ZooKeeperGetter & get_zookeeper,
+        const CatalogTablePaths & paths,
+        Int64 newest_czxid,
+        bool table_wide,
+        const VectorWithMemoryTracking<String> & partitions,
+        size_t max_retries,
+        LoggerPtr log);
+
 private:
     enum class OpKind : UInt8
     {
