@@ -1,0 +1,17 @@
+scmt_m_detach_before: triggered 1, log entries +3, rows 0 0, detached 5
+scmt_m_attach_detached_before: triggered 1, log entries +8, rows 5 15, detached 0
+scmt_m_detach_after: triggered 1, log entries +3, rows 0 0, detached 5
+scmt_m_attach_detached_after: triggered 1, log entries +8, rows 5 15, detached 0
+scmt_m_detach_late: triggered 1, log entries +3, rows 0 0, detached 5
+scmt_m_attach_detached_late: triggered 1, log entries +8, rows 5 15, detached 0
+scmt_m_drop_detached_before: triggered 1, log entries +3, rows 0 0, detached 0
+scmt_m_drop_detached_after: triggered 1, log entries +3, rows 0 0, detached 0
+scmt_m_drop_detached_late: triggered 1, log entries +3, rows 0 0, detached 0
+-- one part
+scmt_m_detach_after: triggered 1, log entries +1, rows 5 15, detached 1
+scmt_m_attach_detached_after: triggered 1, log entries +2, rows 6 21, detached 0
+scmt_m_detach_late: triggered 1, log entries +1, rows 5 15, detached 1
+scmt_m_attach_detached_late: triggered 1, log entries +2, rows 6 21, detached 0
+scmt_m_drop_detached_after: triggered 1, log entries +1, rows 5 15, detached 0
+-- random Keeper faults
+rows 5 15, detached 0

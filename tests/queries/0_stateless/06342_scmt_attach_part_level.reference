@@ -1,0 +1,13 @@
+-- merged parts
+scmt_level_ordinary	1
+scmt_level_replacing	1
+scmt_level_ordinary	1
+scmt_level_replacing	1
+-- attached parts, also when they are loaded from the catalog again
+scmt_level_ordinary	1
+scmt_level_replacing	0
+scmt_level_ordinary	1
+scmt_level_replacing	0
+1	2
+2	1
+3	1
