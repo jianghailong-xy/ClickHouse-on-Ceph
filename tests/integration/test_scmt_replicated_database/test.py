@@ -113,6 +113,32 @@ def drop_state(uuid):
     return {0: "live", 1: "dropped", 2: "purging"}[record[1]]
 
 
+def owner_node(owner):
+    return "".join(
+        chr(byte)
+        if (48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122 or byte == 95)
+        else f"%{byte:02X}"
+        for byte in owner.encode()
+    )
+
+
+def catalog_owners(uuid):
+    path = f"{CATALOG_ROOT}/tables/{uuid}/attachments"
+    zk = cluster.get_kazoo_client("zoo1")
+    if zk.exists(path) is None:
+        return set()
+    return set(zk.get_children(path))
+
+
+def replicated_owner(database):
+    return owner_node(f"replicated:default:/clickhouse/databases/{database}")
+
+
+def database_owner(node, database):
+    uuid = node.query(f"SELECT uuid FROM system.databases WHERE name = '{database}'").strip()
+    return owner_node(f"database:{uuid}")
+
+
 def run_gc_round():
     # `node1` is the only node eligible as the GC leader, and becomes the leader once its candidate is first.
     node1.query_with_retry("SYSTEM SCMT GC", retry_count=120, sleep_time=0.5)
@@ -209,13 +235,33 @@ def test_drop_last_database_replica_with_another_attachment(started_cluster):
     node1.query("INSERT INTO drop_attached.t SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA drop_attached")
     uuid = table_uuid(node1, "drop_attached", "t")
+    show_create = node1.query("SHOW CREATE TABLE drop_attached.t")
 
     node2.query("DROP DATABASE drop_attached SYNC")
-    node2.query("CREATE DATABASE another_attachment ENGINE = Atomic")
+    create_database(node2, "another_attachment", "r2")
+    node2.exec_in_container(["rm", "-f", f"/var/lib/clickhouse/shared_catalog/metadata_cache/{uuid}.sql"])
     node2.query(
-        f"CREATE TABLE another_attachment.t UUID '{uuid}' ENGINE = SharedCatalogMergeTree"
+        f"CREATE TABLE another_attachment.t UUID '{uuid}' ENGINE = SharedCatalogMergeTree",
+        settings={"database_replicated_allow_explicit_uuid": 1},
+    )
+    stub = (
+        cluster.get_kazoo_client("zoo1")
+        .get("/clickhouse/databases/another_attachment/metadata/t")[0]
+        .decode()
+    )
+    assert f"ATTACH TABLE _ UUID '{uuid}'" in stub, stub
+    assert "ENGINE = SharedCatalogMergeTree" in stub, stub
+    for absent in ["UInt64", "ORDER BY", "SETTINGS"]:
+        assert absent not in stub, stub
+    assert node2.contains_in_log(
+        f"The node has no definition of table {uuid} in its metadata cache: reading it from the catalog"
+    )
+    assert node2.query("SHOW CREATE TABLE another_attachment.t") == show_create.replace(
+        "drop_attached.t", "another_attachment.t"
     )
     assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "10\t45\n"
+    node2.query("INSERT INTO another_attachment.t (k) VALUES (100)")
+    assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "11\t145\n"
 
     # A persistent attachment protects the catalog also while its server is stopped: an ephemeral reader alone cannot.
     node2.stop_clickhouse()
@@ -225,8 +271,75 @@ def test_drop_last_database_replica_with_another_attachment(started_cluster):
     assert catalog_exists(uuid)
 
     node2.start_clickhouse()
-    assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "10\t45\n"
+    assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "11\t145\n"
     node2.query("DROP DATABASE another_attachment SYNC")
+
+
+def test_attachment_rename_and_exchange_with_restart(started_cluster):
+    node1.query("CREATE DATABASE rename_a ENGINE = Atomic")
+    node1.query("CREATE DATABASE rename_b ENGINE = Atomic")
+    node1.query(
+        "CREATE TABLE rename_a.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query(
+        "CREATE TABLE rename_a.u (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    t_uuid = table_uuid(node1, "rename_a", "t")
+    u_uuid = table_uuid(node1, "rename_a", "u")
+    node1.query("INSERT INTO rename_a.t SELECT number FROM numbers(10)")
+    node1.query("INSERT INTO rename_a.u SELECT number FROM numbers(20)")
+
+    node1.query("RENAME TABLE rename_a.t TO rename_b.t")
+    node1.query("EXCHANGE TABLES rename_b.t AND rename_a.u")
+    node1.restart_clickhouse()
+    assert node1.query("SELECT count(), sum(k) FROM rename_a.u") == "10\t45\n"
+    assert node1.query("SELECT count(), sum(k) FROM rename_b.t") == "20\t190\n"
+
+    node1.query("DROP TABLE rename_a.u SYNC")
+    node1.query("DROP TABLE rename_b.t SYNC")
+    assert drop_state(t_uuid) == "dropped"
+    assert drop_state(u_uuid) == "dropped"
+    assert catalog_owners(t_uuid) == set()
+    assert catalog_owners(u_uuid) == set()
+
+
+def test_drop_last_replica_retry_after_failure(started_cluster):
+    create_database(node1, "retry_drop", "r1")
+    create_database(node2, "retry_drop", "r2")
+    node1.query(
+        "CREATE TABLE retry_drop.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query("INSERT INTO retry_drop.t SELECT number FROM numbers(10)")
+    node2.query("SYSTEM SYNC DATABASE REPLICA retry_drop")
+    uuid = table_uuid(node1, "retry_drop", "t")
+    database_path = "/clickhouse/databases/retry_drop"
+
+    node2.query("DROP DATABASE retry_drop SYNC")
+    assert drop_state(uuid) is None
+    node1.query("SYSTEM ENABLE FAILPOINT database_replicated_drop_after_replicas_tombstone")
+    error = node1.query_and_get_error("DROP DATABASE retry_drop SYNC")
+    assert "Injecting failure after removing the last replica set" in error, error
+    assert drop_state(uuid) is None
+    root_before_retry = cluster.get_kazoo_client("zoo1").get(database_path)[0]
+
+    new_incarnation_error = node1.query_and_get_error(
+        f"CREATE DATABASE retry_drop ENGINE = Replicated('{database_path}', 's1', 'r1')"
+    )
+    node2.query(f"SYSTEM DROP DATABASE REPLICA 'r1' FROM SHARD 's1' FROM ZKPATH '{database_path}'")
+    assert root_before_retry == b"DROPPED"
+    assert new_incarnation_error != ""
+    assert drop_state(uuid) == "dropped"
+    assert cluster.get_kazoo_client("zoo1").exists(database_path) is None
+    run_gc_round()
+    assert not catalog_exists(uuid)
+
+    node2.query(f"CREATE DATABASE retry_drop ENGINE = Replicated('{database_path}', 's1', 'r2')")
+    error = node2.query_and_get_error(
+        f"CREATE TABLE retry_drop.t UUID '{uuid}' ENGINE = SharedCatalogMergeTree",
+        settings={"database_replicated_allow_explicit_uuid": 1},
+    )
+    assert "UNKNOWN_TABLE" in error, error
+    node2.query("DROP DATABASE retry_drop SYNC")
 
 
 def test_lost_replica_recovery(started_cluster):
@@ -265,8 +378,10 @@ def test_lost_replica_recovery(started_cluster):
     assert node2.query("SELECT count(), sum(k) FROM recovery.renamed_2") == "10\t45\n"
 
     # The recovery dropped the other table on `node2` alone: its catalog is not marked dropped, and a GC round, which
-    # purges a dropped catalog at once in this configuration, keeps it.
+    # purges a dropped catalog at once in this configuration, keeps it. The shared owner of the replicated database
+    # remains, because this path does not move a shared table to the broken-tables database.
     assert drop_state(detached_uuid) is None
+    assert catalog_owners(detached_uuid) == {replicated_owner("recovery")}
     run_gc_round()
     assert catalog_exists(detached_uuid)
     node2.query("CREATE DATABASE check_recovery ENGINE = Atomic")

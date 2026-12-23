@@ -1130,8 +1130,12 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   it does not prove that no offline attachment exists. Registration, owner removal, and the decision that no owner
   remains serialize through the data version of `T/attachments` and the state of `T/dropped`, so an attachment cannot
   race a last-user drop into purging a live catalog. An owner that cannot be matched to the database metadata fails
-  closed and keeps the catalog live. Catalogs created before the attachment registry have no `T/attachments`: an
-  automatic last-replica database drop leaves them live, because their complete set of owners is unknown.
+  closed and keeps the catalog live. A `RENAME TABLE` or `EXCHANGE TABLES` between databases transfers the owner in
+  one `multi`, creating the destination before removing the source, so a concurrent last-user drop cannot use a moment
+  without an owner. Recovery of a lost replica instead drops a shared table locally, without moving it to the
+  broken-tables database; the replicated database's shared owner remains. Catalogs created before the attachment
+  registry have no `T/attachments`: an automatic last-replica database drop leaves them live, because their complete
+  set of owners is unknown.
 - `DROP TABLE` removes the database's attachment and marks the table dropped in Keeper (`tables/<uuid>/dropped`) only
   when no other attachment remains. The state is tagged with the database log entry, so that a replica that executes an
   older `DROP` or `UNDROP` entry late does not undo a newer one. `InterpreterDropQuery` does this before the table is
@@ -1139,9 +1143,12 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   entry, which never replaces a tagged one). A drop local to one replica that is not the last, or the recovery of a lost
   replica, never writes the drop state and never removes the shared attachment. When the last replica of a `Replicated`
   database is dropped, `DatabaseReplicated::drop` and `dropReplica` collect the UUIDs of its `SharedCatalogMergeTree`
-  stubs from `<zookeeper_path>/metadata` before removing that subtree, remove the database's attachment from each
-  catalog, and mark only catalogs with no other attachment dropped. Thus another database that has the same catalog by
-  UUID keeps it live, even while that database's server is stopped. `TRUNCATE` of the table is not replicated through
+  stubs from `<zookeeper_path>/metadata`, atomically set the database root to `DROPPED` and remove its last `replicas`
+  node, then remove the database's attachment from each catalog and mark only catalogs with no other attachment dropped.
+  The tombstone prevents another database from being created at that Keeper path while cleanup is incomplete. A later
+  `SYSTEM DROP DATABASE REPLICA` repeats the catalog cleanup and recursive removal without requiring the original
+  replica node. Thus another database that has the same catalog by UUID keeps it live, even while that database's server
+  is stopped. `TRUNCATE` of the table is not replicated through
   the DDL log: the replica that runs it truncates the shared catalog once, and a replica that executed the entry later
   would drop the parts inserted after it. Neither are mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, `DELETE`,
   `P2.6`): each replica would commit the mutation again, and `UPDATE a = a + 1` would be applied once per replica.
@@ -1750,10 +1757,21 @@ Status and evidence of each: plan section 7, "Decision record".
   when that owner's server is stopped. A same-value `set` of `T/attachments` serializes owner changes, while a check of
   `T/dropped` prevents a new attachment after the final drop. Existing entry ordering, commit checks, fences, R1 and the GC
   horizon protocol are unchanged. Legacy catalogs without the registry are not marked by automatic database-drop cleanup.
+- **Owners follow table transfers.** `RENAME TABLE` and `EXCHANGE TABLES` between databases move the attachment in one
+  `multi`, with no ownerless interval. The same rule applies to `recoverLostReplica`: it drops a shared table locally,
+  so no broken-tables owner replaces the replicated database's owner. Last-replica cleanup writes a database tombstone
+  before dropping catalogs, which makes `SYSTEM DROP DATABASE REPLICA` repeatable and prevents same-path recreation
+  from being mistaken for the old owner. Legacy catalogs still leak because their complete owner set is unknown.
+- **Model and failure coverage.** `SCMT.tla` now models registration, removal and final-owner drops, with
+  `InvAttachments` and mutants that remove the attachment version and drop-state checks. Integration covers rename and
+  exchange with a restart, injected failure after the last `replicas` removal and its retry, offline second attachments,
+  and recovery. The columnless attachment checks compare the stub and full statement, force a catalog definition read,
+  and insert through the second attachment. `06335_scmt_attachment_rename` failed before the owner-move fix.
 - **Verification.** `test_drop_last_database_replica` checks a non-last replica drop, the final `T/dropped` mark and GC
-  purge. `test_drop_last_database_replica_with_another_attachment` stops the server of a second `Atomic` attachment before
-  the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment still reads
-  its rows after restart. `CatalogAttachments` covers owner registration, removal and legacy fail-closed behavior.
+  purge. `test_drop_last_database_replica_with_another_attachment` stops the server of a second `Replicated` attachment
+  before the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment
+  still reads its rows after restart. `CatalogAttachments` covers owner registration, removal, moves and legacy
+  fail-closed behavior.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 

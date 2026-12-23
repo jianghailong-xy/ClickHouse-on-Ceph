@@ -1047,8 +1047,8 @@ TableDropOps(c) ==
         another_owner_exists == \E o \in AttachmentOwners(T) : o # Owner(c)
         skip == n \in DOMAIN zk
                  /\ (zk[n].d.st = "purging"
-                     \/ (zk[n].d.st = "dropped" /\ ("DROP_IGNORES_ENTRY" \notin Bugs => zk[n].d.e >= e))
-                     \/ (zk[n].d.st = "live" /\ zk[n].d.e >= e))
+                     \/ (zk[n].d.st = "dropped" /\ "DROP_IGNORES_ENTRY" \notin Bugs /\ zk[n].d.e >= e)
+                     \/ (zk[n].d.st = "live" /\ "DROP_IGNORES_ENTRY" \notin Bugs /\ zk[n].d.e >= e))
     IN IF C \notin DOMAIN zk
        THEN DropRecordOps(T, e)
        ELSE IF another_owner_exists
@@ -1206,7 +1206,7 @@ Retry(c) ==
            S == st[T]
            C1 == [C EXCEPT !.tries = C.tries + 1]
            go(ops, gi) == SendNew(c, C1, ops, gi) /\ UNCHANGED <<log, st, zk, lost>>
-       IN IF C.tries >= MaxRetries THEN SetC(c, Done(C, "notApplied"))
+       IN IF C.tries >= MaxRetries /\ t \notin {"tattach", "tdrop"} THEN SetC(c, Done(C, "notApplied"))
           ELSE CASE t = "dropRange" -> go(DropRangeOps(T, S, c, W[c].Q, W[c].tw), 1)
                  [] t = "mutation"  -> go(MutOps(T, S, c, W[c].F), MutGi)
                  [] t = "alter"     -> go(AlterOps(T, S, c, W[c].kind), 1)

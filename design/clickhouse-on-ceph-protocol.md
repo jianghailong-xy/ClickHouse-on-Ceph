@@ -1747,15 +1747,25 @@ conflict is re-read and evaluated again. The same-value `set` serializes registr
 the check of `T/dropped` prevents registration after the drop won that race. An unknown outcome is resolved by reading
 the owner and `T/dropped` after `sync`.
 
+An attachment moves between logical databases in one `multi`: `set T/attachments v<a> {unchanged}`, create the
+destination owner if it is absent, remove the source owner, and apply the same `T/dropped` check as registration.
+Destination creation precedes source removal, so no interval has no owner. If the source is absent and the destination
+exists, the move is already done; if neither exists, it fails with `UNKNOWN_TABLE`. A completed move is idempotent,
+and a failed or unknown outcome is re-read before deciding again.
+
 `T/dropped` is written by every node that executes a `DROP TABLE` or `UNDROP TABLE` entry of the `Replicated`
 database, and nodes execute those entries at different times. Its `entry` field names the database log entry that set
 the state, so that a node that lags behind does not undo a later entry. Entries are compared by their parsed sequence
 number. A `DROP TABLE` or `UNDROP TABLE` in a database without a DDL log writes an empty `entry`, which an entry of a
 log replaces and which never replaces one (fail closed); an `entry` that does not parse is never newer. A drop local
 to one replica that is not the last, the recovery of a lost replica, or a shutdown never writes `T/dropped` and never
-removes the attachment owner (`P1.19`). When the last replica is removed, `DatabaseReplicated::drop` and `dropReplica`
-collect the UUIDs of the `SharedCatalogMergeTree` stubs from `<zookeeper_path>/metadata` before removing that subtree
-and issue the drop below for each of them. With `x` the version read:
+removes the attachment owner (`P1.19`). Recovery drops a shared table locally instead of moving it to the broken-tables
+database, so the replicated database's shared owner remains. When the last replica is removed,
+`DatabaseReplicated::drop` and `dropReplica` collect the UUIDs of the `SharedCatalogMergeTree` stubs from
+`<zookeeper_path>/metadata`, atomically set the database root to `DROPPED` and remove its last `replicas` node, and only
+then issue the drop below for each catalog. The tombstone rejects a new database at the same Keeper path until cleanup
+and recursive removal finish. `SYSTEM DROP DATABASE REPLICA` repeats both cleanup steps when a previous attempt failed,
+even though the original replica node no longer exists. With `x` the version read:
 
 `M-TABLE-DROP`, executing `DROP TABLE` entry `e` for attachment owner `o`:
 

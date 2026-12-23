@@ -55,6 +55,10 @@ struct LifecycleEnv
     void undrop(const String & entry) const { TableLifecycle::markUndropped(getter(), paths, entry, /*max_retries=*/ 3, log); }
 
     void attach(const String & owner) const { CatalogAttachments::registerAttachment(getter(), paths, owner, /*max_retries=*/ 3, log); }
+    void move(const String & from_owner, const String & to_owner) const
+    {
+        CatalogAttachments::moveAttachment(getter(), paths, from_owner, to_owner, /*max_retries=*/ 3, log);
+    }
     void dropAttachment(const String & owner, bool allow_legacy = false) const
     {
         CatalogAttachments::dropAttachmentAndMarkDropped(
@@ -170,6 +174,53 @@ TEST(CatalogAttachments, OnlyTheLastOwnerMarksDropped)
     EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
     EXPECT_FALSE(env.ownerExists(owner_a));
     EXPECT_EQ(errorCodeOf([&] { env.attach(owner_b); }), ErrorCodes::UNKNOWN_TABLE);
+}
+
+TEST(CatalogAttachments, MoveTransfersOwnerBeforeDrop)
+{
+    LifecycleEnv env;
+    const String owner_a = "database:01234567-89ab-cdef-0123-456789abcdef";
+    const String owner_b = "database:fedcba98-7654-3210-fedc-ba9876543210";
+    env.attach(owner_a);
+
+    env.move(owner_a, owner_b);
+    EXPECT_FALSE(env.ownerExists(owner_a));
+    EXPECT_TRUE(env.ownerExists(owner_b));
+    EXPECT_FALSE(env.hasDropRecord());
+
+    env.dropAttachment(owner_a);
+    EXPECT_FALSE(env.hasDropRecord());
+    env.dropAttachment(owner_b);
+    ASSERT_TRUE(env.hasDropRecord());
+    EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
+    EXPECT_FALSE(env.ownerExists(owner_b));
+}
+
+TEST(CatalogAttachments, CompetingDropPreventsMove)
+{
+    LifecycleEnv env;
+    const String owner_a = "database:01234567-89ab-cdef-0123-456789abcdef";
+    const String owner_b = "database:fedcba98-7654-3210-fedc-ba9876543210";
+    env.attach(owner_a);
+
+    bool injected = false;
+    env.harness.writer_control->on_multi = [&](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        if (injected || std::ranges::none_of(requests, [&](const auto & request) { return request->getPath() == CatalogAttachments::ownerPath(env.paths.root, owner_b); }))
+            return std::nullopt;
+        injected = true;
+        env.harness.writer_control->on_multi = {};
+        env.dropAttachment(owner_a);
+        return std::nullopt;
+    };
+
+    EXPECT_EQ(errorCodeOf([&] { env.move(owner_a, owner_b); }), ErrorCodes::UNKNOWN_TABLE);
+    env.harness.writer_control->on_multi = {};
+    EXPECT_TRUE(injected);
+    ASSERT_TRUE(env.hasDropRecord());
+    EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Dropped, ""}));
+    EXPECT_FALSE(env.ownerExists(owner_a));
+    EXPECT_FALSE(env.ownerExists(owner_b));
 }
 
 TEST(CatalogAttachments, ExistingOwnerCannotActivateDroppedCatalog)

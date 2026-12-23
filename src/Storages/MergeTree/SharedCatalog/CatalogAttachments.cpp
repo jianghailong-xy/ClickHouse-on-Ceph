@@ -155,6 +155,75 @@ void registerAttachment(
     });
 }
 
+void moveAttachment(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & from_owner,
+    const String & to_owner,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::moveAttachment");
+    checkOwner(from_owner);
+    checkOwner(to_owner);
+    if (from_owner == to_owner)
+        return;
+
+    const String container = containerPath(paths.root);
+    const String from_path = ownerPath(paths.root, from_owner);
+    const String to_path = ownerPath(paths.root, to_owner);
+    retryHardwareErrors(get_zookeeper, max_retries, log, "M-TABLE-CREATE attachment move", [&](ZooKeeperWithFaultInjection & zk)
+    {
+        for (;;)
+        {
+            zk.sync(container);
+            Strings owners;
+            Coordination::Stat container_stat;
+            const auto list_code = zk.tryGetChildren(container, owners, &container_stat);
+            if (list_code == Coordination::Error::ZNONODE)
+            {
+                LOG_INFO(log, "The catalog {} predates the attachment registry: no owner is moved", paths.root);
+                return;
+            }
+            if (list_code != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(list_code, container);
+
+            String dropped_data;
+            Coordination::Stat dropped_stat;
+            const bool has_dropped = zk.tryGet(paths.dropped(), dropped_data, &dropped_stat);
+            if (has_dropped && CatalogDroppedRecord::parse(dropped_data).state != CatalogTableDropState::Live)
+                throw Exception(ErrorCodes::UNKNOWN_TABLE, "Cannot move an attachment of catalog {}: its drop state is not live", paths.root);
+
+            const bool from_exists = std::ranges::find(owners, escapeForFileName(from_owner)) != owners.end();
+            const bool to_exists = std::ranges::find(owners, escapeForFileName(to_owner)) != owners.end();
+            if (!from_exists && to_exists)
+                return;
+            if (!from_exists)
+                throw Exception(ErrorCodes::UNKNOWN_TABLE, "Cannot move attachment {} of catalog {}: the source owner is not registered",
+                    from_owner, paths.root);
+
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeSetRequest(container, "", container_stat.version));
+            if (!to_exists)
+                ops.emplace_back(zkutil::makeCreateRequest(to_path, attachmentData(), zkutil::CreateMode::Persistent));
+            ops.emplace_back(zkutil::makeRemoveRequest(from_path, -1));
+            if (has_dropped)
+                ops.emplace_back(zkutil::makeCheckRequest(paths.dropped(), dropped_stat.version));
+            else
+                ops.emplace_back(zkutil::makeCheckRequest(paths.dropped(), -1, /*not_exists=*/ true));
+
+            Coordination::Responses responses;
+            const auto code = catalogTryMulti(CatalogWriteId::MTableCreate, zk, ops, responses);
+            if (code == Coordination::Error::ZOK)
+                return;
+            if (code == Coordination::Error::ZNODEEXISTS || code == Coordination::Error::ZBADVERSION
+                || code == Coordination::Error::ZNONODE)
+                continue;
+            throwMultiError(code, ops, responses, from_path);
+        }
+    });
+}
+
 void dropAttachmentAndMarkDropped(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,

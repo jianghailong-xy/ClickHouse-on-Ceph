@@ -1,0 +1,11 @@
+rename destination owner: 1
+rename source owner: 0
+rename drop state: 01
+exchange first destination owner: 1
+exchange first source owner: 0
+exchange second destination owner: 1
+exchange second source owner: 0
+exchange first drop state: 01
+exchange second drop state: 01
+-- a UUID without a catalog is still refused
+UNKNOWN_TABLE

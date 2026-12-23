@@ -27,6 +27,16 @@ void registerAttachment(
     size_t max_retries,
     LoggerPtr log);
 
+/// Moves an attachment between logical databases in one `multi`: creates the destination before removing the source,
+/// so no concurrent last-user drop can observe an ownerless catalog. A completed move and a legacy catalog are no-ops.
+void moveAttachment(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & from_owner,
+    const String & to_owner,
+    size_t max_retries,
+    LoggerPtr log);
+
 /// `M-TABLE-DROP`: removes `owner` and writes `T/dropped` only if no other owner remains. The attachment container's
 /// data version serializes this decision with `registerAttachment`. Automatic last-replica database cleanup passes
 /// `allow_legacy = false`, because a catalog without the registry cannot prove that it has no other owner.
