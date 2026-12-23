@@ -1151,6 +1151,23 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 - New: `system.scmt_catalog` (applied position, snapshot, lag, skipped groups), `system.scmt_blobsets`,
   `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state, last round; the orphan
   candidates come with the orphan scan, `P1.16`).
+- `CHECK TABLE [db.]table [PARTITION ... | PART ...]` (`P5.8`) checks the data of the parts, and `SYSTEM CHECK SCMT CATALOG` below
+  the catalog. It only reads: it never detaches, removes or rewrites a part, and commits nothing.
+  - **What is checked.** The active parts, with projections and patch parts, of one state of the catalog: the log is applied to
+    its tip after `sync`, a query pin is taken (section 5.9), and then the state. The pin lasts as long as the check, so merges,
+    drops and GC meanwhile neither fail the check nor add parts to it. The parts come from the catalog records, not from the
+    parts the node has in memory, so parts of buckets the node does not serve are checked too, and also a part whose manifest
+    is damaged, which no node can load. `PARTITION` includes the patch parts that update the partition.
+  - **How.** The manifest is read again and compared with `manifest_checksum` of the catalog record; every file is read from the
+    object storage, not from a cache of the node, and compared with `checksums.txt`; of a blob that `checksums.txt` does not list,
+    the existence and size are compared with the manifest.
+  - **A failed part or an exception.** Damaged data, and a blob or manifest that is missing or has a wrong size, is a failed part
+    (`is_passed = 0`). An error of the access to Keeper or to the object storage, a cancellation, or an error of the server says
+    nothing about the data, and is an exception. A read can fail as an error of the access because the blob is truncated (S3
+    refuses a range after its end), so after such an error the sizes of all blobs of the part are compared before the error is
+    thrown. Without the reader node of its pin, the node cannot tell a lost blob from a collected one: a failed part is reported
+    only if that reader node still exists after the failure (`ReaderRegistration::isPinProtected`); otherwise the query fails
+    with the retryable `ABORTED`.
 - `SYSTEM CHECK SCMT CATALOG [db.]table` is the catalog invariant checker of the fault-injection test plan (section 2,
   item 3). It returns one row per violation, with the columns `invariant` (the name in protocol section 6, or
   `RULE-4.3-1`), `path` (the Keeper node), and `found`; no row means that every invariant it checks holds. A violation
@@ -1734,6 +1751,17 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P5.8` (`CHECK TABLE`, 2026-12-23)
+
+- **`CHECK TABLE`, `CHECK TABLE ... PARTITION`, `CHECK TABLE ... PART` and `CHECK ALL TABLES`** work for the engine (section 5.13).
+  Before, they were refused with `NOT_IMPLEMENTED`. The semantics differ from `MergeTree` in three points: the parts are those of
+  one pinned catalog state, on any node and for every bucket; nothing is repaired (`MergeTree` writes a missing `checksums.txt`);
+  and caches of the node are not read.
+- **All `MergeTree` engines.** A query that is cancelled, or reaches `max_execution_time`, while `CHECK TABLE` reads a part fails with
+  that error. Before, the part, or its projection, could be reported as broken.
+- **No protocol change.** The check adds no write to Keeper but the query pin that every query has. No commit check, fence, `refs`
+  rule (R1), or GC horizon rule was changed.
 
 ### Changes in `P6.1` (system tables and `system.part_log`, 2026-12-23)
 
