@@ -557,7 +557,6 @@
 03100_lwu_56_mutation_clone_keeps_invalidated_columns  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 03100_lwu_57_lock_acquire_timeout  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 03100_lwu_58_pruning_empty_partition_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-03100_lwu_deletes_5_vertical_merge  # [P6.1 | part-log] part_log has no merge algorithm for merges without MergeTask, or misses profile events of the task
 03127_system_unload_primary_key_table  # [non-goal | primary-key-lifecycle] SYSTEM LOAD/UNLOAD PRIMARY KEY semantics are specific to MergeTree/local part memory management
 03128_argMin_combinator_projection  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 03128_system_unload_primary_key  # [non-goal | primary-key-lifecycle] SYSTEM LOAD/UNLOAD PRIMARY KEY semantics are specific to MergeTree/local part memory management
@@ -582,7 +581,7 @@
 03203_drop_detached_partition_all  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
 03217_filtering_in_system_tables  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
 03221_merge_profile_events  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
-03221_mutate_profile_events  # [P6.1 | part-log] part_log has no merge algorithm for merges without MergeTask, or misses profile events of the task
+03221_mutate_profile_events  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03221_mutation_analyzer_skip_part  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03223_system_tables_set_not_ready  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03224_invalid_alter  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
@@ -973,7 +972,6 @@
 04627_mutation_in_partition_query_parameter_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04627_streaming_queries_unordered  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 04627_system_replicas_killed_query_keeps_no_table_reference  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree-specific replica/ZooKeeper layout or SYSTEM SYNC REPLICA
-04628_lwu_patch_only_column_expired_on_merge  # [P6.1 | part-log] part_log has no merge algorithm for merges without MergeTask, or misses profile events of the task
 04628_mutation_stale_tmp_dir_reclaim  # [non-goal | manifest-part-storage] a mutation writes no tmp_mut_ directory that a restart could leave behind: SharedCatalogMergeTree uses FromManifest part storage
 04628_rmv_non_append_fresh_definition_engine_validation  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 04628_system_replicas_dots_in_names  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)

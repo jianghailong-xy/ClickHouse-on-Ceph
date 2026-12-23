@@ -1,0 +1,23 @@
+-- 1. the server merges and mutates, while the other node has the sources in memory
+node2 has active parts:	3
+go on
+node2 reads	27	135
+node2 has parts in memory:	1
+log of node2:
+log of the server:
+NewPart	3	3	30	1	['1']	0
+MergeParts	1	1	30	1	['1']	0
+RemovePart	4	4	60	1	['1']	0
+MutatePart	1	1	27	1	['1']	0
+-- 2. the other node drops a partition, and the server, which has the part in memory, applies it
+RemovePart	1	1	20	1	['2']	0
+parts in the memory of the server: 0
+NewPart	1	1	20	1	['2']	0
+-- 3. the other node inserts, and the server drops the part, the partition, and all
+NewPart	3	3	75	1	['3','4']	0
+3
+RemovePart	1	1	5	1	['3']	0
+RemovePart	2	2	35	1	['3']	0
+RemovePart	1	1	40	1	['4']	0
+-- the parts of partition 1 are removed once each
+5	5
