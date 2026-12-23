@@ -20,6 +20,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int UNKNOWN_DATABASE;
     extern const int UNKNOWN_TABLE;
 }
 
@@ -56,7 +57,14 @@ struct LifecycleEnv
     void drop(const String & entry) const { TableLifecycle::markDropped(getter(), paths, entry, /*max_retries=*/ 3, log); }
     void undrop(const String & entry) const { TableLifecycle::markUndropped(getter(), paths, entry, /*max_retries=*/ 3, log); }
 
-    void attach(const String & owner) const { CatalogAttachments::registerAttachment(getter(), paths, owner, /*max_retries=*/ 3, log); }
+    void attach(const String & owner, const std::function<bool()> & can_register = {}) const
+    {
+        CatalogAttachments::registerAttachment(getter(), paths, owner, can_register, /*max_retries=*/ 3, log);
+    }
+    void checkAttachment(const String & owner) const
+    {
+        CatalogAttachments::checkAttachment(getter(), paths, owner, /*max_retries=*/ 3, log);
+    }
     void move(const String & from_owner, const String & to_owner) const
     {
         CatalogAttachments::moveAttachment(getter(), paths, from_owner, to_owner, /*max_retries=*/ 3, log);
@@ -290,6 +298,81 @@ TEST(CatalogAttachments, DatabaseCleanupRemovesOwnerOfUndroppedCatalog)
     EXPECT_TRUE(env.dropAttachmentOfDatabase(owner));
     EXPECT_FALSE(env.ownerExists(owner));
     EXPECT_EQ(env.state(), (CatalogDroppedRecord{CatalogTableDropState::Live, Q5}));
+}
+
+/// The database is removed after the registration was told that it exists and before it writes. The cleanup of the database
+/// finds no owner in the catalog, which another database keeps live, and still makes the registration fail.
+TEST(CatalogAttachments, DatabaseCleanupStopsRegistrationInFlight)
+{
+    const String owner = "replicated::/databases/a";
+    const String other_owner = "database:01234567-89ab-cdef-0123-456789abcdef";
+
+    for (const bool undropped : {false, true})
+    {
+        LifecycleEnv env;
+        /// Without another owner, only a `live` state that an `UNDROP` recorded keeps the catalog.
+        if (undropped)
+            env.setState(CatalogTableDropState::Live, Q5);
+        else
+            env.attach(other_owner);
+
+        size_t asked = 0;
+        EXPECT_EQ(errorCodeOf([&]
+        {
+            env.attach(owner, [&]
+            {
+                if (asked++)
+                    return false;
+                EXPECT_TRUE(env.dropAttachmentOfDatabase(owner));
+                return true;
+            });
+        }), ErrorCodes::UNKNOWN_DATABASE);
+        EXPECT_EQ(asked, 2u);
+        EXPECT_FALSE(env.ownerExists(owner));
+        EXPECT_EQ(env.ownerExists(other_owner), !undropped);
+    }
+}
+
+/// The same with the `DROP TABLE` of another replica.
+TEST(CatalogAttachments, DropStopsRegistrationInFlight)
+{
+    LifecycleEnv env;
+    const String owner = "replicated::/databases/a";
+    env.attach("database:01234567-89ab-cdef-0123-456789abcdef");
+
+    size_t asked = 0;
+    EXPECT_EQ(errorCodeOf([&]
+    {
+        env.attach(owner, [&]
+        {
+            if (asked++)
+                return false;
+            env.dropAttachment(owner);
+            return true;
+        });
+    }), ErrorCodes::UNKNOWN_DATABASE);
+    EXPECT_FALSE(env.ownerExists(owner));
+    EXPECT_FALSE(env.hasDropRecord());
+}
+
+/// A table that its database already has is served only if the owner is there, and never registers it.
+TEST(CatalogAttachments, CheckOfAttachmentDoesNotRegister)
+{
+    LifecycleEnv env;
+    const String owner = "replicated::/databases/a";
+    env.attach("database:01234567-89ab-cdef-0123-456789abcdef");
+    EXPECT_EQ(errorCodeOf([&] { env.checkAttachment(owner); }), ErrorCodes::UNKNOWN_TABLE);
+    EXPECT_FALSE(env.ownerExists(owner));
+
+    env.attach(owner);
+    env.checkAttachment(owner);
+
+    env.setState(CatalogTableDropState::Dropped, "");
+    EXPECT_EQ(errorCodeOf([&] { env.checkAttachment(owner); }), ErrorCodes::UNKNOWN_TABLE);
+
+    LifecycleEnv legacy;
+    legacy.harness.writer_zk->remove(CatalogAttachments::containerPath(legacy.paths.root));
+    legacy.checkAttachment(owner);
 }
 
 TEST(CatalogAttachments, CompetingRegistrationPreventsLastOwnerDrop)

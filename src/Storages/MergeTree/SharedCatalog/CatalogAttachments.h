@@ -22,7 +22,26 @@ String databaseOwner(const IDatabase & database);
 
 /// The attach part of `M-TABLE-CREATE`: registers one persistent owner of the catalog. All replicas of a `Replicated`
 /// database use the same owner. Registration is a no-op for a legacy catalog without the attachment container.
+///
+/// `can_register` is given for a `Replicated` database, whose cleanup after its last replica can run on another node, and
+/// tells whether this replica of the database still exists. It is asked between the read of the attachment container and
+/// the write that checks its version, because the database can be in another Keeper than the catalog: if the database is
+/// removed after the answer, its cleanup changes the version of the container, whether or not it finds the owner. Throws
+/// `UNKNOWN_DATABASE`, without a write, if the answer is no.
 void registerAttachment(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & owner,
+    const std::function<bool()> & can_register,
+    size_t max_retries,
+    LoggerPtr log);
+
+/// Checks that `owner` is registered, without a write: for a table that a `Replicated` database already has. The query
+/// that created or attached the table registered the owner before the database got the table, so an owner that is missing
+/// was removed: by the `DROP TABLE` of another replica, or by the cleanup after the last replica. Nothing would remove
+/// it again if a server that did not see that registered it. Throws `UNKNOWN_TABLE` if there is no owner or the catalog
+/// is dropped. A legacy catalog without the attachment container passes.
+void checkAttachment(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,
     const String & owner,
@@ -40,7 +59,9 @@ void moveAttachment(
     LoggerPtr log);
 
 /// `M-TABLE-DROP`: removes `owner` and writes `T/dropped` only if no other owner remains. The attachment container's
-/// data version serializes this decision with `registerAttachment`. A catalog without the registry is marked dropped.
+/// data version serializes this decision with `registerAttachment`: it changes also if `owner` is not registered and
+/// another one is, so that a registration of `owner` that started before the drop fails. A catalog without the registry
+/// is marked dropped.
 void dropAttachmentAndMarkDropped(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,

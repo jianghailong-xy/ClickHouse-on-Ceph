@@ -171,7 +171,7 @@ void StorageSharedCatalogTableStub::undropInCatalog() const
     CatalogAttachments::registerAttachment(
         makeCatalogZooKeeperGetter(node, getContext(), "StorageSharedCatalogTableStub::undropInCatalog", log),
         CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), CatalogAttachments::databaseOwner(*database),
-        getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
+        /*can_register=*/ {}, getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
 }
 
 bool isSharedCatalogTable(const StoragePtr & table)

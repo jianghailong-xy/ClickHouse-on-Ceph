@@ -1539,6 +1539,9 @@ static StoragePtr create(const StorageFactory::Arguments & args)
         /// `loadFromQuery` added to it, so that it creates the same table on every node.
         String catalog_definition = SharedCatalog::TableDefinition::fromCreateQuery(args.query);
 
+        const auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction();
+        const bool is_initial_replicated_query = txn && txn->isInitialQuery();
+
         return std::make_shared<StorageSharedCatalogMergeTree>(
             args.table_id,
             args.relative_data_path,
@@ -1548,7 +1551,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             date_column_name,
             merging_params,
             std::move(storage_settings),
-            std::move(catalog_definition));
+            std::move(catalog_definition),
+            is_initial_replicated_query);
     }
 
     return std::make_shared<StorageMergeTree>(
