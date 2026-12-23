@@ -2,7 +2,7 @@
 # Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
 # no-fasttest: needs Keeper.
-# no-parallel: a GC round acts on the catalogs of all tables of the server, and a server-global failpoint slows every check.
+# no-parallel: a GC round acts on the catalogs of all tables of the server, and a server-global failpoint pauses the next check.
 #
 # P5.8: `CHECK TABLE` of `SharedCatalogMergeTree` checks the parts of one catalog state, which stay pinned while it runs: a merge
 # and rounds of garbage collection during the check neither fail it nor add parts to it. Once it ends, the parts are collected.
@@ -15,12 +15,11 @@ disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_check"
 disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_check_blobs/"
 disk_definition="disk = disk(name = '${disk_name}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${disk_path}')"
 result_file="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_result"
-check_query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_check"
 rm -rf "$disk_path"
 
 function cleanup()
 {
-    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT check_table_query_delay_for_part" >/dev/null 2>&1 || true
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_check_table_before_part" >/dev/null 2>&1 || true
     wait
     $CLICKHOUSE_CLIENT -q "DROP TABLE IF EXISTS scmt_check_merges SYNC" >/dev/null 2>&1 || true
     rm -rf "$disk_path" "$result_file"
@@ -55,22 +54,17 @@ q "
     CREATE TABLE scmt_check_merges (k UInt64, s String) ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS ${disk_definition}, merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1
 "
-for i in $(seq 1 24); do echo "INSERT INTO scmt_check_merges SELECT number, toString(number) FROM numbers($i, 100);"; done | $CLICKHOUSE_CLIENT $SETTINGS
+for i in $(seq 1 5); do echo "INSERT INTO scmt_check_merges SELECT number, toString(number) FROM numbers($i, 100);"; done | $CLICKHOUSE_CLIENT $SETTINGS
 
 parts_before=$(active_parts)
 files_before=$(data_files)
 echo "parts: $(echo "$parts_before" | wc -l)"
 
-# With the failpoint, the check waits up to a second before each part, 12 seconds on average.
-q "SYSTEM ENABLE FAILPOINT check_table_query_delay_for_part"
-$CLICKHOUSE_CLIENT $SETTINGS --query_id "$check_query_id" -q "
-    CHECK TABLE scmt_check_merges SETTINGS check_query_single_value_result = 0, max_threads = 1, max_block_size = 1" > "$result_file" 2>&1 &
+# The check has pinned its state, and waits before it reads the first part.
+q "SYSTEM ENABLE FAILPOINT scmt_check_table_before_part"
+$CLICKHOUSE_CLIENT $SETTINGS -q "CHECK TABLE scmt_check_merges SETTINGS check_query_single_value_result = 0, max_threads = 1" > "$result_file" 2>&1 &
 check_job=$!
-for _ in $(seq 1 600); do
-    # The state is taken and pinned before the first part is counted as read.
-    [ "$(q "SELECT count() FROM system.processes WHERE query_id = '${check_query_id}' AND read_rows > 0")" == "1" ] && break
-    sleep 0.05
-done
+q "SYSTEM WAIT FAILPOINT scmt_check_table_before_part PAUSE"
 
 q "OPTIMIZE TABLE scmt_check_merges FINAL"
 q "INSERT INTO scmt_check_merges SELECT number, 'new' FROM numbers(100)"
@@ -80,9 +74,8 @@ for _ in $(seq 1 20); do
     q "SYSTEM SCMT GC"
     sleep 0.1
 done
-echo "the check still runs: $(q "SELECT count() FROM system.processes WHERE query_id = '${check_query_id}'")"
 echo "the objects of the merged parts are kept: $([ "$(data_files)" -ge "$files_before" ] && echo 1 || echo 0)"
-q "SYSTEM DISABLE FAILPOINT check_table_query_delay_for_part"
+q "SYSTEM DISABLE FAILPOINT scmt_check_table_before_part"
 wait "$check_job"
 
 echo "failed: $(awk -F'\t' '$2 != 1' "$result_file" | wc -l)"

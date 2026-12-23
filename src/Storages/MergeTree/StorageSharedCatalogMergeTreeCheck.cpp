@@ -52,6 +52,7 @@ namespace FailPoints
     extern const char check_table_inject_part_check_cancelled[];
     extern const char check_table_inject_retryable_zk_error[];
     extern const char check_table_inject_shutdown_abort[];
+    extern const char scmt_check_table_before_part[];
 }
 
 namespace Setting
@@ -267,6 +268,8 @@ std::optional<CheckResult> StorageSharedCatalogMergeTree::checkDataNext(DataVali
                 getStorageID().getNameForLogs());
     };
     throw_if_stopped();
+    /// The state is pinned, and this part is not read yet.
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_check_table_before_part);
 
     const String name = task->info.getPartNameV1();
     CheckResult result(name, true, "");

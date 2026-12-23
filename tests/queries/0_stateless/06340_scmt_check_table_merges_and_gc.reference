@@ -1,9 +1,8 @@
-parts: 24
+parts: 5
 active parts after the merge and an insert: 2
-the check still runs: 1
 the objects of the merged parts are kept: 1
 failed: 0
 exactly the parts of the state at the start: 1
 the objects of the merged parts are deleted: 1
 1
-2500
+600
