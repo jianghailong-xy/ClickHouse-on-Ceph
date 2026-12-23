@@ -377,6 +377,31 @@ TEST(CatalogPartRecord, NonExplicitRangeNonZeroLevelRoundTrip)
     EXPECT_NE(record.serialize(), serialized_combined);
 }
 
+/// A part attached from detached keeps the manifest of its old UUID (protocol section 7.6). A record without the field is encoded
+/// as before.
+TEST(CatalogPartRecord, ManifestPartUUID)
+{
+    CatalogPartRecord record;
+    record.part_uuid = makeUUID("attached");
+    record.partition_id = "2026-12";
+    record.manifest_blobset = makeUUID("bs");
+    record.manifest_checksum = 0xCAFE;
+    record.blobsets = {makeUUID("bs")};
+    EXPECT_EQ(record.manifestPartUUID(), record.part_uuid);
+    const String without = record.serialize();
+
+    record.manifest_part_uuid = makeUUID("written-as");
+    const String with = record.serialize();
+    EXPECT_EQ(with.size(), without.size() + 16);
+    const auto parsed = CatalogPartRecord::parse(with);
+    EXPECT_EQ(parsed, record);
+    EXPECT_EQ(parsed.manifestPartUUID(), makeUUID("written-as"));
+
+    /// The flag without a different UUID is corruption.
+    record.manifest_part_uuid = record.part_uuid;
+    EXPECT_THROW(CatalogPartRecord::parse(record.serialize()), Exception);
+}
+
 /// The block range, level and data version derived from the sequence number for groups that add parts without an
 /// explicit range (protocol sections 3.1 and 5.1).
 TEST(CatalogPartRecord, DeriveFromSequence)

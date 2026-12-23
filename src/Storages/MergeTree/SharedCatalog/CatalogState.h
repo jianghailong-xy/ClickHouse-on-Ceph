@@ -215,7 +215,8 @@ public:
     const MapWithMemoryTracking<UUID, CatalogPartRecord> & activeParts() const { return active_parts; }
     const MapWithMemoryTracking<UUID, CatalogPartRecord> & detachedParts() const { return detached_parts; }
     /// The active parts that the group `header` at `header_sequence`, applied to this state, removes from the catalog: the
-    /// sources of a `REPLACE_PARTS` group, or the parts covered by a `DROP_RANGE` group. Empty for the other types.
+    /// sources of a `REPLACE_PARTS` group, the parts of a `DETACH` group, or the parts covered by a `DROP_RANGE` group. Empty
+    /// for the other types.
     VectorWithMemoryTracking<CatalogPartRecord> activePartsRemovedBy(UInt64 header_sequence, const CatalogLogHeader & header) const;
     const CatalogPartRecord * findActivePart(const UUID & part_uuid) const;
     const CatalogPartRecord * findDetachedPart(const UUID & part_uuid) const;

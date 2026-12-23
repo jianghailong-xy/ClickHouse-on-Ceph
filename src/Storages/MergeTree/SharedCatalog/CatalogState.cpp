@@ -191,6 +191,9 @@ void hashPartRecord(SipHash & hash, const CatalogPartRecord & part)
     hash.update(static_cast<UInt8>(part.storage_type));
     hash.update(part.creation_time_sec);
     hashUUID(hash, part.manifest_blobset);
+    /// Hashed only when present, as above: only parts attached from detached have it (work item `P5.3`).
+    if (part.manifest_part_uuid != UUID{})
+        hashUUID(hash, part.manifest_part_uuid);
     hash.update(part.manifest_checksum);
     hash.update(static_cast<UInt64>(part.blobsets.size()));
     for (const auto & blobset : part.blobsets)
@@ -361,9 +364,9 @@ CatalogSnapshotData CatalogState::toSnapshotData() const
 VectorWithMemoryTracking<CatalogPartRecord> CatalogState::activePartsRemovedBy(UInt64 header_sequence, const CatalogLogHeader & header) const
 {
     VectorWithMemoryTracking<CatalogPartRecord> result;
-    if (header.type == CatalogLogGroupType::ReplaceParts)
+    if (header.type == CatalogLogGroupType::ReplaceParts || header.type == CatalogLogGroupType::Detach)
     {
-        for (const auto & part_uuid : header.source_parts)
+        for (const auto & part_uuid : header.type == CatalogLogGroupType::Detach ? header.part_uuids : header.source_parts)
         {
             if (const auto * part = findActivePart(part_uuid))
                 result.push_back(*part);
@@ -1156,11 +1159,9 @@ void CatalogState::applyGroup(
             for (size_t i = 0; i < part_nodes.size(); ++i)
             {
                 CatalogPartRecord resolved = part_nodes[i];
-                /// Every other source is not a part of this table: the part node carries the level (protocol section 5.2).
-                UInt32 src_level = resolved.level;
-                if (!resolved.has_explicit_range && header.attach_source == CatalogAttachSource::Detached)
-                    src_level = detached_parts.at(header.detached_sources[i]).level;
-                resolved.deriveFromSequence(header_sequence + 1 + i, src_level);
+                /// The part node carries the level (protocol sections 5.1 and 5.2): the committing node knows whether the merges
+                /// of the table give the level of the source a meaning, the applied state does not.
+                resolved.deriveFromSequence(header_sequence + 1 + i, resolved.level);
                 resolved.has_explicit_range = true;
                 staged_known_uuids.insert(resolved.part_uuid);
                 staged_new_parts.emplace(resolved.part_uuid, std::move(resolved));
