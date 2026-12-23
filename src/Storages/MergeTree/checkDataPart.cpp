@@ -548,7 +548,7 @@ static IMergeTreeDataPart::Checksums checkDataPart(
         }
         catch (...)
         {
-            if (isRetryableException(std::current_exception()))
+            if (isRetryableException(std::current_exception()) || isQueryCancellation(std::current_exception()))
                 throw;
 
             is_broken_projection = true;
@@ -676,7 +676,8 @@ IMergeTreeDataPart::Checksums checkDataPart(
     bool & is_broken_projection,
     std::function<bool()> is_cancelled,
     bool throw_on_broken_projection,
-    bool allow_direct_io)
+    bool allow_direct_io,
+    bool bypass_caches)
 {
     /// If check of part has failed and it is stored on disk with cache
     /// try to drop cache and check it once again because maybe the cache
@@ -748,6 +749,8 @@ IMergeTreeDataPart::Checksums checkDataPart(
             read_settings.local_fs_settings.direct_io_threshold = 1;
             read_settings.local_fs_settings.buffer_size = 4 * 1024 * 1024;
         }
+        if (bypass_caches)
+            read_settings.disableCaches();
 
         return checkDataPart(
             data_part,
@@ -772,6 +775,9 @@ IMergeTreeDataPart::Checksums checkDataPart(
             /// Transient error (memory limit, retryable Azure 403/timeout): rethrow so the caller retries later instead of treating the part as verified; a genuinely broken part still surfaces on retry.
             throw;
         }
+        /// The caches were not read.
+        if (bypass_caches)
+            throw;
         return drop_cache_and_check();
     }
 }

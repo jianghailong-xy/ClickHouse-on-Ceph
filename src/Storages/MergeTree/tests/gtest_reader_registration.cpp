@@ -874,6 +874,36 @@ TEST(ReaderRegistration, SessionLossRefusesQueriesCancelsAfterGraceAndReregister
 
 /// A vanished reader node while the session is alive (`scmt_reader_node_vanished`), a truncation past the applied
 /// position, and a purge (protocol 10.6, fault-injection test plan 3.5).
+/// `CHECK TABLE` reports a missing blob only while the pin protected it (work item `P5.8`).
+TEST(ReaderRegistration, PinIsProtectedWhileItsReaderNodeExists)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 tip = reference.add(harness, "i1");
+
+    TableNode node(harness, &reference, "n1", reference.at.at(tip));
+    ReaderRegistry registry([&] { return wrap(node.session()); });
+    registry.add(node.registration);
+    registry.runUpkeep();
+    auto pin = node.registration->acquireQueryPin();
+    EXPECT_TRUE(node.registration->isPinProtected(*pin));
+
+    /// The reader node is gone, and the node has not noticed it: it armed no watch and wrote nothing since.
+    harness.writer_zk->remove(harness.table_paths.reader(node.registration->readerId()));
+    EXPECT_EQ(node.registration->phase(), ReaderPhase::Serving);
+    EXPECT_FALSE(node.registration->isPinProtected(*pin));
+
+    /// A new registration does not protect the pins of the lost one.
+    node.registration->onReaderNodeVanished(node.registration->readerId());
+    EXPECT_FALSE(node.registration->isPinProtected(*pin));
+    registry.runUpkeep();
+    ASSERT_EQ(node.registration->phase(), ReaderPhase::Serving);
+    EXPECT_FALSE(node.registration->isPinProtected(*pin));
+    auto new_pin = node.registration->acquireQueryPin();
+    EXPECT_TRUE(node.registration->isPinProtected(*new_pin));
+}
+
 TEST(ReaderRegistration, VanishedNodeTruncationAndPurge)
 {
     SharedKeeperHarness harness;

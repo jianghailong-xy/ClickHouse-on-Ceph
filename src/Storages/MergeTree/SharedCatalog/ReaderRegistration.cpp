@@ -20,6 +20,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int NO_ZOOKEEPER;
     extern const int SCMT_TABLE_NOT_SERVED;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
@@ -740,6 +741,21 @@ ReaderQueryPinPtr ReaderRegistration::acquireQueryPin()
     ReaderQueryPinPtr pin(new ReaderQueryPin(weak_from_this(), id, *applied, current_generation));
     pins.emplace(id, PinEntry{.position = *applied, .generation = current_generation, .cancel_requested = false, .pin = pin});
     return pin;
+}
+
+bool ReaderRegistration::isPinProtected(const ReaderQueryPin & pin)
+{
+    String id;
+    {
+        std::lock_guard lock(mutex);
+        if (!isLive(current_phase) || pin.generation() != current_generation)
+            return false;
+        id = reader_id;
+    }
+    auto zk = get_zookeeper ? get_zookeeper() : nullptr;
+    if (!zk)
+        throw Exception(ErrorCodes::NO_ZOOKEEPER, "No Keeper connection to check the reader `{}` of `{}`", id, paths.root);
+    return readOwnReaderNode(*zk, id).has_value();
 }
 
 void ReaderRegistration::releasePin(UInt64 pin_id)
