@@ -29,11 +29,13 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MutationCommands.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <ranges>
 #include <set>
@@ -532,13 +534,46 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
         });
     };
 
+    MapWithMemoryTracking<UUID, const MergeAssignment *> assignment_of_source;
+    size_t queued_mutations = 0;
+    for (const auto & queued : queue)
+    {
+        queued_mutations += queued.assignment.type == MergeAssignmentType::Mutate;
+        for (const auto & source : queued.assignment.source_parts)
+            assignment_of_source.emplace(source, &queued.assignment);
+    }
+    bool is_scheduler_leader = false;
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        is_scheduler_leader = scheduler_election && scheduler_election->isLeader();
+    }
+    const UInt64 now_ms = timeInMilliseconds(std::chrono::system_clock::now());
+
+    /// Why `part` is not being mutated by an assignment that includes the mutation `version`; nullptr if it is.
+    const auto get_postpone_reason = [&](const CatalogPartRecord & part, UInt64 version) -> const char *
+    {
+        const auto it = assignment_of_source.find(part.part_uuid);
+        if (it == assignment_of_source.end())
+            return whyMutationIsNotAssigned(part, is_scheduler_leader, queued_mutations);
+        const MergeAssignment & assignment = *it->second;
+        if (!assignment.isClaimed())
+            return assignment.not_before_ms > now_ms ? PostponeReasons::HIT_MUTATION_BACKOFF : PostponeReasons::WAITING_FOR_WORKER;
+        if (assignment.type != MergeAssignmentType::Mutate)
+            return PostponeReasons::PART_IS_BEING_MERGED;
+        return assignment.mutation_version < version ? PostponeReasons::PART_IS_BEING_MUTATED : nullptr;
+    };
+
     for (const auto & [version, mutation] : mutations.pending)
     {
         MergeTreeMutationStatus status;
         for (const auto & [_, part] : state.activeParts())
         {
-            if (part.kind == CatalogPartKind::Regular && mutationAppliesTo(mutation, part))
-                status.parts_to_do_names.push_back(catalogPartInfoFromRecord(part).getPartNameV1());
+            if (part.kind != CatalogPartKind::Regular || !mutationAppliesTo(mutation, part))
+                continue;
+            const String part_name = catalogPartInfoFromRecord(part).getPartNameV1();
+            status.parts_to_do_names.push_back(part_name);
+            if (const char * reason = get_postpone_reason(part, version))
+                status.parts_postpone_reasons.emplace(part_name, reason);
         }
         std::ranges::sort(status.parts_to_do_names);
 
@@ -576,6 +611,26 @@ std::vector<MergeTreeMutationStatus> StorageSharedCatalogMergeTree::getMutations
         add(mutation, status);
     }
     return result;
+}
+
+const char * StorageSharedCatalogMergeTree::whyMutationIsNotAssigned(
+    const SharedCatalog::CatalogPartRecord & part, bool is_scheduler_leader, size_t queued_mutations) const
+{
+    if (!is_scheduler_leader)
+        return PostponeReasons::WAITING_FOR_SCHEDULER;
+    /// The conditions of `selectMutationAssignment` and of the scheduler round.
+    if (merger_mutator.merges_blocker.isCancelledForPartition(part.partition_id))
+        return PostponeReasons::MERGES_ARE_STOPPED;
+    if (!canEnqueueBackgroundTask())
+        return PostponeReasons::REACH_MEMORY_LIMIT;
+    const UInt64 max_source_part_size = CompactionStatistics::getMaxSourcePartBytesForMutation(*this);
+    if (max_source_part_size == 0)
+        return PostponeReasons::NO_FREE_THREADS;
+    if (part.bytes > max_source_part_size)
+        return PostponeReasons::EXCEED_MAX_PART_SIZE;
+    if (queued_mutations >= getMergeQueueLimits().max_mutations)
+        return PostponeReasons::EXCEED_MAX_QUEUED_MERGES;
+    return PostponeReasons::WAITING_FOR_SCHEDULER;
 }
 
 MergeTreeData::MutationsSnapshotPtr StorageSharedCatalogMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const

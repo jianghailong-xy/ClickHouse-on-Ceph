@@ -24,6 +24,10 @@ namespace PostponeReasons
     inline constexpr auto VERSION_NOT_VISIBLE = "Not visible by transaction version";
     inline constexpr auto PENDING_LIGHTWEIGHT_UPDATE = "Lightweight update with a lower block number is not committed yet";
     inline constexpr auto UNREGISTERED_MUTATION = "Mutation with a lower block number is not registered yet";
+    /// `SharedCatalogMergeTree`: the merge scheduler assigns parts, workers claim the assignments.
+    inline constexpr auto WAITING_FOR_WORKER = "Assigned, but no worker claimed the assignment yet";
+    inline constexpr auto WAITING_FOR_SCHEDULER = "Not assigned by the merge scheduler yet";
+    inline constexpr auto MERGES_ARE_STOPPED = "Merges are stopped on the scheduler node";
 
     /// Special key in parts_postpone_reasons map indicating the reason applies to all parts
     inline constexpr auto ALL_PARTS_KEY = "all_parts";

@@ -382,6 +382,33 @@ TEST(CatalogState, SnapshotRoundTripAndSequenceBeyondTenDigits)
     EXPECT_EQ(node_a.checksum(), node_b.checksum());
 }
 
+TEST(CatalogState, FinishedMutationsSurviveSnapshot)
+{
+    CatalogState state;
+    auto create_hdr = makeHeader(CatalogLogGroupType::CreateTable, "c0");
+    create_hdr.metadata = "CREATE TABLE t (x UInt64) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    state.applyGroup(0, create_hdr);
+
+    /// No part to mutate: the mutation is done at once.
+    auto mutation = makeHeader(CatalogLogGroupType::Mutation, "c1");
+    mutation.mutation_commands = "DELETE WHERE x = 0";
+    mutation.new_mutation_fence_version = 1;
+    state.applyGroup(1, mutation);
+    ASSERT_EQ(state.mutationStatus(2), CatalogMutationStatus::Done);
+
+    const auto restored = CatalogState::fromSnapshot(state.toSnapshotData());
+    EXPECT_EQ(restored.mutationStatus(2), CatalogMutationStatus::Done);
+    EXPECT_EQ(restored.finishedMutations(), state.finishedMutations());
+    EXPECT_EQ(restored.finishedMutations().size(), 1UL);
+
+    /// The history is not part of the shared state (protocol section 5.4).
+    auto data = state.toSnapshotData();
+    data.finished_mutations.clear();
+    const auto without_history = CatalogState::fromSnapshot(data);
+    EXPECT_TRUE(without_history.sharedStateEquals(state));
+    EXPECT_EQ(without_history.checksum(), state.checksum());
+}
+
 #ifndef DEBUG_OR_SANITIZER_BUILD
 /// `LOGICAL_ERROR` aborts in debug/sanitizer builds (`Exception.cpp`); in release builds it throws `Exception`
 /// while `CatalogState` skips the violating group identically on all nodes (design section 5.5, protocol section 5.3).
@@ -1063,6 +1090,65 @@ TEST(CatalogLogTailer, RegisteredCommitIdResolutionAndDefenseInDepthSkip)
     EXPECT_EQ(state_a.checksum(), state_b.checksum());
 }
 /// The conversion of an `ALTER` without parts to convert is done at once, and the query that waits for it must see that (`P2.11`).
+TEST(CatalogLogTailer, RecordsRemovedParts)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    auto [zk, _] = harness.newSession();
+    CatalogLogTailer tailer(harness.table_paths, [zk_ = zk]() { return zk_; });
+
+    const auto p1 = makePart("r1", "1");
+    const auto p2 = makePart("r2", "1");
+    const auto p3 = makePart("r3", "2");
+    harness.commitGroup(makeHeader(CatalogLogGroupType::AddParts, "a1"), VectorWithMemoryTracking<CatalogPartRecord>{p1, p2, p3});
+
+    const auto uuids = [](const VectorWithMemoryTracking<CatalogPartRecord> & parts)
+    {
+        SetWithMemoryTracking<UUID> result;
+        for (const auto & part : parts)
+            result.insert(part.part_uuid);
+        return result;
+    };
+    const auto commit = [&](CatalogLogHeader header)
+    {
+        tailer.recordRemovedParts(header.commit_id);
+        harness.commitGroup(header);
+        EXPECT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return uuids(tailer.takeRemovedParts(header.commit_id));
+    };
+
+    auto drop_part = makeHeader(CatalogLogGroupType::ReplaceParts, "d1");
+    drop_part.replace_kind = CatalogReplaceKind::DropPart;
+    drop_part.source_parts = {p1.part_uuid};
+    EXPECT_EQ(commit(drop_part), (SetWithMemoryTracking<UUID>{p1.part_uuid}));
+    /// Taken once.
+    EXPECT_TRUE(tailer.takeRemovedParts(drop_part.commit_id).empty());
+
+    /// `p2` is there, but the group is skipped because of the other source: nothing was removed.
+    auto skipped = makeHeader(CatalogLogGroupType::ReplaceParts, "d2");
+    skipped.replace_kind = CatalogReplaceKind::DropPart;
+    skipped.source_parts = {p2.part_uuid, makeUUID("nonexistent-part")};
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    EXPECT_TRUE(commit(skipped).empty());
+#endif
+
+    /// The parts that another node adds before the drop are removed by it too; those of another partition are not.
+    const auto p4 = makePart("r4", "1");
+    harness.commitGroup(makeHeader(CatalogLogGroupType::AddParts, "a2"), VectorWithMemoryTracking<CatalogPartRecord>{p4});
+    auto drop_partition = makeHeader(CatalogLogGroupType::DropRange, "d3");
+    drop_partition.fence_versions = {{"1", 1}};
+    EXPECT_EQ(commit(drop_partition), (SetWithMemoryTracking<UUID>{p2.part_uuid, p4.part_uuid}));
+
+    /// The commit of another node is not recorded.
+    auto other = makeHeader(CatalogLogGroupType::ReplaceParts, "d4");
+    other.replace_kind = CatalogReplaceKind::DropPart;
+    other.source_parts = {p3.part_uuid};
+    harness.commitGroup(other);
+    EXPECT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+    EXPECT_TRUE(tailer.takeRemovedParts(other.commit_id).empty());
+    EXPECT_TRUE(tailer.stateSnapshot().activeParts().empty());
+}
+
 TEST(CatalogState, ConversionWithoutParts)
 {
     CatalogState state;

@@ -129,6 +129,12 @@ public:
     /// Returns the applied group end position if a valid group with `commit_id` was applied since registration.
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
 
+    /// Records the parts that the group of the commit `commit_id` removes (`CatalogState::activePartsRemovedBy`), for
+    /// `system.part_log` of the node that commits (work item `P6.1`). Must be called before the commit is sent.
+    void recordRemovedParts(const UUID & commit_id);
+    /// Stops recording and returns the parts; none if the group was not applied since `recordRemovedParts`.
+    VectorWithMemoryTracking<CatalogPartRecord> takeRemovedParts(const UUID & commit_id);
+
     CatalogState stateSnapshot() const;
     /// The pending and the remembered finished mutations, read together, without copying the parts (work item `P2.6`).
     struct Mutations
@@ -196,6 +202,8 @@ private:
     std::optional<CatalogDroppedRecord> latest_dropped;
     /// Value is `std::nullopt` while registered and not yet observed, or the applied group's end position.
     MapWithMemoryTracking<UUID, std::optional<UInt64>> registered_commits;
+    /// By `commit_id` (`recordRemovedParts`).
+    MapWithMemoryTracking<UUID, VectorWithMemoryTracking<CatalogPartRecord>> recorded_removals;
     int fatal_error_code = 0;
     String fatal_error_message;
     UInt64 session_reestablishments = 0;

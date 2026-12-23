@@ -162,6 +162,9 @@ struct CatalogSnapshotData
     MapWithMemoryTracking<UUID, CatalogPartRecord> detached_parts;
     MapWithMemoryTracking<UInt64, CatalogPendingMutation> pending_mutations;
     MapWithMemoryTracking<UUID, CatalogRemovedPart> pending_removals;
+    /// The history of `system.mutations` (work item `P6.1`): without it, a node that starts from a snapshot would not know
+    /// the mutations that finished in the truncated part of the log. Not part of the shared state.
+    MapWithMemoryTracking<UInt64, CatalogFinishedMutation> finished_mutations;
 
     bool operator==(const CatalogSnapshotData &) const = default;
 };
@@ -211,6 +214,9 @@ public:
 
     const MapWithMemoryTracking<UUID, CatalogPartRecord> & activeParts() const { return active_parts; }
     const MapWithMemoryTracking<UUID, CatalogPartRecord> & detachedParts() const { return detached_parts; }
+    /// The active parts that the group `header` at `header_sequence`, applied to this state, removes from the catalog: the
+    /// sources of a `REPLACE_PARTS` group, or the parts covered by a `DROP_RANGE` group. Empty for the other types.
+    VectorWithMemoryTracking<CatalogPartRecord> activePartsRemovedBy(UInt64 header_sequence, const CatalogLogHeader & header) const;
     const CatalogPartRecord * findActivePart(const UUID & part_uuid) const;
     const CatalogPartRecord * findDetachedPart(const UUID & part_uuid) const;
     bool isPartKnown(const UUID & part_uuid) const { return known_part_uuids.contains(part_uuid); }
@@ -222,8 +228,8 @@ public:
     const MapWithMemoryTracking<String, UInt64> & patchFences() const { return patch_fences; }
 
     const MapWithMemoryTracking<UInt64, CatalogPendingMutation> & pendingMutations() const { return pending_mutations; }
-    /// The last `MAX_FINISHED_MUTATIONS` mutations that finished while this node applied the log, by version. Diagnostic:
-    /// it is neither part of the shared state (protocol section 5.4) nor of a snapshot.
+    /// The last `MAX_FINISHED_MUTATIONS` mutations that finished, by version. They come from the log and from the snapshot
+    /// the state was loaded from, so they survive a restart. Diagnostic: not part of the shared state (protocol section 5.4).
     const MapWithMemoryTracking<UInt64, CatalogFinishedMutation> & finishedMutations() const { return finished_mutations; }
     CatalogMutationStatus mutationStatus(UInt64 version) const;
     static constexpr size_t MAX_FINISHED_MUTATIONS = 100;
