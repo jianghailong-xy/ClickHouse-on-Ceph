@@ -73,7 +73,7 @@ the entries created by one `multi` under `T/log` get consecutive sequence number
 | K10 Keeper time | not used: only hygiene depends on it (owner liveness, `old_parts_lifetime`, `orphan_grace`), and GC may act at any time instead (part 2) |
 | K11 ephemeral nodes | reader nodes and leader candidates belong to the session that created them and vanish when the server closes it; a registration or candidate create applied after its session closed creates a node that the session's next expiry removes (readers: part 2; candidates: part 3) |
 | K12 no order between sessions | a request of a lost connection stays in flight and may be applied after anything the client does later |
-| K13 `czxid` order | the creation stamp of a node is the log length at that point, which grows in Raft order; `M-DEDUP-CLEAR` compares it with the sequence number of the drop's header |
+| K13 `czxid` order | the creation stamp of a node is the log length at that point, which grows in Raft order; `M-DEDUP-CLEAR` compares it with the sequence number of the drop's header, or with the first basis of a detach |
 
 ### Log, groups, applied state
 
@@ -103,7 +103,7 @@ failure means to the committer.
 | `M-INSERT` | 7.1 | one part per element of the request, one deduplication hash per sub-insert (asynchronous inserts have several); the reactions to a duplicate (filter and retry with the same blobset, or `M-ABANDON-OWN`), a layout conflict, an unknown outcome |
 | `M-MERGE` | 7.2 | `MERGE` results (contiguous sources, the merge predicate of design 8.2 and 9.3, patches applied as upstream), `MUTATE` results (reusing the source's blobsets, the `R` of 7.2), and merges of patch parts (only through assignments), from any applied state, with the check of every applied patch part; part 3 adds the assignment removal of a worker's commit and `SCHED-FENCE` of the interim path and of the local executor |
 | `M-PART-DROP` | 7.3 | `DROP PART` of a regular part, and removal of an obsolete patch part; by a worker, the parts of a `TTL` or `DROP_PATCHES` assignment, or the sources of a TTL merge that is left without rows, together with the assignment |
-| `M-DETACH` | 7.4 | `DETACH PART` and `DETACH PARTITION`, with the validation of I-PATCH and the patch fence bump |
+| `M-DETACH` | 7.4 | `DETACH PART` and `DETACH PARTITION`, with the validation of I-PATCH and the patch fence bump; after a conflict, `DETACH PARTITION` chooses again among the parts with a lowest block number of at most `2 · P0`, `P0` being its first basis |
 | `M-DROP-DETACHED` | 7.5 | one detached part |
 | `M-ATTACH-DETACHED` | 7.6 | one detached part, with the rule on the last conversion layout |
 | `M-DROP-RANGE` | 7.7 | `DROP PARTITION` (fence `create` + `set v0`, or `set vN`) and `TRUNCATE` (`table_fence`), followed by `M-DEDUP-CLEAR` |
@@ -113,7 +113,7 @@ failure means to the committer.
 | `M-PATCH` | 7.11 | one patch part per touched partition at `P` = the tip after `sync`, targeting the rows active at `P` |
 | `M-INTENT` | 8.2 | applied atomically before the commit; a lost one is the adversary `lostIntent` (part 2) |
 | `M-ABANDON-OWN` | 8.3 | after a definitive failure, a duplicate with nothing left, a recomputed lightweight update; with its own outcome resolution |
-| `M-DEDUP-CLEAR` | 11.6 | after `M-DROP-RANGE` and `DETACH PARTITION`: removes the hashes created before the drop's header |
+| `M-DEDUP-CLEAR` | 11.6 | after `M-DROP-RANGE`: removes the hashes created before the drop's header; after `DETACH PARTITION`: those created up to its first basis |
 | `M-TABLE-CREATE` | 11.4 | the initial state (part 3: also as a write, below) |
 
 ### Committers and outcome resolution
@@ -417,7 +417,7 @@ are disjoint, no `multi` spans both, and one GC process serves both.
 | `InvPatchOrder` | in a base partition, a lightweight update committed after another one has `P` at or after the end of the other's group | derived property of 7.11 |
 | `InvRows` | every row is in exactly one active (or detached) part, and the mutations, conversions, and lightweight updates it has, or will get from the pending mutations and active patch parts above its part's data version, are exactly those it is owed by the meaning of the groups in log order | design 10 (no lost rows, no duplicated rows), I-MUT, I-PATCH, design 9.3 |
 | `InvLayout` | no active part misses a conversion: a part written under an older layout than a committed conversion still has that conversion pending | I-LAYOUT |
-| `InvDedup` | two inserts of the same sub-insert hash into a partition are both in the log only if a range drop or a detach of that partition lies between them, or (part 3) `M-DEDUP-CLEANUP` removed the hash between them | design 5.11, 11.6 |
+| `InvDedup` | two inserts of the same sub-insert hash into a partition are both in the log only if a range drop of that partition, or a detach whose first basis is not before the first insert, lies between them, or (part 3) `M-DEDUP-CLEANUP` removed the hash between them | design 5.11, 11.6 |
 | `InvR1R2` | `refs` exists exactly while its blobset is `writing` or `committed`; every active or detached part references only committed blobsets, and its references exist; so does every part record that GC has not collected yet | R1, R2 |
 | `InvBlobsets` | the blobset state machine of 8.1: `writing` at version 0, `committed` and `abandoned` at 1, `deleting` at 2; a writing blobset has its attempt entry, an attempt entry belongs to a writing or abandoned blobset, every reference is to a committed blobset | 8.1, R3, design 10 (no reference added to a `deleting` or `abandoned` blobset) |
 | `InvNoCommitAfterAbandon` | no part in the log reads a blobset that is writing or abandoned, whichever order a commit and an abandonment were tried in | I-BS1, design 10 |
@@ -512,7 +512,8 @@ point.
 - An assignment of a `MUTATE` does not name the patch parts that the mutation applies, as in the implementation: the check
   of `mutation_fence` in `M-PATCH` and the `v0` of the source protect it.
 - Not modelled because they add no new `multi` or check: an insert block above `max_parts_per_commit` (several
-  `M-INSERT`s, each modelled), `DETACH PARTITION` above it (several `M-DETACH`s), TTL (rows
+  `M-INSERT`s, each modelled), `DETACH PARTITION`, `ATTACH PARTITION`, and `DROP DETACHED PARTITION` above it or of several parts
+  (several `multi`s, each modelled), `DETACH PARTITION ALL` (the detaches of its partitions), TTL (rows
   expiring in a merge; the commits of TTL drops and of TTL merges without rows are modelled), the asynchronous insert rewritten after a layout conflict (a new insert).
 - Rows are abstract: an `UPDATE` touches every row of the partition, a mutation every row of its partitions; values
   are the sets of operations applied, ordered by version, which is how both the reference and the parts order them.
@@ -1042,7 +1043,7 @@ Every Keeper write of the catalog goes through `CatalogKeeper.h` (`catalogTryMul
 (`src/Storages/MergeTree/SharedCatalog/CatalogWriteId.h`). The tables below have every `CatalogWriteId`, where it is issued
 (files in `src/Storages/MergeTree/SharedCatalog/` unless a path is given), and the action of `SCMT.tla` that applies its
 operation list, with the fragment that builds the list in parentheses. "Backup" means that `SCMTBackup.tla` models the
-write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-23.
+write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-24.
 
 Commits. A client of the model sends the operation list (`StartPlain`, `StartBlob`, `StartMerge`, `WorkerCommit`), Keeper
 applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reissue` are the unknown outcome:
@@ -1053,7 +1054,10 @@ applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reiss
 | `M-MERGE` | `MergeCommit::run` | `WorkerCommit`, `StartMerge` (`MergeOps`; results `MergeRes`, `MutateRes`, `PatchMergeRes`) | `assign`, `assign_local`, `mutation`, `patch_merge`, `patch_mutate`, `patch_sides` |
 | `M-PART-DROP` | `DropCommit::run` | `StartPlain` (`DropPartOps`) for `DROP PART`; `WorkerCommit` (`DropPartsOps`) for the assignments `TTL` and `DROP_PATCHES` and for a TTL merge without rows | `drop`, `assign_drop`, `assign_empty`, `patch_merge` |
 | `M-DROP-RANGE` | `DropCommit::run` | `StartPlain` (`DropRangeOps`) | `drop`, `truncate` |
-| `M-DEDUP-CLEAR` | `DropCommit::clearDeduplication` | `DedupClear` | `drop`, `dedup` |
+| `M-DEDUP-CLEAR` | `clearDeduplication`, `clearDeduplicationUpTo` (`DropCommit.cpp`) | `DedupClear` | `drop`, `dedup`, `detach_dedup` |
+| `M-DETACH` | `DetachCommit::run` | `StartPlain` (`DetachOps`), `DetachAgain` | `detach`, `detach_dedup`, `gc_detach` |
+| `M-DROP-DETACHED` | `DetachCommit::run` | `StartPlain` (`DropDetOps`) | `detached` |
+| `M-ATTACH-DETACHED` | `DetachCommit::run` | `StartPlain` (`AttachOps`) | `detached`, `gc_detach` |
 | `M-MUTATION` | `MutationCommit::run` | `StartPlain` (`MutOps`) | `mutation`, `kill` |
 | `M-KILL-MUTATION` | `commitKillMutation` (`MutationCommit.cpp`) | `StartPlain` (`KillOps`) | `kill`, `patch_mutate` |
 | `M-ALTER` | `AlterCommit::run` | `StartPlain` (`AlterOps`) | `alter`, `layout` |
@@ -1108,11 +1112,10 @@ Nodes, leaders, assignments, and tables:
 | `M-BUCKET-MAP` | `commitBucketMap` | `StartPlain` (`BmapOps`) | `bucket_map` |
 | `M-BUCKET-MAP-SHARED-CREATE` | `ensureSharedBucketMap` (`BucketMap.cpp`) | not modelled: two single `create`s, no `multi`. `ZNODEEXISTS` means done, the node is never removed, and whoever creates it writes the same map for the same number of buckets | |
 
-Ten writes have a `CatalogWriteId` but no code yet. The model has them:
+Seven writes have a `CatalogWriteId` but no code yet. The model has them:
 
 | Write | Model | Plan item |
 |-------|-------|-----------|
-| `M-DETACH`, `M-DROP-DETACHED`, `M-ATTACH-DETACHED` | `StartPlain` (`DetachOps`, `DropDetOps`, `AttachOps`) | `P5.3` |
 | `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OpCommit` | `P5.4` |
 | `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE` | `GCSnapshot`; `GCTruncList`, `GCTruncWrite` | `P1.17` |
 | `M-GC-LATCH`, `M-GC-ORPHAN-RECHECK` | `GCRoundStart` (`LatchOps`); `GCOrphanList`, `GCOrphanCheck`, `GCOrphanDelete` | `P1.16` |
@@ -1125,8 +1128,8 @@ the parent of the shared maps. Two more are only sent by failpoints of tests (`I
 `scmt_reader_node_vanished`).
 
 The late copy of a `multi` (K12) is the adversary `ConnLoss` of the model. In the implementation, the failpoints
-`scmt_m_<write>_late` of `merge`, `patch`, `drop_range`, `part_drop`, `mutation`, `alter`, `restore_attach`, and `attach_copy`
-hold back the first `multi` of the commit and send it after the outcome was resolved. A late copy that applies is a
+`scmt_m_<write>_late` of `merge`, `patch`, `drop_range`, `part_drop`, `detach`, `drop_detached`, `attach_detached`, `mutation`,
+`alter`, `restore_attach`, and `attach_copy` hold back the first `multi` of the commit and send it after the outcome was resolved. A late copy that applies is a
 `LOGICAL_ERROR`, the counterpart of `InvExactlyOnce`.
 
 The model's `M-NODE-START` is one step, so its lost response is not represented: the code resolves it by the process
