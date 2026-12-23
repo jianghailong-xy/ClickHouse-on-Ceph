@@ -39,10 +39,10 @@ function active_parts()
     q "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_check_merges' AND active ORDER BY name"
 }
 
-# The files of the parts, without the manifests and the journals.
+# The files of the parts, in directories named by a UUID; without the manifests, the journals, and the access check of the disk.
 function data_files()
 {
-    find "$disk_path" -type f ! -path '*/scmt/*' | wc -l
+    find "$disk_path" -type f -path "${disk_path}*-*-*-*-*/*" ! -path "${disk_path}scmt/*" | wc -l
 }
 
 # A server that restarted moments ago is not the GC leader until the session of its previous process expires.
