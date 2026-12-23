@@ -1,0 +1,19 @@
+-- the database is detached when its replica is removed, and attached again
+5
+attached	['database','replicated']	live
+replica removed	['database']	live
+SCMT_TABLE_NOT_SERVED
+The database of the table is not attached to catalog
+attached again	['database']	live
+-- the database is restored, and its tables serve again
+restored	['database','replicated']	live
+5
+-- the replica of the database is removed while the table is active, as after the loss of the Keeper session
+replica removed	['database']	live
+8
+active table	['database']	live
+restored	['database','replicated']	live
+database dropped	['database']	live
+-- the other database drops its table
+8
+dropped by the last owner	[]	dropped
