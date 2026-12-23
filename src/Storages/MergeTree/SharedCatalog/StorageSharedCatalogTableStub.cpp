@@ -3,6 +3,8 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
@@ -148,10 +150,11 @@ void StorageSharedCatalogTableStub::markDroppedInCatalog(const String & entry) c
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogTableStub::markDroppedInCatalog");
     const auto node = CatalogNode::get(getContext());
     node->checkNotZombie();
-    TableLifecycle::markDropped(
+    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    CatalogAttachments::dropAttachmentAndMarkDropped(
         makeCatalogZooKeeperGetter(node, getContext(), "StorageSharedCatalogTableStub::markDroppedInCatalog", log),
-        CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), entry,
-        getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
+        CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), CatalogAttachments::databaseOwner(*database), entry,
+        /*allow_legacy=*/ true, getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
 }
 
 void StorageSharedCatalogTableStub::undropInCatalog() const
@@ -163,6 +166,11 @@ void StorageSharedCatalogTableStub::undropInCatalog() const
     TableLifecycle::markUndropped(
         makeCatalogZooKeeperGetter(node, getContext(), "StorageSharedCatalogTableStub::undropInCatalog", log),
         CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), /*entry=*/ "",
+        getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
+    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    CatalogAttachments::registerAttachment(
+        makeCatalogZooKeeperGetter(node, getContext(), "StorageSharedCatalogTableStub::undropInCatalog", log),
+        CatalogTablePaths(CatalogPaths::tablePath(node->root(), getStorageID().uuid)), CatalogAttachments::databaseOwner(*database),
         getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log);
 }
 

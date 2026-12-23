@@ -584,6 +584,7 @@ struct SharedKeeperHarness
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.patchFences(), "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.dedup(), "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.readers(), "", zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(table_paths.root + "/attachments", "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_paths.ops(), "", zkutil::CreateMode::Persistent));
         for (auto & request : bucketMapCreateRequests(catalog_root, table_paths, bucket_count, shared_bucket_map))
             ops.emplace_back(std::move(request));

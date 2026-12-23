@@ -1124,16 +1124,36 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     database's Keeper cluster or on an auxiliary one (section 6).
 - UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
   dictionaries are created by DDL in `Replicated` databases.
-- `DROP TABLE` marks the table dropped in Keeper (`tables/<uuid>/dropped`, tagged with the database log entry, so
-  that a replica that executes an older `DROP` or `UNDROP` entry late does not undo a newer one). Only `DROP TABLE`
-  marks it, from `InterpreterDropQuery` before the table is shut down: executed from a DDL entry of a `Replicated`
-  database, or in a database without a DDL log (with an empty entry, which never replaces a tagged one). A drop local
-  to one replica, `DROP DATABASE` of a `Replicated` database or the recovery of a lost replica, never writes it: other
-  replicas still serve the table. `TRUNCATE` of the table is not replicated through the DDL log: the replica that
-  runs it truncates the shared catalog once, and a replica that executed the entry later would drop the parts
-  inserted after it. Neither are mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, `DELETE`, `P2.6`): each
-  replica would commit the mutation again, and `UPDATE a = a + 1` would be applied once per replica. After
-  `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
+- **Catalog attachments and drop ownership.** `T/attachments/<owner>` is a persistent record of each logical database
+  that has the table attached. All replicas of one `Replicated` database share the owner derived from its Keeper name
+  and path; another database has a different owner. Creating or activating a table registers its owner, including while
+  its server is offline later. The ephemeral `T/readers` registry keeps its existing role in the GC horizon protocol;
+  it does not prove that no offline attachment exists. Registration, owner removal, and the decision that no owner
+  remains serialize through the data version of `T/attachments` and the state of `T/dropped`, so an attachment cannot
+  race a last-user drop into purging a live catalog. An owner that cannot be matched to the database metadata fails
+  closed and keeps the catalog live. A `RENAME TABLE` or `EXCHANGE TABLES` between databases transfers the owner in
+  one `multi`, creating the destination before removing the source, so a concurrent last-user drop cannot use a moment
+  without an owner. Recovery of a lost replica instead drops a shared table locally, without moving it to the
+  broken-tables database; the replicated database's shared owner remains. Catalogs created before the attachment
+  registry have no `T/attachments`: an automatic last-replica database drop leaves them live, because their complete
+  set of owners is unknown.
+- `DROP TABLE` removes the database's attachment and marks the table dropped in Keeper (`tables/<uuid>/dropped`) only
+  when no other attachment remains. The state is tagged with the database log entry, so that a replica that executes an
+  older `DROP` or `UNDROP` entry late does not undo a newer one. `InterpreterDropQuery` does this before the table is
+  shut down: executed from a DDL entry of a `Replicated` database, or in a database without a DDL log (with an empty
+  entry, which never replaces a tagged one). A drop local to one replica that is not the last, or the recovery of a lost
+  replica, never writes the drop state and never removes the shared attachment. When the last replica of a `Replicated`
+  database is dropped, `DatabaseReplicated::drop` and `dropReplica` collect the UUIDs of its `SharedCatalogMergeTree`
+  stubs from `<zookeeper_path>/metadata`, atomically set the database root to `DROPPED` and remove its last `replicas`
+  node, then remove the database's attachment from each catalog and mark only catalogs with no other attachment dropped.
+  The tombstone prevents another database from being created at that Keeper path while cleanup is incomplete. A later
+  `SYSTEM DROP DATABASE REPLICA` repeats the catalog cleanup and recursive removal without requiring the original
+  replica node. Thus another database that has the same catalog by UUID keeps it live, even while that database's server
+  is stopped. `TRUNCATE` of the table is not replicated through
+  the DDL log: the replica that runs it truncates the shared catalog once, and a replica that executed the entry later
+  would drop the parts inserted after it. Neither are mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, `DELETE`,
+  `P2.6`): each replica would commit the mutation again, and `UPDATE a = a + 1` would be applied once per replica.
+  After `database_atomic_delay_before_drop_table_sec`, GC moves the table to `purging` (after which `UNDROP` fails),
   publishes a final snapshot at the log tip, removes the table's log (from then on no lagging node can commit into
   it or pin it for a multi-step operation, which checks the log, section 5.7), abandons its operations, then the
   records and references of all its parts (R2), which frees blobsets not shared with other tables, then the table's
@@ -1754,6 +1774,34 @@ Status and evidence of each: plan section 7, "Decision record".
   `06337_scmt_mutations_postpone_reasons`; the gtests `CatalogState.FinishedMutationsSurviveSnapshot` and
   `CatalogLogTailer.RecordsRemovedParts`.
 
+### Changes in the `P1.19` follow-up (drop of the last database replica, 2026-12-23)
+
+- **Persistent attachment owners close the catalog leak without reviving the `P1.19` hazard.** New catalogs have a
+  `T/attachments` registry with one persistent owner per logical database. Replicas of a `Replicated` database share an
+  owner derived from its Keeper name and path; a columnless `CREATE` of the same table UUID in another database registers
+  a different owner. Registrations survive server shutdown, unlike reader nodes, whose GC-horizon semantics are unchanged.
+- **The last user owns `M-TABLE-DROP`.** `DROP TABLE` removes its database's owner before deciding whether to mark the
+  catalog. The last `DROP DATABASE` replica, and the last removal through `dropReplica`, collect the table UUIDs from the
+  database's Keeper stubs before deleting the subtree and do the same. A catalog with another owner stays live, including
+  when that owner's server is stopped. A same-value `set` of `T/attachments` serializes owner changes, while a check of
+  `T/dropped` prevents a new attachment after the final drop. Existing entry ordering, commit checks, fences, R1 and the GC
+  horizon protocol are unchanged. Legacy catalogs without the registry are not marked by automatic database-drop cleanup.
+- **Owners follow table transfers.** `RENAME TABLE` and `EXCHANGE TABLES` between databases move the attachment in one
+  `multi`, with no ownerless interval. The same rule applies to `recoverLostReplica`: it drops a shared table locally,
+  so no broken-tables owner replaces the replicated database's owner. Last-replica cleanup writes a database tombstone
+  before dropping catalogs, which makes `SYSTEM DROP DATABASE REPLICA` repeatable and prevents same-path recreation
+  from being mistaken for the old owner. Legacy catalogs still leak because their complete owner set is unknown.
+- **Model and failure coverage.** `SCMT.tla` now models registration, removal and final-owner drops, with
+  `InvAttachments` and mutants that remove the attachment version and drop-state checks. Integration covers rename and
+  exchange with a restart, injected failure after the last `replicas` removal and its retry, offline second attachments,
+  and recovery. The columnless attachment checks compare the stub and full statement, force a catalog definition read,
+  and insert through the second attachment. `06335_scmt_attachment_rename` failed before the owner-move fix.
+- **Verification.** `test_drop_last_database_replica` checks a non-last replica drop, the final `T/dropped` mark and GC
+  purge. `test_drop_last_database_replica_with_another_attachment` stops the server of a second `Replicated` attachment
+  before the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment
+  still reads its rows after restart. `CatalogAttachments` covers owner registration, removal, moves and legacy
+  fail-closed behavior.
+
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 
 - **1,179 tests left the allow-list**, and the phases `P2.6`, `P2.7`, and `P2.8` are gone. The run of the whole suite found 86
@@ -2364,10 +2412,10 @@ Status and evidence of each: plan section 7, "Decision record".
 - **`recoverLostReplica`** matches the tables by UUID and drops a table that left the database on the replica alone
   (section 5.12).
 - **Tests.** Stateless `06002_scmt_replicated_database`: the stub in Keeper, `SHOW CREATE TABLE`, `system.columns`,
-  the dependencies of a table with `dictGet` loaded from the cache, a columnless `CREATE` by UUID in another database
-  (reads the catalog once), `TRUNCATE`, `DROP TABLE` tagged with its entry, `DROP DATABASE` leaving the catalog live.
-  Integration `test_scmt_replicated_database`: a new replica, lost-replica recovery that keeps the catalog of a table
-  that left the database live through a GC round, and a restart without Keeper.
+  the dependencies of a table with `dictGet` loaded from the cache, `TRUNCATE`, and `DROP TABLE` tagged with its entry.
+  Integration `test_scmt_replicated_database`: a columnless `CREATE` by UUID in another database (reads the catalog once),
+  `DROP DATABASE` leaving the catalog live while another database has it attached, a new replica, lost-replica recovery
+  that keeps the catalog of a table that left the database live through a GC round, and a restart without Keeper.
 - Not done here: the catalog of a table whose `Replicated` database is dropped on its last replica stays live (no
   node knows it is the last); `ALTER` must rewrite the definition in `T/metadata` and the cache, and re-register the
   dependencies (`P2.7`); the replication of `DELETE`, `UPDATE`, and `ALTER` of these tables (`P2.6`, `P2.7`);
