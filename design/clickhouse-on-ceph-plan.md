@@ -336,7 +336,8 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P5.4 | `ATTACH` / `REPLACE PARTITION FROM` as multi-step operations; copy across tenants and Keeper clusters | `MultiStepOperation.*` | P1.20, P5.3 | M, 2.5 | `sql`, failpoints |
 | P5.5 | `BACKUP` / `RESTORE`: copying backup first, then in-place with `backup-<id>` references; database backup carries the full statement. As done: in-place is the `BACKUP` setting `shared_catalog_in_place`, deleted with `SYSTEM DROP SCMT BACKUP`; a restored table always has a new catalog; unapplied patch parts and unfinished conversions of an `ALTER` are refused | `src/Backups/`, `MultiStepOperation.*`, `DatabaseReplicated.cpp` | P1.20, P2.7 | L, 4 | `sql` / `sh` with a `local_blob_storage` backup destination |
 | P5.6 | Global snapshot reads: `added_at` / `removed_at` per part, retention until `gc_horizon`, visibility filter, `scmt_snapshot_reads` | `CatalogState.*`, `StorageSharedCatalogMergeTree.cpp` | P4.4 (for multi-shard), P2 exit | L, 3 | `sql`, `integration` case in `P4.7` module |
-| P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out, including the gaps of phase `P5.7` found by `P2.11` | allow-list | P5.1–P5.5 | S, 1 | suite run |
+| P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out, including the gaps of phase `P5.7` found by `P2.11` | allow-list | P5.1–P5.5, P5.8 | S, 1 | suite run |
+| P5.8 | `CHECK TABLE`: the parts of one pinned catalog state against their manifests and checksums, read-only; a damaged or missing blob is a failed part, an error of the access an exception. As done: also `CHECK ALL TABLES` and the parts of buckets the node does not serve; tests `06338`–`06340` | `StorageSharedCatalogMergeTreeCheck.cpp`, `checkDataPart.*` | P2.11 | S, 1 | `sql` / `sh` with damaged blobs, failpoints |
 
 ### P6
 

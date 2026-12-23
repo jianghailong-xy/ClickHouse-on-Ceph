@@ -1,0 +1,74 @@
+-- healthy
+  partition 1: passed
+  partition 2: passed
+-- a changed byte of a data file
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a truncated data file
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- an empty data file
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a missing data file
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a missing file without checksum
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a changed file without checksum
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a changed byte of a projection
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a missing file of a projection
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a changed manifest
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a missing manifest
+  partition 1: failed
+  partition 2: passed
+0
+1
+-- a truncated data file, and an error of the access when it is read: S3 refuses a range after the end of an object
+has 100 bytes in the object storage
+-- a part that the node cannot load: the check names it
+  partition 1: failed
+  partition 2: passed
+1
+1	1000	499500
+2	1000	499500
+-- an error of the access is an exception, and the data is healthy
+(POCO_EXCEPTION)
+(ABORTED)
+(KEEPER_EXCEPTION)
+(ABORTED)
+(ABORTED)
+(POCO_EXCEPTION)
+(ABORTED)
+(KEEPER_EXCEPTION)
+(ABORTED)
+(ABORTED)
+1
+-- violations of the catalog invariants

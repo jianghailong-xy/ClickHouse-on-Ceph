@@ -220,6 +220,11 @@ public:
     /// after a session loss until the node registered again, or when the table stopped.
     ReaderQueryPinPtr acquireQueryPin();
 
+    /// Whether `pin` still keeps garbage collection from its position: the registration it was taken under is in place, and its
+    /// reader node exists in Keeper after `sync`. `CHECK TABLE` asks before it reports a missing blob (work item `P5.8`): without
+    /// the reader node, the blob may have been collected. Throws if Keeper does not answer.
+    bool isPinProtected(const ReaderQueryPin & pin);
+
     /// Upkeep, called by the node's `ReaderRegistry` thread: detects a lost session, cancels the pins of lost
     /// registrations whose grace expired, and registers again when an attempt is due. Never blocks on a backoff.
     /// Returns the time until the next due action, or nullopt if nothing is scheduled.

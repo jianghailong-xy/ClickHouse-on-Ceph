@@ -255,6 +255,12 @@ public:
 
     CursorPromotersMap buildPromoters() override;
 
+    /// `CHECK TABLE` (work item `P5.8`, design section 5.13), in `StorageSharedCatalogMergeTreeCheck.cpp`. It checks the active
+    /// parts of the catalog state at the tip of the log, of every bucket, under a query pin that lasts as long as the tasks, and
+    /// only reads. Damaged or missing data is a failed part, any other error an exception.
+    DataValidationTasksPtr getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context) override;
+    std::optional<CheckResult> checkDataNext(DataValidationTasksPtr & check_task_list) override;
+
     /// `M-TABLE-DROP` (work items `P1.15`, `P1.19`; protocol section 11.4): removes this database's persistent
     /// attachment and marks `T/dropped` `dropped` only if no other attachment remains. The state is tagged with the
     /// DDL entry `query-<seq>` of a `Replicated` database, or untagged (`entry` empty) for a database without a DDL
@@ -342,6 +348,15 @@ private:
     /// under `working_set_mutex`.
     bool bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map);
     void removeOutdatedPartsAfterSync();
+
+    struct CheckTasks;
+    /// Throws an error that says nothing about the data of the part, so that `CHECK TABLE` does not report it as a failed part.
+    [[noreturn]] void rethrowErrorOfAccess(std::exception_ptr error, const String & part_name) const;
+
+    /// Pins the applied position for a query, which is cancelled if the pin outlives a session loss by
+    /// `session_loss_query_grace`. Throws `TABLE_IS_READ_ONLY` if the table is not started, and the retryable
+    /// `SCMT_TABLE_NOT_SERVED` while it is not served.
+    std::shared_ptr<SharedCatalog::ReaderQueryPin> acquireQueryPin(const ContextPtr & query_context) const;
 
     /// The applied state after `sync` and applying the log to its tip. Throws `TABLE_IS_READ_ONLY` if the applier stopped.
     SharedCatalog::CatalogState catalogStateAtTip() const;
@@ -526,6 +541,9 @@ private:
     PendingMutationsPtr parsePendingMutations(const SharedCatalog::CatalogState & state) const;
     /// `mutations` and those pending now.
     PendingMutationsPtr withCurrentPendingMutations(const PendingMutationsPtr & mutations) const;
+    /// Takes the metadata of `state` into use, if it is not yet, before parts of the state are loaded. Returns the mutations
+    /// pending in the state. Called under `working_set_mutex`.
+    PendingMutationsPtr useMetadataOfState(const SharedCatalog::CatalogState & state);
     MutationCommandsConstPtr parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const;
 
     /// One attempt of a lightweight update at the applied position. Returns why it has to be computed again, or an empty

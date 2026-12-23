@@ -147,8 +147,9 @@ public:
             /// shutdown `ABORTED` this catch was originally added for: nothing was read, so reporting a
             /// failed check would certify that the data is broken - which is what a monitoring query
             /// reads out of `check_query_single_value_result = 1` - on a replica that merely lost its
-            /// Keeper session. `isRetryableException` treats `ABORTED` as retryable.
-            if (isRetryableException(std::current_exception()))
+            /// Keeper session. `isRetryableException` treats `ABORTED` as retryable. The cancellation of the query, which can
+            /// surface from inside a read, says nothing about the data either.
+            if (isRetryableException(std::current_exception()) || isQueryCancellation(std::current_exception()))
                 throw;
 
             is_finished = true;
