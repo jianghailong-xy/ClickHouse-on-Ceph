@@ -43,7 +43,7 @@ using Violations = VectorWithMemoryTracking<CatalogViolation>;
 /// section 4.3).
 constexpr std::string_view TABLE_CHILDREN[] = {
     "metadata", "layout_version", "mutation_fence", "table_fence", "log", "snapshot", "gc_horizon", "parts", "fences",
-    "patch_fences", "dedup", "readers", "ops", "bucket_map", "merges", "leaders", "dropped",
+    "patch_fences", "dedup", "readers", "attachments", "ops", "bucket_map", "merges", "leaders", "dropped",
 };
 
 String blobsetStateName(BlobsetState state)

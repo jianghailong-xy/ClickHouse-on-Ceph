@@ -7,9 +7,9 @@ MCW == [c \in MCClients |->
     CASE c = "cr1" -> [t |-> "create", tb |-> "t2"]
       [] c = "cr2" -> [t |-> "create", tb |-> "t2"]
       [] c = "i1" -> [t |-> "insert", parts |-> << [q |-> "q1", subs |-> {"a"}] >>, tb |-> "t2"]
-      [] c = "dr1" -> [t |-> "tdrop", tb |-> "t2", e |-> 1]
+      [] c = "dr1" -> [t |-> "tdrop", tb |-> "t2", e |-> 1, owner |-> "db"]
       [] c = "ud" -> [t |-> "tundrop", tb |-> "t2", e |-> 2, after |-> "dr1"]
-      [] c = "dr2" -> [t |-> "tdrop", tb |-> "t2", e |-> 1]]
+      [] c = "dr2" -> [t |-> "tdrop", tb |-> "t2", e |-> 1, owner |-> "db"]]
 MCBugs == {"DROP_IGNORES_ENTRY"}
 MCReaders == {}
 MCOps == {}

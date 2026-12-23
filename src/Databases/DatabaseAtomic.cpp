@@ -15,9 +15,14 @@
 #include <Interpreters/Context.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageTimeSeries.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
 #include <base/isSharedPtrUnique.h>
 #include <Common/PoolId.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/atomicRename.h>
 #include <Common/logger_useful.h>
 #include <Common/AsyncLoader.h>
@@ -32,6 +37,7 @@ namespace Setting
     extern const SettingsBool check_referential_table_dependencies;
     extern const SettingsBool check_table_dependencies;
     extern const SettingsBool fsync_metadata;
+    extern const SettingsUInt64 insert_keeper_max_retries;
 }
 
 namespace FailPoints
@@ -387,6 +393,49 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     if (!inside_database && !exchange)
         other_db.checkTablesLimitUnlocked();
 
+    struct AttachmentRollback
+    {
+        UUID table_uuid;
+        String from_owner;
+        String to_owner;
+    };
+    VectorWithMemoryTracking<AttachmentRollback> rollbacks;
+    bool completed = false;
+    SCOPE_EXIT_SAFE({
+        if (completed || rollbacks.empty())
+            return;
+        const auto catalog_node = SharedCatalog::CatalogNode::get(local_context);
+        auto get_zookeeper = SharedCatalog::makeCatalogZooKeeperGetter(catalog_node, local_context, "DatabaseAtomic::renameTable rollback", log);
+        const size_t max_retries = local_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+        for (const auto & rollback : rollbacks)
+        {
+            SharedCatalog::CatalogAttachments::moveAttachment(
+                get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), rollback.table_uuid)),
+                rollback.from_owner, rollback.to_owner, max_retries, log);
+        }
+    });
+
+    auto move_attachment = [&](const StoragePtr & moved_table, IDatabase & from_database, IDatabase & destination_database)
+    {
+        if (!isSharedCatalogTable(moved_table))
+            return;
+        const auto table_uuid = moved_table->getStorageID().uuid;
+        const auto catalog_node = SharedCatalog::CatalogNode::get(local_context);
+        catalog_node->checkNotZombie();
+        const auto from_owner = SharedCatalog::CatalogAttachments::databaseOwner(from_database);
+        const auto to_owner = SharedCatalog::CatalogAttachments::databaseOwner(destination_database);
+        SharedCatalog::CatalogAttachments::moveAttachment(
+            SharedCatalog::makeCatalogZooKeeperGetter(catalog_node, local_context, "DatabaseAtomic::renameTable", log),
+            SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
+            from_owner, to_owner, local_context->getSettingsRef()[Setting::insert_keeper_max_retries], log);
+        rollbacks.push_back({table_uuid, to_owner, from_owner});
+    };
+
+    /// Move the persistent attachments before the metadata, so a failed move does not commit a table under the wrong owner.
+    move_attachment(table, *this, other_db);
+    if (exchange)
+        move_attachment(other_table, other_db, *this);
+
     /// Table renaming actually begins here
     auto txn = local_context->getZooKeeperMetadataTransaction();
     if (txn && !local_context->isInternalSubquery())
@@ -429,6 +478,7 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     create_symlink(other_db, table_data_path, table);
     if (exchange)
         create_symlink(*this, other_table_data_path, other_table);
+    completed = true;
 }
 
 void DatabaseAtomic::commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,

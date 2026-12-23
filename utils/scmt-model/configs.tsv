@@ -125,6 +125,7 @@ readers2	pass	two readers registering, serving, and losing their sessions (K11 l
 op_cross	pass	ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the commit in the target table on its own basis, GC of both tables
 op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the operation, the copy record, or the copy's blobset while the owner goes on
 lifecycle	pass	the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, M-TABLE-PURGE by GC racing the UNDROP and the insert
+attachments	pass	persistent attachments: two owners register, each drops, with registration racing the last-user drop and GC
 purge_shared	pass	M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)
 dedup_cleanup	pass	M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its hash is gone, the removal of T/dedup/<q> failing on a new hash
 bucket_map	pass	two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version
@@ -149,6 +150,8 @@ mut_merge_keeps_assignment	InvAssign	mutant of configuration assign: M-MERGE of 
 mut_node_remove_recursive	InvBlobsets	mutant of configuration node: M-NODE-REMOVE removes the attempts container with its entries: a writing attempt loses its entry
 mut_purge_any_version	InvLifecycle	mutant of configuration lifecycle: the point of no return of M-TABLE-PURGE sets T/dropped with any version: it purges a table undropped since GC read it
 mut_drop_ignores_entry	InvLifecycle	mutant of configuration lifecycle: M-TABLE-DROP ignores the entry that set T/dropped: a lagging node drops a table that a later UNDROP made live
+mut_drop_no_attach_version	InvAttachments	mutant of configuration attachments: the last-user drop without the version guard of T/attachments: a registration between the read and the multi is missed
+mut_attach_no_drop_check	InvAttachments	mutant of configuration attachments: attachment registration without the check of T/dropped: a late registration attaches to a dropped catalog
 mut_table_create_if_absent	InvLifecycle	mutant of configuration lifecycle: M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again
 mut_op_pin_no_log_check	InvNoDeleteReadable	mutant of configuration purge_shared: M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of step 3, and the purge deletes the sources of a pinned operation
 mut_boot_if_absent	InvBoot	mutant of configuration boot: M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster

@@ -13,8 +13,9 @@ namespace DB::SharedCatalog
 {
 
 /// The drop state of a table in its catalog, `T/dropped` (work item `P1.15`; design section 5.12; protocol section
-/// 11.4). Every node that executes a `DROP TABLE` or `UNDROP TABLE` writes it; GC purges a table that stayed `dropped`
-/// for `drop_delay` (`M-TABLE-PURGE`, `GarbageCollector`), after which `UNDROP` fails.
+/// 11.4). `CatalogAttachments` removes the database's persistent owner and calls this write when no other owner
+/// remains (or for an explicit `DROP TABLE` of a legacy catalog without the registry). GC purges a table that stayed
+/// `dropped` for `drop_delay` (`M-TABLE-PURGE`, `GarbageCollector`), after which `UNDROP` fails.
 ///
 /// `entry` names the DDL entry that set the state: the `query-<seq>` entry of a `Replicated` database, so that a node
 /// that executes an older `DROP` or `UNDROP` late does not undo a newer one (entries are compared by their parsed
