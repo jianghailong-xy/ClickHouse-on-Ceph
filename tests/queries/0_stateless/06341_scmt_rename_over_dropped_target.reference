@@ -1,0 +1,44 @@
+MergeTree, Wide
+part	Wide	1000
+renamed over a dropped target	1000	54550	1000
+renamed over a dropped column	1000	54550	1000
+nested	1000	1000
+with statistics	1000	1000
+added again	1000	1000
+added again and renamed	1000	1000
+cleared after a rename	1000	1000
+columns that the table does not have	0
+unfinished mutations	0
+MergeTree, Compact
+part	Compact	1000
+renamed over a dropped target	1000	54550	1000
+renamed over a dropped column	1000	54550	1000
+nested	1000	1000
+with statistics	1000	1000
+added again	1000	1000
+added again and renamed	1000	1000
+cleared after a rename	1000	1000
+columns that the table does not have	0
+unfinished mutations	0
+SharedCatalogMergeTree, Wide
+part	Wide	1000
+renamed over a dropped target	1000	54550	1000
+renamed over a dropped column	1000	54550	1000
+nested	1000	1000
+with statistics	1000	1000
+added again	1000	1000
+added again and renamed	1000	1000
+cleared after a rename	1000	1000
+columns that the table does not have	0
+unfinished mutations	0
+SharedCatalogMergeTree, Compact
+part	Compact	1000
+renamed over a dropped target	1000	54550	1000
+renamed over a dropped column	1000	54550	1000
+nested	1000	1000
+with statistics	1000	1000
+added again	1000	1000
+added again and renamed	1000	1000
+cleared after a rename	1000	1000
+columns that the table does not have	0
+unfinished mutations	0

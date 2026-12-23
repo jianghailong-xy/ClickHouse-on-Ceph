@@ -917,6 +917,50 @@ static NameSet getMinMaxFilesOfBlockColumns(const IMergeTreeDataPart & part)
     return files;
 }
 
+/** The commands of a mutation are ordered, so in `RENAME COLUMN a TO b, DROP COLUMN b, RENAME COLUMN c TO b`
+  * the drop removes the column that the part stores as `a`, and `b` then belongs to `c`. The file operations of
+  * a mutation are not ordered: they all go from the names of the source part to the names of the new part, so a
+  * rename whose target is dropped later must not take part in them.
+  *
+  * If the column that has the name `removed_name` after `commands` got it from a rename, turns that rename
+  * into the removal of the column of the source part and returns true. Otherwise returns false.
+  */
+static bool replaceRenameByRemoval(MutationCommands & commands, const String & removed_name)
+{
+    String current_name = removed_name;
+    std::optional<size_t> removal_index;
+
+    for (size_t i = commands.size(); i > 0; --i)
+    {
+        auto & command = commands[i - 1];
+        if (command.type != MutationCommand::Type::RENAME_COLUMN || command.rename_to != current_name)
+            continue;
+
+        /// The later link of a chain of renames: only the first one names the column of the source part.
+        if (removal_index)
+            commands.erase(commands.begin() + *removal_index);
+
+        removal_index = i - 1;
+        current_name = command.column_name;
+    }
+
+    if (!removal_index)
+        return false;
+
+    /// A `CLEAR STATISTICS` after the rename names the removed column. The removal takes the statistics away as
+    /// well, and the name can belong to another column by the end of the mutation, whose statistics are kept.
+    for (size_t i = commands.size(); i > *removal_index + 1; --i)
+    {
+        auto & command = commands[i - 1];
+        if (command.type == MutationCommand::Type::DROP_STATISTICS
+            && std::erase(command.statistics_columns, removed_name) && command.statistics_columns.empty())
+            commands.erase(commands.begin() + i - 1);
+    }
+
+    commands[*removal_index] = {.type = MutationCommand::Type::DROP_COLUMN, .column_name = current_name};
+    return true;
+}
+
 /** Split mutation commands into two parts:
 *   First part should be executed by mutations interpreter.
 *   Other is just simple drop/renames, so they can be executed without interpreter.
@@ -1317,6 +1361,9 @@ static void splitAndModifyMutationCommands(
         NameSet mutated_columns;
         NameSet extra_columns_for_indices;
 
+        /// Names whose column was removed by an earlier command. `ADD COLUMN` is not a command of a mutation, so
+        /// a column that a later command finds under such a name is a new one, which the part does not store.
+        NameSet removed_names;
 
         for (const auto & command : commands)
         {
@@ -1421,12 +1468,25 @@ static void splitAndModifyMutationCommands(
             else if (part_columns.has(command.column_name))
             {
                 if (command.type == MutationCommand::Type::RENAME_COLUMN)
-                    part_columns.rename(command.column_name, command.rename_to);
+                {
+                    if (removed_names.contains(command.column_name))
+                        continue;
 
-                /// CLEAR COLUMN must also go to the interpreter, because we might have projections/indexes/materialized
-                /// columns that depend on this column and should be rebuilt.
-                if (command.type == MutationCommand::Type::DROP_COLUMN && command.clear)
-                    for_interpreter.push_back(command);
+                    removed_names.erase(command.rename_to);
+                    part_columns.rename(command.column_name, command.rename_to);
+                }
+
+                if (command.type == MutationCommand::Type::DROP_COLUMN)
+                {
+                    /// CLEAR COLUMN must also go to the interpreter, because we might have projections/indexes/materialized
+                    /// columns that depend on this column and should be rebuilt.
+                    if (command.clear)
+                        for_interpreter.push_back(command);
+
+                    if (!removed_names.insert(command.column_name).second
+                        || replaceRenameByRemoval(for_file_renames, command.column_name))
+                        continue;
+                }
 
                 for_file_renames.push_back(command);
             }
@@ -1502,8 +1562,17 @@ static void splitAndModifyMutationCommands(
         /// but also on part's metadata version. Why we have such logic only for renames? Because all other types of alter
         /// can be deduced based on difference between part's schema and table schema.
 
+        /// `DROP COLUMN a, ADD COLUMN a, RENAME COLUMN a TO b`: the rename is of the new column, not of the removed one.
+        NameSet removed_part_columns;
+        for (const auto & command : for_file_renames)
+            if (command.type == MutationCommand::Type::DROP_COLUMN)
+                removed_part_columns.insert(command.column_name);
+
         for (const auto & [rename_to, rename_from] : alter_conversions->getRenameMap())
         {
+            if (removed_part_columns.contains(rename_from))
+                continue;
+
             for_file_renames.push_back({.type = MutationCommand::Type::RENAME_COLUMN, .column_name = rename_from, .rename_to = rename_to});
         }
     }
@@ -1631,6 +1700,10 @@ getColumnsForNewDataPart(
                     renamed_columns_from_to.emplace(command.column_name, command.rename_to);
                 }
             }
+            /// The part stores the cleared column under the name it had before a rename in the same mutation.
+            else if (command.type == MutationCommand::DROP_COLUMN && command.clear)
+                removed_columns.insert(command.column_name);
+
             continue;
         }
 
@@ -1655,6 +1728,20 @@ getColumnsForNewDataPart(
         if (serialization_infos.isMissingColumn(original_name))
             removed_columns.insert(command.column_name);
     }
+
+    /// `removed_columns` can hold a name that another column of the part takes over (`DROP COLUMN a, RENAME COLUMN c TO a`).
+    /// That column is not removed.
+    auto is_removed = [&](const String & name, const String & new_name)
+    {
+        return removed_columns.contains(new_name) && (name == new_name || !part_columns.has(new_name));
+    };
+
+    /// The same for a name in the new part.
+    auto is_new_part_column_removed = [&](const String & new_name)
+    {
+        auto it = renamed_columns_to_from.find(new_name);
+        return is_removed(it == renamed_columns_to_from.end() ? new_name : it->second, new_name);
+    };
 
     for (const auto & [name, type] : persistent_virtuals)
     {
@@ -1734,7 +1821,7 @@ getColumnsForNewDataPart(
         auto new_name = it == renamed_columns_from_to.end() ? name : it->second;
 
         /// Column can be removed only in this data part by CLEAR COLUMN query.
-        if (!storage_columns_set.contains(new_name) || removed_columns.contains(new_name))
+        if (!storage_columns_set.contains(new_name) || is_removed(name, new_name))
             continue;
 
         /// In compact part we read all columns and all of them are in @updated_header.
@@ -1807,7 +1894,7 @@ getColumnsForNewDataPart(
             auto it = renamed_columns_from_to.find(mc.name);
             auto new_name = it == renamed_columns_from_to.end() ? mc.name : it->second;
 
-            if (!storage_columns_set.contains(new_name) || removed_columns.contains(new_name))
+            if (!storage_columns_set.contains(new_name) || is_removed(mc.name, new_name))
                 continue;
             if (updated_header.has(new_name))
                 continue;
@@ -1832,7 +1919,7 @@ getColumnsForNewDataPart(
     {
         for (const auto & column : updated_header.getNamesAndTypesList())
         {
-            if (!storage_columns_set.contains(column.name) || removed_columns.contains(column.name) || new_serialization_infos.contains(column.name))
+            if (!storage_columns_set.contains(column.name) || is_new_part_column_removed(column.name) || new_serialization_infos.contains(column.name))
                 continue;
 
             new_serialization_infos.emplace(column.name, column.type->createSerializationInfo(settings));
@@ -1873,7 +1960,7 @@ getColumnsForNewDataPart(
             /// a default value for projection rebuild) yet still be removed from the
             /// part by CLEAR COLUMN. In that case we must drop it from the column list
             /// so that the part does not claim to contain data it no longer has.
-            if (removed_columns.contains(it->name))
+            if (is_new_part_column_removed(it->name))
             {
                 it = storage_columns.erase(it);
                 continue;
