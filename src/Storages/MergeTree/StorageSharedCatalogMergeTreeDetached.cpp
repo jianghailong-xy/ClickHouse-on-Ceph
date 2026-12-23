@@ -349,7 +349,7 @@ PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
     for (const auto & batch : commitDetachedState(std::move(request), query_context))
         for (size_t i = 0; i < batch.parts.size(); ++i)
             result.push_back(PartitionCommandResultInfo{
-                .command_type = "ATTACH_PART",
+                .command_type = "ATTACH PART",
                 .partition_id = batch.attached_parts[i].partition_id,
                 .part_name = nameOf(batch.attached_parts[i]),
                 .old_part_name = nameOf(batch.parts[i]),
