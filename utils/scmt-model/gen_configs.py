@@ -43,9 +43,14 @@ AFTER = lambda c, request: request[:-1] + ', after |-> "%s"]' % c
 BOOT = '[t |-> "boot"]'
 CREATE = lambda tb: '[t |-> "create", tb |-> "%s"]' % tb
 REBAL = '[t |-> "rebalance"]'
-def TATTACH(tb, owner, after=None):
-    return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s]' % (
-        tb, owner, ', after |-> "%s"' % after if after else "")
+# db: the request that removes the last replica of the Replicated database "owner".
+def TATTACH(tb, owner, after=None, db=None):
+    return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s%s]' % (
+        tb, owner, ', after |-> "%s"' % after if after else "", ', db |-> "%s"' % db if db else "")
+DBREMOVE = lambda tb: '[t |-> "dbremove", tb |-> "%s"]' % tb
+# The cleanup of the catalog after request db removed the database; it has no DDL entry, which is older than any.
+def DBCLEAN(tb, db, owner="db"):
+    return '[t |-> "tdrop", tb |-> "%s", e |-> 0, owner |-> "%s", after |-> "%s", db |-> "%s"]' % (tb, owner, db, db)
 # Moves the attachment of database "owner" to database "to".
 def TMOVE(tb, owner, to, after=None):
     return '[t |-> "tmove", tb |-> "%s", owner |-> "%s", to |-> "%s"%s]' % (
@@ -454,6 +459,19 @@ cfg("attach_move", ["q1"], {"cr": CREATE("t2"), "a1": AFTER("cr", TATTACH("t2", 
     "RENAME TABLE moves the attachment of one database to another, which may have registered already: the move races "
     "the drop by the source, the drop by the destination, the registration of the destination, and GC",
     on=["gc", "purge"], tables=["t1", "t2"], invariants=ALL + ["InvLastOwner"])
+cfg("attach_dbremove", ["q1"], {"cr": CREATE("t2"), "a2": AFTER("cr", TATTACH("t2", "other")),
+                                "a1": AFTER("a2", TATTACH("t2", "db", db="rm")),
+                                "rm": AFTER("cr", DBREMOVE("t2")), "c1": DBCLEAN("t2", "rm"),
+                                "d2": AFTER("a2", TDROP("t2", 1, owner="other"))},
+    "the last replica of a Replicated database is removed, and its catalogs are cleaned up, while a node registers the "
+    "database as an owner; another database keeps the catalog live, or drops it", on=["gc", "purge"],
+    tables=["t1", "t2"], invariants=ALL + ["InvLastOwner", "InvRemovedDatabase"])
+cfg("attach_dbremove_undrop", ["q1"], {"cr": CREATE("t2"), "dr": AFTER("cr", TDROP("t2", 1, owner="db")),
+                                       "ud": TUNDROP("t2", 2, after="dr"),
+                                       "a1": AFTER("ud", TATTACH("t2", "db", db="rm")),
+                                       "rm": AFTER("ud", DBREMOVE("t2")), "c1": DBCLEAN("t2", "rm")},
+    "the same with a catalog that has no other owner and is live by an UNDROP entry, which the cleanup does not undo",
+    on=["gc", "purge"], tables=["t1", "t2"], invariants=ALL + ["InvRemovedDatabase"])
 cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
     "M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned "
     "and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)",
@@ -563,6 +581,16 @@ cfg("move_no_drop_check", b["parts"], b["clients"],
     "attach_move without the check of T/dropped in the move: it is defence in depth, because every drop that marks the "
     "catalog also changes the version of T/attachments", bugs=["MOVE_NO_DROP_CHECK"], on=b["on"], tables=b["tables"],
     invariants=b["invariants"])
+mutant3("mut_drop_absent_no_version", "attach_dbremove", "DROP_ABSENT_NO_VERSION", "InvRemovedDatabase",
+        "a drop that finds its owner absent and another owner present writes nothing: a registration that found the "
+        "database before its removal applies after the cleanup")
+mutant3("mut_undrop_absent_no_version", "attach_dbremove_undrop", "DROP_ABSENT_NO_VERSION", "InvRemovedDatabase",
+        "the same in the cleanup of a catalog that is live by an UNDROP entry")
+mutant3("mut_attach_no_db_check", "attach_dbremove", "ATTACH_NO_DB_CHECK", "InvRemovedDatabase",
+        "a registration does not ask whether its database exists: a node that starts after the cleanup registers it")
+mutant3("mut_attach_db_check_first", "attach_dbremove", "ATTACH_DB_CHECK_FIRST", "InvRemovedDatabase",
+        "a registration asks whether its database exists before it reads the version of T/attachments: the removal and "
+        "the cleanup fit in between")
 mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "InvLifecycle",
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
@@ -645,6 +673,8 @@ witness("w_create_race", "lifecycle", "WitCreateRace", "the second M-TABLE-CREAT
 witness("w_moved", "attach_move", "WitMoved", "the attachment moves")
 witness("w_move_refused", "attach_move", "WitMoveRefused", "the drop by the source wins against a move that read it")
 witness("w_move_over", "attach_move", "WitMoveOver", "the attachment moves to a database that is registered already")
+witness("w_attach_db_removed", "attach_dbremove", "WitAttachDbRemoved",
+        "a registration fails on the version that the cleanup changed, and finds the database removed")
 witness("w_purge_shared", "purge_shared", "WitPurgeShared", "a blobset shared with another table survives the purge")
 witness("w_pin_purged", "purge_shared", "WitPinPurged", "M-OP-PIN fails on the log check of a table being purged")
 witness("w_dedup_cleaned", "dedup_cleanup", "WitDedupCleaned", "the same data is inserted again after its hash is gone")
