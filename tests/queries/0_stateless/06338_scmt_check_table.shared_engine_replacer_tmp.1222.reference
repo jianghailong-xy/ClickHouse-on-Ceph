@@ -1,0 +1,27 @@
+-- an empty table
+1
+1	Compact	1
+1	Wide	1
+2	Wide	1
+-- the whole table, a partition, a partition ID, a part
+1
+3 parts, all passed
+2 parts, all passed
+1 parts, all passed
+1 parts, all passed
+1
+NO_SUCH_DATA_PART
+-- patch parts are checked with the partition they update
+patch parts: yes
+N parts, all passed
+N parts, all passed
+0
+-- after a mutation and a merge
+1
+N parts, all passed
+1
+-- CHECK ALL TABLES
+scmt_check 1 
+-- a bucket of another node: its parts are not in the working set, and are checked
+0
+N parts, all passed

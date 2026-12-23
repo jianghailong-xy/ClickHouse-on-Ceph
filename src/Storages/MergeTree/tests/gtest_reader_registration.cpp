@@ -885,11 +885,16 @@ TEST(ReaderRegistration, PinIsProtectedWhileItsReaderNodeExists)
     TableNode node(harness, &reference, "n1", reference.at.at(tip));
     ReaderRegistry registry([&] { return wrap(node.session()); });
     registry.add(node.registration);
+    {
+        /// The node does not learn from the watch that its reader node was removed.
+        std::lock_guard lock(node.control->mutex);
+        node.control->drop_watches = true;
+    }
     registry.runUpkeep();
     auto pin = node.registration->acquireQueryPin();
     EXPECT_TRUE(node.registration->isPinProtected(*pin));
 
-    /// The reader node is gone, and the node has not noticed it: it armed no watch and wrote nothing since.
+    /// The reader node is gone, and the node has not noticed it: the watch is lost, and it wrote nothing since.
     harness.writer_zk->remove(harness.table_paths.reader(node.registration->readerId()));
     EXPECT_EQ(node.registration->phase(), ReaderPhase::Serving);
     EXPECT_FALSE(node.registration->isPinProtected(*pin));
