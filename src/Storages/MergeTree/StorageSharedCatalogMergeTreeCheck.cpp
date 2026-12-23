@@ -343,7 +343,19 @@ std::optional<CheckResult> StorageSharedCatalogMergeTree::checkDataNext(DataVali
     }
 
     if (part && tasks.context->getSettingsRef()[Setting::check_query_verify_projection_deleted_rows])
-        result = addProjectionContentsCheck(part, tasks.context, std::move(result));
+    {
+        try
+        {
+            result = addProjectionContentsCheck(part, tasks.context, result);
+        }
+        catch (...)
+        {
+            /// The damage that is found already is reported, also when the damaged part cannot be read for this check.
+            if (result.success || isQueryCancellation(std::current_exception()))
+                throw;
+            tryLogCurrentException(log, "Cannot check the contents of the projections of the damaged part " + name);
+        }
+    }
 
     /// Without the reader node of the pin, garbage collection may have removed the blobs of a part that was merged since: the
     /// part is reported only if the pin still protected it after the failure.
