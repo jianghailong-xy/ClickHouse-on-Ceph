@@ -611,6 +611,12 @@ std::optional<CatalogCommitBasis> CatalogLogTailer::commitBasis() const
     return state.commitBasis();
 }
 
+MapWithMemoryTracking<UUID, CatalogPartRecord> CatalogLogTailer::detachedParts() const
+{
+    std::lock_guard lock(state_mutex);
+    return state.detachedParts();
+}
+
 size_t CatalogLogTailer::activePartsCount() const
 {
     std::lock_guard lock(state_mutex);

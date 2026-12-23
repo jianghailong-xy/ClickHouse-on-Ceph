@@ -186,7 +186,18 @@ struct DetachedPartInfo : public MergeTreePartInfo
     String dir_name;
     String prefix;
 
+    /// Not set for a part of `SharedCatalogMergeTree`, see `catalog_part`.
     DiskPtr disk;
+
+    /// A detached part of `SharedCatalogMergeTree` is a record in the catalog of the table, not a directory on a disk.
+    struct CatalogPart
+    {
+        String disk_name;
+        String path;
+        UInt64 bytes_on_disk = 0;
+        UInt64 modification_time = 0;
+    };
+    std::optional<CatalogPart> catalog_part{};
 
     /// If false, MergeTreePartInfo is in invalid state (directory name was not successfully parsed).
     bool valid_name{};

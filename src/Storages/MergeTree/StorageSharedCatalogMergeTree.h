@@ -35,6 +35,8 @@ class ReaderQueryPin;
 struct AlterPlan;
 struct CatalogPartRecord;
 struct CatalogTableMetadataText;
+struct DetachCommitRequest;
+struct DetachCommitResult;
 struct DropCommitRequest;
 struct InPlaceBackupManifest;
 }
@@ -621,6 +623,18 @@ private:
         UInt64 elapsed_ns,
         const std::shared_ptr<ProfileEvents::Counters::Snapshot> & profile_counters,
         Strings deduplication_block_ids) const;
+
+    /// Work item `P5.3`, in `StorageSharedCatalogMergeTreeDetached.cpp`: `DETACH`, `ATTACH`, and `DROP DETACHED` of parts and
+    /// partitions change the `detached` state of the parts in the catalog (protocol sections 7.4 - 7.6).
+    void detachPart(const String & part_name, const ContextPtr & query_context);
+    void detachPartition(const ASTPtr & partition, const ContextPtr & query_context);
+    /// The detached parts of an activated table, from its applied state; nothing for any other table, without contacting Keeper.
+    DetachedPartsInfo getDetachedParts() const override;
+    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
+    /// Commits `request` in batches of `max_parts_per_commit` parts until none are left, waits until this node applied them, and
+    /// brings the working set to them. Returns the results of the batches.
+    VectorWithMemoryTracking<SharedCatalog::DetachCommitResult> commitDetachedState(
+        SharedCatalog::DetachCommitRequest request, const ContextPtr & query_context);
 
     /// Writes the `RemovePart` events of `system.part_log` for the parts `removed` that a drop of this node removed from the
     /// catalog (work item `P6.1`). `parts_before` is the working set before the drop. A part that is not in it (its bucket is

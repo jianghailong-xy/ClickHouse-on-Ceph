@@ -158,6 +158,8 @@ public:
     /// The versions and fences at the applied position (protocol section 3.2), without copying the parts. Empty
     /// before the `CREATE_TABLE` group is applied.
     std::optional<CatalogCommitBasis> commitBasis() const;
+    /// The detached parts of the applied state (`system.detached_parts`, work item `P5.3`), without copying the active ones.
+    MapWithMemoryTracking<UUID, CatalogPartRecord> detachedParts() const;
     /// Active parts statistics over the catalog index (`CatalogState::activeParts()`), without copying the state.
     size_t activePartsCount() const;
     std::pair<size_t, size_t> maxActivePartsCountAndSizeForPartition() const;
