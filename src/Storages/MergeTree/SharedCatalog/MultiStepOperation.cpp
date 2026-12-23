@@ -718,8 +718,10 @@ bool MultiStepOperation::resolveBatchGuard()
 
 void MultiStepOperation::finishBatches()
 {
-    if (isPinningOperationKind(record.kind) || record_version < 0 || is_finished || record.state != OperationState::Running)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "M-OP-FINISH of operation {} without batches needs a running operation that does not pin", op_id);
+    const bool copy_committed = record.kind == OperationKind::Copy && record.state == OperationState::Committed;
+    const bool restore_running = record.kind == OperationKind::Restore && record.state == OperationState::Running;
+    if (isPinningOperationKind(record.kind) || record_version < 0 || is_finished || !(copy_committed || restore_running))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "M-OP-FINISH of operation {} without batches needs a running restore or a committed copy", op_id);
     /// Every batch is committed: if GC abandoned the operation meanwhile, it removes the record, and nothing is lost.
     if (!finish())
         LOG_INFO(log, "GC abandoned the operation {} of `{}` after its last batch and took over its cleanup", op_id, paths.root);

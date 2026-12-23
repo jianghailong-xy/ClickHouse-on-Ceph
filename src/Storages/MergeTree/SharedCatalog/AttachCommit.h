@@ -46,6 +46,9 @@ struct AttachCommitRequest
     std::optional<InPlaceBackup> in_place_backup;
     /// Otherwise (`M-ATTACH-COPY`): the table that was copied, informational; nil if it is not known.
     UUID copied_table{};
+    /// `M-ATTACH-COPY` of `REPLACE PARTITION FROM`: `FENCE-BUMP` and a `DROP_RANGE` group.
+    bool replace = false;
+    VectorWithMemoryTracking<String> partitions;
 };
 
 struct AttachCommitResult
@@ -56,15 +59,15 @@ struct AttachCommitResult
     size_t unknown_outcomes = 0;
 };
 
-/// Commits one batch of restored parts (work item `P5.5`; protocol sections 9.4 and 9.7) with one Keeper `multi`:
-/// `M-ATTACH-COPY` with a `restore` record for a copying backup, `M-RESTORE-ATTACH` for an in-place one. The operations:
-///  1. `set T/ops/<o> v<w> {batch: j}`, the guard;
+/// Commits restored parts or a copy across Keeper clusters (work items `P5.5`, `P5.4`; protocol sections 9.4 and 9.7)
+/// with one Keeper `multi`: `M-ATTACH-COPY` with a `restore` or `copy` record, `M-RESTORE-ATTACH` for an in-place backup.
+///  1. `set T/ops/<o> v<w> {batch: j}` for a restore, or `{state: committed}` for a copy, the guard;
 ///  2. only in-place: `check R/backups/<id> v<y>`: the backup is still active;
 ///  3. `COMMIT-BLOBSET(b')`;
 ///  4. `LAYOUT-CHECK`;
-///  5. `FENCE-CHECK(Q)`;
+///  5. `FENCE-CHECK(Q)` (`ATTACH`) or `FENCE-BUMP(Q)` (`REPLACE`);
 ///  6. per part `ADD-PART(u, blobsets)`;
-///  7. `GROUP(ATTACH {source: copy | backup}; u, ...)`.
+///  7. `GROUP(ATTACH ...)` or `GROUP(DROP_RANGE ...)`.
 ///
 /// Nothing but the guard depends on data that a retry could compute again, so every failed check is definitive: the blobset is
 /// abandoned and the exception fails the restore. An unknown outcome is resolved by the guard (protocol section 3.7).
@@ -88,6 +91,7 @@ private:
         RemoveAttempt,
         LayoutCheck,
         RangeFenceCheck,
+        RangeFenceBump,
         PartRecord,
         PartReference,
         LogHeader,
@@ -112,6 +116,7 @@ private:
 
     Coordination::Requests ops;
     VectorWithMemoryTracking<OpKind> op_kinds;
+    VectorWithMemoryTracking<CatalogFenceVersion> new_fence_versions;
     /// `scmt_m_attach_copy_late`, `scmt_m_restore_attach_late` (fault-injection test plan, section 3.2).
     std::optional<Coordination::Requests> late_copy;
     size_t attempts = 0;
