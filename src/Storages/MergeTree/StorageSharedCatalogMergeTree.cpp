@@ -1027,11 +1027,8 @@ void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
         working_set_task->scheduleAfter(1000);
 }
 
-bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map)
+StorageSharedCatalogMergeTree::PendingMutationsPtr StorageSharedCatalogMergeTree::useMetadataOfState(const SharedCatalog::CatalogState & state)
 {
-    auto served = map.servedBuckets(catalog_node->registry().nodeId());
-
-    /// Throws, like the metadata and the loading of the parts below, before the set of parts is changed.
     auto mutations = parsePendingMutations(state);
     if (needsCatalogMetadata(state))
     {
@@ -1044,6 +1041,15 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
         }
         installCatalogMetadata(state);
     }
+    return mutations;
+}
+
+bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map)
+{
+    auto served = map.servedBuckets(catalog_node->registry().nodeId());
+
+    /// Throws, like the loading of the parts below, before the set of parts is changed.
+    auto mutations = useMetadataOfState(state);
 
     const auto & active_records = state.activeParts();
 
@@ -1248,6 +1254,30 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::getStorageSnapshot(const Stora
     return cache->emplace(this, std::move(snapshot)).first->second;
 }
 
+SharedCatalog::ReaderQueryPinPtr StorageSharedCatalogMergeTree::acquireQueryPin(const ContextPtr & query_context) const
+{
+    if (!reader_registration)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
+    auto pin = reader_registration->acquireQueryPin();
+
+    /// A query that outlives a session loss by `session_loss_query_grace` reads a state GC may collect: cancel it.
+    if (auto process_list_element = query_context->getProcessListElementSafe())
+    {
+        std::weak_ptr<QueryStatus> weak_element = process_list_element;
+        pin->setCancelCallback([weak_element, table = getStorageID().getNameForLogs()]
+        {
+            auto element = weak_element.lock();
+            if (!element)
+                return;
+            auto reason = std::make_exception_ptr(Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+                "The query on table {} was cancelled: the Keeper session of the node's reader registration was lost and "
+                "`session_loss_query_grace` expired; retry the query", table));
+            element->cancelQuery(CancelReason::CANCELLED_BY_ERROR, reason);
+        });
+    }
+    return pin;
+}
+
 StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
     const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context, std::optional<SharedCatalog::CatalogState> * snapshot_state)
 {
@@ -1255,8 +1285,6 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
     /// Every read takes its snapshot here; the first one may apply the log to its tip.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::read");
     auto & catalog_tailer = getTailer();
-    if (!reader_registration)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
 
     /// Read-your-writes across connections and nodes (design section 5.10): the node first applies the position the
     /// client passes.
@@ -1283,26 +1311,10 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
     /// The pin first, then the parts: the parts are captured at a position at least the pinned one, so the published
     /// `pinned`, and with it `gc_horizon`, never passes the position of a part the query reads (design section 5.9).
     /// Refused with the retryable `SCMT_TABLE_NOT_SERVED` while the table is not served.
-    auto pin = reader_registration->acquireQueryPin();
+    auto pin = acquireQueryPin(query_context);
     if (pin->position() < min_version)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} pinned position {} below `scmt_min_catalog_version` = {} it applied",
             getStorageID().getNameForLogs(), pin->position(), min_version);
-
-    /// A query that outlives a session loss by `session_loss_query_grace` reads a state GC may collect: cancel it.
-    if (auto process_list_element = query_context->getProcessListElementSafe())
-    {
-        std::weak_ptr<QueryStatus> weak_element = process_list_element;
-        pin->setCancelCallback([weak_element, table = getStorageID().getNameForLogs()]
-        {
-            auto element = weak_element.lock();
-            if (!element)
-                return;
-            auto reason = std::make_exception_ptr(Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
-                "The query on table {} was cancelled: the Keeper session of the node's reader registration was lost and "
-                "`session_loss_query_grace` expired; retry the query", table));
-            element->cancelQuery(CancelReason::CANCELLED_BY_ERROR, reason);
-        });
-    }
 
     auto bucket_map_lease = bucket_map->acquire();
 

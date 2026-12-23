@@ -13,7 +13,9 @@ IMergeTreeDataPart::Checksums checkDataPart(
     bool & is_broken_projection,
     std::function<bool()> is_cancelled = []{ return false; },
     bool throw_on_broken_projection = false,
-    bool allow_direct_io = true);
+    bool allow_direct_io = true,
+    /// Reads the data from the storage itself, never from a cache of the server.
+    bool bypass_caches = false);
 
 bool isNotEnoughMemoryErrorCode(int code);
 bool isRetryableException(std::exception_ptr exception_ptr);
