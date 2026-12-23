@@ -46,6 +46,10 @@ REBAL = '[t |-> "rebalance"]'
 def TATTACH(tb, owner, after=None):
     return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s]' % (
         tb, owner, ', after |-> "%s"' % after if after else "")
+# Moves the attachment of database "owner" to database "to".
+def TMOVE(tb, owner, to, after=None):
+    return '[t |-> "tmove", tb |-> "%s", owner |-> "%s", to |-> "%s"%s]' % (
+        tb, owner, to, ', after |-> "%s"' % after if after else "")
 def TDROP(tb, e, after=None, owner="db"):
     return '[t |-> "tdrop", tb |-> "%s", e |-> %d, owner |-> "%s"%s]' % (
         tb, e, owner, ', after |-> "%s"' % after if after else "")
@@ -432,7 +436,15 @@ ATTACH_CLIENTS = {"cr": CREATE("t2"), "a1": AFTER("cr", TATTACH("t2", "db")),
                   "d2": AFTER("d1", TDROP("t2", 2, owner="other"))}
 cfg("attachments", ["q1"], ATTACH_CLIENTS,
     "persistent attachments: two owners register, each drops, with registration racing the last-user drop and GC",
-    on=["gc", "purge"], tables=["t1", "t2"])
+    on=["gc", "purge"], tables=["t1", "t2"], invariants=ALL + ["InvLastOwner"])
+cfg("attach_move", ["q1"], {"cr": CREATE("t2"), "a1": AFTER("cr", TATTACH("t2", "db")),
+                            "a2": AFTER("a1", TATTACH("t2", "other")),
+                            "mv": AFTER("a1", TMOVE("t2", "db", "other")),
+                            "d1": AFTER("a1", TDROP("t2", 1, owner="db")),
+                            "d2": AFTER("a1", TDROP("t2", 2, owner="other"))},
+    "RENAME TABLE moves the attachment of one database to another, which may have registered already: the move races "
+    "the drop by the source, the drop by the destination, the registration of the destination, and GC",
+    on=["gc", "purge"], tables=["t1", "t2"], invariants=ALL + ["InvLastOwner"])
 cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
     "M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned "
     "and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)",
@@ -531,6 +543,17 @@ mutant3("mut_drop_no_attach_version", "attachments", "DROP_NO_ATTACH_VERSION", "
         "the last-user drop without the version guard of T/attachments: a registration between the read and the multi is missed")
 mutant3("mut_attach_no_drop_check", "attachments", "ATTACH_NO_DROP_CHECK", "InvAttachments",
         "attachment registration without the check of T/dropped: a late registration attaches to a dropped catalog")
+mutant3("mut_move_no_attach_version", "attach_move", "MOVE_NO_ATTACH_VERSION", "InvLastOwner",
+        "the move without the version guard of T/attachments: the destination, read as registered, is dropped in "
+        "between, and the removal of the source leaves a live catalog without an owner")
+mutant3("mut_move_source_first", "attach_move", "MOVE_SOURCE_FIRST", "InvLastOwner",
+        "the move removes the source in one multi and creates the destination in the next: in between the live catalog "
+        "has no owner, and any drop marks it dropped")
+b = C["attach_move"]
+cfg("move_no_drop_check", b["parts"], b["clients"],
+    "attach_move without the check of T/dropped in the move: it is defence in depth, because every drop that marks the "
+    "catalog also changes the version of T/attachments", bugs=["MOVE_NO_DROP_CHECK"], on=b["on"], tables=b["tables"],
+    invariants=b["invariants"])
 mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "InvLifecycle",
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
@@ -610,6 +633,9 @@ witness("w_purged", "lifecycle", "WitPurged", "a table is purged completely")
 witness("w_undrop", "lifecycle", "WitUndrop", "UNDROP TABLE applies")
 witness("w_lagging_drop", "lifecycle", "WitLaggingDrop", "a lagging DROP TABLE entry is ignored")
 witness("w_create_race", "lifecycle", "WitCreateRace", "the second M-TABLE-CREATE finds the catalog")
+witness("w_moved", "attach_move", "WitMoved", "the attachment moves")
+witness("w_move_refused", "attach_move", "WitMoveRefused", "the drop by the source wins against a move that read it")
+witness("w_move_over", "attach_move", "WitMoveOver", "the attachment moves to a database that is registered already")
 witness("w_purge_shared", "purge_shared", "WitPurgeShared", "a blobset shared with another table survives the purge")
 witness("w_pin_purged", "purge_shared", "WitPinPurged", "M-OP-PIN fails on the log check of a table being purged")
 witness("w_dedup_cleaned", "dedup_cleanup", "WitDedupCleaned", "the same data is inserted again after its hash is gone")
