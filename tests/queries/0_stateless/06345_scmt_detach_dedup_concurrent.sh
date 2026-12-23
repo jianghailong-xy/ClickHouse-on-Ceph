@@ -78,11 +78,11 @@ echo "after the retry of the new insert: rows $(rows)"
 q "INSERT INTO scmt_detach VALUES (1, 1)"
 echo "after the insert of detached data: rows $(rows)"
 
-echo "-- a merge after the basis: DETACH PARTITION detaches its result, DETACH PART fails"
+echo "-- a merge and an insert after the basis: DETACH PARTITION detaches the result of the merge only, DETACH PART fails"
 create_table
 q "INSERT INTO scmt_detach VALUES (1, 1)"
 q "INSERT INTO scmt_detach VALUES (2, 2)"
-between_basis_and_commit "ALTER TABLE scmt_detach DETACH PARTITION tuple()" "OPTIMIZE TABLE scmt_detach FINAL"
+between_basis_and_commit "ALTER TABLE scmt_detach DETACH PARTITION tuple()" "OPTIMIZE TABLE scmt_detach FINAL; INSERT INTO scmt_detach VALUES (3, 3)"
 echo "rows $(rows), detached $(detached)"
 q "ALTER TABLE scmt_detach ATTACH PARTITION tuple()"
 echo "rows $(rows)"
