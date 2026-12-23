@@ -43,8 +43,12 @@ AFTER = lambda c, request: request[:-1] + ', after |-> "%s"]' % c
 BOOT = '[t |-> "boot"]'
 CREATE = lambda tb: '[t |-> "create", tb |-> "%s"]' % tb
 REBAL = '[t |-> "rebalance"]'
-def TDROP(tb, e, after=None):
-    return '[t |-> "tdrop", tb |-> "%s", e |-> %d%s]' % (tb, e, ', after |-> "%s"' % after if after else "")
+def TATTACH(tb, owner, after=None):
+    return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s]' % (
+        tb, owner, ', after |-> "%s"' % after if after else "")
+def TDROP(tb, e, after=None, owner="db"):
+    return '[t |-> "tdrop", tb |-> "%s", e |-> %d, owner |-> "%s"%s]' % (
+        tb, e, owner, ', after |-> "%s"' % after if after else "")
 def TUNDROP(tb, e, after=None):
     return '[t |-> "tundrop", tb |-> "%s", e |-> %d%s]' % (tb, e, ', after |-> "%s"' % after if after else "")
 
@@ -54,7 +58,7 @@ ALL = ["TypeOK", "InvLogWellFormed", "InvNoSkippedGroup", "InvKeeperCoupled", "I
        "InvBlobsets", "InvNoCommitAfterAbandon", "InvNoDeleteReachable", "InvNoDeleteReadable", "InvH1", "InvT1",
        "InvNoServeTruncated", "InvOps", "InvGCSound",
        # part 3 (P0.4)
-       "InvLeaderTerms", "InvRestoreSafe", "InvLifecycle", "InvBucketMap", "InvBoot", "InvAssign",
+       "InvLeaderTerms", "InvRestoreSafe", "InvLifecycle", "InvAttachments", "InvBucketMap", "InvBoot", "InvAssign",
        "InvLogBound"]
 # After a Keeper restore the restored history has lost commits by definition: a committer's "applied", an operation's
 # commit, GC's own applied positions and horizon, and its record of collected parts can be newer than Keeper's state.
@@ -422,6 +426,13 @@ cfg("lifecycle", ["q1"], {"cr1": CREATE("t2"), "cr2": CREATE("t2"), "i1": INST("
     "the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry "
     "executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, "
     "M-TABLE-PURGE by GC racing the UNDROP and the insert", on=["gc", "purge"], tables=["t1", "t2"])
+ATTACH_CLIENTS = {"cr": CREATE("t2"), "a1": AFTER("cr", TATTACH("t2", "db")),
+                  "a2": AFTER("a1", TATTACH("t2", "other")),
+                  "d1": AFTER("a1", TDROP("t2", 1, owner="db")),
+                  "d2": AFTER("d1", TDROP("t2", 2, owner="other"))}
+cfg("attachments", ["q1"], ATTACH_CLIENTS,
+    "persistent attachments: two owners register, each drops, with registration racing the last-user drop and GC",
+    on=["gc", "purge"], tables=["t1", "t2"])
 cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
     "M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned "
     "and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)",
@@ -516,6 +527,10 @@ mutant3("mut_purge_any_version", "lifecycle", "PURGE_ANY_VERSION", "InvLifecycle
 mutant3("mut_drop_ignores_entry", "lifecycle", "DROP_IGNORES_ENTRY", "InvLifecycle",
         "M-TABLE-DROP ignores the entry that set T/dropped: a lagging node drops a table that a later UNDROP made "
         "live")
+mutant3("mut_drop_no_attach_version", "attachments", "DROP_NO_ATTACH_VERSION", "InvAttachments",
+        "the last-user drop without the version guard of T/attachments: a registration between the read and the multi is missed")
+mutant3("mut_attach_no_drop_check", "attachments", "ATTACH_NO_DROP_CHECK", "InvAttachments",
+        "attachment registration without the check of T/dropped: a late registration attaches to a dropped catalog")
 mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "InvLifecycle",
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",

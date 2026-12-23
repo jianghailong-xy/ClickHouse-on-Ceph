@@ -106,6 +106,7 @@ Bump(v) == IF v = -1 THEN 1 ELSE v + 1    \* a fence: absent (-1) -> 1, v -> v +
 \* Optional fields of the requests and operations of a configuration.
 Opt(r, f, d) == IF f \in DOMAIN r THEN r[f] ELSE d
 TB(c) == Opt(W[c], "tb", "t1")      \* the table of client c
+Owner(c) == Opt(W[c], "owner", "db") \* the logical database whose table attachment c registers or drops
 By(c) == Opt(W[c], "by", "")        \* part 3: the scheduler process that executes c (P1 interim path)
 SrcT(o) == Opt(OW[o], "src", "t1")  \* the source table of operation o
 TgtT(o) == Opt(OW[o], "tgt", SrcT(o))
@@ -644,11 +645,11 @@ BootOps(c) ==
 TableCreateOps(T, c) ==
     LET cr == IF "TABLE_CREATE_IF_ABSENT" \in Bugs THEN "cine" ELSE "create"
     IN << Op(cr, <<"T", T>>, 0, [by |-> c], "guard") >>
-       \o [i \in 1..10 |-> Op(cr, << <<"meta", T>>, <<"lay", T>>, <<"mf", T>>, <<"tf", T>>, <<"logn", T>>,
+       \o [i \in 1..11 |-> Op(cr, << <<"meta", T>>, <<"lay", T>>, <<"mf", T>>, <<"tf", T>>, <<"logn", T>>,
                                      <<"snap", T>>, <<"gch", T>>, <<"aq", T>>, <<"bmap", T>>,
-                                     <<"lead", SR(T)>> >>[i], 0,
+                                     <<"lead", SR(T)>>, <<"attachments", T>> >>[i], 0,
                               << "", "", "", "", "", [S |-> 0, T |-> 0], [pos |-> 0], [ctr |-> 0],
-                                 [e |-> 1, hist |-> {}], [ctr |-> 0] >>[i], "create")]
+                                 [e |-> 1, hist |-> {}], [ctr |-> 0], "" >>[i], "create")]
        \o Group(T, [HD EXCEPT !.type = "CREATE_TABLE", !.cid = c], <<>>)
 
 -----------------------------------------------------------------------------
@@ -756,6 +757,7 @@ GuardReact(c, C) ==
       [] t \in {"insert", "merge", "update", "worker"} -> [C EXCEPT !.ph = "decide"]
       [] t \in {"dropRange", "mutation", "alter", "attach"} -> [C EXCEPT !.ph = "retry"]
       [] t \in {"boot", "create"} -> Done(C, "noop")    \* another node created it (11.3, 11.4)
+      [] t \in {"tattach", "tdrop"} -> [C EXCEPT !.ph = "retry"]
       [] OTHER -> Done(C, "notApplied")   \* DROP PART, DETACH, DROP DETACHED: no such part;
                                           \* M-BUCKET-MAP: a concurrent rebalance
 
@@ -783,6 +785,8 @@ OnFail(c, C, lb) ==
                             ELSE [C EXCEPT !.ph = "retry"]
          [] t = "dropDetached" -> Done(C, "notApplied")
          [] t \in {"attach", "mutation", "alter", "dropRange"} -> [C EXCEPT !.ph = "retry"]
+         [] t = "tattach" -> IF lb = "attachment" THEN Done(C, "applied") ELSE [C EXCEPT !.ph = "retry"]
+         [] t = "tdrop" -> [C EXCEPT !.ph = "retry"]
          [] OTHER -> Done(C, "violation")
 
 Applied(c, C) ==
@@ -999,23 +1003,66 @@ WorkerRelease(c) ==
           /\ cl' = [cl EXCEPT ![c] = Done(C, "notApplied")]
     /\ UNCHANGED <<log, st, net, lost>>
 
-\* Part 3: M-TABLE-DROP and M-TABLE-UNDROP (11.4), executing database log
-\* entry e on a node.  The read and the versioned write are one step (an
-\* intervening write makes the write fail and the node re-read).  Mutant
-\* DROP_IGNORES_ENTRY: M-TABLE-DROP sets the state whatever entry was
-\* applied before.
-TableDrop(c) ==
+\* Part 3: attachment registration, M-TABLE-DROP and M-TABLE-UNDROP (11.4).
+\* Registration and the final-owner drop serialize through the data version of
+\* T/attachments.  The operation lists wait in net, so another attachment can
+\* race them.  DROP_NO_ATTACH_VERSION omits that guard; ATTACH_NO_DROP_CHECK
+\* omits the check of T/dropped.  DROP_IGNORES_ENTRY keeps the older lifecycle
+\* mutant and drops whatever entry was applied before.
+AttachmentContainer(T) == <<"attachments", T>>
+AttachmentNode(T, o) == <<"attachment", T, o>>
+AttachmentOwners(T) == {n[3] : n \in {m \in DOMAIN zk : m[1] = "attachment" /\ m[2] = T}}
+DropCheckOps(T) ==
+    IF "ATTACH_NO_DROP_CHECK" \in Bugs THEN <<>>
+    ELSE IF <<"dropped", T>> \in DOMAIN zk
+         THEN <<Op("check", <<"dropped", T>>, zk[<<"dropped", T>>].v, "", "dropped")>>
+         ELSE <<Op("chkabs", <<"dropped", T>>, -1, "", "dropped")>>
+AttachmentVersionOps(T) ==
+    IF "DROP_NO_ATTACH_VERSION" \in Bugs THEN <<>>
+    ELSE <<Op("set", AttachmentContainer(T), zk[AttachmentContainer(T)].v, "", "attachments")>>
+DropRecordOps(T, e) ==
+    IF <<"dropped", T>> \notin DOMAIN zk
+    THEN <<Op("create", <<"dropped", T>>, 0, [st |-> "dropped", e |-> e], "drop")>>
+    ELSE <<Op("set", <<"dropped", T>>, zk[<<"dropped", T>>].v, [st |-> "dropped", e |-> e], "drop")>>
+TableAttach(c) ==
+    LET T == TB(c)
+        C == AttachmentContainer(T)
+        own == AttachmentNode(T, Owner(c))
+    IN IF C \notin DOMAIN zk
+       THEN SetC(c, Done(C0(c), "noop"))
+       ELSE IF DropSt(T) \in {"dropped", "purging"}
+            THEN SetC(c, Done(C0(c), "refused"))
+            ELSE IF own \in DOMAIN zk
+                 THEN SetC(c, Done(C0(c), "applied"))
+                 ELSE StartPlain(c,
+                          <<Op("set", C, zk[C].v, "", "attachments"),
+                            Op("create", own, 0, "", "attachment")>> \o DropCheckOps(T), 1, [x |-> 0])
+TableDropOps(c) ==
     LET T == TB(c)
         n == <<"dropped", T>>
         e == W[c].e
-    IN IF n \notin DOMAIN zk
-       THEN /\ zk' = zk @@ (n :> [v |-> 0, d |-> [st |-> "dropped", e |-> e], cz |-> 0])
-            /\ cl' = [cl EXCEPT ![c] = Done(C0(c), "applied")]
-       ELSE IF zk[n].d.e < e \/ ("DROP_IGNORES_ENTRY" \in Bugs /\ zk[n].d.st # "purging")
-       THEN /\ zk' = [zk EXCEPT ![n] = [@ EXCEPT !.v = @ + 1, !.d = [st |-> "dropped", e |-> e]]]
-            /\ cl' = [cl EXCEPT ![c] = Done(C0(c), "applied")]
-       ELSE /\ cl' = [cl EXCEPT ![c] = Done([C0(c) EXCEPT !.fl = {"later"}], "noop")]
-            /\ UNCHANGED zk
+        C == AttachmentContainer(T)
+        own == AttachmentNode(T, Owner(c))
+        own_exists == own \in DOMAIN zk
+        another_owner_exists == \E o \in AttachmentOwners(T) : o # Owner(c)
+        skip == n \in DOMAIN zk
+                 /\ (zk[n].d.st = "purging"
+                     \/ (zk[n].d.st = "dropped" /\ ("DROP_IGNORES_ENTRY" \notin Bugs => zk[n].d.e >= e))
+                     \/ (zk[n].d.st = "live" /\ zk[n].d.e >= e))
+    IN IF C \notin DOMAIN zk
+       THEN DropRecordOps(T, e)
+       ELSE IF another_owner_exists
+            THEN IF own_exists
+                 THEN AttachmentVersionOps(T) \o <<Op("remove", own, -1, "", "attachment")>>
+                 ELSE <<>>
+            ELSE IF skip THEN <<>>
+            ELSE AttachmentVersionOps(T)
+                 \o (IF own_exists THEN <<Op("remove", own, -1, "", "attachment")>> ELSE <<>>)
+                 \o DropRecordOps(T, e)
+TableDrop(c) ==
+    LET ops == TableDropOps(c)
+    IN IF ops = <<>> THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"later"}], "noop"))
+       ELSE StartPlain(c, ops, 1, [x |-> 0])
 TableUndrop(c) ==
     LET T == TB(c)
         n == <<"dropped", T>>
@@ -1075,7 +1122,8 @@ Start(c) ==
          [] t = "boot" -> StartPlain(c, BootOps(c), 1, [x |-> 0])
          [] t = "create" -> StartPlain(c, TableCreateOps(T, c), 1, [x |-> 0])
          [] t = "rebalance" -> StartPlain(c, BmapOps(T, c, zk[<<"bmap", T>>].v, zk[<<"bmap", T>>].d), 1, [x |-> 0])
-         [] t = "tdrop" -> TableDrop(c) /\ UNCHANGED <<log, st, net, lost>>
+         [] t = "tattach" -> TableAttach(c)
+         [] t = "tdrop" -> TableDrop(c)
          [] t = "tundrop" -> TableUndrop(c) /\ UNCHANGED <<log, st, net, lost>>
 
 \* Keeper processes a request; its response reaches the client only if the
@@ -1177,6 +1225,12 @@ Retry(c) ==
                       ELSE /\ SendNew(c, [C1 EXCEPT !.att = C.att + 1],
                                       AttachOps(T, S, c, C.att + 1, C.prm.d), 1)
                            /\ UNCHANGED <<log, st, zk, lost>>
+                 [] t = "tattach" ->
+                      IF AttachmentContainer(T) \notin DOMAIN zk THEN SetC(c, Done(C0(c), "noop"))
+                      ELSE IF DropSt(T) \in {"dropped", "purging"} /\ "ATTACH_NO_DROP_CHECK" \notin Bugs THEN SetC(c, Done(C0(c), "refused"))
+                      ELSE go(<<Op("set", AttachmentContainer(T), zk[AttachmentContainer(T)].v, "", "attachments"),
+                                 Op("create", AttachmentNode(T, Owner(c)), 0, "", "attachment")>> \o DropCheckOps(T), 1)
+                 [] t = "tdrop" -> IF TableDropOps(c) = <<>> THEN SetC(c, Done(C0(c), "noop")) ELSE go(TableDropOps(c), 1)
                  [] t = "update" ->
                       LET a2 == C.att + 1
                           b2 == <<c, a2>>
@@ -1778,7 +1832,7 @@ PurgeOpsList(g, t) ==
 \* T/dropped, ...) and finally T, with GC-FENCE (one step; a lagging node's
 \* write in between fails on a removed node).
 TableNode(n, t) == n[1] \in {"meta", "lay", "mf", "tf", "logn", "fen", "pfen", "dq", "dh", "gch", "snap", "aq", "asg",
-                             "bmap", "dropped", "T"} /\ n[2] = t
+                             "bmap", "dropped", "attachments", "attachment", "T"} /\ n[2] = t
 PurgeRest(g, t) ==
     /\ GCRun(g) /\ Purging(t) /\ ~HasLog(t)
     /\ ~\E u \in PurgeParts(t) : <<"part", u>> \in DOMAIN zk
@@ -2954,6 +3008,8 @@ Deliver(k) ==
 \* entry), and of the root as M-BOOTSTRAP does; the writer node's record.
 TableNodes(t) ==
     [n \in {<<"meta", t>>, <<"lay", t>>, <<"mf", t>>, <<"tf", t>>, <<"logn", t>>} |-> [v |-> 0, d |-> "", cz |-> 0]]
+    @@ (<<"attachments", t>> :> [v |-> 0, d |-> "", cz |-> 0])
+    @@ (<<"attachment", t, "db">> :> [v |-> 0, d |-> "", cz |-> 0])
     @@ (<<"gch", t>> :> [v |-> 0, d |-> [pos |-> 0], cz |-> 0])
     @@ (<<"snap", t>> :> [v |-> 0, d |-> [S |-> 0, T |-> 0], cz |-> 0])
     @@ (<<"aq", t>> :> [v |-> 0, d |-> [ctr |-> 0], cz |-> 0])
@@ -3079,7 +3135,7 @@ HeadersOf(c) == HeadersOfT(TB(c), c)
 InvExactlyOnce ==
     \A c \in Clients :
         /\ W[c].t # "kill" => Cardinality(HeadersOf(c)) <= 1
-        /\ cl[c].out = "applied" /\ W[c].t \notin {"tdrop", "tundrop", "boot", "rebalance"} => HeadersOf(c) # {}
+        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tdrop", "tundrop", "boot", "rebalance"} => HeadersOf(c) # {}
         /\ cl[c].out \in {"notApplied", "dedup", "refused", "noop"} /\ ~cl[c].rs => HeadersOf(c) = {}
 
 \* No committer met a failure that the invariants exclude ("violation").
@@ -3346,6 +3402,11 @@ InvRestoreSafe == ks.ph = "restored" => (del \ ks.d0) \cap ks.new = {}
 InvLifecycle ==
     /\ \A t \in Tables : \A i \in 2..Len(log[t]) : ~(log[t][i].kind = "H" /\ log[t][i].type = "CREATE_TABLE")
     /\ hv.lbad = {}
+
+\* A catalog with a registered owner is never marked dropped or purging.
+InvAttachments ==
+    \A t \in Tables : DropSt(t) \in {"dropped", "purging"} =>
+        ~\E n \in DOMAIN zk : n[1] = "attachment" /\ n[2] = t
 
 \* M-BUCKET-MAP (11.7): the epoch counts the map changes, each from the map
 \* it read (no lost update); a rebalance reports applied exactly when its map

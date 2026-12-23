@@ -5,7 +5,7 @@ MCPartitions == {"q1"}
 MCClients == {"i1", "dr"}
 MCW == [c \in MCClients |->
     CASE c = "i1" -> [t |-> "insert", parts |-> << [q |-> "q1", subs |-> {"a"}] >>]
-      [] c = "dr" -> [t |-> "tdrop", tb |-> "t1", e |-> 1]]
+      [] c = "dr" -> [t |-> "tdrop", tb |-> "t1", e |-> 1, owner |-> "db"]]
 MCBugs == {"OP_PIN_NO_LOG_CHECK"}
 MCReaders == {}
 MCOps == {"o1"}
