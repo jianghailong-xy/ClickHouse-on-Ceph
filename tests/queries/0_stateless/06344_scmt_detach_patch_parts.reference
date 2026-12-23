@@ -1,0 +1,8 @@
+0	10	5
+1	10	0
+0
+-- the other partition, a part newer than the patch, and the parts that have the patch applied are detached
+1
+1	10	0
+0	20	5
+1	10	0

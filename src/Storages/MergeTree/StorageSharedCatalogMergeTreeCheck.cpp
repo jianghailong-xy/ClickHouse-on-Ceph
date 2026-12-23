@@ -283,7 +283,7 @@ std::optional<CheckResult> StorageSharedCatalogMergeTree::checkDataNext(DataVali
             throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected retryable ZooKeeper error for the check_table_inject_retryable_zk_error failpoint");
         });
 
-        const String manifest_key = Blobset::manifestKey(task->record.manifest_blobset, task->record.part_uuid);
+        const String manifest_key = Blobset::manifestKey(task->record.manifest_blobset, task->record.manifestPartUUID());
         manifest = manifest_store->read(manifest_key);
         if (const UInt64 checksum = PartManifestFormat::checksum(PartManifestFormat::serialize(*manifest)); checksum != task->record.manifest_checksum)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Manifest {} has checksum {}, the catalog record of the part has {}",

@@ -673,7 +673,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::referFiles(
     using namespace SharedCatalog;
     const DataPartStorageFromManifest source_storage(
         storage->getRelativeDataPath(), "backup_" + toString(source.part_uuid), storage->manifest_store,
-        Blobset::manifestKey(source.manifest_blobset, source.part_uuid), storage->object_storage);
+        Blobset::manifestKey(source.manifest_blobset, source.manifestPartUUID()), storage->object_storage);
 
     for (auto it = source_storage.iterate(); it->isValid(); it->next())
     {
@@ -778,7 +778,8 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
     {
         if (!restore_broken_parts_as_detached)
             throw;
-        /// Detached parts of the shared catalog are work item `P5.3`.
+        /// The protocol has no write that adds a part to the catalog as a detached one: `M-DETACH` takes an active part, whose data was
+        /// read. A part that cannot be read must not become active, not even between two commits.
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "Part {} of the backup is broken, and restoring it as a detached part (`restore_broken_parts_as_detached`) is not implemented yet for {}: {}",
             source.name, storage->getName(), getCurrentExceptionMessage(/*with_stacktrace=*/ false));

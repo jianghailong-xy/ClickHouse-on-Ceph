@@ -129,6 +129,10 @@ cfg("layout", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "dt": DETACH(
 cfg("mixed", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE, "mu1": MUT("q1"), "u1": UPD("q1"),
                       "d1": DROP("q1")},
     "inserts, a merge executor, a mutation, a lightweight update, and DROP PARTITION in one partition", retries=2)
+cfg("detach_dedup", ["q1"], {"x": INS("q1", "a"), "i": INS("q1", "b"), "y": INS("q1", "a"), "m1": MERGE,
+                             "dw": DETACH(True), "at": ATTACH},
+    "DETACH PARTITION and its M-DEDUP-CLEAR against repeated inserts and a merge that consumes the parts it chose, a lost "
+    "response", lost=1, retries=2)
 cfg("dedup", ["q1"], {"x": INS("q1", "a", "b"), "y": INS("q1", "a"), "z": INS("q1", "b"), "d": DROP("q1")},
     "an asynchronous insert whose sub-inserts are duplicated by two other inserts, DROP PARTITION and "
     "M-DEDUP-CLEAR, two lost responses", lost=2)
@@ -166,6 +170,9 @@ cfg("mut_no_merge_predicate", ["q1"], {"i1": INS("q1", "a"), "mu1": MUT("q1"), "
 cfg("mut_dedup_clear_all", ["q1"], {"y": INS("q1", "a"), "x": INS("q1", "a"), "d": DROP("q1")},
     "M-DEDUP-CLEAR also removes hashes created after the drop's header: the same block is inserted twice",
     bugs=["DEDUP_CLEAR_ALL"], lost=0, expect="InvDedup")
+cfg("mut_detach_dedup_header", ["q1"], {"x": INS("q1", "a"), "i": INS("q1", "b"), "y": INS("q1", "a"), "dw": DETACH(True)},
+    "M-DEDUP-CLEAR of DETACH PARTITION removes every hash created before the header: an insert between the basis and "
+    "the header stays active, and its retry is inserted twice", bugs=["DETACH_CLEARS_TO_HEADER"], lost=0, expect="InvDedup")
 cfg("mut_no_attach_layout_rule", ["q1"], {"i1": INS("q1", "a"), "dt": DETACH(False), "al1": ALTER("conv"),
                                            "at": ATTACH},
     "ATTACH of a part detached before a conversion is not refused", bugs=["NO_ATTACH_LAYOUT_RULE"], lost=0,
@@ -253,6 +260,8 @@ witness("w_obsolete_patch", "patch", "WitObsoletePatchDropped", "an obsolete pat
 witness("w_updates_recomputed", "updates", "WitUpdateRecomputed", "racing lightweight updates are recomputed")
 witness("w_detach_refused", "detach", "WitDetachRefused", "DETACH is refused while a patch is unapplied")
 witness("w_detach_retried", "detach", "WitDetachRetried", "DETACH fails the patch fence and is retried")
+witness("w_detach_rechosen", "detach_dedup", "WitDetachRechosen",
+        "DETACH PARTITION detaches the result of a merge that consumed the parts of its first basis")
 witness("w_attach_applied", "detached", "WitAttachApplied", "a detached part is attached again")
 witness("w_attach_refused", "layout", "WitAttachRefused", "ATTACH is refused below the last conversion layout")
 witness("w_dedup_rewrite", "dedup", "WitDedupRewrite", "an insert filters duplicated sub-inserts and commits the rest")

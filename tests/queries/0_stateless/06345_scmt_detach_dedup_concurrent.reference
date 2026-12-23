@@ -1,0 +1,20 @@
+-- an insert after the basis is not detached, and a retry of it is deduplicated
+rows 1 3 3, detached 2
+after the retry of the new insert: rows 1 3 3
+after the insert of detached data: rows 2 4 4
+-- a merge and an insert after the basis: DETACH PARTITION detaches the result of the merge only, DETACH PART fails
+rows 1 3 3, detached 1
+rows 3 6 6
+(NO_SUCH_DATA_PART)
+rows 4 10 10, detached 0
+-- a lightweight update after the basis: the fence of the patch parts stops the detach
+(SUPPORT_IS_DISABLED)
+rows 4 10 20, detached 0
+-- a drop after the basis: nothing is detached
+rows 0 0 0, detached 0
+-- two commands on the same detached part: one of them fails
+(BAD_DATA_PART_NAME)
+rows 0 0 0, detached 0
+-- an ALTER that converts the data after the basis: the attach is refused
+(SUPPORT_IS_DISABLED)
+rows 0 0 0, detached 1

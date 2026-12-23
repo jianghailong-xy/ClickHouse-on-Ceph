@@ -177,7 +177,9 @@ q "SYSTEM ENABLE FAILPOINT scmt_m_drop_range_late"
 q "SYSTEM ENABLE FAILPOINT scmt_drop_range_before_late_copy"
 start_background "ALTER TABLE scmt_drop_fi DROP PARTITION 4"
 q "SYSTEM WAIT FAILPOINT scmt_drop_range_before_late_copy PAUSE"
-# The drop is resolved and applied: the partition is empty. A new insert follows it.
+# The drop is resolved: its group is in the log. The statement is paused before it waits for the node to apply the group, so
+# the test does. The partition is then empty. A new insert follows the drop.
+q "SYSTEM SYNC REPLICA scmt_drop_fi"
 echo "resolved drop: rows $(rows_in 4), fence $(fence_version 4)"
 q "INSERT INTO scmt_drop_fi SELECT 500 + number, 4 FROM numbers(7)"
 q "SYSTEM NOTIFY FAILPOINT scmt_drop_range_before_late_copy"

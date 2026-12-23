@@ -42,8 +42,8 @@ The script needs Java 11 or later. It downloads `tla2tools.jar` of TLA+ release 
 `~/.cache/scmt-model` and checks its SHA-256, runs TLC on each configuration, compares the result with the expected
 one, and prints a table; it fails if any result differs. Logs go to `tmp/scmt-model/` in the repository.
 `SCMT_MODEL_WORKERS`, `SCMT_MODEL_HEAP`, and `SCMT_MODEL_TIMEOUT` tune the runs (see the script). The last full run
-took 112 minutes with five configurations at once on a shared build machine, most of it in the `updates` (111 minutes) and
-`readers2` (58 minutes) configurations.
+took 141 minutes with five configurations at once on a virtual machine with 8 processors, most of it in the `updates`
+(133 minutes) and `readers2` (44 minutes) configurations.
 
 ## Files
 
@@ -73,7 +73,7 @@ the entries created by one `multi` under `T/log` get consecutive sequence number
 | K10 Keeper time | not used: only hygiene depends on it (owner liveness, `old_parts_lifetime`, `orphan_grace`), and GC may act at any time instead (part 2) |
 | K11 ephemeral nodes | reader nodes and leader candidates belong to the session that created them and vanish when the server closes it; a registration or candidate create applied after its session closed creates a node that the session's next expiry removes (readers: part 2; candidates: part 3) |
 | K12 no order between sessions | a request of a lost connection stays in flight and may be applied after anything the client does later |
-| K13 `czxid` order | the creation stamp of a node is the log length at that point, which grows in Raft order; `M-DEDUP-CLEAR` compares it with the sequence number of the drop's header |
+| K13 `czxid` order | the creation stamp of a node is the log length at that point, which grows in Raft order; `M-DEDUP-CLEAR` compares it with the sequence number of the drop's header, or with the first basis of a detach |
 
 ### Log, groups, applied state
 
@@ -103,7 +103,7 @@ failure means to the committer.
 | `M-INSERT` | 7.1 | one part per element of the request, one deduplication hash per sub-insert (asynchronous inserts have several); the reactions to a duplicate (filter and retry with the same blobset, or `M-ABANDON-OWN`), a layout conflict, an unknown outcome |
 | `M-MERGE` | 7.2 | `MERGE` results (contiguous sources, the merge predicate of design 8.2 and 9.3, patches applied as upstream), `MUTATE` results (reusing the source's blobsets, the `R` of 7.2), and merges of patch parts (only through assignments), from any applied state, with the check of every applied patch part; part 3 adds the assignment removal of a worker's commit and `SCHED-FENCE` of the interim path and of the local executor |
 | `M-PART-DROP` | 7.3 | `DROP PART` of a regular part, and removal of an obsolete patch part; by a worker, the parts of a `TTL` or `DROP_PATCHES` assignment, or the sources of a TTL merge that is left without rows, together with the assignment |
-| `M-DETACH` | 7.4 | `DETACH PART` and `DETACH PARTITION`, with the validation of I-PATCH and the patch fence bump |
+| `M-DETACH` | 7.4 | `DETACH PART` and `DETACH PARTITION`, with the validation of I-PATCH and the patch fence bump; after a conflict, `DETACH PARTITION` chooses again among the parts with a lowest block number of at most `2 · P0`, `P0` being its first basis |
 | `M-DROP-DETACHED` | 7.5 | one detached part |
 | `M-ATTACH-DETACHED` | 7.6 | one detached part, with the rule on the last conversion layout |
 | `M-DROP-RANGE` | 7.7 | `DROP PARTITION` (fence `create` + `set v0`, or `set vN`) and `TRUNCATE` (`table_fence`), followed by `M-DEDUP-CLEAR` |
@@ -113,7 +113,7 @@ failure means to the committer.
 | `M-PATCH` | 7.11 | one patch part per touched partition at `P` = the tip after `sync`, targeting the rows active at `P` |
 | `M-INTENT` | 8.2 | applied atomically before the commit; a lost one is the adversary `lostIntent` (part 2) |
 | `M-ABANDON-OWN` | 8.3 | after a definitive failure, a duplicate with nothing left, a recomputed lightweight update; with its own outcome resolution |
-| `M-DEDUP-CLEAR` | 11.6 | after `M-DROP-RANGE` and `DETACH PARTITION`: removes the hashes created before the drop's header |
+| `M-DEDUP-CLEAR` | 11.6 | after `M-DROP-RANGE`: removes the hashes created before the drop's header; after `DETACH PARTITION`: those created up to its first basis |
 | `M-TABLE-CREATE` | 11.4 | the initial state (part 3: also as a write, below) |
 
 ### Committers and outcome resolution
@@ -417,7 +417,7 @@ are disjoint, no `multi` spans both, and one GC process serves both.
 | `InvPatchOrder` | in a base partition, a lightweight update committed after another one has `P` at or after the end of the other's group | derived property of 7.11 |
 | `InvRows` | every row is in exactly one active (or detached) part, and the mutations, conversions, and lightweight updates it has, or will get from the pending mutations and active patch parts above its part's data version, are exactly those it is owed by the meaning of the groups in log order | design 10 (no lost rows, no duplicated rows), I-MUT, I-PATCH, design 9.3 |
 | `InvLayout` | no active part misses a conversion: a part written under an older layout than a committed conversion still has that conversion pending | I-LAYOUT |
-| `InvDedup` | two inserts of the same sub-insert hash into a partition are both in the log only if a range drop or a detach of that partition lies between them, or (part 3) `M-DEDUP-CLEANUP` removed the hash between them | design 5.11, 11.6 |
+| `InvDedup` | two inserts of the same sub-insert hash into a partition are both in the log only if a range drop of that partition, or a detach whose first basis is not before the first insert, lies between them, or (part 3) `M-DEDUP-CLEANUP` removed the hash between them | design 5.11, 11.6 |
 | `InvR1R2` | `refs` exists exactly while its blobset is `writing` or `committed`; every active or detached part references only committed blobsets, and its references exist; so does every part record that GC has not collected yet | R1, R2 |
 | `InvBlobsets` | the blobset state machine of 8.1: `writing` at version 0, `committed` and `abandoned` at 1, `deleting` at 2; a writing blobset has its attempt entry, an attempt entry belongs to a writing or abandoned blobset, every reference is to a committed blobset | 8.1, R3, design 10 (no reference added to a `deleting` or `abandoned` blobset) |
 | `InvNoCommitAfterAbandon` | no part in the log reads a blobset that is writing or abandoned, whichever order a commit and an abandonment were tried in | I-BS1, design 10 |
@@ -512,7 +512,8 @@ point.
 - An assignment of a `MUTATE` does not name the patch parts that the mutation applies, as in the implementation: the check
   of `mutation_fence` in `M-PATCH` and the `v0` of the source protect it.
 - Not modelled because they add no new `multi` or check: an insert block above `max_parts_per_commit` (several
-  `M-INSERT`s, each modelled), `DETACH PARTITION` above it (several `M-DETACH`s), TTL (rows
+  `M-INSERT`s, each modelled), `DETACH PARTITION`, `ATTACH PARTITION`, and `DROP DETACHED PARTITION` above it or of several parts
+  (several `multi`s, each modelled), `DETACH PARTITION ALL` (the detaches of its partitions), TTL (rows
   expiring in a merge; the commits of TTL drops and of TTL merges without rows are modelled), the asynchronous insert rewritten after a layout conflict (a new insert).
 - Rows are abstract: an `UPDATE` touches every row of the partition, a mutation every row of its partitions; values
   are the sets of operations applied, ordered by version, which is how both the reference and the parts order them.
@@ -598,141 +599,145 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
 
 ## Results
 
-Last full run: 2026-12-22, every configuration through `utils/scmt-model/run.sh` with the model of commit `d011d36792f1` and
-TLC 2.19 (TLA+ tools v1.7.4), up to five configurations at once with 3 workers and a 1.2 GB heap each, on a shared build
-machine: all 251 configurations gave the expected result, in 112 minutes in total. The times below are from this run and
-include the wait for the processor. `P2.9` changes the state space of `alter` (the check of `mutation_fence`) and of
-`assign` (the reasons of `M-CANCEL`). Every other protocol configuration of parts 1 to 3 has the same number of distinct
-states as in the run of 2026-12-03 (commit `09ca1690cd6`).
+Last full run: 2026-12-24, every configuration through `utils/scmt-model/run.sh` with the model of commit `03159d826fa5` and
+TLC 2.19 (TLA+ tools v1.7.4), up to five configurations at once with 2 workers and a 4.5 GB heap each, on a virtual machine
+with 8 processors: all 257 configurations gave the expected result, in 141 minutes in total. The times below are from this
+run and include the wait for the processor. `P5.3` changes the state space of the configurations with a `DETACH` (`detach`,
+`detached`, `layout`; `detach_dedup` is new). `lifecycle`, `attachments` and `purge_shared` differ from the full run of
+2026-12-22 because of the attachment owners of `P1.19`. Every other protocol configuration of parts 1 to 3 has the same
+number of distinct states as in that run (commit `d011d36792f1`).
 
 Protocol configurations of part 1, every invariant (of both parts) checked in every reachable state, no violation:
 
 | Configuration | Lost responses | Distinct states | Depth | Seconds |
 |---------------|----------------|-----------------|-------|---------|
-| `ingest` | 2 | 333,224 | 20 | 177 |
-| `drop` | 2 | 1,557,902 | 25 | 508 |
-| `truncate` | 2 | 2,109,480 | 24 | 682 |
-| `mutation` | 2 | 1,447,932 | 22 | 626 |
-| `alter` | 1 | 1,563,283 | 24 | 563 |
-| `kill` | 2 | 823,816 | 22 | 367 |
-| `patch` | 1 | 258,318 | 21 | 151 |
-| `updates` | 2 | 14,872,626 | 28 | 6705 |
-| `detach` | 1 | 433,892 | 25 | 197 |
-| `detached` | 2 | 176,554 | 23 | 74 |
-| `layout` | 2 | 676,531 | 23 | 307 |
-| `mixed` | 1 | 322,850 | 25 | 163 |
-| `dedup` | 2 | 137,371 | 22 | 48 |
+| `ingest` | 2 | 333,224 | 20 | 180 |
+| `drop` | 2 | 1,557,902 | 25 | 682 |
+| `truncate` | 2 | 2,109,480 | 24 | 917 |
+| `mutation` | 2 | 1,447,932 | 22 | 799 |
+| `alter` | 1 | 1,563,283 | 24 | 707 |
+| `kill` | 2 | 823,816 | 22 | 420 |
+| `patch` | 1 | 258,318 | 21 | 117 |
+| `updates` | 2 | 14,872,626 | 28 | 7967 |
+| `detach` | 1 | 617,366 | 25 | 278 |
+| `detached` | 2 | 234,826 | 23 | 131 |
+| `detach_dedup` | 1 | 113,676 | 22 | 121 |
+| `layout` | 2 | 1,025,433 | 23 | 377 |
+| `mixed` | 1 | 322,850 | 25 | 228 |
+| `dedup` | 2 | 137,371 | 22 | 94 |
 
 Protocol configurations of part 2 (every switch not listed is off), every invariant checked in every reachable state,
 no violation:
 
 | Configuration | Switched on | Lost responses | Distinct states | Depth | Seconds |
 |---------------|-------------|----------------|-----------------|-------|---------|
-| `gc_merge` | `gc` | 1 | 3,260 | 23 | 6 |
-| `gc_ingest` | `gc` | 0 | 146,492 | 33 | 78 |
-| `gc_drop` | `gc` | 1 | 57,274 | 29 | 24 |
-| `gc_mutate` | `gc` | 1 | 42,798 | 27 | 23 |
+| `gc_merge` | `gc` | 1 | 3,260 | 23 | 4 |
+| `gc_ingest` | `gc` | 0 | 146,492 | 33 | 66 |
+| `gc_drop` | `gc` | 1 | 57,274 | 29 | 23 |
+| `gc_mutate` | `gc` | 1 | 42,798 | 27 | 17 |
 | `gc_detach` | `gc` | 1 | 4,196 | 23 | 6 |
-| `gc_zombie` | `gc`, `zombie`, `orphan` | 0 | 4,505 | 16 | 4 |
-| `gc_intent` | `gc`, `lostIntent`, `zombie` | 0 | 35,054 | 21 | 15 |
+| `gc_zombie` | `gc`, `zombie`, `orphan` | 0 | 4,505 | 16 | 5 |
+| `gc_intent` | `gc`, `lostIntent`, `zombie` | 0 | 35,054 | 21 | 18 |
 | `reader` | `gc`, `rdUpdate`, `rdUnreg` | 0 | 5,568 | 26 | 5 |
 | `reader_loss` | `gc`, `rdLoss` | 0 | 14,258 | 24 | 7 |
-| `trunc` | `gc`, `snap`, `trunc`, `rdLoss` | 0 | 458,924 | 29 | 79 |
-| `op_attach` | `gc`, `opZombie` | 1 | 192,858 | 29 | 70 |
-| `op_replace` | `gc` | 0 | 21,850 | 35 | 16 |
-| `op_drop` | `gc` | 1 | 11,034 | 24 | 9 |
-| `op_layout` | `gc` | 1 | 17,776 | 24 | 7 |
-| `op_trunc` | `gc`, `snap`, `trunc` | 1 | 1,701,138 | 41 | 449 |
-| `op_trunc_free` | `gc`, `snap`, `trunc`, `truncFree` | 1 | 2,593,080 | 41 | 591 |
-| `backup` | `gc`, `restore`, `bkdel`, `opZombie` | 1 | 2,397,282 | 39 | 514 |
+| `trunc` | `gc`, `snap`, `trunc`, `rdLoss` | 0 | 458,924 | 29 | 73 |
+| `op_attach` | `gc`, `opZombie` | 1 | 192,858 | 29 | 59 |
+| `op_replace` | `gc` | 0 | 21,850 | 35 | 15 |
+| `op_drop` | `gc` | 1 | 11,034 | 24 | 39 |
+| `op_layout` | `gc` | 1 | 17,776 | 24 | 41 |
+| `op_trunc` | `gc`, `snap`, `trunc` | 1 | 1,701,138 | 41 | 614 |
+| `op_trunc_free` | `gc`, `snap`, `trunc`, `truncFree` | 1 | 2,593,080 | 41 | 880 |
+| `backup` | `gc`, `restore`, `bkdel`, `opZombie` | 1 | 2,397,282 | 39 | 656 |
 
 Regression scenarios, mutants, and witnesses: TLC reported the expected invariant as violated in each. The number of
 states is where TLC stopped; with several workers it varies slightly from run to run.
 
 | Configuration | Violated invariant (expected and found) | States to the violation |
 |---------------|-----------------------------------------|-------------------------|
-| `f1` | `InvExactlyOnce` | 184 |
-| `f2` | `InvExactlyOnce` | 1,206 |
+| `f1` | `InvExactlyOnce` | 183 |
+| `f2` | `InvExactlyOnce` | 1,162 |
 | `f3` | `InvRows` | 22 |
-| `mut_no_fence_check` | `InvNoSkippedGroup` | 80 |
-| `mut_fence_from_keeper` | `InvNoSkippedGroup` | 90 |
-| `mut_merge_any_version` | `InvNoSkippedGroup` | 53 |
+| `mut_no_fence_check` | `InvNoSkippedGroup` | 76 |
+| `mut_fence_from_keeper` | `InvNoSkippedGroup` | 95 |
+| `mut_merge_any_version` | `InvNoSkippedGroup` | 60 |
 | `mut_no_layout_check` | `InvLayout` | 12 |
 | `mut_no_mfence_check` | `InvRows` | 51 |
-| `mut_no_merge_predicate` | `InvRows` | 82 |
-| `mut_dedup_clear_all` | `InvDedup` | 92 |
+| `mut_no_merge_predicate` | `InvRows` | 79 |
+| `mut_dedup_clear_all` | `InvDedup` | 71 |
+| `mut_detach_dedup_header` | `InvDedup` | 248 |
 | `mut_no_attach_layout_rule` | `InvLayout` | 37 |
-| `w_merge_race` | `WitMergeRace` | 6,335 |
-| `w_merge_fenced` | `WitMergeFenced` | 3,641 |
-| `w_lost_applied` | `WitLostApplied` | 40 |
-| `w_lost_not_applied` | `WitLostNotApplied` | 11,436 |
-| `w_truncate_fenced` | `WitMergeFenced` | 18,341 |
-| `w_mutate` | `WitMutateCommitted` | 820 |
-| `w_insert_layout` | `WitInsertLayoutConflict` | 204 |
-| `w_killed_mutated` | `WitKilledButMutated` | 2,513 |
-| `w_update_recomputed` | `WitUpdateRecomputed` | 10,747 |
-| `w_patch_materialized` | `WitPatchMaterialized` | 6,576 |
-| `w_obsolete_patch` | `WitObsoletePatchDropped` | 18,165 |
-| `w_updates_recomputed` | `WitUpdateRecomputed` | 27,211 |
-| `w_detach_refused` | `WitDetachRefused` | 380 |
-| `w_detach_retried` | `WitDetachRetried` | 910 |
-| `w_attach_applied` | `WitAttachApplied` | 535 |
-| `w_attach_refused` | `WitAttachRefused` | 1,716 |
-| `w_dedup_rewrite` | `WitDedupRewrite` | 1,141 |
-| `w_dedup_lost` | `WitLostApplied` | 83 |
-| `mut_collect_ignores_horizon` | `InvNoDeleteReadable` | 587 |
-| `mut_gc_delete_try_remove` | `InvR1R2` | 4,992 |
-| `mut_abandon_any_version` | `InvGCSound` | 32 |
-| `mut_orphan_check_before_list` | `InvGCSound` | 105 |
-| `mut_horizon_ignores_readers` | `InvH1` | 94 |
-| `mut_horizon_any_version` | `InvH1` | 122 |
-| `mut_reg_no_horizon_set` | `InvH1` | 80 |
-| `mut_pin_applied_only` | `InvH1` | 131 |
-| `mut_no_serving_gate` | `InvNoDeleteReadable` | 2,845 |
-| `mut_update_pin_applied` | `InvNoDeleteReadable` | 2,668 |
-| `mut_reg_no_snapshot_set` | `InvT1` | 1,828 |
-| `mut_trunc_ignores_readers` | `InvT1` | 1,999 |
-| `mut_trunc_any_version` | `InvT1` | 10,425 |
-| `mut_trunc_ignores_snapshot` | `InvT1` | 109 |
-| `mut_reg_no_reload` | `InvT1` | 7,946 |
-| `mut_horizon_ignores_ops` | `InvH1` | 363 |
-| `mut_op_pin_no_horizon_set` | `InvH1` | 282 |
-| `mut_op_pin_no_snapshot_set` | `InvT1` | 904 |
-| `mut_op_pin_applied_only` | `InvH1` | 151 |
-| `mut_op_no_gate` | `InvNoDeleteReadable` | 5,284 |
-| `mut_op_ref_no_check` | `InvOps` | 3,987 |
-| `mut_op_commit_any_version` | `InvOps` | 3,935 |
-| `mut_op_no_layout_check` | `InvLayout` | 3,060 |
-| `mut_op_convert_no_check` | `InvOps` | 11,761 |
-| `mut_op_activate_any_version` | `InvOps` | 22,447 |
-| `mut_restore_any_version` | `InvOps` | 106,170 |
-| `mut_restore_no_backup_check` | `InvOps` | 540,820 |
-| `w_deleted` | `WitDeleted` | 1,039 |
-| `w_resolved_gone` | `WitResolvedGone` | 1,544 |
-| `w_gc_abandoned` | `WitGCAbandoned` | 17 |
-| `w_zombie_wrote` | `WitZombieWrote` | 45 |
-| `w_orphan_deleted` | `WitOrphanDeleted` | 536 |
-| `w_self_clean` | `WitSelfClean` | 41 |
-| `w_hz_race` | `WitHzRace` | 101 |
-| `w_reg_failed` | `WitRegFailed` | 106 |
-| `w_gated` | `WitGated` | 241 |
-| `w_query_held` | `WitQueryHeld` | 317 |
-| `w_stale_node` | `WitStaleNode` | 56 |
-| `w_vanished` | `WitVanished` | 39 |
-| `w_truncated` | `WitTruncated` | 683 |
-| `w_tr_race` | `WitTrRace` | 2,605 |
-| `w_reload` | `WitReload` | 7,599 |
-| `w_op_applied` | `WitOpApplied` | 1,807 |
-| `w_op_zombie` | `WitOpZombie` | 100 |
-| `w_op_cleanup` | `WitOpCleanup` | 4,252 |
-| `w_released` | `WitReleased` | 7,143 |
-| `w_op_source_gone` | `WitOpSourceGone` | 1,010 |
-| `w_op_retried` | `WitOpRetried` | 3,411 |
-| `w_op_reload` | `WitOpReload` | 17,468 |
-| `w_trunc_past_op` | `WitTruncPastOp` | 934 |
-| `w_restored` | `WitRestored` | 53,815 |
-| `w_restore_failed` | `WitRestoreFailed` | 95,418 |
-| `w_backup_released` | `WitBackupReleased` | 43,168 |
+| `w_merge_race` | `WitMergeRace` | 5,866 |
+| `w_merge_fenced` | `WitMergeFenced` | 3,223 |
+| `w_lost_applied` | `WitLostApplied` | 44 |
+| `w_lost_not_applied` | `WitLostNotApplied` | 9,651 |
+| `w_truncate_fenced` | `WitMergeFenced` | 15,312 |
+| `w_mutate` | `WitMutateCommitted` | 816 |
+| `w_insert_layout` | `WitInsertLayoutConflict` | 138 |
+| `w_killed_mutated` | `WitKilledButMutated` | 2,423 |
+| `w_update_recomputed` | `WitUpdateRecomputed` | 11,729 |
+| `w_patch_materialized` | `WitPatchMaterialized` | 4,087 |
+| `w_obsolete_patch` | `WitObsoletePatchDropped` | 19,711 |
+| `w_updates_recomputed` | `WitUpdateRecomputed` | 24,439 |
+| `w_detach_refused` | `WitDetachRefused` | 326 |
+| `w_detach_retried` | `WitDetachRetried` | 724 |
+| `w_detach_rechosen` | `WitDetachRechosen` | 8,694 |
+| `w_attach_applied` | `WitAttachApplied` | 406 |
+| `w_attach_refused` | `WitAttachRefused` | 1,995 |
+| `w_dedup_rewrite` | `WitDedupRewrite` | 791 |
+| `w_dedup_lost` | `WitLostApplied` | 55 |
+| `mut_collect_ignores_horizon` | `InvNoDeleteReadable` | 324 |
+| `mut_gc_delete_try_remove` | `InvR1R2` | 5,167 |
+| `mut_abandon_any_version` | `InvGCSound` | 26 |
+| `mut_orphan_check_before_list` | `InvGCSound` | 109 |
+| `mut_horizon_ignores_readers` | `InvH1` | 89 |
+| `mut_horizon_any_version` | `InvH1` | 83 |
+| `mut_reg_no_horizon_set` | `InvH1` | 88 |
+| `mut_pin_applied_only` | `InvH1` | 140 |
+| `mut_no_serving_gate` | `InvNoDeleteReadable` | 2,523 |
+| `mut_update_pin_applied` | `InvNoDeleteReadable` | 2,991 |
+| `mut_reg_no_snapshot_set` | `InvT1` | 1,362 |
+| `mut_trunc_ignores_readers` | `InvT1` | 1,359 |
+| `mut_trunc_any_version` | `InvT1` | 8,067 |
+| `mut_trunc_ignores_snapshot` | `InvT1` | 87 |
+| `mut_reg_no_reload` | `InvT1` | 7,574 |
+| `mut_horizon_ignores_ops` | `InvH1` | 306 |
+| `mut_op_pin_no_horizon_set` | `InvH1` | 314 |
+| `mut_op_pin_no_snapshot_set` | `InvT1` | 666 |
+| `mut_op_pin_applied_only` | `InvH1` | 141 |
+| `mut_op_no_gate` | `InvNoDeleteReadable` | 4,605 |
+| `mut_op_ref_no_check` | `InvOps` | 3,066 |
+| `mut_op_commit_any_version` | `InvOps` | 3,168 |
+| `mut_op_no_layout_check` | `InvLayout` | 3,358 |
+| `mut_op_convert_no_check` | `InvOps` | 16,872 |
+| `mut_op_activate_any_version` | `InvOps` | 12,005 |
+| `mut_restore_any_version` | `InvOps` | 69,572 |
+| `mut_restore_no_backup_check` | `InvOps` | 541,376 |
+| `w_deleted` | `WitDeleted` | 971 |
+| `w_resolved_gone` | `WitResolvedGone` | 1,350 |
+| `w_gc_abandoned` | `WitGCAbandoned` | 11 |
+| `w_zombie_wrote` | `WitZombieWrote` | 31 |
+| `w_orphan_deleted` | `WitOrphanDeleted` | 372 |
+| `w_self_clean` | `WitSelfClean` | 52 |
+| `w_hz_race` | `WitHzRace` | 95 |
+| `w_reg_failed` | `WitRegFailed` | 134 |
+| `w_gated` | `WitGated` | 184 |
+| `w_query_held` | `WitQueryHeld` | 399 |
+| `w_stale_node` | `WitStaleNode` | 44 |
+| `w_vanished` | `WitVanished` | 36 |
+| `w_truncated` | `WitTruncated` | 577 |
+| `w_tr_race` | `WitTrRace` | 1,753 |
+| `w_reload` | `WitReload` | 7,698 |
+| `w_op_applied` | `WitOpApplied` | 1,359 |
+| `w_op_zombie` | `WitOpZombie` | 91 |
+| `w_op_cleanup` | `WitOpCleanup` | 3,760 |
+| `w_released` | `WitReleased` | 6,877 |
+| `w_op_source_gone` | `WitOpSourceGone` | 1,359 |
+| `w_op_retried` | `WitOpRetried` | 3,253 |
+| `w_op_reload` | `WitOpReload` | 14,184 |
+| `w_trunc_past_op` | `WitTruncPastOp` | 804 |
+| `w_restored` | `WitRestored` | 54,148 |
+| `w_restore_failed` | `WitRestoreFailed` | 98,100 |
+| `w_backup_released` | `WitBackupReleased` | 39,576 |
 
 Protocol configurations of part 3, with their requests, the switches on, and the bounds that differ from the
 defaults (one table, one GC process, no scheduler process, no reader, no operation), every invariant checked in
@@ -740,123 +745,123 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 
 | Configuration | Requests | Switched on | Bounds | Lost | Distinct states | Depth | Seconds |
 |---------------|----------|-------------|--------|------|-----------------|-------|---------|
-| `gc_failover` | insert, `DROP PART` | `gc`, `elect`, `rounds`, `leadLoss` | 2 GC processes; `gr`=1, `cand`=2, `lses`=1 | 1 | 8,467,189 | 35 | 1003 |
-| `sched_interim` | 2 × insert, merge (scheduler) | `leadLoss` | 2 scheduler processes; `cand`=2, `lses`=1 | 1 | 2,633,166 | 26 | 611 |
-| `sched_drop` | insert, 2 × `DROP PART` (scheduler) | `leadLoss` | 1 scheduler process; `cand`=2, `lses`=1 | 1 | 27,161 | 19 | 17 |
-| `assign` | 2 × insert, 2 × worker | `zombie`, `wkFail` | 1 scheduler process; `cand`=1, `asg`=2 | 1 | 3,243,548 | 36 | 1569 |
-| `node` | insert | `gc`, `zombie`, `node` | `hb`=2, `rst`=1 | 1 | 223,694 | 27 | 89 |
-| `restore_a` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kA` | `scan`=1, `gr`=2 | 0 | 59,291 | 19 | 29 |
-| `restore_quiet` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kQuiet` | `scan`=1, `gr`=2 | 0 | 26,463 | 18 | 14 |
-| `restore_latched` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kLatch` | `scan`=1, `gr`=2 | 0 | 53,955 | 19 | 18 |
-| `readers2` | insert, `DROP PART` | `gc`, `rdLoss` | 2 readers; `reg`=2, `ses`=1, `q`=1 | 0 | 18,105,365 | 34 | 3495 |
-| `op_cross` | 2 × insert, operation `attach` from `t1` to `t2` | `gc`, `opZombie` | 2 tables | 1 | 78,885 | 27 | 51 |
-| `op_copy` | insert, operation `copy` from `t1` to `t2` | `gc`, `opZombie`, `zombie` | 2 tables | 1 | 36,032 | 27 | 23 |
-| `lifecycle` | 2 × `M-TABLE-CREATE`, insert, 2 × `DROP TABLE`, `UNDROP TABLE` | `gc`, `purge` | 2 tables | 1 | 52,458 | 24 | 23 |
-| `attachments` | `M-TABLE-CREATE`, 2 × attachment registration, 2 × `DROP TABLE` | `gc`, `purge` | 2 tables | 1 | 15,491 | 30 | 5 |
-| `purge_shared` | insert, `DROP TABLE`, operation `attach` from `t1` to `t2` | `gc`, `purge` | 2 tables | 1 | 45,649 | 28 | 16 |
-| `dedup_cleanup` | 2 × insert | `gc`, `dclean` |  | 1 | 4,184 | 18 | 5 |
-| `bucket_map` | 2 × `M-BUCKET-MAP` |  |  | 2 | 680 | 13 | 9 |
-| `boot` | 2 × `M-BOOTSTRAP` |  |  | 2 | 386 | 13 | 7 |
-| `live_stale` | insert, `DROP PART` | `gc`, `rdLoss` | 1 reader; `reg`=2, `ses`=1, `q`=1 | 0 | 14,258 | 24 | 16 |
+| `gc_failover` | insert, `DROP PART` | `gc`, `elect`, `rounds`, `leadLoss` | 2 GC processes; `gr`=1, `cand`=2, `lses`=1 | 1 | 8,467,189 | 35 | 1637 |
+| `sched_interim` | 2 × insert, merge (scheduler) | `leadLoss` | 2 scheduler processes; `cand`=2, `lses`=1 | 1 | 2,633,166 | 26 | 901 |
+| `sched_drop` | insert, 2 × `DROP PART` (scheduler) | `leadLoss` | 1 scheduler process; `cand`=2, `lses`=1 | 1 | 27,161 | 19 | 42 |
+| `assign` | 2 × insert, 2 × worker | `zombie`, `wkFail` | 1 scheduler process; `cand`=1, `asg`=2 | 1 | 3,243,548 | 36 | 1605 |
+| `node` | insert | `gc`, `zombie`, `node` | `hb`=2, `rst`=1 | 1 | 223,694 | 27 | 103 |
+| `restore_a` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kA` | `scan`=1, `gr`=2 | 0 | 59,291 | 19 | 70 |
+| `restore_quiet` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kQuiet` | `scan`=1, `gr`=2 | 0 | 26,463 | 18 | 56 |
+| `restore_latched` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kLatch` | `scan`=1, `gr`=2 | 0 | 53,955 | 19 | 91 |
+| `readers2` | insert, `DROP PART` | `gc`, `rdLoss` | 2 readers; `reg`=2, `ses`=1, `q`=1 | 0 | 18,105,365 | 34 | 2668 |
+| `op_cross` | 2 × insert, operation `attach` from `t1` to `t2` | `gc`, `opZombie` | 2 tables | 1 | 78,885 | 27 | 102 |
+| `op_copy` | insert, operation `copy` from `t1` to `t2` | `gc`, `opZombie`, `zombie` | 2 tables | 1 | 36,032 | 27 | 142 |
+| `lifecycle` | 2 × `M-TABLE-CREATE`, insert, 2 × `DROP TABLE`, `UNDROP TABLE` | `gc`, `purge` | 2 tables | 1 | 515,216 | 41 | 184 |
+| `attachments` | `M-TABLE-CREATE`, 2 × attachment registration, 2 × `DROP TABLE` | `gc`, `purge` | 2 tables | 1 | 10,304 | 35 | 88 |
+| `purge_shared` | insert, `DROP TABLE`, operation `attach` from `t1` to `t2` | `gc`, `purge` | 2 tables | 1 | 181,504 | 34 | 134 |
+| `dedup_cleanup` | 2 × insert | `gc`, `dclean` |  | 1 | 4,184 | 18 | 88 |
+| `bucket_map` | 2 × `M-BUCKET-MAP` |  |  | 2 | 680 | 13 | 74 |
+| `boot` | 2 × `M-BOOTSTRAP` |  |  | 2 | 386 | 13 | 52 |
+| `live_stale` | insert, `DROP PART` | `gc`, `rdLoss` | 1 reader; `reg`=2, `ses`=1, `q`=1 | 0 | 14,258 | 24 | 36 |
 
 The open item of the Keeper restore, the mutants, and the witnesses of part 3: TLC reported the expected invariant
 as violated in each (for `mut_no_reexpire`, the liveness property):
 
 | Configuration | Violated invariant (expected and found) | States to the violation |
 |---------------|-----------------------------------------|-------------------------|
-| `restore_b` | `InvRestoreSafe` | 7,290 |
-| `restore_b_idle` | `InvRestoreSafe` | 10,448 |
-| `mut_gc_fence_by_owner` | `InvLeaderTerms` | 371,719 |
-| `mut_gc_fence_no_candidate` | `InvLeaderTerms` | 37,124 |
-| `mut_gc_fence_no_generation` | `InvRestoreSafe` | 10,784 |
-| `mut_regression_no_gen_check` | `InvRestoreSafe` | 23,695 |
-| `mut_regression_no_snap_check` | `InvRestoreSafe` | 22,451 |
-| `mut_fence_ignores_latch` | `InvRestoreSafe` | 6,662 |
-| `mut_sched_fence_by_owner` | `InvLeaderTerms` | 18,505 |
-| `mut_sched_fence_none` | `InvLeaderTerms` | 16,376 |
-| `mut_merge_keeps_assignment` | `InvAssign` | 2,170 |
-| `mut_node_remove_recursive` | `InvBlobsets` | 14 |
-| `mut_purge_any_version` | `InvLifecycle` | 635 |
-| `mut_drop_ignores_entry` | `InvLifecycle` | 1,315 |
-| `mut_table_create_if_absent` | `InvLifecycle` | 54 |
-| `mut_drop_no_attach_version` | `InvAttachments` | 107 |
-| `mut_attach_no_drop_check` | `InvAttachments` | 483 |
-| `mut_op_pin_no_log_check` | `InvNoDeleteReadable` | 5,523 |
-| `mut_boot_if_absent` | `InvBoot` | 44 |
-| `mut_bmap_any_version` | `InvBucketMap` | 83 |
+| `restore_b` | `InvRestoreSafe` | 9,505 |
+| `restore_b_idle` | `InvRestoreSafe` | 6,479 |
+| `mut_gc_fence_by_owner` | `InvLeaderTerms` | 363,763 |
+| `mut_gc_fence_no_candidate` | `InvLeaderTerms` | 23,017 |
+| `mut_gc_fence_no_generation` | `InvRestoreSafe` | 8,185 |
+| `mut_regression_no_gen_check` | `InvRestoreSafe` | 21,794 |
+| `mut_regression_no_snap_check` | `InvRestoreSafe` | 22,583 |
+| `mut_fence_ignores_latch` | `InvRestoreSafe` | 7,134 |
+| `mut_sched_fence_by_owner` | `InvLeaderTerms` | 17,891 |
+| `mut_sched_fence_none` | `InvLeaderTerms` | 16,067 |
+| `mut_merge_keeps_assignment` | `InvAssign` | 2,450 |
+| `mut_node_remove_recursive` | `InvBlobsets` | 11 |
+| `mut_purge_any_version` | `InvLifecycle` | 1,426 |
+| `mut_drop_ignores_entry` | `InvLifecycle` | 7,698 |
+| `mut_table_create_if_absent` | `InvLifecycle` | 43 |
+| `mut_drop_no_attach_version` | `InvAttachments` | 118 |
+| `mut_attach_no_drop_check` | `InvAttachments` | 397 |
+| `mut_op_pin_no_log_check` | `InvNoDeleteReadable` | 17,868 |
+| `mut_boot_if_absent` | `InvBoot` | 40 |
+| `mut_bmap_any_version` | `InvBucketMap` | 36 |
 | `mut_no_reexpire` | `liveness` | 9,653 |
-| `w_gc_failover` | `WitGCFailover` | 29,600 |
-| `w_gc_fenced` | `WitGCFenced` | 19,378 |
-| `w_gc_late_candidate` | `WitLateCandidate` | 2,705 |
-| `w_sched_fenced` | `WitSchedFenced` | 64,418 |
-| `w_sched_resolved` | `WitSchedResolved` | 357,528 |
-| `w_sched_drop_resolved` | `WitSchedResolved` | 6,457 |
-| `w_sched_late_candidate` | `WitLateCandidate` | 3,265 |
-| `w_worker_committed` | `WitWorkerCommitted` | 2,304 |
-| `w_worker_lost` | `WitWorkerLost` | 135,591 |
-| `w_claim_skipped` | `WitClaimSkipped` | 2,037 |
-| `w_restart_dedup` | `WitRestartDedup` | 4,605 |
-| `w_restart_committed` | `WitRestartCommitted` | 1,441 |
-| `w_node_zombie` | `WitNodeZombie` | 127 |
-| `w_node_removed` | `WitNodeRemoved` | 18 |
-| `w_node_restarted` | `WitNodeRestarted` | 576 |
-| `w_restore_latched` | `WitRestoreLatched` | 404 |
-| `w_restore_in_round` | `WitRestoreInRound` | 64 |
-| `w_backup_in_round` | `WitBackupInRound` | 692 |
-| `w_backup_in_round_latched` | `WitBackupInRound` | 109 |
-| `w_restore_quiet_latched` | `WitRestoreLatched` | 8,177 |
-| `w_two_readers` | `WitTwoReaders` | 163 |
-| `w_readers2_hz_race` | `WitHzRace` | 1,725 |
-| `w_readers2_stale` | `WitStaleNode` | 101 |
-| `w_cross_committed` | `WitCrossCommitted` | 1,304 |
-| `w_cross_zombie` | `WitOpZombie` | 125 |
-| `w_copy_done` | `WitCopyDone` | 3,439 |
-| `w_purged` | `WitPurged` | 1,400 |
-| `w_undrop` | `WitUndrop` | 99 |
-| `w_lagging_drop` | `WitLaggingDrop` | 80 |
+| `w_gc_failover` | `WitGCFailover` | 35,794 |
+| `w_gc_fenced` | `WitGCFenced` | 19,364 |
+| `w_gc_late_candidate` | `WitLateCandidate` | 2,752 |
+| `w_sched_fenced` | `WitSchedFenced` | 63,263 |
+| `w_sched_resolved` | `WitSchedResolved` | 327,548 |
+| `w_sched_drop_resolved` | `WitSchedResolved` | 4,697 |
+| `w_sched_late_candidate` | `WitLateCandidate` | 7,385 |
+| `w_worker_committed` | `WitWorkerCommitted` | 2,156 |
+| `w_worker_lost` | `WitWorkerLost` | 127,328 |
+| `w_claim_skipped` | `WitClaimSkipped` | 2,633 |
+| `w_restart_dedup` | `WitRestartDedup` | 5,155 |
+| `w_restart_committed` | `WitRestartCommitted` | 935 |
+| `w_node_zombie` | `WitNodeZombie` | 81 |
+| `w_node_removed` | `WitNodeRemoved` | 13 |
+| `w_node_restarted` | `WitNodeRestarted` | 559 |
+| `w_restore_latched` | `WitRestoreLatched` | 438 |
+| `w_restore_in_round` | `WitRestoreInRound` | 88 |
+| `w_backup_in_round` | `WitBackupInRound` | 552 |
+| `w_backup_in_round_latched` | `WitBackupInRound` | 101 |
+| `w_restore_quiet_latched` | `WitRestoreLatched` | 8,329 |
+| `w_two_readers` | `WitTwoReaders` | 183 |
+| `w_readers2_hz_race` | `WitHzRace` | 1,217 |
+| `w_readers2_stale` | `WitStaleNode` | 100 |
+| `w_cross_committed` | `WitCrossCommitted` | 1,150 |
+| `w_cross_zombie` | `WitOpZombie` | 75 |
+| `w_copy_done` | `WitCopyDone` | 3,304 |
+| `w_purged` | `WitPurged` | 2,900 |
+| `w_undrop` | `WitUndrop` | 233 |
+| `w_lagging_drop` | `WitLaggingDrop` | 221 |
 | `w_create_race` | `WitCreateRace` | 49 |
-| `w_purge_shared` | `WitPurgeShared` | 13,501 |
-| `w_pin_purged` | `WitPinPurged` | 153 |
-| `w_dedup_cleaned` | `WitDedupCleaned` | 136 |
-| `w_bmap_conflict` | `WitBmapConflict` | 51 |
-| `w_boot_race` | `WitBootRace` | 48 |
-| `w_live_stale_node` | `WitStaleNode` | 26 |
+| `w_purge_shared` | `WitPurgeShared` | 47,011 |
+| `w_pin_purged` | `WitPinPurged` | 364 |
+| `w_dedup_cleaned` | `WitDedupCleaned` | 112 |
+| `w_bmap_conflict` | `WitBmapConflict` | 38 |
+| `w_boot_race` | `WitBootRace` | 32 |
+| `w_live_stale_node` | `WitStaleNode` | 44 |
 
 Protocol configurations of `P2.9`: merges of patch parts, planning in steps, assignments that write no data, and the local
 executor. Every invariant checked in every reachable state, no violation:
 
 | Configuration | Requests | Switched on | Bounds | Lost | Distinct states | Depth | Seconds |
 |---------------|----------|-------------|--------|------|-----------------|-------|---------|
-| `patch_merge` | insert, 2 × update, 2 × worker | `plan`, `opt`, `single`, `dropPatches` | 1 scheduler process; `cand`=1, `asg`=2 | 0 | 75,779 | 29 | 45 |
-| `patch_no_applied_check` | as `patch_merge`, without operation 4 of `M-MERGE` | as `patch_merge` | as `patch_merge` | 0 | 75,779 | 29 | 55 |
-| `patch_mutate` | insert, 2 × update, mutation, `KILL MUTATION`, 2 × worker | `plan`, `single` | 1 scheduler process; `cand`=1, `asg`=2 | 0 | 38,505 | 34 | 24 |
-| `patch_sides` | 2 × insert, 2 × update, 3 × worker | `plan`, `single` | 1 scheduler process; `cand`=1, `asg`=3 | 0 | 162,355 | 37 | 128 |
-| `assign_drop` | insert, 2 × worker, `DROP PARTITION` | `ttl`, `zombie`, `wkFail`, `maxAtt` | 1 scheduler process; `cand`=1, `asg`=2 | 1 | 1,366,618 | 32 | 482 |
-| `assign_empty` | 2 × insert, worker, `DROP PARTITION` | `ttlEmpty`, `zombie`, `wkFail` | 1 scheduler process; `cand`=1, `asg`=1 | 1 | 70,500 | 27 | 40 |
-| `assign_local` | 2 × insert, worker in the role of the scheduler | `leadLoss`, `ttl`, `ttlEmpty` | 1 scheduler process; `cand`=2, `lses`=1, `asg`=1 | 1 | 88,142 | 23 | 48 |
+| `patch_merge` | insert, 2 × update, 2 × worker | `plan`, `opt`, `single`, `dropPatches` | 1 scheduler process; `cand`=1, `asg`=2 | 0 | 75,779 | 29 | 49 |
+| `patch_no_applied_check` | as `patch_merge`, without operation 4 of `M-MERGE` | as `patch_merge` | as `patch_merge` | 0 | 75,779 | 29 | 69 |
+| `patch_mutate` | insert, 2 × update, mutation, `KILL MUTATION`, 2 × worker | `plan`, `single` | 1 scheduler process; `cand`=1, `asg`=2 | 0 | 38,505 | 34 | 20 |
+| `patch_sides` | 2 × insert, 2 × update, 3 × worker | `plan`, `single` | 1 scheduler process; `cand`=1, `asg`=3 | 0 | 162,355 | 37 | 82 |
+| `assign_drop` | insert, 2 × worker, `DROP PARTITION` | `ttl`, `zombie`, `wkFail`, `maxAtt` | 1 scheduler process; `cand`=1, `asg`=2 | 1 | 1,366,618 | 32 | 366 |
+| `assign_empty` | 2 × insert, worker, `DROP PARTITION` | `ttlEmpty`, `zombie`, `wkFail` | 1 scheduler process; `cand`=1, `asg`=1 | 1 | 70,500 | 27 | 28 |
+| `assign_local` | 2 × insert, worker in the role of the scheduler | `leadLoss`, `ttl`, `ttlEmpty` | 1 scheduler process; `cand`=2, `lses`=1, `asg`=1 | 1 | 88,142 | 23 | 28 |
 
 `patch_no_applied_check` is not a mutant that has to fail: the checks of the applied patch parts in `M-MERGE` are defence in
 depth, because no other write removes a patch part that a queued merge applies. The mutants and the witnesses of `P2.9`:
 
 | Configuration | Violated invariant (expected and found) | States to the violation |
 |---------------|-----------------------------------------|-------------------------|
-| `mut_alter_no_mfence_check` | `InvNoSkippedGroup` | 575 |
-| `mut_assign_no_queue_version` | `InvPatchSpan` | 81,130 |
-| `mut_plan_state_first` | `InvPatchSpan` | 112,965 |
-| `mut_plan_no_usage` | `InvPatchSpan` | 66,029 |
-| `mut_plan_no_part_versions` | `InvPatchSpan` | 47,515 |
-| `mut_plan_no_result_versions` | `InvPatchSpan` | 28,898 |
-| `mut_plan_no_pending_versions` | `InvPatchSpan` | 24,847 |
-| `mut_plan_across_unapplied` | `InvRows` | 85,557 |
-| `w_patches_merged` | `WitPatchesMerged` | 2,586 |
-| `w_merged_patch_applied` | `WitMergedPatchApplied` | 21,377 |
-| `w_queue_conflict` | `WitQueueConflict` | 394 |
-| `w_patches_dropped` | `WitPatchesDropped` | 34,862 |
-| `w_ttl_dropped` | `WitTTLDropped` | 2,394 |
-| `w_ttl_empty` | `WitTTLEmpty` | 11,321 |
-| `w_assignment_gone` | `WitAssignmentGone` | 10,065 |
-| `w_local_fenced` | `WitSchedFenced` | 12,049 |
-| `w_alter_mutation_fence` | `WitAlterMutationFence` | 697 |
+| `mut_alter_no_mfence_check` | `InvNoSkippedGroup` | 533 |
+| `mut_assign_no_queue_version` | `InvPatchSpan` | 87,840 |
+| `mut_plan_state_first` | `InvPatchSpan` | 127,990 |
+| `mut_plan_no_usage` | `InvPatchSpan` | 65,664 |
+| `mut_plan_no_part_versions` | `InvPatchSpan` | 52,461 |
+| `mut_plan_no_result_versions` | `InvPatchSpan` | 32,194 |
+| `mut_plan_no_pending_versions` | `InvPatchSpan` | 29,062 |
+| `mut_plan_across_unapplied` | `InvRows` | 90,172 |
+| `w_patches_merged` | `WitPatchesMerged` | 3,637 |
+| `w_merged_patch_applied` | `WitMergedPatchApplied` | 18,200 |
+| `w_queue_conflict` | `WitQueueConflict` | 425 |
+| `w_patches_dropped` | `WitPatchesDropped` | 34,273 |
+| `w_ttl_dropped` | `WitTTLDropped` | 1,621 |
+| `w_ttl_empty` | `WitTTLEmpty` | 9,643 |
+| `w_assignment_gone` | `WitAssignmentGone` | 10,125 |
+| `w_local_fenced` | `WitSchedFenced` | 12,347 |
+| `w_alter_mutation_fence` | `WitAlterMutationFence` | 558 |
 
 ## Open item: do operation pins have to hold the log back?
 
@@ -1042,7 +1047,7 @@ Every Keeper write of the catalog goes through `CatalogKeeper.h` (`catalogTryMul
 (`src/Storages/MergeTree/SharedCatalog/CatalogWriteId.h`). The tables below have every `CatalogWriteId`, where it is issued
 (files in `src/Storages/MergeTree/SharedCatalog/` unless a path is given), and the action of `SCMT.tla` that applies its
 operation list, with the fragment that builds the list in parentheses. "Backup" means that `SCMTBackup.tla` models the
-write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-23.
+write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-24.
 
 Commits. A client of the model sends the operation list (`StartPlain`, `StartBlob`, `StartMerge`, `WorkerCommit`), Keeper
 applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reissue` are the unknown outcome:
@@ -1053,7 +1058,10 @@ applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reiss
 | `M-MERGE` | `MergeCommit::run` | `WorkerCommit`, `StartMerge` (`MergeOps`; results `MergeRes`, `MutateRes`, `PatchMergeRes`) | `assign`, `assign_local`, `mutation`, `patch_merge`, `patch_mutate`, `patch_sides` |
 | `M-PART-DROP` | `DropCommit::run` | `StartPlain` (`DropPartOps`) for `DROP PART`; `WorkerCommit` (`DropPartsOps`) for the assignments `TTL` and `DROP_PATCHES` and for a TTL merge without rows | `drop`, `assign_drop`, `assign_empty`, `patch_merge` |
 | `M-DROP-RANGE` | `DropCommit::run` | `StartPlain` (`DropRangeOps`) | `drop`, `truncate` |
-| `M-DEDUP-CLEAR` | `DropCommit::clearDeduplication` | `DedupClear` | `drop`, `dedup` |
+| `M-DEDUP-CLEAR` | `clearDeduplication`, `clearDeduplicationUpTo` (`DropCommit.cpp`) | `DedupClear` | `drop`, `dedup`, `detach_dedup` |
+| `M-DETACH` | `DetachCommit::run` | `StartPlain` (`DetachOps`), `DetachAgain` | `detach`, `detach_dedup`, `gc_detach` |
+| `M-DROP-DETACHED` | `DetachCommit::run` | `StartPlain` (`DropDetOps`) | `detached` |
+| `M-ATTACH-DETACHED` | `DetachCommit::run` | `StartPlain` (`AttachOps`) | `detached`, `gc_detach` |
 | `M-MUTATION` | `MutationCommit::run` | `StartPlain` (`MutOps`) | `mutation`, `kill` |
 | `M-KILL-MUTATION` | `commitKillMutation` (`MutationCommit.cpp`) | `StartPlain` (`KillOps`) | `kill`, `patch_mutate` |
 | `M-ALTER` | `AlterCommit::run` | `StartPlain` (`AlterOps`) | `alter`, `layout` |
@@ -1108,11 +1116,10 @@ Nodes, leaders, assignments, and tables:
 | `M-BUCKET-MAP` | `commitBucketMap` | `StartPlain` (`BmapOps`) | `bucket_map` |
 | `M-BUCKET-MAP-SHARED-CREATE` | `ensureSharedBucketMap` (`BucketMap.cpp`) | not modelled: two single `create`s, no `multi`. `ZNODEEXISTS` means done, the node is never removed, and whoever creates it writes the same map for the same number of buckets | |
 
-Ten writes have a `CatalogWriteId` but no code yet. The model has them:
+Seven writes have a `CatalogWriteId` but no code yet. The model has them:
 
 | Write | Model | Plan item |
 |-------|-------|-----------|
-| `M-DETACH`, `M-DROP-DETACHED`, `M-ATTACH-DETACHED` | `StartPlain` (`DetachOps`, `DropDetOps`, `AttachOps`) | `P5.3` |
 | `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OpCommit` | `P5.4` |
 | `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE` | `GCSnapshot`; `GCTruncList`, `GCTruncWrite` | `P1.17` |
 | `M-GC-LATCH`, `M-GC-ORPHAN-RECHECK` | `GCRoundStart` (`LatchOps`); `GCOrphanList`, `GCOrphanCheck`, `GCOrphanDelete` | `P1.16` |
@@ -1125,8 +1132,8 @@ the parent of the shared maps. Two more are only sent by failpoints of tests (`I
 `scmt_reader_node_vanished`).
 
 The late copy of a `multi` (K12) is the adversary `ConnLoss` of the model. In the implementation, the failpoints
-`scmt_m_<write>_late` of `merge`, `patch`, `drop_range`, `part_drop`, `mutation`, `alter`, `restore_attach`, and `attach_copy`
-hold back the first `multi` of the commit and send it after the outcome was resolved. A late copy that applies is a
+`scmt_m_<write>_late` of `merge`, `patch`, `drop_range`, `part_drop`, `detach`, `drop_detached`, `attach_detached`, `mutation`,
+`alter`, `restore_attach`, and `attach_copy` hold back the first `multi` of the commit and send it after the outcome was resolved. A late copy that applies is a
 `LOGICAL_ERROR`, the counterpart of `InvExactlyOnce`.
 
 The model's `M-NODE-START` is one step, so its lost response is not represented: the code resolves it by the process

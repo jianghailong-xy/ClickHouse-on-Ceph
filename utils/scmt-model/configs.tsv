@@ -11,6 +11,7 @@ detach	pass	DETACH PART and DETACH PARTITION / ATTACH against a lightweight upda
 detached	pass	ATTACH racing DROP DETACHED, merges of re-attached parts, two lost responses
 layout	pass	ATTACH of a part detached before a conversion, merges and MUTATE across a conversion, two lost responses: the attach layout rule, I-LAYOUT
 mixed	pass	inserts, a merge executor, a mutation, a lightweight update, and DROP PARTITION in one partition
+detach_dedup	pass	DETACH PARTITION and its M-DEDUP-CLEAR against repeated inserts and a merge that consumes the parts it chose, a lost response
 dedup	pass	an asynchronous insert whose sub-inserts are duplicated by two other inserts, DROP PARTITION and M-DEDUP-CLEAR, two lost responses
 f1	InvExactlyOnce	F1 pre-fix: M-MUTATION of draft 1 checks the metadata before its guard; a re-issue commits it twice
 f2	InvExactlyOnce	F2 pre-fix: the deduplicated async insert is rewritten into a new blobset, the old one stays writing; its lost multi applies after DROP PARTITION
@@ -22,6 +23,7 @@ mut_no_layout_check	InvLayout	inserts without LAYOUT-CHECK: a part written under
 mut_no_mfence_check	InvRows	lightweight updates without the mutation_fence check: an update is lost behind a MUTATE result
 mut_no_merge_predicate	InvRows	merges across a pending mutation version apply it to rows inserted after it
 mut_dedup_clear_all	InvDedup	M-DEDUP-CLEAR also removes hashes created after the drop's header: the same block is inserted twice
+mut_detach_dedup_header	InvDedup	M-DEDUP-CLEAR of DETACH PARTITION removes every hash created before the header: an insert between the basis and the header stays active, and its retry is inserted twice
 mut_no_attach_layout_rule	InvLayout	ATTACH of a part detached before a conversion is not refused
 gc_merge	pass	GC steps 1-2 and M-HORIZON-ADVANCE after a merge, a lost response: M-GC-COLLECT-PART, M-GC-DELETE, M-GC-REMOVE-BLOBSET; outcome resolution of a commit whose blobset GC deleted
 gc_ingest	pass	configuration ingest with GC: collection and deletion racing two merge executors and merges of merged parts
@@ -54,6 +56,7 @@ w_obsolete_patch	WitObsoletePatchDropped	reachability in configuration patch: an
 w_updates_recomputed	WitUpdateRecomputed	reachability in configuration updates: racing lightweight updates are recomputed
 w_detach_refused	WitDetachRefused	reachability in configuration detach: DETACH is refused while a patch is unapplied
 w_detach_retried	WitDetachRetried	reachability in configuration detach: DETACH fails the patch fence and is retried
+w_detach_rechosen	WitDetachRechosen	reachability in configuration detach_dedup: DETACH PARTITION detaches the result of a merge that consumed the parts of its first basis
 w_attach_applied	WitAttachApplied	reachability in configuration detached: a detached part is attached again
 w_attach_refused	WitAttachRefused	reachability in configuration layout: ATTACH is refused below the last conversion layout
 w_dedup_rewrite	WitDedupRewrite	reachability in configuration dedup: an insert filters duplicated sub-inserts and commits the rest

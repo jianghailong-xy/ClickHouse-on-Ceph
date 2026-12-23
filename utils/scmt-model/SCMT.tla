@@ -137,7 +137,7 @@ RT == "t1"                          \* the table that the readers serve
 (***************************************************************************)
 HD == [kind |-> "H", type |-> "", k |-> 0, cid |-> "", z |-> 0, src |-> {}, rk |-> "",
        Q |-> {}, tw |-> FALSE, fv |-> EmptyFcn, tv |-> -1, F |-> {}, m |-> -1, f |-> -1,
-       l |-> -1, conv |-> FALSE, P |-> -1, kc |-> "", amap |-> {}]
+       l |-> -1, conv |-> FALSE, P |-> -1, kc |-> "", amap |-> {}, p0 |-> -1]
 PN(r) == [kind |-> "P", z |-> 0, rec |-> r]
 
 DV(r) == IF r.mut # 0 THEN r.mut ELSE r.minB
@@ -527,16 +527,21 @@ DetachValid(S, D) ==
     LET q  == S.act[CHOOSE u \in D : TRUE].q
         lo == Min({DV(S.act[u]) : u \in D})
     IN ~\E y \in PatchAct(S) : S.act[y].q = q /\ DV(S.act[y]) > lo
-DetachOps(T, S, c, D) ==
+\* A command that detaches a partition detaches what was committed up to the
+\* position p0 of its first basis (log[T][1] is position 0).  On a new basis
+\* it chooses again: a merge may have consumed some of the parts (P5.3).
+DetachAgain(S, C, whole) ==
+    IF whole THEN {u \in RegAct(S) : S.act[u].q = C.prm.q /\ S.act[u].minB <= 2 * C.prm.p0} ELSE C.prm.D
+DetachOps(T, S, c, D, p0) ==
     LET Ds == SeqOf(D)
         q  == S.act[Ds[1]].q
         sets == [i \in 1..Len(Ds) |-> Op("set", <<"part", Ds[i]>>, 0, [st |-> "detached"],
                                          IF i = 1 THEN "guard" ELSE "consume")]
     IN IF "F3" \in Bugs
        THEN FenceCheck(T, S.fen, S.tf, {q}) \o sets
-            \o Group(T, [HD EXCEPT !.type = "DETACH", !.cid = c, !.src = D], <<>>)
+            \o Group(T, [HD EXCEPT !.type = "DETACH", !.cid = c, !.src = D, !.p0 = p0], <<>>)
        ELSE sets \o FenceCheck(T, S.fen, S.tf, {q}) \o FenceBump(T, "pfen", S.pfen, {q}, "pfence")
-            \o Group(T, [HD EXCEPT !.type = "DETACH", !.cid = c, !.src = D, !.Q = {q},
+            \o Group(T, [HD EXCEPT !.type = "DETACH", !.cid = c, !.src = D, !.p0 = p0, !.Q = {q},
                                    !.fv = [x \in {q} |-> Bump(S.pfen[q])]], <<>>)
 DetachGi == IF "F3" \in Bugs THEN 3 ELSE 1   \* FENCE-CHECK of one partition is 2 operations
 
@@ -758,7 +763,8 @@ GuardReact(c, C) ==
       [] t \in {"dropRange", "mutation", "alter", "attach"} -> [C EXCEPT !.ph = "retry"]
       [] t \in {"boot", "create"} -> Done(C, "noop")    \* another node created it (11.3, 11.4)
       [] t \in {"tattach", "tmove", "tdrop"} -> [C EXCEPT !.ph = "retry"]
-      [] OTHER -> Done(C, "notApplied")   \* DROP PART, DETACH, DROP DETACHED: no such part;
+      [] t = "detach" /\ W[c].whole -> [C EXCEPT !.ph = "retry"]    \* chooses the parts of the partition again
+      [] OTHER -> Done(C, "notApplied")   \* DROP PART, DETACH PART, DROP DETACHED: no such part;
                                           \* M-BUCKET-MAP: a concurrent rebalance
 
 \* "On failure" of each write (sections 7.1-7.11), for an operation after the
@@ -781,7 +787,7 @@ OnFail(c, C, lb) ==
          [] t = "update" -> abandon("retry")
          [] t = "dropPart" -> IF lb \in {"consume", "sfence"} THEN Done(C, "notApplied")
                               ELSE [C EXCEPT !.ph = "retry"]
-         [] t = "detach" -> IF lb = "consume" THEN Done(C, "notApplied")
+         [] t = "detach" -> IF lb = "consume" /\ ~W[c].whole THEN Done(C, "notApplied")
                             ELSE [C EXCEPT !.ph = "retry"]
          [] t = "dropDetached" -> Done(C, "notApplied")
          [] t \in {"attach", "mutation", "alter", "dropRange"} -> [C EXCEPT !.ph = "retry"]
@@ -1139,8 +1145,8 @@ Start(c) ==
          [] t = "detach" -> \E D \in DetachCands(S, W[c].whole) :
                                IF "F3" \notin Bugs /\ ~DetachValid(S, D)
                                THEN SetC(c, Done(C0(c), "refused"))
-                               ELSE StartPlain(c, DetachOps(T, S, c, D), DetachGi,
-                                               [D |-> D, q |-> S.act[CHOOSE u \in D : TRUE].q])
+                               ELSE StartPlain(c, DetachOps(T, S, c, D, S.pos), DetachGi,
+                                               [D |-> D, q |-> S.act[CHOOSE u \in D : TRUE].q, p0 |-> S.pos])
          [] t = "dropDetached" -> \E d \in DOMAIN S.det :
                                      StartPlain(c, DropDetOps(T, c, d), 1, [d |-> d])
          [] t = "attach" -> \E d \in DOMAIN S.det :
@@ -1249,10 +1255,11 @@ Retry(c) ==
                                                           Len(Pre(c, C.prm)) + 1)
                       ELSE SetC(c, Done(C, "notApplied"))
                  [] t = "detach" ->
-                      IF ~(C.prm.D \subseteq DOMAIN S.act) THEN SetC(c, Done(C, "notApplied"))
-                      ELSE IF "F3" \notin Bugs /\ ~DetachValid(S, C.prm.D)
+                      LET D == DetachAgain(S, C, W[c].whole) IN
+                      IF D = {} \/ ~(D \subseteq DOMAIN S.act) THEN SetC(c, Done(C, "notApplied"))
+                      ELSE IF "F3" \notin Bugs /\ ~DetachValid(S, D)
                       THEN SetC(c, Done(C, "refused"))
-                      ELSE go(DetachOps(T, S, c, C.prm.D), DetachGi)
+                      ELSE go(DetachOps(T, S, c, D, C.prm.p0), DetachGi)
                  [] t = "attach" ->
                       IF C.prm.d \notin DOMAIN S.det THEN SetC(c, Done(C, "notApplied"))
                       ELSE IF ~AttachValid(S, C.prm.d) THEN SetC(c, Done(C, "refused"))
@@ -1316,17 +1323,20 @@ Dedup(c) ==
                   /\ UNCHANGED <<log, st, zk, lost>>
 
 \* M-DEDUP-CLEAR (11.6) after a range drop or the detach of a whole
-\* partition: remove the hashes created before the drop's header.  Its
-\* batches are removals without checks; modelled as one step.
+\* partition.  A range drop removes the hashes created before its header.  A
+\* detach removes those created up to the first basis of the command (P5.3):
+\* an insert between the basis and the header stays active, so its hash stays.
+\* The batches are removals without checks; modelled as one step.
 DedupClear(c) ==
     /\ cl[c].ph = "clear"
     /\ LET T  == TB(c)
            sd == (CHOOSE i \in 1..Len(log[T]) : log[T][i].kind = "H" /\ log[T][i].cid = c) - 1
+           bound == IF W[c].t = "detach" /\ "DETACH_CLEARS_TO_HEADER" \notin Bugs THEN cl[c].prm.p0 + 1 ELSE sd
            Qd == IF W[c].t = "dropRange"
                  THEN (IF W[c].tw THEN Partitions ELSE W[c].Q)
                  ELSE {cl[c].prm.q}
            gone == {n \in DOMAIN zk : n[1] = "dh" /\ n[2] = T /\ n[3] \in Qd
-                                     /\ (zk[n].cz < sd \/ "DEDUP_CLEAR_ALL" \in Bugs)}
+                                     /\ (zk[n].cz < bound \/ "DEDUP_CLEAR_ALL" \in Bugs)}
        IN zk' = [n \in DOMAIN zk \ gone |-> zk[n]]
     /\ cl' = [cl EXCEPT ![c].ph = "done"]
     /\ UNCHANGED <<log, st, net, lost>>
@@ -3250,14 +3260,16 @@ InvLayout ==
 
 \* Deduplication (design 5.11): two inserts of the same sub-insert hash in a
 \* partition are both in the log only if a range drop or a detach of that
-\* partition lies between them (after which M-DEDUP-CLEAR lets the same data
-\* be inserted again, as in ReplicatedMergeTree), or (part 3) M-DEDUP-CLEANUP
+\* partition that removed the first one lies between them (after which
+\* M-DEDUP-CLEAR lets the same data be inserted again, as in
+\* ReplicatedMergeTree; a detach removes what was committed up to its first
+\* basis p0, and i - 1 is the position of the header log[t][i]), or (part 3) M-DEDUP-CLEANUP
 \* removed the hash between them (the deduplication window).
 GroupHashes(t, i) ==
     UNION {{<<log[t][i + j].rec.q, r[1]>> : r \in DOMAIN log[t][i + j].rec.rows} : j \in 1..log[t][i].k}
-Clears(t, k, q) == /\ log[t][k].kind = "H"
+Clears(t, i, k, q) == /\ log[t][k].kind = "H"
                    /\ \/ log[t][k].type = "DROP_RANGE" /\ (log[t][k].tw \/ q \in log[t][k].Q)
-                      \/ log[t][k].type = "DETACH"
+                      \/ log[t][k].type = "DETACH" /\ i - 1 <= log[t][k].p0
 Cleaned(t, x, i, j) == \E e \in hv.dc : e[1] = t /\ <<e[2], e[3]>> = x /\ i <= e[4] /\ e[4] < j
 InvDedup ==
     \A t \in Tables : \A i, j \in 1..Len(log[t]) :
@@ -3265,7 +3277,7 @@ InvDedup ==
          /\ log[t][i].kind = "H" /\ log[t][i].type = "ADD_PARTS"
          /\ log[t][j].kind = "H" /\ log[t][j].type = "ADD_PARTS")
         => \A x \in GroupHashes(t, i) \cap GroupHashes(t, j) :
-               (\E k \in (i + 1)..(j - 1) : Clears(t, k, x[1])) \/ Cleaned(t, x, i, j)
+               (\E k \in (i + 1)..(j - 1) : Clears(t, i, k, x[1])) \/ Cleaned(t, x, i, j)
 
 \* R1 and R2 (6), with GC: refs exists exactly while its blobset is writing or
 \* committed; every active or detached part references only committed
@@ -3511,6 +3523,8 @@ WitPatchMaterialized == ~\E u \in RegAct(S1) : \E r \in DOMAIN S1.act[u].rows :
 \* DETACH refused because of an unapplied patch (I-PATCH), or retried after a
 \* lightweight update committed after its basis.
 WitDetachRefused == ~\E c \in Clients_("detach") : cl[c].out = "refused"
+WitDetachRechosen == ~\E c \in Clients_("detach") : W[c].whole /\ cl[c].out = "applied"
+                                                     /\ log[TB(c)][CHOOSE i \in HeadersOf(c) : TRUE].src # cl[c].prm.D
 WitDetachRetried == ~\E c \in Clients_("detach") : "pfence" \in cl[c].fl
 \* ATTACH applied / refused by the layout rule.
 WitAttachApplied == ~\E c \in Clients_("attach") : cl[c].out = "applied"
