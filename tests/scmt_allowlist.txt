@@ -1060,7 +1060,6 @@
 04870_skip_index_stale_type_metadata_only_alter  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 04871_skip_index_stale_type_subcolumns  # [P5.4 | attach-replace-move-partition] ATTACH/REPLACE/MOVE PARTITION is deferred to work item P5.4
 04872_read_chained_rename_over_dropped_column  # [P5.3 | detach-attach-part] DETACH/ATTACH PART and PARTITION are deferred to work item P5.3
-04872_read_renamed_then_dropped_and_readded_column  # [P5.7 | rename-over-dropped-target] the mutation of RENAME a TO b, DROP b, RENAME c TO b in one ALTER never finishes, as in MergeTree, where the test does not wait for it
 04872_running_concurrency_join_conversion_wrong_results  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 04873_running_concurrency_replicated_mutation  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 04887_refreshable_mv_cleanup_drop_not_ignored  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
