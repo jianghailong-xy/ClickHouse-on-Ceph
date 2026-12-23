@@ -1,0 +1,8 @@
+-- ADD COLUMN: the default is filled in
+1	0	10	11
+2	0	20	12
+3	1	30	13
+-- MODIFY COLUMN: refused, and nothing of the partition is attached
+3
+3	1	30	13
+3

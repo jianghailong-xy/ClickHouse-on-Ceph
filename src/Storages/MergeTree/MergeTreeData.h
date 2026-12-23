@@ -1013,11 +1013,11 @@ public:
     std::optional<Int64> getMinPartDataVersion() const;
 
     /// Returns all detached parts
-    DetachedPartsInfo getDetachedParts() const;
+    virtual DetachedPartsInfo getDetachedParts() const;
 
     static void validateDetachedPartName(const String & name);
 
-    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
+    virtual void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
 
     /// Execute a merge of the specified parts to a temporary directory without committing.
     /// Used by OPTIMIZE ... DRY RUN PARTS.

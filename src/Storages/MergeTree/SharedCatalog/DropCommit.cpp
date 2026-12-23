@@ -531,10 +531,56 @@ DropCommitResult DropCommit::run()
     return *result;
 }
 
-size_t DropCommit::clearDeduplication(
-    const ZooKeeperGetter & get_zookeeper,
+namespace
+{
+
+/// Lists the deduplication hashes of the partitions with their `czxid`, partition by partition. The caller has called `sync`.
+void forEachDeduplicationPartition(
+    ZooKeeperWithFaultInjection & zookeeper,
     const CatalogTablePaths & paths,
-    UInt64 header_sequence,
+    bool table_wide,
+    const VectorWithMemoryTracking<String> & partitions,
+    const std::function<void(const std::vector<std::string> & hash_paths, const std::vector<Int64> & czxids)> & callback)
+{
+    Strings dedup_partitions;
+    if (table_wide)
+    {
+        if (zookeeper.tryGetChildren(paths.dedup(), dedup_partitions) == Coordination::Error::ZNONODE)
+            return;
+    }
+    else
+        dedup_partitions.assign(partitions.begin(), partitions.end());
+
+    for (const auto & partition_id : dedup_partitions)
+    {
+        Strings hashes;
+        if (zookeeper.tryGetChildren(paths.dedupPartition(partition_id), hashes) == Coordination::Error::ZNONODE)
+            continue;
+
+        std::vector<std::string> hash_paths;
+        hash_paths.reserve(hashes.size());
+        for (const auto & hash : hashes)
+            hash_paths.push_back(paths.dedupEntry(partition_id, hash));
+        auto stats = zookeeper.exists(hash_paths);
+
+        std::vector<std::string> existing_paths;
+        std::vector<Int64> czxids;
+        for (size_t i = 0; i < hash_paths.size(); ++i)
+        {
+            if (stats[i].error != Coordination::Error::ZOK)
+                continue;
+            existing_paths.push_back(std::move(hash_paths[i]));
+            czxids.push_back(stats[i].stat.czxid);
+        }
+        callback(existing_paths, czxids);
+    }
+}
+
+/// Removes the deduplication hashes whose `czxid` is below the bound that `get_bound` returns.
+size_t removeDeduplicationHashes(
+    const DropCommit::ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const std::function<Int64(ZooKeeperWithFaultInjection &)> & get_bound,
     bool table_wide,
     const VectorWithMemoryTracking<String> & partitions,
     size_t max_retries,
@@ -548,36 +594,13 @@ size_t DropCommit::clearDeduplication(
         {
             auto zookeeper = get_zookeeper();
             zookeeper->sync(paths.dedup());
+            const Int64 bound = get_bound(*zookeeper);
 
-            Coordination::Stat header_stat;
-            if (!zookeeper->exists(paths.logEntry(header_sequence), &header_stat))
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "The header {} of the range drop does not exist", paths.logEntry(header_sequence));
-
-            Strings dedup_partitions;
-            if (table_wide)
+            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const auto & hash_paths, const auto & czxids)
             {
-                if (zookeeper->tryGetChildren(paths.dedup(), dedup_partitions) == Coordination::Error::ZNONODE)
-                    return removed;
-            }
-            else
-                dedup_partitions.assign(partitions.begin(), partitions.end());
-
-            for (const auto & partition_id : dedup_partitions)
-            {
-                Strings hashes;
-                if (zookeeper->tryGetChildren(paths.dedupPartition(partition_id), hashes) == Coordination::Error::ZNONODE)
-                    continue;
-
-                std::vector<std::string> hash_paths;
-                hash_paths.reserve(hashes.size());
-                for (const auto & hash : hashes)
-                    hash_paths.push_back(paths.dedupEntry(partition_id, hash));
-                auto stats = zookeeper->exists(hash_paths);
-
-                /// The hashes of parts committed before the drop: `czxid` order is Raft order within one Keeper history.
                 std::vector<std::string> to_remove;
                 for (size_t i = 0; i < hash_paths.size(); ++i)
-                    if (stats[i].error == Coordination::Error::ZOK && stats[i].stat.czxid < header_stat.czxid)
+                    if (czxids[i] < bound)
                         to_remove.push_back(hash_paths[i]);
 
                 for (size_t begin = 0; begin < to_remove.size();)
@@ -605,8 +628,8 @@ size_t DropCommit::clearDeduplication(
                     }
                     begin = end;
                 }
-            }
-            LOG_DEBUG(log, "Cleared {} deduplication hashes of the range drop at {}", removed, header_sequence);
+            });
+            LOG_DEBUG(log, "Cleared {} deduplication hashes of {}", removed, paths.root);
             return removed;
         }
         catch (const Coordination::Exception & e)
@@ -614,9 +637,76 @@ size_t DropCommit::clearDeduplication(
             /// Removals: read what still exists and re-issue for that (protocol section 3.7).
             if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
                 throw;
-            LOG_INFO(log, "Retrying the clearing of deduplication hashes of the range drop at {}: {}", header_sequence, e.message());
+            LOG_INFO(log, "Retrying the clearing of deduplication hashes of {}: {}", paths.root, e.message());
         }
     }
+}
+
+}
+
+size_t DropCommit::clearDeduplication(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    UInt64 header_sequence,
+    bool table_wide,
+    const VectorWithMemoryTracking<String> & partitions,
+    size_t max_retries,
+    LoggerPtr log,
+    const Coordination::Requests & fence_ops)
+{
+    /// The hashes of parts committed before the drop: `czxid` order is Raft order within one Keeper history.
+    const auto czxid_of_header = [&](ZooKeeperWithFaultInjection & zookeeper)
+    {
+        Coordination::Stat header_stat;
+        if (!zookeeper.exists(paths.logEntry(header_sequence), &header_stat))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The header {} of the range drop does not exist", paths.logEntry(header_sequence));
+        return header_stat.czxid;
+    };
+    return removeDeduplicationHashes(get_zookeeper, paths, czxid_of_header, table_wide, partitions, max_retries, log, fence_ops);
+}
+
+Int64 DropCommit::newestDeduplicationHash(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    bool table_wide,
+    const VectorWithMemoryTracking<String> & partitions,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    for (size_t attempt = 0;; ++attempt)
+    {
+        try
+        {
+            auto zookeeper = get_zookeeper();
+            zookeeper->sync(paths.dedup());
+            Int64 newest = 0;
+            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const auto &, const auto & czxids)
+            {
+                for (const Int64 czxid : czxids)
+                    newest = std::max(newest, czxid);
+            });
+            return newest;
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
+                throw;
+            LOG_INFO(log, "Retrying the listing of deduplication hashes of {}: {}", paths.root, e.message());
+        }
+    }
+}
+
+size_t DropCommit::clearDeduplicationUpTo(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    Int64 newest_czxid,
+    bool table_wide,
+    const VectorWithMemoryTracking<String> & partitions,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    return removeDeduplicationHashes(
+        get_zookeeper, paths, [&](ZooKeeperWithFaultInjection &) { return newest_czxid + 1; }, table_wide, partitions, max_retries, log, {});
 }
 
 }

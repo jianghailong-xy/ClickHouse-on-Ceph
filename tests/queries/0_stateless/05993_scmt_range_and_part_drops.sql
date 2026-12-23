@@ -58,9 +58,6 @@ ALTER TABLE scmt_drops DROP PARTITION 7;
 SELECT name, version FROM system.zookeeper WHERE path = (SELECT root || '/fences' FROM catalog_root) ORDER BY name;
 SELECT p, count() FROM scmt_drops GROUP BY p ORDER BY p;
 
-SELECT '-- DETACH PARTITION is not implemented yet';
-ALTER TABLE scmt_drops DETACH PARTITION 0; -- { serverError NOT_IMPLEMENTED }
-
 SELECT '-- TRUNCATE is a table-wide range drop: table_fence moves to version 1, the fences do not change';
 TRUNCATE TABLE scmt_drops;
 SELECT count() FROM scmt_drops;
@@ -115,7 +112,6 @@ SELECT count() FROM system.zookeeper WHERE path = (SELECT root || '/log' FROM pa
 SELECT '-- a part that is no longer active, or that never existed, is not dropped';
 ALTER TABLE scmt_drop_part DROP PART '0_4_4_0'; -- { serverError NO_SUCH_DATA_PART }
 ALTER TABLE scmt_drop_part DROP PART '0_100_100_0'; -- { serverError NO_SUCH_DATA_PART }
-ALTER TABLE scmt_drop_part DETACH PART '0_8_8_0'; -- { serverError NOT_IMPLEMENTED }
 SELECT k FROM scmt_drop_part ORDER BY k;
 
 SELECT '-- a part of a partition with a fence: a versioned check of the fence';

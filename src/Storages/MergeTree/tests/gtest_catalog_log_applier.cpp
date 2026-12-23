@@ -260,18 +260,22 @@ TEST(CatalogState, FullLifecycleAllGroupTypes)
     EXPECT_EQ(state.rangeFenceVersion("202612"), 1ULL);
     EXPECT_NE(state.findDetachedPart(r12_v1.part_uuid), nullptr);
 
-    /// 24..25: ATTACH from detached re-adds under a new UUID with block 2 * 25 = 50 and preserves source level 2.
+    /// 24..25: ATTACH from detached re-adds under a new UUID with block 2 * 25 = 50. The level is that of the part node: the
+    /// committing node decides whether that of the source (2) is kept.
     auto attach_hdr = makeHeader(CatalogLogGroupType::Attach, "c15");
     attach_hdr.part_count = 1;
     attach_hdr.attach_source = CatalogAttachSource::Detached;
     attach_hdr.detached_sources = {r12_v1.part_uuid};
     auto reattached = makePart("r12_reattached", "202612", /*layout_version=*/1);
+    reattached.level = 1;
+    reattached.manifest_part_uuid = r12_v1.part_uuid;
     state.applyGroup(24, attach_hdr, std::array{reattached});
     EXPECT_EQ(state.findDetachedPart(r12_v1.part_uuid), nullptr);
     EXPECT_EQ(state.pendingRemovals().at(r12_v1.part_uuid).removal_position, 25ULL);
     ASSERT_NE(state.findActivePart(reattached.part_uuid), nullptr);
     EXPECT_EQ(state.findActivePart(reattached.part_uuid)->min_block, 50ULL);
-    EXPECT_EQ(state.findActivePart(reattached.part_uuid)->level, 2U);
+    EXPECT_EQ(state.findActivePart(reattached.part_uuid)->level, 1U);
+    EXPECT_EQ(state.findActivePart(reattached.part_uuid)->manifestPartUUID(), r12_v1.part_uuid);
 
     /// 26: REPLACE_PARTS (DropPart) drops reattached without bumping fences.
     auto drop_part_hdr = makeHeader(CatalogLogGroupType::ReplaceParts, "c16");

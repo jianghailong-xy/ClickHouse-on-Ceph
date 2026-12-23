@@ -910,7 +910,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCat
 
     /// Nothing in storage depends on the name: the part directory is the name only for the paths of the caches.
     auto part_storage = std::make_shared<DataPartStorageFromManifest>(
-        getRelativeDataPath(), name, manifest_store, Blobset::manifestKey(record.manifest_blobset, record.part_uuid), object_storage);
+        getRelativeDataPath(), name, manifest_store, Blobset::manifestKey(record.manifest_blobset, record.manifestPartUUID()), object_storage);
 
     auto part = MergeTreeDataPartBuilder(*this, name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
         .withPartInfo(info)
@@ -922,9 +922,9 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCat
     if (part->rows_count != record.rows)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} ({}) of table {} has {} rows in its manifest and {} in its catalog record",
             name, record.part_uuid, getStorageID().getNameForLogs(), part->rows_count, record.rows);
-    if (part->uuid != UUIDHelpers::Nil && part->uuid != record.part_uuid)
+    if (part->uuid != UUIDHelpers::Nil && part->uuid != record.manifestPartUUID())
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} of table {} has UUID {} in its manifest and {} in its catalog record",
-            name, getStorageID().getNameForLogs(), part->uuid, record.part_uuid);
+            name, getStorageID().getNameForLogs(), part->uuid, record.manifestPartUUID());
     part->uuid = record.part_uuid;
     part->modification_time = static_cast<time_t>(record.creation_time_sec);
     part->bucket = record.bucket;
@@ -1518,8 +1518,9 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
             case PartitionCommand::DROP_PARTITION:
                 /// `MergeTreeData` checks the part or partition against the working set before the drop
                 /// (`checkPartCanBeDropped`): it must contain what other nodes committed before the query.
-                if (!command.detach)
-                    syncWorkingSetToCatalogTip();
+            case PartitionCommand::ATTACH_PARTITION:
+                /// The detached parts are loaded for a check with the metadata of the table.
+                syncWorkingSetToCatalogTip();
                 break;
             default:
                 break;
@@ -1770,7 +1771,10 @@ void StorageSharedCatalogMergeTree::dropPart(const String & part_name, bool deta
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::dropPart");
     if (detach)
-        throwNotImplemented("`DETACH PART` (work item P5.3)");
+    {
+        detachPart(part_name, query_context);
+        return;
+    }
 
     /// The part is named by the working set at the catalog tip; the commit checks that it is still active at its
     /// basis, and never drops a part that merged it instead (protocol section 7.3).
@@ -1791,7 +1795,10 @@ void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::dropPartition");
     if (detach)
-        throwNotImplemented("`DETACH PARTITION` (work item P5.3)");
+    {
+        detachPartition(partition, query_context);
+        return;
+    }
 
     SharedCatalog::DropCommitRequest request;
     request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
@@ -1815,12 +1822,6 @@ void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool
         request.partitions.push_back(partition_id);
     }
     commitDrop(std::move(request), query_context);
-}
-
-PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
-    const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
-{
-    throwNotImplemented("`ATTACH PARTITION`");
 }
 
 void StorageSharedCatalogMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)

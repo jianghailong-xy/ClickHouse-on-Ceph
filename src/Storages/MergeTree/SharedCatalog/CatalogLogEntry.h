@@ -214,9 +214,12 @@ struct CatalogPartRecord
     VectorWithMemoryTracking<String> projections;
     CatalogPartStorageType storage_type = CatalogPartStorageType::PlainObject;
     UInt64 creation_time_sec = 0;
-    /// The manifest key is `manifests/<manifest_blobset>/<part_uuid>` (design section 5.3); only the blobset is
+    /// The manifest key is `manifests/<manifest_blobset>/<manifestPartUUID()>` (design section 5.3); only the blobset is
     /// stored, the key is derived from it and the part UUID.
     UUID manifest_blobset;
+    /// The part UUID the manifest was written with, if it is not that of the part: a part attached from detached has a
+    /// new UUID (`I-PART`) but keeps its manifest (protocol section 7.6). Nil otherwise.
+    UUID manifest_part_uuid{};
     UInt64 manifest_checksum = 0;
     /// Every blobset the part reads from, including the one that holds its manifest; the same list as in
     /// `T/parts/<part_uuid>` (protocol section 3.4, `ADD-PART`).
@@ -224,6 +227,9 @@ struct CatalogPartRecord
 
     String serialize() const;
     static CatalogPartRecord parse(std::string_view data);
+
+    /// The part UUID in the manifest key and in the `uuid.txt` of the part.
+    const UUID & manifestPartUUID() const { return manifest_part_uuid == UUID{} ? part_uuid : manifest_part_uuid; }
 
     /// The derived block range, level and data version of a part node at sequence number `seq` of a group that
     /// adds parts without an explicit range (protocol sections 3.1 and 5.1).
