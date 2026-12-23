@@ -512,6 +512,9 @@ removal positions and blobsets. It is GC's bookkeeping: it depends on how far GC
 it is not part of the shared state or of its checksum, and only GC reads it. A new GC leader starts from the latest
 snapshot's list plus the removals of the log after it; collecting a part twice is harmless (section 8.6).
 
+It also carries the last finished and killed mutations, for `system.mutations` only. They are no part of the shared state
+or of its checksum, and no commit reads them.
+
 ## 6. Invariants
 
 The model (`P0.2`–`P0.4`) checks these, together with the invariants of design §10. Section 9.8 lists what the model of

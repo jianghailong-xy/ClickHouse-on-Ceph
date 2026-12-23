@@ -929,7 +929,8 @@ Keeper holds the log only for a bounded window, so the **authoritative state** o
 validated snapshot plus the log after it.
 
 - **Snapshot content.** The set of active and detached parts (their catalog records), fence versions, layout
-  version and full metadata, pending mutations, and the **pending-removal list**: parts removed from the catalog but
+  version and full metadata, pending mutations, the last finished mutations (for `system.mutations`), and the
+  **pending-removal list**: parts removed from the catalog but
   not yet collected, with their removal positions. With that list, log truncation never loses information GC needs.
 - **Format.** Per-partition snapshot objects in the meta pool (`snapshots/<table_uuid>/<position>/<partition_id>`),
   plus a root object listing them. A partition object is rewritten only if the partition changed since the previous
@@ -1142,9 +1143,14 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 ### 5.13 System tables and logs
 
 - `system.parts` shows catalog parts of the buckets the node serves, plus a column `bucket`; a setting shows all.
-- `system.part_log` entries are written by the node that performed the operation (a merge node for merges).
+- `system.part_log` entries are written by the node that performed the operation (a merge node for merges), and only by it.
+  `RemovePart` is written once per part, when the commit that removes it from the catalog succeeds, by the node of that
+  commit: the sources of a merge or mutation by the node that executed it, the parts of `DROP PART`, `DROP PARTITION` and
+  `TRUNCATE` by the node that ran the query, also those of buckets it does not serve. A node that only forgets a part it
+  has in memory, and GC, which deletes the blobs later, write nothing; `DROP TABLE` writes nothing either.
 - New: `system.scmt_catalog` (applied position, snapshot, lag, skipped groups), `system.scmt_blobsets`,
-  `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state, last round, orphan candidates).
+  `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state, last round; the orphan
+  candidates come with the orphan scan, `P1.16`).
 - `SYSTEM CHECK SCMT CATALOG [db.]table` is the catalog invariant checker of the fault-injection test plan (section 2,
   item 3). It returns one row per violation, with the columns `invariant` (the name in protocol section 6, or
   `RULE-4.3-1`), `path` (the Keeper node), and `found`; no row means that every invariant it checks holds. A violation
@@ -1525,7 +1531,11 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
 - **Waiting.** `mutations_sync` of 1 and 2 mean the same, because the parts are shared: the query waits until no active
   part is older than the mutation. It raises an exception when the mutation is killed or an attempt fails.
 - **`system.mutations`.** Pending mutations come from the applied state, their progress and failures from the queue of
-  assignments. Finished and killed ones are kept in memory, the last 100 of each table, and forgotten on restart.
+  assignments. Finished and killed ones are kept in memory, the last 100 of each table; a restarted node has them again
+  from the log and from the snapshot (section 5.8). `parts_postpone_reasons` says why a part is not being mutated: its
+  assignment is not claimed yet or waits for its next attempt, a merge or an earlier mutation has the part, or it has no
+  assignment. Only the scheduler leader knows its own reasons for the last case (merges stopped, part too large, queue
+  full, no free threads, no memory); the other nodes show that the scheduler has not assigned the part.
 - **`Replicated` databases.** Mutations are not replicated through the DDL log (section 5.12).
 
 ### 9.2 `ALTER`
@@ -1724,6 +1734,25 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P6.1` (system tables and `system.part_log`, 2026-12-23)
+
+- **`RemovePart` is written by one node** (section 5.13). Before, every node that had the part in memory wrote the event when it
+  forgot the part, also when it only stopped serving the bucket, and a node that dropped parts of a bucket it does not
+  serve wrote none. Now the node that commits the removal writes it. For a drop, the parts come from the application of the
+  commit's own group (`CatalogLogTailer::recordRemovedParts`), so they include parts that other nodes committed just before it.
+- **`system.mutations`** (section 9.1): `parts_postpone_reasons` is filled, and the data of a snapshot has the finished mutations, so
+  that a node that starts from a snapshot keeps the history. Snapshots are written by `P1.17`, which has to serialize them.
+- **Other events of `system.part_log`.** `NewPart` has the committed name of a part whose bucket the node does not serve (before, the
+  temporary one); `MutatePart` has the times of the mutation; the removal of applied patch parts is no longer logged as a
+  merge, only as `RemovePart`. The entries of `P6.1` are gone from the allow-list: two tests pass, one asserts part names.
+- **Left out.** The orphan candidates of `system.scmt_gc`: the orphan scan is `P1.16`. The other tables of section 5.13 were
+  complete.
+- **No protocol change.** No commit check, fence, `refs` rule (R1), or GC horizon rule was changed. The finished mutations are, like
+  the pending-removal list, not part of the shared state or its checksum (protocol section 5.4).
+- **Verification.** `06335_scmt_part_log_executing_node`, `06336_scmt_part_log_unserved_bucket`,
+  `06337_scmt_mutations_postpone_reasons`; the gtests `CatalogState.FinishedMutationsSurviveSnapshot` and
+  `CatalogLogTailer.RecordsRemovedParts`.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 

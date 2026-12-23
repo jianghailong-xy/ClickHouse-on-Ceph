@@ -342,7 +342,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
-| P6.1 | Complete system tables of §5.13; `system.part_log` written by the executing node | `src/Storages/System/` | P2 exit | M, 2 | `sql` |
+| P6.1 | Complete system tables of §5.13; `system.part_log` written by the executing node. As done: `RemovePart` once per part, by the node whose commit removed it; `parts_postpone_reasons` and the finished mutations of a snapshot for `system.mutations`; the orphan candidates of `system.scmt_gc` are left to `P1.16` | `src/Storages/System/` | P2 exit | M, 2 | `sql` |
 | P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
 | P6.3 | Runbook: GC latch, Keeper restore, full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
 | P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
