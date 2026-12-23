@@ -408,13 +408,9 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 const bool matched_active = active_part && active_part->uuid == part->uuid;
                 if (matched_active)
                     written[i].temp_part->prewarmCachesForPart(*active_part);
-                auto log_part = matched_active ? std::const_pointer_cast<IMergeTreeDataPart>(active_part) : part;
                 Strings block_ids(written[i].commit_part.dedup_hashes.begin(), written[i].commit_part.dedup_hashes.end());
-                PartLog::addNewPart(
-                    storage.getContext(),
-                    PartLog::PartLogEntry(log_part, elapsed_ns, counters_snapshot),
-                    std::move(block_ids));
-                StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(log_part->getType());
+                storage.writeNewPartLog(part, committed_info.getPartNameV1(), elapsed_ns, counters_snapshot, std::move(block_ids));
+                StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(part->getType());
             }
         }
         catch (...)

@@ -6169,7 +6169,10 @@ void MergeTreeData::removePartsFinally(const MergeTreeData::DataPartsVector & pa
     LOG_DEBUG(log, "Removing {} parts from memory: Parts: [{}]", parts.size(), fmt::join(parts, ", "));
 
     /// Parts removed by DROP TABLE do not pass through here; dropAllData() logs them itself.
-    writePartRemovalLog(parts);
+    /// An engine whose parts are not on its disks only forgets them here, on every node that has them in memory: the node
+    /// that removed them from the shared catalog logs the removal.
+    if (removesPartsFromDisks())
+        writePartRemovalLog(parts);
 }
 
 void MergeTreeData::writePartRemovalLog(const DataPartsVector & parts) const

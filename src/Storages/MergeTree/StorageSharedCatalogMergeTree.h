@@ -535,6 +535,20 @@ private:
     /// Until the mutation is done in the applied state and the working set has its result. Throws if it was killed or failed.
     void waitForMutation(UInt64 version, const String & mutation_id);
 
+    /// Why no assignment has the part `part` of a pending mutation as a source (`parts_postpone_reasons` of
+    /// `system.mutations`). Only the scheduler leader knows its own limits (`is_scheduler_leader`: this node is the leader);
+    /// `queued_mutations` is the number of `MUTATE` assignments in the queue.
+    const char * whyMutationIsNotAssigned(
+        const SharedCatalog::CatalogPartRecord & part, bool is_scheduler_leader, size_t queued_mutations) const;
+
+    /// How many assignments, and how many `MUTATE` assignments among them, a scheduler round of this node keeps in the queue.
+    struct MergeQueueLimits
+    {
+        size_t max_assignments = 0;
+        size_t max_mutations = 0;
+    };
+    MergeQueueLimits getMergeQueueLimits() const;
+
     /// One round of the merge scheduler (`SharedCatalog::MergeScheduler`) in the leader role of `candidate_path`.
     SharedCatalog::MergeSchedulerRoundResult runSchedulerRound(
         const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
@@ -580,6 +594,21 @@ private:
     /// applied it, and brings the working set to it, so that the next query on this node does not see the dropped parts.
     /// A range drop then clears the deduplication hashes of the dropped partitions (`M-DEDUP-CLEAR`, section 11.6).
     void commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context);
+
+    /// Writes the `NewPart` event of the part `part` that a sink wrote and committed under the name `committed_name`. The
+    /// part of the working set describes it best, but it is not there if its bucket is not served here or if it is merged already.
+    void writeNewPartLog(
+        const MutableDataPartPtr & part,
+        const String & committed_name,
+        UInt64 elapsed_ns,
+        const std::shared_ptr<ProfileEvents::Counters::Snapshot> & profile_counters,
+        Strings deduplication_block_ids) const;
+
+    /// Writes the `RemovePart` events of `system.part_log` for the parts `removed` that a drop of this node removed from the
+    /// catalog (work item `P6.1`). `parts_before` is the working set before the drop. A part that is not in it (its bucket is
+    /// not served here, or another node committed it meanwhile) is described from its catalog record. Never throws.
+    void writeDroppedPartsLog(
+        const VectorWithMemoryTracking<SharedCatalog::CatalogPartRecord> & removed, const DataPartsVector & parts_before) const;
 
     /// Applies the catalog log to its tip after `sync` and brings the working set to it: a drop acts on every part
     /// committed before it, on any node, and `DROP PART` must find a part another node committed.

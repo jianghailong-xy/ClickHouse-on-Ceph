@@ -329,7 +329,14 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
                 std::lock_guard lock(state_mutex);
                 try
                 {
+                    const auto removals_it = recorded_removals.find(header.commit_id);
+                    VectorWithMemoryTracking<CatalogPartRecord> removed_parts;
+                    if (removals_it != recorded_removals.end())
+                        removed_parts = state.activePartsRemovedBy(next_seq, header);
                     state.applyGroup(next_seq, header, part_records);
+                    /// Not reached for a skipped group (below), which removes nothing.
+                    if (removals_it != recorded_removals.end())
+                        removals_it->second = std::move(removed_parts);
                     auto reg_it = registered_commits.find(header.commit_id);
                     if (reg_it != registered_commits.end())
                         reg_it->second = end_seq;
@@ -581,6 +588,19 @@ std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & comm
     if (it == registered_commits.end())
         return std::nullopt;
     return it->second;
+}
+
+void CatalogLogTailer::recordRemovedParts(const UUID & commit_id)
+{
+    std::lock_guard lock(state_mutex);
+    recorded_removals.try_emplace(commit_id);
+}
+
+VectorWithMemoryTracking<CatalogPartRecord> CatalogLogTailer::takeRemovedParts(const UUID & commit_id)
+{
+    std::lock_guard lock(state_mutex);
+    auto node = recorded_removals.extract(commit_id);
+    return node ? std::move(node.mapped()) : VectorWithMemoryTracking<CatalogPartRecord>{};
 }
 
 std::optional<CatalogCommitBasis> CatalogLogTailer::commitBasis() const

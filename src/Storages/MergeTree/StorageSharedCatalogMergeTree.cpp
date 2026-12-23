@@ -27,6 +27,7 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/QueryMetadataCache.h>
 #include <QueryPipeline/QueryPlanResourceHolder.h>
@@ -1609,6 +1610,21 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
     const bool table_wide = request.table_wide;
     const VectorWithMemoryTracking<String> partitions = request.partitions;
 
+    /// The tailer knows exactly which parts the group removes: also those that other nodes commit before it, and those of
+    /// buckets this node does not serve. The rest of their description comes from the parts of the working set.
+    const UUID commit_id = request.commit_id;
+    const bool log_removed_parts = getContext()->getPartLog() != nullptr;
+    DataPartsVector parts_before;
+    if (log_removed_parts)
+    {
+        catalog_tailer.recordRemovedParts(commit_id);
+        parts_before = getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular, DataPartKind::Patch});
+    }
+    SCOPE_EXIT_SAFE({
+        if (log_removed_parts)
+            catalog_tailer.takeRemovedParts(commit_id);
+    });
+
     DropCommit commit(std::move(request), get_zookeeper, catalog_tailer, max_retries);
     const auto result = commit.run();
     LOG_INFO(log, "Committed the {} at catalog position {} (basis {}, {} attempts, {} unknown outcomes, {} new bases{})",
@@ -1622,6 +1638,12 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
             "The drop was committed to the catalog of table {} at position {}, but this node did not apply it (wait result {})",
             getStorageID().getNameForLogs(), result.position, static_cast<int>(wait));
+    if (log_removed_parts)
+    {
+        writeDroppedPartsLog(catalog_tailer.takeRemovedParts(commit_id), parts_before);
+        /// A referenced part cannot leave memory below.
+        parts_before.clear();
+    }
     syncWorkingSet();
     /// `syncWorkingSet` is a no-op when the background working-set task already moved the position. That task drops
     /// its mutex before `removeOutdatedPartsAfterSync`, so the statement would otherwise return while the outdated
@@ -1642,6 +1664,84 @@ void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest 
             getStorageID().getNameForLogs(), result.position);
         throw;
     }
+}
+
+void StorageSharedCatalogMergeTree::writeNewPartLog(
+    const MutableDataPartPtr & part,
+    const String & committed_name,
+    UInt64 elapsed_ns,
+    const std::shared_ptr<ProfileEvents::Counters::Snapshot> & profile_counters,
+    Strings deduplication_block_ids) const
+{
+    if (auto active_part = getActiveContainingPart(committed_name); active_part && active_part->uuid == part->uuid)
+    {
+        PartLog::addNewPart(
+            getContext(),
+            PartLog::PartLogEntry(std::const_pointer_cast<IMergeTreeDataPart>(active_part), elapsed_ns, profile_counters),
+            std::move(deduplication_block_ids));
+        return;
+    }
+
+    /// Only for the event: the part must not be destroyed under the committed name, which would evict the cache entries of
+    /// the active part.
+    const String temporary_name = part->name;
+    part->setName(committed_name);
+    SCOPE_EXIT({ part->setName(temporary_name); });
+    PartLog::addNewPart(
+        getContext(), PartLog::PartLogEntry(part, elapsed_ns, profile_counters), std::move(deduplication_block_ids));
+}
+
+void StorageSharedCatalogMergeTree::writeDroppedPartsLog(
+    const VectorWithMemoryTracking<SharedCatalog::CatalogPartRecord> & removed, const DataPartsVector & parts_before) const
+try
+{
+    MapWithMemoryTracking<UUID, DataPartPtr> known_parts;
+    for (const auto & part : parts_before)
+        known_parts.emplace(part->uuid, part);
+
+    DataPartsVector removed_parts;
+    VectorWithMemoryTracking<const SharedCatalog::CatalogPartRecord *> unknown_parts;
+    for (const auto & record : removed)
+    {
+        if (auto it = known_parts.find(record.part_uuid); it != known_parts.end())
+            removed_parts.push_back(it->second);
+        else
+            unknown_parts.push_back(&record);
+    }
+    writePartRemovalLog(removed_parts);
+
+    auto part_log = getContext()->getPartLog();
+    if (!part_log || unknown_parts.empty())
+        return;
+
+    const auto table_id = getStorageID();
+    const auto metadata_handle = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    const StorageMetadataPtr metadata = metadata_handle;
+    const Block partition_key_sample = MergeTreePartition::adjustPartitionKey(metadata, getContext()).sample_block;
+    const auto now = std::chrono::system_clock::now();
+    for (const auto * record : unknown_parts)
+    {
+        PartLogElement element;
+        element.event_type = PartLogElement::REMOVE_PART;
+        element.event_time = timeInSeconds(now);
+        element.event_time_microseconds = timeInMicroseconds(now);
+        element.database_name = table_id.database_name;
+        element.table_name = table_id.table_name;
+        element.table_uuid = table_id.uuid;
+        element.part_name = catalogPartInfoFromRecord(*record).getPartNameV1();
+        element.partition_id = record->partition_id;
+        /// The record has no partition value, and not every partition ID can be converted back to one.
+        if (auto value = MergeTreePartition::tryParseValueFromID(basePartitionIdOf(*record), partition_key_sample))
+            element.partition = MergeTreePartition(std::move(*value)).serializeToString(partition_key_sample);
+        element.rows = record->rows;
+        element.bytes_compressed_on_disk = record->bytes;
+        element.part_format = {MergeTreeDataPartType::Unknown, MergeTreeDataPartStorageType::FromManifest};
+        part_log->add([&](PartLogElement & added) { added = element; });
+    }
+}
+catch (...)
+{
+    tryLogCurrentException(log, "Cannot write the removed parts to `system.part_log`");
 }
 
 CursorPromotersMap StorageSharedCatalogMergeTree::buildPromoters()
@@ -1989,6 +2089,22 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     return std::nullopt;
 }
 
+StorageSharedCatalogMergeTree::MergeQueueLimits StorageSharedCatalogMergeTree::getMergeQueueLimits() const
+{
+    const auto settings = getSettings();
+    MergeQueueLimits limits;
+    /// The local executor runs at most as many merges as the pool has slots: more assignments would only wait. The
+    /// workers of the merge service have pools of their own.
+    limits.max_assignments = (*settings)[MergeTreeSetting::max_replicated_merges_in_queue];
+    if (auto executor = getContext()->getMergeMutateExecutor(); executor && mergeExecutionRole().executes_as_leader)
+        limits.max_assignments = std::min(limits.max_assignments, executor->getMaxTasksCount());
+
+    /// Mutations leave at least half of the queue to merges, which keep the number of parts low.
+    limits.max_mutations = std::min<size_t>(
+        (*settings)[MergeTreeSetting::max_replicated_mutations_in_queue], std::max<size_t>(1, limits.max_assignments / 2));
+    return limits;
+}
+
 SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSchedulerRound(
     const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
 {
@@ -2030,19 +2146,10 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         return selectMutationAssignment(selection_state, excluded);
     };
 
-    /// The local executor runs at most as many merges as the pool has slots: more assignments would only wait. The
-    /// workers of the merge service have pools of their own.
-    size_t max_queue_size = (*getSettings())[MergeTreeSetting::max_replicated_merges_in_queue];
-    if (auto executor = getContext()->getMergeMutateExecutor(); executor && mergeExecutionRole().executes_as_leader)
-        max_queue_size = std::min(max_queue_size, executor->getMaxTasksCount());
-
-    /// Mutations leave at least half of the queue to merges, which keep the number of parts low.
-    const size_t max_mutations_in_queue = std::min<size_t>(
-        (*getSettings())[MergeTreeSetting::max_replicated_mutations_in_queue], std::max<size_t>(1, max_queue_size / 2));
-
+    const auto limits = getMergeQueueLimits();
     auto round = merge_scheduler->runRound(
-        *zookeeper, state, scheduler_fence, selector, max_queue_size, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
-        (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, max_mutations_in_queue,
+        *zookeeper, state, scheduler_fence, selector, limits.max_assignments, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
+        (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, limits.max_mutations,
         [this] { return catalogStateAtTip(); });
     updateMergeQueueDepth(round.queued);
     return round;

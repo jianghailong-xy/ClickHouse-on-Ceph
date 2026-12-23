@@ -275,6 +275,29 @@ std::optional<UInt64> CatalogCommitBasis::patchFenceVersion(const String & parti
     return lookupFence(patch_fences, partition_id);
 }
 
+namespace
+{
+
+/// The base partitions a `DROP_RANGE` group names; unused for a table-wide drop.
+SetWithMemoryTracking<String> partitionsOfRangeDrop(const CatalogLogHeader & header)
+{
+    SetWithMemoryTracking<String> result;
+    if (!header.table_wide_drop)
+    {
+        for (const auto & fence : header.fence_versions)
+            result.insert(fence.partition_id);
+    }
+    return result;
+}
+
+bool isCoveredByRangeDrop(
+    UInt64 header_sequence, const CatalogLogHeader & header, const SetWithMemoryTracking<String> & dropped_partitions, const CatalogPartRecord & part)
+{
+    return (header.table_wide_drop || dropped_partitions.contains(basePartitionIdOf(part))) && part.max_block < 2 * header_sequence;
+}
+
+}
+
 CatalogState CatalogState::fromSnapshot(CatalogSnapshotData snapshot_data)
 {
     if (snapshot_data.catalog_format != CATALOG_FORMAT_VERSION)
@@ -298,6 +321,7 @@ CatalogState CatalogState::fromSnapshot(CatalogSnapshotData snapshot_data)
     state.detached_parts = std::move(snapshot_data.detached_parts);
     state.pending_mutations = std::move(snapshot_data.pending_mutations);
     state.pending_removals = std::move(snapshot_data.pending_removals);
+    state.finished_mutations = std::move(snapshot_data.finished_mutations);
 
     for (const auto & [uuid, _] : state.active_parts)
         state.known_part_uuids.insert(uuid);
@@ -330,7 +354,31 @@ CatalogSnapshotData CatalogState::toSnapshotData() const
     data.detached_parts = detached_parts;
     data.pending_mutations = pending_mutations;
     data.pending_removals = pending_removals;
+    data.finished_mutations = finished_mutations;
     return data;
+}
+
+VectorWithMemoryTracking<CatalogPartRecord> CatalogState::activePartsRemovedBy(UInt64 header_sequence, const CatalogLogHeader & header) const
+{
+    VectorWithMemoryTracking<CatalogPartRecord> result;
+    if (header.type == CatalogLogGroupType::ReplaceParts)
+    {
+        for (const auto & part_uuid : header.source_parts)
+        {
+            if (const auto * part = findActivePart(part_uuid))
+                result.push_back(*part);
+        }
+    }
+    else if (header.type == CatalogLogGroupType::DropRange)
+    {
+        const auto dropped_partitions = partitionsOfRangeDrop(header);
+        for (const auto & [_, part] : active_parts)
+        {
+            if (isCoveredByRangeDrop(header_sequence, header, dropped_partitions, part))
+                result.push_back(part);
+        }
+    }
+    return result;
 }
 
 const CatalogPartRecord * CatalogState::findActivePart(const UUID & part_uuid) const
@@ -881,22 +929,16 @@ void CatalogState::applyGroup(
 
         case CatalogLogGroupType::DropRange:
         {
-            SetWithMemoryTracking<String> dropped_partitions;
+            const auto dropped_partitions = partitionsOfRangeDrop(header);
             if (!header.table_wide_drop)
             {
                 for (const auto & fv : header.fence_versions)
-                {
-                    dropped_partitions.insert(fv.partition_id);
                     staged_range_fences.emplace(fv.partition_id, fv.version);
-                }
             }
 
-            const UInt64 upper_block_bound = 2 * header_sequence;
             for (const auto & [uuid, part] : active_parts)
             {
-                const bool partition_matches
-                    = header.table_wide_drop || dropped_partitions.contains(basePartitionIdOf(part));
-                if (partition_matches && part.max_block < upper_block_bound)
+                if (isCoveredByRangeDrop(header_sequence, header, dropped_partitions, part))
                 {
                     covered_by_drop.push_back(uuid);
                     staged_removals.emplace(

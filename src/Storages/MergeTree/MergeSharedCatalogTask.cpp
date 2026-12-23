@@ -247,12 +247,19 @@ void MergeSharedCatalogTask::prepare()
     for (const UInt64 version : merge_entry->mutation_versions)
         mutation_ids.push_back(MergeTreeMutationEntry::versionToFileName(version));
 
-    storage.writePartLog(
-        mutates() ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0,
-        future_part->name, new_part, future_part->parts, merge_list_entry.get(), {}, mutation_ids, {});
+    /// The removal of applied patch parts merges nothing: its only events are the `RemovePart` ones of the parts.
+    const bool is_logged = merge_entry->claim && merge_entry->claim->assignment.type != SharedCatalog::MergeAssignmentType::DropPatches;
+    if (is_logged)
+        storage.writePartLog(
+            mutates() ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0,
+            future_part->name, new_part, future_part->parts, merge_list_entry.get(), {}, mutation_ids, {});
 
-    write_part_log = [this, mutation_ids, is_mutation = mutates()](const ExecutionStatus & execution_status)
+    write_part_log = [is_logged, this, mutation_ids, is_mutation = mutates()](const ExecutionStatus & execution_status)
     {
+        if (!is_logged)
+            return;
+        if (mutate_task)
+            mutate_task->updateProfileEvents();
         auto profile_counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(
             thread_group->performance_counters.getPartiallyAtomicSnapshot());
         auto projections_duration_ms = merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{};
@@ -527,6 +534,8 @@ void MergeSharedCatalogTask::finish()
     MergeCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
     const auto result = commit.run();
     committed.store(true, std::memory_order_release);
+    /// The sources left the catalog with this commit, whether or not this node still applies it.
+    storage.writePartRemovalLog(future_part->parts);
     /// The catalog owns this part now; `clearCaches` during `new_part.reset` must not evict the active part loaded under `new_part->name`.
     new_part->is_duplicate = true;
     for (const auto & [_, projection] : new_part->getProjectionParts())
@@ -621,6 +630,7 @@ UInt64 MergeSharedCatalogTask::commitPartsDrop()
     DropCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
     const auto result = commit.run();
     committed.store(true, std::memory_order_release);
+    storage.writePartRemovalLog(future_part->parts);
 
     tailer.notify();
     const auto wait = tailer.waitForPosition(result.position, APPLY_OWN_MERGE_TIMEOUT_MS);

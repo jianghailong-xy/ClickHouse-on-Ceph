@@ -259,13 +259,11 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
         for (const auto & temp_part : written)
         {
             const auto & part = temp_part->part;
-            /// The part of the working set has the name that the catalog record gives it.
-            auto active_part = storage.getActiveContainingPart(
-                MergeTreePartInfo(part->info.getPartitionId(), static_cast<Int64>(version), static_cast<Int64>(version), 0, static_cast<Int64>(version))
-                    .getPartNameV1());
-            auto log_part = active_part && active_part->uuid == part->uuid ? std::const_pointer_cast<IMergeTreeDataPart>(active_part) : part;
-            PartLog::addNewPart(storage.getContext(), PartLog::PartLogEntry(log_part, elapsed_ns, counters_snapshot), /*deduplication_block_ids=*/ {});
-            StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(log_part->getType());
+            /// The name that the catalog record gives the part.
+            const MergeTreePartInfo committed_info(
+                part->info.getPartitionId(), static_cast<Int64>(version), static_cast<Int64>(version), 0, static_cast<Int64>(version));
+            storage.writeNewPartLog(part, committed_info.getPartNameV1(), elapsed_ns, counters_snapshot, /*deduplication_block_ids=*/ {});
+            StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(part->getType());
         }
     }
     catch (...)
