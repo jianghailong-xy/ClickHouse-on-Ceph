@@ -555,7 +555,9 @@ and deletes outdated parts itself (`grabOldParts`). The new pieces:
   disabled for the engine; garbage collection (section 5.6) replaces it. Outdated parts only leave memory.
 - `format_version.txt` moves into the table metadata (the `data format version` line of the catalog's table metadata).
 - `DETACH PART` / `ATTACH PART` become catalog operations: a detached part keeps its `parts/` record (state
-  `detached`) and its blobset references, so it is not garbage-collected.
+  `detached`) and its blobset references, so it is not garbage-collected. `ATTACH` gives the part a new UUID and block
+  number, and keeps its data and its manifest: the new catalog record has the UUID of the manifest key (protocol
+  sections 5.2 and 7.4 to 7.6).
 
 This is the largest piece of work in P1.
 
@@ -1035,7 +1037,8 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
 - Window: GC keeps the last `replicated_deduplication_window` hashes per partition and the hashes younger than
   `replicated_deduplication_window_seconds`, like `ReplicatedMergeTree`.
 - Range drops (`DROP PARTITION`, `TRUNCATE`, `REPLACE PARTITION`) and `DETACH PARTITION` clear the hashes of the
-  affected partitions that were created before the drop, as `ReplicatedMergeTree` does
+  affected partitions that were created before the drop (before the command started, for `DETACH PARTITION`, which leaves
+  later inserts active), as `ReplicatedMergeTree` does
   (`StorageReplicatedMergeTree::clearBlocksInPartition`), so that the same data can be inserted again. Each dedup node
   names the blobset and part it committed.
 - Async inserts: each flushed part carries the hashes of its sub-inserts; the commit creates one dedup node per
@@ -1771,6 +1774,25 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P5.3` (`DETACH` and `ATTACH`, 2026-12-24)
+
+- **Statements.** `DETACH PART | PARTITION | PARTITION ALL`, `ATTACH PART | PARTITION` from detached, and
+  `DROP DETACHED PART | PARTITION` are commits of the catalog (`SharedCatalog::DetachCommit`, protocol sections 7.4 to 7.6).
+  They work on every node, for the parts of every bucket. `system.detached_parts` lists the detached parts of the catalog;
+  its `modification_time` is the creation time of the part.
+- **Manifest of an attached part.** An attached part has a new UUID but the manifest of the detached one. The specification
+  derived the manifest key from the part UUID; the record now has the UUID of the key, behind a new flag bit, only for such
+  parts (protocol section 5.2, Appendix A).
+- **Deduplication.** `DETACH PARTITION` clears only the hashes created before its first basis. With the bound of range drops,
+  the header of the group, a retry of an insert that the command left active would insert its rows twice
+  (protocol section 11.6; model configurations `detach_dedup` and `mut_detach_dedup_header`).
+- **Level.** An attached part keeps its level only in a table that collapses nothing (protocol section 5.1).
+- **Not done.** `ATTACH PARTITION ... FROM` a path or a table (`P5.4`), and `RESTORE` with `restore_broken_parts_as_detached`: the
+  protocol has no write that adds a part as detached, so it stays refused.
+- **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
+- **Verification.** Gtests `CatalogPartRecord.*`, `CatalogState.*`, `ScmtFaultInjection.*`; stateless tests `06341` to `06347`;
+  the TLA+ model with its new configurations.
 
 ### Changes in `P5.8` (`CHECK TABLE`, 2026-12-23)
 

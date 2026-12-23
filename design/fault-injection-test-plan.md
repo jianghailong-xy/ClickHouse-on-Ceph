@@ -89,6 +89,12 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
   `scmt_m_part_drop_late` keep the first `multi` back and send it after the commit is resolved. It fails on the guard, or on
   the record of the removed part; one that applies is a `LOGICAL_ERROR` (`06330_scmt_late_commits`).
 - `_after` for `M-DETACH` with a pending patch: I-PATCH is not bypassed by the re-issue.
+- `_late` for `M-DETACH`, `M-DROP-DETACHED`, and `M-ATTACH-DETACHED` (`P5.3`): `scmt_m_detach_late`,
+  `scmt_m_drop_detached_late`, and `scmt_m_attach_detached_late` hold the first `multi` back in the same way. It fails on the
+  record of the first part (`06346_scmt_detach_late_commits`).
+- `scmt_detach_after_basis` (P, `P5.3`): the three writes pause after their basis is taken; meanwhile the parts are merged, a
+  row is inserted, or another command takes the part. The paused commit chooses its parts again on a new basis
+  (`06345_scmt_detach_dedup_concurrent`).
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
   keeps the first `multi` back as the lost copy, and `scmt_drop_range_before_late_copy` (P) pauses after the drop is

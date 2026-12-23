@@ -450,7 +450,7 @@ The **level** of such a part is the level of its source part only if the target 
 semantics as the table that merged the source part; otherwise it is 0. `FINAL` treats a part with a non-zero level as
 already collapsed, so a level from a merge with another sorting key or merging mode would give wrong results. The
 committing node decides and writes the level to the part node (section 5.2); a node that applies the group takes it from
-there, except for detached parts. By source:
+there. By source:
 
 - **a backup** (sections 9.4, 9.7), as upstream `MergeTreeData::restorePartsFromBackup`: the level is kept if the target is
   an ordinary `SharedCatalogMergeTree`, which collapses nothing, or if `RESTORE` checked that its definition is the same
@@ -458,11 +458,10 @@ there, except for detached parts. By source:
   `Graphite`, whose rollup rules come from the server config;
 - **another table or a copy of it** (section 9.4): the rule of upstream `MergeTreeData::getLevelForAdoptedPart`, which
   compares the merging parameters of both tables (their sorting keys have to be equal);
-- **detached parts** (section 7.6, not implemented yet): a node that applies the group takes the level from the detached
-  record, not from the part node. Upstream resets it to 0, because the part may have been merged under other semantics.
-  `P5.3` has to do the same for tables that merge parts, and to take the level from the part node here too. The rule about
-  the sorting key below does not replace the reset: the rollup rules of `Graphite` come from the server config and can
-  change while a part is detached.
+- **detached parts** (section 7.6): the level is kept if the table is an ordinary `SharedCatalogMergeTree`, and is 0 for
+  every other merging mode, because the part may have been merged under other semantics (upstream resets it always). The
+  rule about the sorting key below does not replace the reset: the rollup rules of `Graphite` come from the server config
+  and can change while a part is detached.
 
 The level of an **active** part never changes, so no `ALTER` may make it wrong. An `ALTER ... MODIFY ORDER BY` that removes a
 column from the sorting key would: rows that differ only in that column get equal keys, also inside a part that was
@@ -477,7 +476,9 @@ patch), block range (for `REPLACE_PARTS` results and patch parts; for the others
 sequence number), level (stored on every part node, including sequence-derived `ADD_PARTS` with `optimize_on_insert = 1`,
 `ATTACH`, and `DROP_RANGE` new parts), data version (when the block range is explicit), metadata version, layout version
 (the layout under which its data was written), rows, bytes, TTL bounds, optional `ttl.txt` infos, optional default codec, projection names, part storage type, creation
-time, manifest key (`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`.
+time, manifest key (`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`. A part attached
+from detached keeps its manifest under a new part UUID, so its record also has the UUID in the manifest key: the UUID the
+part was written with, however often it was detached and attached.
 
 ### 5.3 Applying groups
 
@@ -756,13 +757,21 @@ Operations:
 3. `PATCH-FENCE-BUMP(Q)`.
 4. `GROUP(DETACH {parts, new patch fence versions};)`.
 
-On failure: 1, 2: as `M-PART-DROP` operations 1, 2. 3: a lightweight update of the partition committed after the
+On failure: 1, 2: a merge, a mutation, a range drop, or another detach after the basis; choose the parts again on a new
+basis. `DETACH PART` raises the "no such part" exception if its part is gone, `DETACH PARTITION` takes the results of the
+merges instead (see the notes). 3: a lightweight update of the partition committed after the
 basis; retry on a new basis, where the validation sees its patch part. Unknown outcome: the guard is operation 1.
 
 Notes. Operation 3 orders the detach with lightweight updates: an update computed before the detach fails its patch
 fence check and is recomputed on a state in which the part is detached. `DETACH PARTITION` with more than
 `max_parts_per_commit` parts commits in several `multi`s, each atomic; the issuer then clears the deduplication hashes
 of the partition (`M-DEDUP-CLEAR`). A detached part keeps its record and references (R2), and GC never collects it.
+
+`DETACH PARTITION` detaches the rows that were in the partition at its first basis `P0`. On every basis it chooses the
+active regular parts of the partition with a lowest block number of at most `2 · P0`: the parts of `P0`, and what they
+were merged or mutated into. An insert after `P0` stays active, and does not make the command retry forever; the result of a
+merge of old parts with a newer one is detached whole. The validation of patch parts covers all chosen parts before the
+first `multi`, so a refused command detaches nothing.
 
 ### 7.5 `M-DROP-DETACHED`: `DROP DETACHED PART`, `DROP DETACHED PARTITION` (`DROP_DETACHED`)
 
@@ -775,7 +784,9 @@ On failure: 1, `ZNONODE` or `ZBADVERSION`: already dropped or attached; recomput
 exception. Unknown outcome: the guard is operation 1.
 
 Notes. No fence check: range drops do not cover detached parts. References are removed by `M-GC-COLLECT-PART`
-(the removal position is this group's end).
+(the removal position is this group's end). `DROP DETACHED PARTITION` and `ATTACH PARTITION` (section 7.6) act on the parts
+that were detached at their first basis, in several `multi`s above `max_parts_per_commit`; a part that another command
+took meanwhile is skipped.
 
 ### 7.6 `M-ATTACH-DETACHED`: `ATTACH PART`, `ATTACH PARTITION` from detached (`ATTACH`)
 
@@ -798,7 +809,9 @@ a new basis. 3: violation (R3 holds through operation 1, which removes a record 
 the guard is operation 1.
 
 Notes. An attached part gets a new UUID and a new block number; a detached record never returns to version 0
-(I-PART). The references `refs/<d_i>` are removed by `M-GC-COLLECT-PART`.
+(I-PART). The references `refs/<d_i>` are removed by `M-GC-COLLECT-PART`. The manifest is not rewritten: the new record names
+the key of the old one (section 5.2), whose blobset is in `B_i`. The issuer loads the parts from their manifests before the
+commit, so a part that cannot be read stays detached.
 
 ### 7.7 `M-DROP-RANGE`: `DROP PARTITION`, `TRUNCATE`, `DROP PARTITION ALL` (`DROP_RANGE`)
 
@@ -1901,7 +1914,9 @@ after its commit, and by an `M-DETACH` of a whole partition: `ReplicatedMergeTre
 dropped partition (`StorageReplicatedMergeTree::clearBlocksInPartition`), so that the same data can be inserted
 again. For each dropped partition `q`, the issuer lists `T/dedup/<q>` with stats and removes, in batches, every hash
 whose `czxid` is below the `czxid` of the drop's header (the hashes of parts committed before the drop; `czxid` order is
-Raft order within one Keeper history):
+Raft order within one Keeper history). For `M-DETACH` the bound is lower: the highest `czxid` of the hashes listed before
+the command's first basis `P0`. A range drop removes every row committed before its header, but a detach leaves the inserts
+between `P0` and its header active (section 7.4), and a retry of one of them must stay deduplicated:
 
 1. `remove T/dedup/<q>/<h>` for every such hash of the batch.
 
@@ -2292,7 +2307,8 @@ Keeper memory per part low (design section 6).
 - **Strings** are a varint length followed by the bytes. **UUIDs** are 16 bytes: the high and low 8 bytes, each
   little-endian (`UUIDHelpers::getHighBytes`, `getLowBytes`); the order reproduces the canonical text form. Where a
   UUID is derivable from another field it is not stored: the manifest key of a part node is derived from
-  `manifests/<manifest_blobset>/<part_uuid>`, so only the blobset UUID is stored.
+  `manifests/<manifest_blobset>/<part_uuid>`, so only the blobset UUID is stored, and the UUID in the key only for a part
+  attached from detached.
 - **Catalog log entry.** Byte 0 is the format version, byte 1 is the entry kind (`'H'` header, `'P'` part node),
   byte 2 of a header is the group type. Then the fields of section 5.1 / 5.2 in their documented order, with
   presence bytes for the optional fields (the explicit block range of a part, TTL, conversion commands, the source
@@ -2300,9 +2316,11 @@ Keeper memory per part low (design section 6).
   `min_block`, `max_block`, and `data_version` follow from the node's sequence number and are omitted (section 3.1),
   while `level` is stored as a varint immediately after the `has_explicit_range` byte so `optimize_on_insert = 1`,
   `ATTACH` and `DROP_RANGE` replacement parts have the level that the committing node decided (section 5.1). The TTL of
-  a part node is one flags byte (`P5.2`): bit 0, the table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
+  a part node starts with one flags byte (`P5.2`): bit 0, the table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
   the text of its `ttl.txt`); bit 2, the part's default codec follows (a string, set only for tables with a
-  `RECOMPRESS` TTL). Other bits are rejected (`CORRUPTED_DATA`). A node written before `P5.2` has the byte 0 or 1, which
+  `RECOMPRESS` TTL). Bit 3 of the byte is not about the TTL (`P5.3`): the UUID in the manifest key follows
+  `manifest_blobset`; it must be neither nil nor the part's own UUID. Other bits are rejected (`CORRUPTED_DATA`), so a server
+  older than `P5.3` refuses such a node instead of looking for a wrong manifest. A node written before `P5.2` has the byte 0 or 1, which
   reads the same; the infos and the codec are stored only for tables with a TTL, so tables without one pay nothing.
 - **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
   version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
