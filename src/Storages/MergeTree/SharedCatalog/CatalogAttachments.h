@@ -2,6 +2,8 @@
 
 #include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 
+#include <functional>
+
 namespace DB
 {
 class IDatabase;
@@ -38,14 +40,29 @@ void moveAttachment(
     LoggerPtr log);
 
 /// `M-TABLE-DROP`: removes `owner` and writes `T/dropped` only if no other owner remains. The attachment container's
-/// data version serializes this decision with `registerAttachment`. Automatic last-replica database cleanup passes
-/// `allow_legacy = false`, because a catalog without the registry cannot prove that it has no other owner.
+/// data version serializes this decision with `registerAttachment`. A catalog without the registry is marked dropped.
 void dropAttachmentAndMarkDropped(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,
     const String & owner,
     const String & entry,
-    bool allow_legacy,
+    size_t max_retries,
+    LoggerPtr log);
+
+/// `M-TABLE-DROP` by the cleanup of a `Replicated` database after its last replica. Several cleanups of one database can
+/// run at once, and once one of them has finished, a new database at the same Keeper path registers the same `owner`.
+/// `is_still_dropped` tells whether the cleanup of that database is still unfinished. It is asked between the read of the
+/// attachment container and the write that checks its version: a cleanup finishes only after it removed the owner from
+/// every catalog, so a new database that has the owner registered it after the answer, and the version changed.
+/// Returns false, without a write, if `is_still_dropped` does.
+///
+/// Differs from a `DROP TABLE` also in what it leaves live: a catalog without the registry, which cannot prove that it
+/// has no other owner, and a catalog that an `UNDROP TABLE` entry made live, from which it only removes the owner.
+bool dropAttachmentOfDroppedDatabase(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & owner,
+    const std::function<bool()> & is_still_dropped,
     size_t max_retries,
     LoggerPtr log);
 

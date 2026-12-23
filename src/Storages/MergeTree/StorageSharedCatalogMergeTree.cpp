@@ -1580,7 +1580,7 @@ void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths,
-        SharedCatalog::CatalogAttachments::databaseOwner(*database), entry, /*allow_legacy=*/ true, max_retries, log.load());
+        SharedCatalog::CatalogAttachments::databaseOwner(*database), entry, max_retries, log.load());
 }
 
 void StorageSharedCatalogMergeTree::undropInCatalog()

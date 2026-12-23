@@ -1146,13 +1146,16 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   shut down: executed from a DDL entry of a `Replicated` database, or in a database without a DDL log (with an empty
   entry, which never replaces a tagged one). A drop local to one replica that is not the last, or the recovery of a lost
   replica, never writes the drop state and never removes the shared attachment. When the last replica of a `Replicated`
-  database is dropped, `DatabaseReplicated::drop` and `dropReplica` collect the UUIDs of its `SharedCatalogMergeTree`
-  stubs from `<zookeeper_path>/metadata`, atomically set the database root to `DROPPED` and remove its last `replicas`
-  node, then remove the database's attachment from each catalog and mark only catalogs with no other attachment dropped.
-  The tombstone prevents another database from being created at that Keeper path while cleanup is incomplete. A later
-  `SYSTEM DROP DATABASE REPLICA` repeats the catalog cleanup and recursive removal without requiring the original
-  replica node. Thus another database that has the same catalog by UUID keeps it live, even while that database's server
-  is stopped. `TRUNCATE` of the table is not replicated through
+  database is dropped, `DatabaseReplicated::drop` and `dropReplica` atomically set the database root to `DROPPED`, remove
+  its last `replicas` node and create the tombstone `<zookeeper_path>/tombstone-<random UUID>`, collect the UUIDs of its
+  `SharedCatalogMergeTree` stubs from `<zookeeper_path>/metadata`, then remove the database's attachment from each catalog
+  and mark only catalogs with no other attachment dropped, and at last remove the database's subtree.
+  The `DROPPED` root prevents another database from being created at that Keeper path while cleanup is incomplete. A later
+  `SYSTEM DROP DATABASE REPLICA` repeats the catalog cleanup and the removal without requiring the original
+  replica node, also while the first cleanup still runs. Every write of a cleanup depends on the tombstone that it read,
+  so a cleanup that is overtaken by another one, after which a new database is created at the same path, changes nothing
+  in the new database (protocol section 11.4). Thus another database that has the same catalog by UUID keeps it live, even
+  while that database's server is stopped. `TRUNCATE` of the table is not replicated through
   the DDL log: the replica that runs it truncates the shared catalog once, and a replica that executed the entry later
   would drop the parts inserted after it. Neither are mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, `DELETE`,
   `P2.6`): each replica would commit the mutation again, and `UPDATE a = a + 1` would be applied once per replica.
@@ -1851,6 +1854,25 @@ Status and evidence of each: plan section 7, "Decision record".
   before the last replica drops the `Replicated` database, then verifies that GC keeps the catalog and the attachment
   still reads its rows after restart. `CatalogAttachments` covers owner registration, removal, moves and legacy
   fail-closed behavior.
+
+### Changes in the second `P1.19` follow-up (concurrent cleanups of a dropped database, 2026-12-24)
+
+- **A cleanup acts only on the database that it saw dropped.** Since the cleanup after the last replica can be repeated, two
+  can run at once. The slower one removed the Keeper subtree of a database that was created at the same path after the
+  faster one had finished, and that database's attachments; the new test reproduced it. The tombstone is now a node with a
+  unique name, and each removal below the database root checks it in the same `multi`. The catalogs can be in another
+  Keeper, so an attachment is removed only if the tombstone still exists after the read of the version of
+  `T/attachments` that the removal checks.
+- **A slow `DROP DATABASE` does not remove the replica of a new database.** It removed `<zookeeper_path>/replicas/<replica>`
+  whatever database that path belonged to by then. It now compares the `czxid` of the node that it marked `DROPPED`, and of
+  the database root.
+- **The cleanup leaves no owner behind.** It removes the owner also from a catalog that stays live by the entry of an
+  `UNDROP TABLE`. No SQL statement reaches this case: `UNDROP TABLE` is refused in a `Replicated` database.
+- **Model.** `SCMT.tla` has the move of an attachment (configuration `attach_move`) and the invariant `InvLastOwner`.
+- **Verification.** `06348_scmt_concurrent_database_cleanups` pauses a cleanup, finishes another one and creates a new database
+  at the same path; it also leaves the tombstone of that database for a repeated cleanup, and pauses a `DROP DATABASE` before
+  it removes its replica. The gtest `CatalogAttachments.DatabaseCleanupKeepsOwnerOfNewDatabase` puts the other cleanup
+  between the check of the tombstone and the write.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 

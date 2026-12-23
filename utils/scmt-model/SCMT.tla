@@ -762,7 +762,7 @@ GuardReact(c, C) ==
       [] t \in {"insert", "merge", "update", "worker"} -> [C EXCEPT !.ph = "decide"]
       [] t \in {"dropRange", "mutation", "alter", "attach"} -> [C EXCEPT !.ph = "retry"]
       [] t \in {"boot", "create"} -> Done(C, "noop")    \* another node created it (11.3, 11.4)
-      [] t \in {"tattach", "tdrop"} -> [C EXCEPT !.ph = "retry"]
+      [] t \in {"tattach", "tmove", "tdrop"} -> [C EXCEPT !.ph = "retry"]
       [] t = "detach" /\ W[c].whole -> [C EXCEPT !.ph = "retry"]    \* chooses the parts of the partition again
       [] OTHER -> Done(C, "notApplied")   \* DROP PART, DETACH PART, DROP DETACHED: no such part;
                                           \* M-BUCKET-MAP: a concurrent rebalance
@@ -792,11 +792,14 @@ OnFail(c, C, lb) ==
          [] t = "dropDetached" -> Done(C, "notApplied")
          [] t \in {"attach", "mutation", "alter", "dropRange"} -> [C EXCEPT !.ph = "retry"]
          [] t = "tattach" -> IF lb = "attachment" THEN Done(C, "applied") ELSE [C EXCEPT !.ph = "retry"]
-         [] t = "tdrop" -> [C EXCEPT !.ph = "retry"]
+         [] t \in {"tmove", "tdrop"} -> [C EXCEPT !.ph = "retry"]
          [] OTHER -> Done(C, "violation")
 
 Applied(c, C) ==
-    IF IsDrop(c, C) /\ C.bs # <<>> THEN [C EXCEPT !.ph = "abandon", !.nxt = "applied", !.unk = FALSE]
+    \* Mutant MOVE_SOURCE_FIRST: the first multi of the move removed the source; the second one creates the destination.
+    IF W[c].t = "tmove" /\ "MOVE_SOURCE_FIRST" \in Bugs /\ \E i \in 1..Len(C.ops) : C.ops[i].o = "remove"
+    THEN [C EXCEPT !.ph = "retry", !.unk = FALSE, !.rk = "none"]
+    ELSE IF IsDrop(c, C) /\ C.bs # <<>> THEN [C EXCEPT !.ph = "abandon", !.nxt = "applied", !.unk = FALSE]
     ELSE [C EXCEPT !.ph = IF NeedsClear(c) THEN "clear" ELSE "done", !.out = "applied",
                    !.unk = FALSE, !.rk = "none"]
 AfterAbandon(C) ==
@@ -1043,6 +1046,36 @@ TableAttach(c) ==
                  ELSE StartPlain(c,
                           <<Op("set", C, zk[C].v, "", "attachments"),
                             Op("create", own, 0, "", "attachment")>> \o DropCheckOps(T), 1, [x |-> 0])
+\* The move of an attachment by RENAME TABLE or EXCHANGE TABLES from the
+\* database Owner(c) to W[c].to: one multi that creates the destination, if it
+\* is absent, before it removes the source.  MOVE_NO_ATTACH_VERSION omits the
+\* version of T/attachments, MOVE_NO_DROP_CHECK the check of T/dropped, and
+\* MOVE_SOURCE_FIRST removes the source in a multi of its own.  <<>>: nothing
+\* to write, the outcome is MoveOut.
+MoveOut(c) ==
+    LET T == TB(c) IN
+    IF AttachmentContainer(T) \notin DOMAIN zk THEN "noop"
+    ELSE IF DropSt(T) \in {"dropped", "purging"} THEN "refused"
+    ELSE IF Owner(c) \in AttachmentOwners(T) THEN "none"
+    ELSE IF W[c].to \in AttachmentOwners(T) THEN "applied"
+    ELSE IF "MOVE_SOURCE_FIRST" \in Bugs /\ cl[c].ph = "retry" THEN "none"
+    ELSE "refused"
+MoveOps(c) ==
+    LET T == TB(c)
+        C == AttachmentContainer(T)
+        create == IF W[c].to \in AttachmentOwners(T) THEN <<>>
+                  ELSE <<Op("create", AttachmentNode(T, W[c].to), 0, "", "attachment")>>
+        remove == IF Owner(c) \in AttachmentOwners(T)
+                  THEN <<Op("remove", AttachmentNode(T, Owner(c)), -1, "", "attachment")>> ELSE <<>>
+    IN IF MoveOut(c) # "none" THEN <<>>
+       ELSE (IF "MOVE_NO_ATTACH_VERSION" \in Bugs THEN <<>>
+             ELSE <<Op("set", C, zk[C].v, "", "attachments")>>)
+            \o (IF "MOVE_SOURCE_FIRST" \in Bugs /\ remove # <<>> THEN remove ELSE create \o remove)
+            \o (IF "MOVE_NO_DROP_CHECK" \in Bugs THEN <<>> ELSE DropCheckOps(T))
+TableMove(c) ==
+    LET ops == MoveOps(c)
+    IN IF ops = <<>> THEN SetC(c, Done(C0(c), MoveOut(c)))
+       ELSE StartPlain(c, ops, 1, [x |-> 0])
 TableDropOps(c) ==
     LET T == TB(c)
         n == <<"dropped", T>>
@@ -1129,6 +1162,7 @@ Start(c) ==
          [] t = "create" -> StartPlain(c, TableCreateOps(T, c), 1, [x |-> 0])
          [] t = "rebalance" -> StartPlain(c, BmapOps(T, c, zk[<<"bmap", T>>].v, zk[<<"bmap", T>>].d), 1, [x |-> 0])
          [] t = "tattach" -> TableAttach(c)
+         [] t = "tmove" -> TableMove(c)
          [] t = "tdrop" -> TableDrop(c)
          [] t = "tundrop" -> TableUndrop(c) /\ UNCHANGED <<log, st, net, lost>>
 
@@ -1212,7 +1246,7 @@ Retry(c) ==
            S == st[T]
            C1 == [C EXCEPT !.tries = C.tries + 1]
            go(ops, gi) == SendNew(c, C1, ops, gi) /\ UNCHANGED <<log, st, zk, lost>>
-       IN IF C.tries >= MaxRetries /\ t \notin {"tattach", "tdrop"} THEN SetC(c, Done(C, "notApplied"))
+       IN IF C.tries >= MaxRetries /\ t \notin {"tattach", "tmove", "tdrop"} THEN SetC(c, Done(C, "notApplied"))
           ELSE CASE t = "dropRange" -> go(DropRangeOps(T, S, c, W[c].Q, W[c].tw), 1)
                  [] t = "mutation"  -> go(MutOps(T, S, c, W[c].F), MutGi)
                  [] t = "alter"     -> go(AlterOps(T, S, c, W[c].kind), 1)
@@ -1237,6 +1271,8 @@ Retry(c) ==
                       ELSE IF DropSt(T) \in {"dropped", "purging"} /\ "ATTACH_NO_DROP_CHECK" \notin Bugs THEN SetC(c, Done(C0(c), "refused"))
                       ELSE go(<<Op("set", AttachmentContainer(T), zk[AttachmentContainer(T)].v, "", "attachments"),
                                  Op("create", AttachmentNode(T, Owner(c)), 0, "", "attachment")>> \o DropCheckOps(T), 1)
+                 [] t = "tmove" -> IF MoveOps(c) = <<>> THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"reread"}], MoveOut(c)))
+                                   ELSE go(MoveOps(c), 1)
                  [] t = "tdrop" -> IF TableDropOps(c) = <<>> THEN SetC(c, Done(C0(c), "noop")) ELSE go(TableDropOps(c), 1)
                  [] t = "update" ->
                       LET a2 == C.att + 1
@@ -3145,7 +3181,7 @@ HeadersOf(c) == HeadersOfT(TB(c), c)
 InvExactlyOnce ==
     \A c \in Clients :
         /\ W[c].t # "kill" => Cardinality(HeadersOf(c)) <= 1
-        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tdrop", "tundrop", "boot", "rebalance"} => HeadersOf(c) # {}
+        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tmove", "tdrop", "tundrop", "boot", "rebalance"} => HeadersOf(c) # {}
         /\ cl[c].out \in {"notApplied", "dedup", "refused", "noop"} /\ ~cl[c].rs => HeadersOf(c) = {}
 
 \* No committer met a failure that the invariants exclude ("violation").
@@ -3420,6 +3456,17 @@ InvAttachments ==
     \A t \in Tables : DropSt(t) \in {"dropped", "purging"} =>
         ~\E n \in DOMAIN zk : n[1] = "attachment" /\ n[2] = t
 
+\* The last owner leaves a catalog only by marking it dropped: a live catalog
+\* that had an owner has one, or nothing would ever drop it, and a drop by
+\* another database would find no owner and mark a catalog in use dropped.
+\* Checked where no UNDROP runs (an undropped catalog has no owner until its
+\* table is activated again).
+InvLastOwner ==
+    \A t \in Tables :
+        /\ Live(t) /\ DropSt(t) = "live"
+        /\ t \notin Fresh \/ \E c \in Clients : W[c].t = "tattach" /\ TB(c) = t /\ cl[c].out = "applied"
+        => AttachmentOwners(t) # {}
+
 \* M-BUCKET-MAP (11.7): the epoch counts the map changes, each from the map
 \* it read (no lost update); a rebalance reports applied exactly when its map
 \* was written.
@@ -3608,6 +3655,12 @@ WitPinPurged == ~\E o \in Ops : "pingone" \in op[o].fl
 \* An UNDROP applied; a lagging DROP entry was ignored.
 WitUndrop == ~\E c \in Clients_("tundrop") : cl[c].out = "applied"
 WitLaggingDrop == ~\E c \in Clients_("tdrop") : "later" \in cl[c].fl
+\* A move committed; a drop by the source won against a move that had read the
+\* source; a move removed the source of a catalog that has its destination.
+WitMoved == ~\E c \in Clients_("tmove") : cl[c].out = "applied"
+WitMoveRefused == ~\E c \in Clients_("tmove") : cl[c].out = "refused" /\ "reread" \in cl[c].fl
+WitMoveOver == ~\E c \in Clients_("tmove") : cl[c].out = "applied" /\ cl[c].ops # <<>>
+                     /\ ~\E i \in 1..Len(cl[c].ops) : cl[c].ops[i].o = "create"
 \* M-DEDUP-CLEANUP removed a hash and the same data was inserted again.
 WitDedupCleaned == ~\E t \in Tables : \E i, j \in 1..Len(log[t]) :
                        i < j /\ log[t][i].kind = "H" /\ log[t][i].type = "ADD_PARTS"

@@ -1777,11 +1777,30 @@ log replaces and which never replaces one (fail closed); an `entry` that does no
 to one replica that is not the last, the recovery of a lost replica, or a shutdown never writes `T/dropped` and never
 removes the attachment owner (`P1.19`). Recovery drops a shared table locally instead of moving it to the broken-tables
 database, so the replicated database's shared owner remains. When the last replica is removed,
-`DatabaseReplicated::drop` and `dropReplica` collect the UUIDs of the `SharedCatalogMergeTree` stubs from
-`<zookeeper_path>/metadata`, atomically set the database root to `DROPPED` and remove its last `replicas` node, and only
-then issue the drop below for each catalog. The tombstone rejects a new database at the same Keeper path until cleanup
-and recursive removal finish. `SYSTEM DROP DATABASE REPLICA` repeats both cleanup steps when a previous attempt failed,
-even though the original replica node no longer exists. With `x` the version read:
+`DatabaseReplicated::drop` and `dropReplica` clean up the database, `<z>` being its `<zookeeper_path>`:
+
+1. In one `multi`: `set <z> v<read> DROPPED`, `remove <z>/replicas`, which fails while a replica is left, and
+   `create <z>/tombstone-<random UUID>`. If `<z>` is `DROPPED` already, take the tombstone that is there. The root rejects a
+   new database at the same Keeper path until step 4 has finished.
+2. Collect the UUIDs of the `SharedCatalogMergeTree` stubs from `<z>/metadata`.
+3. Issue the drop below for each of these catalogs, with an empty `e`. Between its reads and its `multi`, `sync` and check
+   that the tombstone exists; if not, stop.
+4. Remove everything else below `<z>` in batches, each with `check <z>/tombstone-<UUID>`, then the tombstone and `<z>` in one
+   `multi`. If the tombstone is gone, stop.
+
+`SYSTEM DROP DATABASE REPLICA` repeats the cleanup when a previous attempt failed, even though the original replica node no
+longer exists, and any number of cleanups may run at once. A cleanup that finds the tombstone gone was overtaken: another
+one has finished, and `<z>` may belong to a new database, which has the same attachment owner. The removals of step 4 check
+the tombstone themselves. Those of step 3 cannot, because `<z>` may be in another Keeper than the catalog, and need not:
+a cleanup removes the tombstone only after no catalog of the database has its owner, so a new database that has the owner
+registered it after the tombstone was seen, and changed the version `a` of `T/attachments` that was read before. For the
+same reason step 3 also removes the owner from a catalog that stays `live` by the entry of an `UNDROP TABLE`.
+
+The replica that is dropped can be overtaken in the same way before step 1. It removes `<z>/replicas/<replica>` only if the
+`czxid` is that of the node it marked `DROPPED`, with the version of that node, and starts step 1 only if the `czxid` of `<z>`
+is that of the database it read first.
+
+With `x` the version read:
 
 `M-TABLE-DROP`, executing `DROP TABLE` entry `e` for attachment owner `o`:
 
