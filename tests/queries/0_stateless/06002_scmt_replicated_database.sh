@@ -7,19 +7,16 @@
 #  - `SHOW CREATE TABLE`, `system.tables` and `system.columns` show the definition;
 #  - the database loads the table, and its loading dependencies, from the stub and the node's metadata cache, without
 #    reading the catalog;
-#  - a `CREATE` without columns attaches a table to the catalog of its UUID, with the definition of the catalog;
 #  - `TRUNCATE` is not replicated through the DDL log: the shared catalog is truncated once;
 #  - `DROP TABLE`, through the DDL log, removes the database's attachment and marks the catalog dropped when no other
-#    attachment remains; `DROP DATABASE` leaves the catalog live while another database has it attached.
+#    attachment remains.
 
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CURDIR"/../shell_config.sh
 
 db="${CLICKHOUSE_DATABASE}_scmt"
-db_2="${CLICKHOUSE_DATABASE}_scmt_2"
 zk_path="/test/${CLICKHOUSE_TEST_ZOOKEEPER_PREFIX}/scmt"
-zk_path_2="/test/${CLICKHOUSE_TEST_ZOOKEEPER_PREFIX}/scmt_2"
 
 disk_name="${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt"
 disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_scmt_blobs/"
@@ -30,9 +27,6 @@ rm -rf "$disk_path"
 # data in the shared catalog, never on one replica, so it is allowed where only replicated engines are.
 ddl="--distributed_ddl_output_mode=none --database_replicated_allow_explicit_uuid=1"
 create_table="$ddl --database_replicated_allow_only_replicated_engine=1"
-# A `CREATE` without columns names the catalog by the UUID of the table: the server warns about every explicit UUID in a
-# `Replicated` database.
-create_by_uuid="$create_table --send_logs_level=error"
 insert="--insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 --async_insert=0 --max_insert_threads=1"
 
 uuid=""
@@ -107,25 +101,6 @@ $CLICKHOUSE_CLIENT $ddl -q "DROP TABLE ${db}.t_dict SYNC"
 last_entry=$($CLICKHOUSE_CLIENT -q "SELECT max(name) FROM system.zookeeper WHERE path = '${zk_path}/log'")
 drop_record "$uuid_dict" | sed "s/${last_entry}/<the entry of the DROP>/"
 
-echo "-- a CREATE without columns attaches the table to the catalog of its UUID, with the definition of the catalog"
-$CLICKHOUSE_CLIENT $ddl -q "CREATE DATABASE ${db_2} ENGINE = Replicated('${zk_path_2}', 's1', 'r1')"
-$CLICKHOUSE_CLIENT $create_by_uuid -q "CREATE TABLE ${db_2}.t_2 UUID '${uuid}' ENGINE = SharedCatalogMergeTree"
-
-echo "-- DROP DATABASE of the last replica keeps the catalog live while another database has it attached"
-$CLICKHOUSE_CLIENT $ddl -q "DROP DATABASE ${db} SYNC"
-echo "dropped: [$(drop_record "$uuid")]"
-$CLICKHOUSE_CLIENT -q "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND name = '${uuid}'"
-
-definition_reads_from_catalog "$uuid"
-stored_statement "$zk_path_2" t_2
-$CLICKHOUSE_CLIENT --show_table_uuid_in_table_create_query_if_not_nil=0 -q "SHOW CREATE TABLE ${db_2}.t_2 FORMAT TSVRaw" | normalize
-$CLICKHOUSE_CLIENT -q "SELECT count(), sum(k), any(v) FROM ${db_2}.t_2"
-$CLICKHOUSE_CLIENT $insert -q "INSERT INTO ${db_2}.t_2 (k) VALUES (100)"
-$CLICKHOUSE_CLIENT -q "SELECT count(), sum(k) FROM ${db_2}.t_2"
-echo "-- without a catalog of the UUID, it fails"
-$CLICKHOUSE_CLIENT $create_by_uuid -q "CREATE TABLE ${db_2}.t_3 UUID '$($CLICKHOUSE_CLIENT -q "SELECT generateUUIDv4()")' ENGINE = SharedCatalogMergeTree" 2>&1 \
-    | grep -o -m1 "UNKNOWN_TABLE"
-
-$CLICKHOUSE_CLIENT $ddl -q "DROP TABLE ${db_2}.t_2 SYNC"
+$CLICKHOUSE_CLIENT $ddl -q "DROP TABLE ${db}.t SYNC"
 drop_record "$uuid" | cut -f1
-$CLICKHOUSE_CLIENT $ddl -q "DROP DATABASE ${db_2} SYNC"
+$CLICKHOUSE_CLIENT $ddl -q "DROP DATABASE ${db} SYNC"

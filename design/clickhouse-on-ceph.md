@@ -2365,10 +2365,10 @@ Status and evidence of each: plan section 7, "Decision record".
 - **`recoverLostReplica`** matches the tables by UUID and drops a table that left the database on the replica alone
   (section 5.12).
 - **Tests.** Stateless `06002_scmt_replicated_database`: the stub in Keeper, `SHOW CREATE TABLE`, `system.columns`,
-  the dependencies of a table with `dictGet` loaded from the cache, a columnless `CREATE` by UUID in another database
-  (reads the catalog once), `TRUNCATE`, `DROP TABLE` tagged with its entry, `DROP DATABASE` leaving the catalog live.
-  Integration `test_scmt_replicated_database`: a new replica, lost-replica recovery that keeps the catalog of a table
-  that left the database live through a GC round, and a restart without Keeper.
+  the dependencies of a table with `dictGet` loaded from the cache, `TRUNCATE`, and `DROP TABLE` tagged with its entry.
+  Integration `test_scmt_replicated_database`: a columnless `CREATE` by UUID in another database (reads the catalog once),
+  `DROP DATABASE` leaving the catalog live while another database has it attached, a new replica, lost-replica recovery
+  that keeps the catalog of a table that left the database live through a GC round, and a restart without Keeper.
 - Not done here: the catalog of a table whose `Replicated` database is dropped on its last replica stays live (no
   node knows it is the last); `ALTER` must rewrite the definition in `T/metadata` and the cache, and re-register the
   dependencies (`P2.7`); the replication of `DELETE`, `UPDATE`, and `ALTER` of these tables (`P2.6`, `P2.7`);
