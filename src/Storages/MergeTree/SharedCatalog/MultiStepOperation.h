@@ -227,6 +227,15 @@ public:
     /// means applied (adopted); `running` at `w` means not applied yet; anything else throws
     /// `SCMT_OPERATION_ABANDONED`.
     bool resolveCommitGuard();
+    /// The same, but returns nullopt when the record is neither: GC abandoned the operation, before the final commit or after
+    /// it. The version has changed, so no copy of the commit applies any more, and the caller looks for the commit in the log
+    /// (protocol section 3.7).
+    std::optional<bool> tryResolveCommitGuard();
+    /// The final commit is in the log, but GC abandoned the committed operation afterwards and cleans it up.
+    void commitAppliedAndAbandoned();
+    [[noreturn]] void throwCommitAbandoned();
+    /// Whether this operation holds a reference to `blobset`, so that a commit guarded by it may add references (R3).
+    bool references(const UUID & blobset) const { return referenced.contains(blobset); }
 
     /// The guard of batch `batch` of a restore (`M-RESTORE-ATTACH`, `M-ATTACH-COPY`): `set T/ops/<o> v<w> {batch}`.
     /// Batches are numbered from 1 and committed in order.
@@ -235,7 +244,7 @@ public:
     void batchApplied(int32_t new_version);
     /// Resolves an unknown outcome of the commit of the next batch, as `resolveCommitGuard`.
     bool resolveBatchGuard();
-    /// `M-OP-FINISH` after the last batch (protocol section 9.7).
+    /// `M-OP-FINISH` after the last batch of a restore, or after the commit of a copy (protocol sections 9.4, 9.7).
     void finishBatches();
 
     /// `M-OP-BACKUP-CONVERT` (protocol section 9.7) for every referenced batch of an in-place backup: the references of the

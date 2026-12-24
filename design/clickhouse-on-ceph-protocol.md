@@ -1240,32 +1240,43 @@ Unknown outcome: start again with a new operation ID (section 3.7). The `create`
 create the record again after GC abandoned and removed it, at the version its owner knows, and the owner could commit
 after the abandonment (I-OP).
 
+After the references (section 9.3) the owner creates a blobset `b'` in the target's cluster (`M-INTENT`) and writes a
+manifest of its own for every new part into it: a new part has a new UUID, and some of its files differ from those of the
+source part (`metadata_version.txt`, the files of the invalidated columns, and `partition.dat` if the target has a less
+granular partition key). If both tables use the same disk and object namespace, the manifest refers to the objects of the
+source part; `B_s` below are the blobsets it refers to. Otherwise (a copy across tenants or disks) the owner copies the
+files into `b'`, and `B_s` is empty.
+
 `M-OP-COMMIT-ATTACH` (`ATTACH PARTITION ... FROM`):
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
-2. `LAYOUT-CHECK` on `T_t`.
-3. `FENCE-CHECK(Q_t)` on `T_t`.
-4. For each new part `u` made from source part `s`: `ADD-PART(u, B_s)` in `T_t`.
-5. `GROUP(ATTACH {source table, op: o, parts: s → u}; u, ...)` in `T_t`.
+2. `COMMIT-BLOBSET(b')`.
+3. `LAYOUT-CHECK` on `T_t`.
+4. `FENCE-CHECK(Q_t)` on `T_t`.
+5. For each new part `u` made from source part `s`: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
+6. `GROUP(ATTACH {source table, op: o}; u, ...)` in `T_t`.
 
 `M-OP-COMMIT-REPLACE` (`REPLACE PARTITION ... FROM`):
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
-2. `LAYOUT-CHECK` on `T_t`.
-3. `FENCE-BUMP(Q_t)` on `T_t`.
-4. For each new part: `ADD-PART(u, B_s)` in `T_t`.
-5. `GROUP(DROP_RANGE {partitions: Q_t, new fence versions, source table, op: o}; u, ...)` in `T_t`. The dropped range
+2. `COMMIT-BLOBSET(b')`.
+3. `LAYOUT-CHECK` on `T_t`.
+4. `FENCE-BUMP(Q_t)` on `T_t`.
+5. For each new part: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
+6. `GROUP(DROP_RANGE {partitions: Q_t, new fence versions, source table, op: o}; u, ...)` in `T_t`. The dropped range
    is below `2 · s` of the header; the new parts are numbered above it (design §5.5).
 
-A copy across tenants of one Keeper cluster writes the data into a new blobset `b'` (`M-INTENT` by the operation's
-owner) and adds `COMMIT-BLOBSET(b')` after operation 1; the new parts then reference `b'` only.
-
-On failure (both): 1, `ZBADVERSION`: the operation was abandoned; stop (GC cleans up). 2–3: a conflict on the target;
-re-validate and retry the final commit on a new basis (the references stay). 4: violation (R3 holds through the
-operation's references, guarded by operation 1). Unknown outcome: the guard is operation 1.
+On failure (both): 1, `ZBADVERSION`: resolve the outcome by the guard. 2: the attempt was abandoned; stop. 3: the new
+parts were written for the old layout; the owner abandons `b'` and the operation, and the statement fails. 4: a conflict
+on the target; retry the final commit on a new basis of the same layout (the references and `b'` stay). 5: violation (R3
+holds through the operation's references, guarded by operation 1). Unknown outcome: the guard is operation 1. If GC
+abandoned the operation before the owner resolved the outcome, the record does not tell whether the commit applied
+before, because GC abandons committed operations too (section 9.6). No copy of the commit applies any more, so the owner
+applies the target's log to its tip, and the `commit_id` decides: found means applied, and GC does the release;
+otherwise the statement fails with `SCMT_OPERATION_ABANDONED`.
 
 The final commit is one `multi` for all parts, so that `REPLACE PARTITION` is atomic (design §5.7). Its size is about
-three operations per part; section 14 asks `P0.9` to measure it.
+three operations per part and one more for each reused blobset; section 14 asks `P0.9` to measure it.
 
 `M-ATTACH-COPY`: when the source and the target are on different Keeper clusters (design §5.6, "Sharing scope"), one
 `multi` cannot span both. The pinning operation holds the source on its own cluster. On the target's cluster the owner
@@ -1284,8 +1295,8 @@ commits:
 The commit depends only on `b'`, which the copy completed while the source's references held the source data.
 Afterwards the owner ends the source operation with `M-OP-DONE` and releases it (section 9.5), and removes the `copy`
 record with `M-OP-FINISH` on the target's cluster. A restore from a copying backup uses the same write with a
-`restore` record. On failure: 1, `ZBADVERSION`: the copy was abandoned; stop. 2–4: as `M-MERGE` operations 1–3. 5:
-violation. Unknown outcome: the guard is operation 1.
+`restore` record. On failure and after an unknown outcome: as `M-OP-COMMIT-*` above, with the record `o'`; a restore
+does not retry a fence conflict, but fails.
 
 ### 9.5 `M-OP-RELEASE`, `M-OP-FINISH`
 
@@ -2076,6 +2087,7 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-OP-PIN` | 5, or 7 for an in-place backup | |
 | `M-OP-REF` | `2 + |B_k|` | |
 | `M-OP-BACKUP-CONVERT`, `M-BACKUP-RELEASE` | `3 + 2|B_k|`, `3 + |B_k|` | |
+| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `5 + |Q| + 3k + Σ|B_s|`, up to `|Q|` more | one part of one blobset: 10 |
 | `M-ATTACH-COPY`, `M-RESTORE-ATTACH` of a restore | as an insert of the same parts, plus the guard, the `check` of the backup, and one reference per source blobset | |
 | `M-READER-UPDATE` | 1 per table | batched by `P0.7` |
 | `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 4 each | |

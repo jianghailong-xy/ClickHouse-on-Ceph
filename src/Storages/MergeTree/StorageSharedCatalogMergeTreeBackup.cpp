@@ -40,13 +40,11 @@
 #include <IO/WriteHelpers.h>
 #include <IO/copyData.h>
 #include <Interpreters/Context.h>
-#include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
-#include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
-#include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/SharedCatalog/AdoptedPart.h>
 #include <Storages/MergeTree/SharedCatalog/AttachCommit.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
@@ -223,14 +221,6 @@ private:
     const String file_name;
     const String path;
 };
-
-SharedCatalog::MultiStepOperationSettings makeOperationSettings(const MergeTreeSettings & storage_settings, size_t max_retries)
-{
-    SharedCatalog::MultiStepOperationSettings settings;
-    settings.max_blobsets_per_batch = storage_settings[MergeTreeSetting::max_parts_per_commit];
-    settings.max_retries = max_retries;
-    return settings;
-}
 
 }
 
@@ -452,8 +442,6 @@ private:
     SharedCatalog::CatalogPartRecord writePart(const PartToRestore & source, const SharedCatalog::Blobset & blobset) const;
     void copyFiles(const String & part_path_in_backup, DataPartStorageFromManifest & storage_of_part) const;
     void referFiles(const SharedCatalog::CatalogPartRecord & source, DataPartStorageFromManifest & storage_of_part) const;
-    void writeOwnFiles(const MergeTreePartInfo & info, DataPartStorageFromManifest & storage_of_part) const;
-    MutableDataPartPtr loadPart(const PartToRestore & source, const UUID & part_uuid, const String & part_dir, const String & manifest_key) const;
     void commitCompleteBatches();
     void commitBatch(size_t index);
     /// The tasks run on several threads, and a connection with fault injection belongs to one: every write makes its own.
@@ -461,7 +449,6 @@ private:
     {
         return storage->makeCatalogZooKeeperGetter(storage->catalog_node, query_context, "SharedCatalogRestore");
     }
-    static bool isSkippedFile(const String & file_name);
     void checkNotCancelled() const;
 
     const std::shared_ptr<StorageSharedCatalogMergeTree> storage;
@@ -586,23 +573,8 @@ SharedCatalog::Blobset StorageSharedCatalogMergeTree::RestoreSession::getBlobset
 {
     using namespace SharedCatalog;
     std::lock_guard lock(mutex);
-    const auto get_zookeeper = makeZooKeeperGetter();
-    /// As for an insert, an intent with an unknown outcome is never sent again with the same UUID (protocol section 3.7).
-    for (size_t attempt = 0; !batch.blobset; ++attempt)
-    {
-        try
-        {
-            batch.blobset.emplace(Blobset::create(
-                *get_zookeeper(), storage->catalog_node->root(), storage->catalog_node->registry(), storage->getStorageID().uuid, "restore",
-                storage->disk_name, storage->object_storage->getObjectsNamespace()));
-        }
-        catch (const Coordination::Exception & e)
-        {
-            if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
-                throw;
-            LOG_INFO(log, "M-INTENT of a restore failed with a hardware error (attempt {}), retrying with a new blobset: {}", attempt + 1, e.message());
-        }
-    }
+    if (!batch.blobset)
+        batch.blobset.emplace(storage->createBlobsetOfOperation("restore", query_context, max_retries));
     return *batch.blobset;
 }
 
@@ -610,17 +582,6 @@ void StorageSharedCatalogMergeTree::RestoreSession::checkNotCancelled() const
 {
     if (auto process_list_element = query_context->getProcessListElementSafe())
         process_list_element->checkTimeLimit();
-}
-
-bool StorageSharedCatalogMergeTree::RestoreSession::isSkippedFile(const String & file_name)
-{
-    /// The files that belong to the part in its old table: `writeOwnFiles` writes what the new part needs of them. As in
-    /// `MergeTreeData::restorePartFromBackup`, transactions are not restored.
-    return file_name.ends_with(VersionMetadata::TXN_VERSION_METADATA_FILE_NAME)
-        || file_name.ends_with(VersionMetadata::TMP_TXN_VERSION_METADATA_FILE_NAME)
-        || file_name.ends_with(IMergeTreeDataPart::METADATA_VERSION_FILE_NAME)
-        || file_name == IMergeTreeDataPart::UUID_FILE_NAME
-        || file_name == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME;
 }
 
 void StorageSharedCatalogMergeTree::RestoreSession::copyFiles(const String & part_path_in_backup, DataPartStorageFromManifest & storage_of_part) const
@@ -631,7 +592,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::copyFiles(const String & par
     for (const String & file_name : backup->listFiles(part_path_in_backup, /*recursive=*/ true))
     {
         checkNotCancelled();
-        if (isSkippedFile(file_name))
+        if (SharedCatalog::isFileOfOldTable(file_name))
             continue;
 
         DataPartStorageFromManifest * target = &storage_of_part;
@@ -675,80 +636,13 @@ void StorageSharedCatalogMergeTree::RestoreSession::referFiles(
         storage->getRelativeDataPath(), "backup_" + toString(source.part_uuid), storage->manifest_store,
         Blobset::manifestKey(source.manifest_blobset, source.manifestPartUUID()), storage->object_storage);
 
-    for (auto it = source_storage.iterate(); it->isValid(); it->next())
-    {
-        if (it->isFile())
-        {
-            if (!isSkippedFile(it->name()))
-                storage_of_part.createHardLinkFrom(source_storage, it->name(), it->name());
-            continue;
-        }
-        storage_of_part.createProjection(it->name());
-        const auto source_projection = source_storage.getProjection(it->name());
-        auto projection = storage_of_part.getProjection(it->name());
-        for (auto projection_it = source_projection->iterate(); projection_it->isValid(); projection_it->next())
-            if (!isSkippedFile(projection_it->name()))
-                projection->createHardLinkFrom(*source_projection, projection_it->name(), projection_it->name());
-    }
+    referToFiles(source_storage, storage_of_part);
 
     /// The references of the backup protect the blobsets of its record, and only those.
     for (const auto & referenced : storage_of_part.getReferencedBlobsets())
         if (std::ranges::find(source.blobsets, referenced) == source.blobsets.end())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of the in-place backup {} refers to blobset {}, which its record does not list",
                 source.part_uuid, in_place_backup->id, referenced);
-}
-
-void StorageSharedCatalogMergeTree::RestoreSession::writeOwnFiles(const MergeTreePartInfo & info, DataPartStorageFromManifest & storage_of_part) const
-{
-    const auto write_settings = query_context->getWriteSettings();
-    {
-        auto out = storage_of_part.writeFile(IMergeTreeDataPart::METADATA_VERSION_FILE_NAME, 4096, WriteMode::Rewrite, write_settings);
-        writeIntText(metadata_snapshot->getMetadataVersion(), *out);
-        out->finalize();
-    }
-
-    /// The part gets a new block number, so the block numbers stored in it are not valid any more.
-    IMergeTreeDataPart::writeInvalidatedSystemColumnsFile(
-        storage_of_part, "", IMergeTreeDataPart::getSystemColumnsToInvalidate(info), write_settings);
-
-    /// The part gets a new UUID, which only its catalog record has.
-    if (!storage_of_part.existsFile("checksums.txt"))
-        return;
-    MergeTreeDataPartChecksums checksums;
-    {
-        auto in = storage_of_part.readFile("checksums.txt", getReadSettings(), std::nullopt);
-        if (!checksums.read(*in) || !checksums.files.erase(IMergeTreeDataPart::UUID_FILE_NAME))
-            return;
-    }
-    auto out = storage_of_part.writeFile("checksums.txt", DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, write_settings);
-    checksums.write(*out);
-    out->finalize();
-}
-
-MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::RestoreSession::loadPart(
-    const PartToRestore & source, const UUID & part_uuid, const String & part_dir, const String & manifest_key) const
-{
-    /// From the sealed manifest, as every node will load it.
-    auto part_storage = std::make_shared<DataPartStorageFromManifest>(
-        storage->getRelativeDataPath(), part_dir, storage->manifest_store, manifest_key, storage->object_storage);
-    auto part = MergeTreeDataPartBuilder(*storage, source.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
-        .withPartInfo(source.info)
-        .withPartFormatFromDisk()
-        .build();
-    part->is_temp = false;
-    /// Checks the sizes of the files, and that the partition ID is that of the partition key of this table.
-    part->loadColumnsChecksumsIndexes(/*require_columns_checksums=*/ true, /*check_consistency=*/ true);
-    part->uuid = part_uuid;
-
-    /// Not loaded from a sealed manifest, see `loadPartFromCatalog`.
-    if (metadata_snapshot->hasAnyTTL() && part_storage->existsFile("ttl.txt"))
-    {
-        SharedCatalog::CatalogPartRecord ttl;
-        auto in = part_storage->readFile("ttl.txt", getReadSettings(), std::nullopt);
-        readStringUntilEOF(ttl.ttl_infos, *in);
-        part->ttl_infos = SharedCatalogPartsCollector::parseCatalogTTLInfos(ttl);
-    }
-    return part;
 }
 
 SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::writePart(const PartToRestore & source, const SharedCatalog::Blobset & blobset) const
@@ -766,13 +660,14 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
         referFiles(*source.source, part_storage);
     else
         copyFiles(joinBackupPath(data_path_in_backup, source.name), part_storage);
-    writeOwnFiles(source.info, part_storage);
+    writeFilesOfNewTable(
+        source.info, metadata_snapshot->getMetadataVersion(), part_storage, query_context->getReadSettings(), query_context->getWriteSettings());
     part_storage.commitTransaction();
 
     MutableDataPartPtr part;
     try
     {
-        part = loadPart(source, part_uuid, part_dir, blobset.manifestKey(part_uuid));
+        part = storage->loadWrittenPart(source.info, part_uuid, part_dir, blobset.manifestKey(part_uuid), *metadata_snapshot);
     }
     catch (...)
     {
@@ -785,28 +680,11 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
             source.name, storage->getName(), getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
 
-    CatalogPartRecord record;
-    record.part_uuid = part_uuid;
-    record.partition_id = part->info.getPartitionId();
-    record.bucket = source.source ? source.source->bucket : 0;
-    record.kind = CatalogPartKind::Regular;
-    record.has_explicit_range = false;
-    record.level = reset_level ? 0 : part->info.level;
-    record.metadata_version = static_cast<UInt64>(metadata_snapshot->getMetadataVersion());
-    record.layout_version = basis.layout_version;
-    record.rows = part->rows_count;
-    record.bytes = part->getBytesOnDisk();
-    SharedCatalogPartsCollector::fillCatalogTTLFields(record, *part, *metadata_snapshot);
-    for (const auto & [projection_name, _] : part->getProjectionParts())
-        record.projections.push_back(projection_name);
-    record.storage_type = CatalogPartStorageType::PlainObject;
-    record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
-    record.manifest_blobset = blobset.id();
-    record.manifest_checksum = part_storage.getManifestChecksum();
-    record.blobsets.push_back(blobset.id());
-    for (const auto & referenced : part_storage.getReferencedBlobsets())
-        if (referenced != blobset.id())
-            record.blobsets.push_back(referenced);
+    CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, blobset, *metadata_snapshot, basis.layout_version);
+    if (source.source)
+        record.bucket = source.source->bucket;
+    if (reset_level)
+        record.level = 0;
 
     if (source.source && record.rows != source.source->rows)
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "Part {} of the in-place backup {} has {} rows, its record says {}",
@@ -888,6 +766,8 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
         .parts = std::move(batch.records),
         .in_place_backup = in_place_backup,
         .copied_table = {},
+        .replace = false,
+        .partitions = {},
     };
     const size_t part_count = request.parts.size();
 

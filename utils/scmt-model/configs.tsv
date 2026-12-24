@@ -36,9 +36,11 @@ reader	pass	a reader registering, serving a query, updating its pin, and unregis
 reader_loss	pass	a reader losing its session: the server closes it before or after the client notices, a late registration of the closed session (K11), the node vanishing while the reader tails the log (adversary 9)
 trunc	pass	snapshots and truncation against a reader that registers, loses its session, and reloads: registrations racing M-TRUNCATE (adversary 13), truncation detection
 op_attach	pass	ATTACH PARTITION FROM with a zombie owner: M-OP-PIN, M-OP-REF, M-OP-COMMIT-ATTACH, M-OP-RELEASE, M-OP-FINISH, M-GC-OP-ABANDON, M-GC-OP-CLEANUP, M-GC-RELEASED
+op_attach_blobset	pass	ATTACH PARTITION FROM against DROP PART of its source and GC, which also abandons the new blobset b' of the operation while the owner goes on: COMMIT-BLOBSET of the final commit, and the references of a new part to b' and to the blobsets of its source
 op_replace	pass	REPLACE PARTITION FROM racing a merge of its sources: M-OP-COMMIT-REPLACE, the fence bump, copies of removed sources
 op_drop	pass	ATTACH PARTITION FROM against DROP PART of its source and GC: the operation's serving gate, its pin holding the dropped source
 op_layout	pass	ATTACH PARTITION FROM against an ALTER with conversion: the layout rule and LAYOUT-CHECK of the final commit
+op_fence	pass	REPLACE PARTITION FROM against DROP PARTITION: FENCE-BUMP of the final commit fails and is retried on a new basis
 op_trunc	pass	an operation pinned while GC publishes snapshots and truncates the log (the operation's pin in the bound)
 op_trunc_free	pass	open item of protocol specification 14: the operation's pin does not hold the log back
 backup	pass	an in-place backup, its restore, and its deletion against DROP PARTITION and GC: M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, M-RESTORE-ATTACH, M-BACKUP-DELETE, M-BACKUP-RELEASE, M-BACKUP-FINISH
@@ -84,6 +86,8 @@ mut_op_no_gate	InvNoDeleteReadable	mutant of configuration op_drop: an operation
 mut_op_ref_no_check	InvOps	mutant of configuration op_attach: M-OP-REF without the check of the operation record
 mut_op_commit_any_version	InvOps	mutant of configuration op_attach: the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it
 mut_op_no_layout_check	InvLayout	mutant of configuration op_layout: the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK
+mut_op_commit_no_source_refs	InvR1R2	mutant of configuration op_attach_blobset: the final commit references only b', not the blobsets of the source parts, to which the new manifests refer
+mut_op_commit_no_blobset	InvR1R2	mutant of configuration op_attach_blobset: the final commit without COMMIT-BLOBSET(b'): GC abandons and deletes the blobset that has the new manifests
 mut_op_convert_no_check	InvOps	mutant of configuration backup: M-OP-BACKUP-CONVERT without the check of the operation record
 mut_op_activate_any_version	InvOps	mutant of configuration backup: M-BACKUP-ACTIVATE sets the operation record with any version: a zombie owner activates after GC abandoned it
 mut_restore_any_version	InvOps	mutant of configuration backup: M-RESTORE-ATTACH sets the restore record with any version: a zombie restore commits after GC abandoned it
@@ -108,7 +112,7 @@ w_op_zombie	WitOpZombie	reachability in configuration op_attach: GC abandons an 
 w_op_cleanup	WitOpCleanup	reachability in configuration op_attach: GC removes the references of an abandoned operation
 w_released	WitReleased	reachability in configuration op_attach: a released record is removed by M-GC-RELEASED
 w_op_source_gone	WitOpSourceGone	reachability in configuration op_replace: REPLACE PARTITION FROM commits copies of sources merged away after they were taken
-w_op_retried	WitOpRetried	reachability in configuration op_layout: a final commit fails LAYOUT-CHECK and is retried
+w_op_retried	WitOpRetried	reachability in configuration op_fence: a final commit fails FENCE-BUMP and is retried
 w_op_reload	WitOpReload	reachability in configuration op_trunc: an operation's applier finds its next entry deleted and reloads
 w_trunc_past_op	WitTruncPastOp	reachability in configuration op_trunc_free: truncation passes the pin of a running operation
 w_restored	WitRestored	reachability in configuration backup: a backup is restored
@@ -127,6 +131,7 @@ restore_latched	pass	the runbook rule for the open item: the operator creates R/
 readers2	pass	two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while the other is pinned (adversary 7)
 op_cross	pass	ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the commit in the target table on its own basis, GC of both tables
 op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the operation, the copy record, or the copy's blobset while the owner goes on
+op_copy_replace	pass	REPLACE PARTITION FROM across Keeper clusters: M-ATTACH-COPY with FENCE-BUMP and a DROP_RANGE group
 lifecycle	pass	the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, M-TABLE-PURGE by GC racing the UNDROP and the insert
 attachments	pass	persistent attachments: two owners register, each drops, with registration racing the last-user drop and GC
 attach_move	pass	RENAME TABLE moves the attachment of one database to another, which may have registered already: the move races the drop by the source, the drop by the destination, the registration of the destination, and GC
@@ -144,6 +149,7 @@ assign_drop	pass	whole-part TTL drops through assignments without a blobset (M-C
 assign_empty	pass	an assigned TTL merge that is left without rows: M-PART-DROP of its sources, which removes the assignment, then M-ABANDON-OWN of its blobset; DROP PARTITION, M-CANCEL, M-REASSIGN, a lost response
 assign_local	pass	the local executor: a worker that commits its assignment with SCHED-FENCE and the removal of the assignment, a session loss of the scheduler leader, a late candidate create, a lost response
 patch_no_applied_check	pass	patch_merge without the checks of the applied patch parts in M-MERGE (operation 4): they are defence in depth, because no other write removes a patch part that a queued merge applies
+mut_op_copy_any_version	InvOps	mutant of configuration op_copy: M-ATTACH-COPY sets the copy record with any version: a zombie owner commits after GC abandoned the copy
 mut_gc_fence_by_owner	InvLeaderTerms	mutant of configuration gc_failover: GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create (K11) restores its leadership, and it starts a round after the newer leader's
 mut_gc_fence_no_candidate	InvLeaderTerms	mutant of configuration gc_failover: GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer leader's
 mut_gc_fence_no_generation	InvRestoreSafe	mutant of configuration restore_a: GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point before its M-GC-GENERATION

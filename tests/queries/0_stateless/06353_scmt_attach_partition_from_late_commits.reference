@@ -1,0 +1,40 @@
+-- M-OP-COMMIT-ATTACH
+scmt_m_op_commit_attach_before: triggered 1, log entries +3, rows 20 190
+scmt_m_op_commit_attach_after: triggered 1, log entries +3, rows 40 380
+scmt_m_op_commit_attach_late: triggered 1, log entries +3, rows 60 570
+-- M-OP-COMMIT-REPLACE
+scmt_m_op_commit_replace_before: triggered 1, log entries +3, rows 20 190
+scmt_m_op_commit_replace_after: triggered 1, log entries +3, rows 20 190
+scmt_m_op_commit_replace_late: triggered 1, log entries +3, rows 20 190
+-- M-ATTACH-COPY
+scmt_m_attach_copy_before: triggered 1, log entries +3, rows 40 380
+scmt_m_attach_copy_after: triggered 1, log entries +3, rows 60 570
+scmt_m_attach_copy_late: triggered 1, log entries +3, rows 80 760
+scmt_m_attach_copy_before: triggered 1, log entries +3, rows 20 190
+scmt_m_attach_copy_after: triggered 1, log entries +3, rows 20 190
+scmt_m_attach_copy_late: triggered 1, log entries +3, rows 20 190
+-- a failure while the parts are written
+Injected failure after manifest write of an in-place restore
+scmt_restore_attach_after_manifest_write: triggered 1, log entries +0, rows 20 190
+Injected failure after blob write of a copying restore
+scmt_attach_copy_after_blob_write: triggered 1, log entries +0, rows 20 190
+Injected failure after manifest write of a copying restore
+scmt_attach_copy_after_manifest_write: triggered 1, log entries +0, rows 20 190
+-- a range drop before the final commit: the commit is sent again on a new basis (another cluster: 0)
+rows 20 190
+rows 20 190
+rows 20 190
+-- a new layout before the final commit: the statement fails
+ABORTED
+rows 20 190
+-- a new layout of the source does not matter: its parts were taken before
+rows 20 190
+-- a range drop before the final commit: the commit is sent again on a new basis (another cluster: 1)
+rows 20 190
+rows 20 190
+rows 20 190
+-- a new layout before the final commit: the statement fails
+ABORTED
+rows 20 190
+-- a new layout of the source does not matter: its parts were taken before
+rows 20 190
