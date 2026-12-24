@@ -93,7 +93,7 @@ struct InsertCommitRequest
 /// When neither can decide, `UNKNOWN_STATUS_OF_INSERT` is thrown.
 ///
 /// The block numbers of an applied commit are taken from `path_created` of the part nodes, or, after an unknown
-/// outcome, from the applier's state, which derives them from the same sequence numbers.
+/// outcome, from the applier's record of the applied group captured when the group was applied.
 class InsertCommit
 {
 public:
