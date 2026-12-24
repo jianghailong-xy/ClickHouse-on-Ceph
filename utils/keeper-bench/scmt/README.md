@@ -44,4 +44,5 @@ nothing else should run on the machine.
 | `tailers` | cost of the nodes that follow the log |
 | `collector` | removed parts per second of one GC thread |
 | `variants` | disk without `fsync`, three servers, LSMT storage, batched log entries |
+| `pauses` | whether the longest commits come from the snapshots of Keeper |
 | `engine` | the same quantities with a real server: bytes per part, requests of idle tables |

@@ -1404,15 +1404,26 @@ Per table, partition, node, or operation (independent of the part count):
 
 The estimate was 1–1.5 KB per part; `P0.9` measured **about 2.2 KB per part** of resident memory (5 znodes with their
 long paths), so 1 million active parts take about 2.2 GB of Keeper memory, plus the log window
-(~0.9 KB per entry) and the per-table items above, which matter only with tens of thousands of tables or partitions. The target for one Keeper cluster is at most ~500 thousand active parts across its tables;
-measured in P1. `P0.9` also measured about 20 KB per table (4 KiB `metadata`, 32 partitions) and 0.57 KB per
+(~0.9 KB per entry) and the per-table items above, which matter only with tens of thousands of tables or partitions. The target for one Keeper cluster is at most ~500 thousand active parts across its tables. `P0.9` also measured about 20 KB per table (4 KiB `metadata`, 32 partitions) and 0.57 KB per
 `readers/<reader_id>` node, and 500 thousand parts with two log entries each in 2.1 GiB
 (`design/keeper-capacity/report.md`).
 
+**Measured at the target in `P1.25`** (`design/keeper-capacity/sizing.md`: one Keeper server on a dedicated machine, the engine's own
+transactions):
+
+- Memory: 2.1 KB per part, 2.7 KB with its deduplication hash, and 0.4 KB per log entry. 500 thousand parts, 10 thousand tables and the
+  readers of 50 nodes take 2.4 GB together, 3.3 GB at the peak. A Keeper server gets 8 GB.
+- The median commit takes 1.0 ms at 500 inserts per second, with no parts as with 1 million. The longest commits grow with the number of
+  parts, to 0.5 s at 1 million: they wait for Keeper's own snapshots.
+- Capacity: about 3,000 inserts per second with their merges, collection and log truncation; about 2,200 with three servers on one host.
+- **Limit: idle tables.** Each node reads Keeper about 2.6 times per second for every table it serves, without any work. 10 thousand tables
+  on 50 nodes would need about 1.3 million requests per second, more than one server answers (0.65 million). Until this is fixed, one
+  Keeper server carries about 30 thousand pairs of table and node.
+- **Limit: garbage collection.** One GC thread collects about 170 removed parts per second, enough for about 155 one-part inserts per second.
+
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
-for a merge of five parts. P1
-measures Keeper operations per second, latency, and memory at the target part count and insert rate.
+for a merge of five parts. Over its whole life, with its merge and its collection, an inserted part costs about 32 (`P1.25`).
 
 **One Keeper cluster per server** (decision of 2026-12-24, section 13). A server serves the `SharedCatalogMergeTree`
 tables of one Keeper cluster, its main one (`<zookeeper>`). A table does not choose its Keeper cluster: the engine takes
@@ -1836,6 +1847,17 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1.25` (Keeper sizing at 500 thousand parts, 2026-12-25)
+
+- **Measured** (section 6, `design/keeper-capacity/sizing.md`): memory, commit latency and capacity of one Keeper at 500 thousand parts,
+  10 thousand tables and 50 nodes, and at 1 million parts. Risk R3 is confirmed for memory (2.1 KB per part). The median commit latency does
+  not grow with the number of parts; the pauses during Keeper snapshots do.
+- **One Keeper cluster is enough for the memory and the writes of the 10-thousand-table, 50-node deployment.** The 60 s interval of the reader updates
+  stays (protocol section 10.4.1).
+- **Two limits of the implementation, with follow-up tasks.** Idle tables read Keeper all the time, which such a deployment does not
+  survive, and the single GC thread falls behind above about 155 one-part inserts per second.
+- **Tool.** `utils/keeper-bench/scmt/sizing.py` with `scmt_keeper_bench`, which runs the engine's commit code against Keeper. No code of the server changed.
 
 ### Changes in `P1.16` (orphan scan and Keeper regression detection, 2026-12-25)
 

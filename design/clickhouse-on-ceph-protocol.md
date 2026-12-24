@@ -1672,8 +1672,14 @@ load, operations per second:
 The 10,000-table row at `Δ` = 30 s (3,333 operations per second) needs a capacity of 33,300, more than was sustained
 at that state, so by the rule **the default `Δ` is 60 s**. At 60 s (1,667 operations per second, needing 16,700) the
 row passes against the reader-only capacity and fails against the commit and mixed loads. The host was heavily shared,
-so these are not capacity limits: `P1.25` re-measures on dedicated hardware and decides whether such a deployment
-fits one Keeper cluster, which is all that an installation has (design §6). A reader node takes about 0.57 KB of Keeper memory.
+so these are not capacity limits. A reader node takes about 0.57 KB of Keeper memory.
+
+**Numbers from `P1.25`** (2026-12-24, `design/keeper-capacity/sizing.md`; dedicated machine, 500,000 parts, 10,000 tables and
+500,000 reader nodes in one Keeper). The sustained write capacity with the real commit mix is 92,000 operations per second with one
+server, and 68,000 with three servers on one host (measured at 100,000 parts). The 10,000-table row takes 1.8% and 2.4% of it at
+`Δ` = 60 s, 3.6% and 4.9% at 30 s: **the rule passes, and the default stays 60 s**. With `a` = 1.0 at 60 s it takes 9.0% and 12.2%, so an
+installation of this size where every table changes all the time needs a longer `Δ`. The writes of such a deployment fit one Keeper cluster, which is
+all that an installation has (design §6).
 
 `M-READER-UNREGISTER`, when the node stops serving the table (the table is dropped or detached on the node, or the
 node shuts down):

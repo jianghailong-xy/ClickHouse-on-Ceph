@@ -230,6 +230,23 @@ class Sizing:
             finally:
                 self.stop(keeper, client)
 
+    def pauses_scenario(self):
+        """Whether the longest commits come from the snapshots of Keeper: the same load with and without them."""
+        for name, settings in (("default", {}), ("no snapshots", {"snapshot_distance": 1000000000}),
+                               ("batched log entries", {"write_log_entry_version": 1})):
+            self.context = {"scenario": "pauses", "variant": name, "parts": self.args.parts}
+            keeper, client = self.start(settings=settings)
+            try:
+                client("tables", count=100)
+                client("tables", count=100)
+                client("populate", parts=self.args.parts, tables=100)
+                client("truncate")
+                for repetition in range(self.args.repetitions + 1):
+                    self.context["repetition"] = repetition
+                    self.load(keeper, client, "open loop", first=100, tables=100, seconds=self.args.seconds, inserters=256, rate=1000)
+            finally:
+                self.stop(keeper, client)
+
     def engine_scenario(self):
         """The same quantities with a real server: Keeper data per part, and the requests of idle tables."""
         directory = os.path.join(self.work, "server")
