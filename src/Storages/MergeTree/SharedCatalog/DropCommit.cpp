@@ -540,7 +540,7 @@ void forEachDeduplicationPartition(
     const CatalogTablePaths & paths,
     bool table_wide,
     const VectorWithMemoryTracking<String> & partitions,
-    const std::function<void(const std::vector<std::string> & hash_paths, const std::vector<Int64> & czxids)> & callback)
+    const std::function<void(const String & partition_id, const std::vector<std::string> & hash_paths, const std::vector<Int64> & czxids)> & callback)
 {
     Strings dedup_partitions;
     if (table_wide)
@@ -572,15 +572,19 @@ void forEachDeduplicationPartition(
             existing_paths.push_back(std::move(hash_paths[i]));
             czxids.push_back(stats[i].stat.czxid);
         }
-        callback(existing_paths, czxids);
+        callback(partition_id, existing_paths, czxids);
     }
 }
 
-/// Removes the deduplication hashes whose `czxid` is below the bound that `get_bound` returns.
+/// The bound of a partition.
+using DeduplicationBound = std::function<Int64(const String & partition_id)>;
+
+/// Removes the deduplication hashes whose `czxid` is below the bound of their partition. `get_bound` is called after `sync`, and
+/// again in each retry.
 size_t removeDeduplicationHashes(
     const DropCommit::ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,
-    const std::function<Int64(ZooKeeperWithFaultInjection &)> & get_bound,
+    const std::function<DeduplicationBound(ZooKeeperWithFaultInjection &)> & get_bound,
     bool table_wide,
     const VectorWithMemoryTracking<String> & partitions,
     size_t max_retries,
@@ -594,10 +598,13 @@ size_t removeDeduplicationHashes(
         {
             auto zookeeper = get_zookeeper();
             zookeeper->sync(paths.dedup());
-            const Int64 bound = get_bound(*zookeeper);
+            const auto bound_of = get_bound(*zookeeper);
 
-            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const auto & hash_paths, const auto & czxids)
+            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const String & partition_id, const auto & hash_paths, const auto & czxids)
             {
+                if (hash_paths.empty())
+                    return;
+                const Int64 bound = bound_of(partition_id);
                 std::vector<std::string> to_remove;
                 for (size_t i = 0; i < hash_paths.size(); ++i)
                     if (czxids[i] < bound)
@@ -655,14 +662,28 @@ size_t DropCommit::clearDeduplication(
     const Coordination::Requests & fence_ops)
 {
     /// The hashes of parts committed before the drop: `czxid` order is Raft order within one Keeper history.
-    const auto czxid_of_header = [&](ZooKeeperWithFaultInjection & zookeeper)
+    const auto get_bound = [&](ZooKeeperWithFaultInjection & zookeeper) -> DeduplicationBound
     {
         Coordination::Stat header_stat;
-        if (!zookeeper.exists(paths.logEntry(header_sequence), &header_stat))
+        if (zookeeper.exists(paths.logEntry(header_sequence), &header_stat))
+            return [czxid = header_stat.czxid](const String &) { return czxid; };
+
+        const auto pointer = CatalogSnapshotPointer::parse(zookeeper.get(paths.snapshot()));
+        if (header_sequence >= pointer.truncated_below)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The header {} of the range drop does not exist", paths.logEntry(header_sequence));
-        return header_stat.czxid;
+        /// The entry was truncated since the drop (`M-TRUNCATE`). The `multi` of a drop of a partition also sets the range fence
+        /// of the partition, and that of a table-wide drop sets the table fence. Both are set by range drops only, so the later
+        /// one was set by this drop or by a later drop of the partition, which removes every hash created before it as well.
+        Coordination::Stat table_fence_stat;
+        if (!zookeeper.exists(paths.tableFence(), &table_fence_stat))
+            throw zkutil::KeeperException::fromPath(Coordination::Error::ZNONODE, paths.tableFence());
+        return [&zookeeper, &paths, table_mzxid = table_fence_stat.mzxid](const String & partition_id)
+        {
+            Coordination::Stat fence_stat;
+            return zookeeper.exists(paths.fence(partition_id), &fence_stat) ? std::max(table_mzxid, fence_stat.mzxid) : table_mzxid;
+        };
     };
-    return removeDeduplicationHashes(get_zookeeper, paths, czxid_of_header, table_wide, partitions, max_retries, log, fence_ops);
+    return removeDeduplicationHashes(get_zookeeper, paths, get_bound, table_wide, partitions, max_retries, log, fence_ops);
 }
 
 Int64 DropCommit::newestDeduplicationHash(
@@ -680,7 +701,7 @@ Int64 DropCommit::newestDeduplicationHash(
             auto zookeeper = get_zookeeper();
             zookeeper->sync(paths.dedup());
             Int64 newest = 0;
-            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const auto &, const auto & czxids)
+            forEachDeduplicationPartition(*zookeeper, paths, table_wide, partitions, [&](const auto &, const auto &, const auto & czxids)
             {
                 for (const Int64 czxid : czxids)
                     newest = std::max(newest, czxid);
@@ -706,7 +727,7 @@ size_t DropCommit::clearDeduplicationUpTo(
     LoggerPtr log)
 {
     return removeDeduplicationHashes(
-        get_zookeeper, paths, [&](ZooKeeperWithFaultInjection &) { return newest_czxid + 1; }, table_wide, partitions, max_retries, log, {});
+        get_zookeeper, paths, [&](ZooKeeperWithFaultInjection &) { return [&](const String &) { return newest_czxid + 1; }; }, table_wide, partitions, max_retries, log, {});
 }
 
 }
