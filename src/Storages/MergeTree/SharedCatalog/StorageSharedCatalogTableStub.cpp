@@ -177,7 +177,8 @@ bool isSharedCatalogTable(const StoragePtr & table)
 {
     if (const auto * stand_in = dynamic_cast<const StorageTableProxy *>(table.get()))
         return SharedCatalog::TableDefinition::isSharedCatalogEngine(stand_in->getEngineName());
-    return castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Skip) != nullptr;
+    /// No other proxy has such a table behind it.
+    return dynamic_cast<const StorageSharedCatalogMergeTree *>(table.get()) != nullptr;
 }
 
 void rejectOnClusterForSharedCatalogTable(const StoragePtr & table, const String & cluster, const ContextPtr & context)

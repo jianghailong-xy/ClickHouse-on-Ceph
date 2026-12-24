@@ -19,6 +19,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <base/isSharedPtrUnique.h>
 #include <Common/PoolId.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -352,33 +353,37 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     /// Keeps the node alive until the mutexes are released: its start and its destruction do more than one Keeper request.
     std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
 
-    /// A table of a database with `lazy_load_tables` that is not loaded yet. Not the stand-in for a table whose definition
-    /// is not known on the node: that one is created with the name that it has by then, and does not have to be loaded.
-    auto is_deferred_shared_catalog_table = [](const StoragePtr & table_)
+    /// Whether the table can still register the owner of its catalog: it is not activated, or not loaded yet (`lazy_load_tables`).
+    /// Loads nothing and waits for nothing, so it can be asked under the mutexes.
+    auto can_register_owner = [](const StoragePtr & table_)
     {
         const auto * stand_in = dynamic_cast<const StorageTableProxy *>(table_.get());
-        return stand_in && !stand_in->getLoadedTable() && isSharedCatalogTable(table_)
-            && !dynamic_cast<const StorageSharedCatalogTableStub *>(stand_in);
+        const auto loaded = stand_in ? stand_in->getLoadedTable() : table_;
+        if (const auto * shared_catalog_table = dynamic_cast<const StorageSharedCatalogMergeTree *>(loaded.get()))
+            return !shared_catalog_table->isActivated();
+        /// The stand-in for a table whose definition is not known on the node creates the table with the name that it has by
+        /// then, and only in a `Replicated` database, where the activation checks the owner and does not register it.
+        return !loaded && isSharedCatalogTable(table_) && !dynamic_cast<const StorageSharedCatalogTableStub *>(stand_in);
     };
 
-    /// A `SharedCatalogMergeTree` table that moves to another database is loaded before its owner in the catalog moves
-    /// (see `move_attachment`): a table registers its owner when it is loaded, from the database in its definition. Loaded
-    /// after the move, it would register the source database again, and its catalog would outlive the last `DROP TABLE`.
-    /// Loading a table can resolve other tables of the database, which needs its mutex, so it is done here. Other tables
-    /// are not loaded.
-    auto load_shared_catalog_table = [&](DatabaseAtomic & db, const String & table_name_)
+    /// A `SharedCatalogMergeTree` table that moves to another database is loaded and activated before its owner in the
+    /// catalog moves (see `move_attachment`): both register the database that the table is in as an owner. After the move, or
+    /// at the same time in the background, that would bring the source database back, and the catalog would outlive the last
+    /// `DROP TABLE`. Loading a table can resolve other tables of the database, which needs its mutex, so it is done here,
+    /// without the mutexes. Tables of other engines are not loaded.
+    auto prepare_shared_catalog_table = [&](DatabaseAtomic & db, const String & table_name_)
     {
         const auto table_ = db.tryGetTable(table_name_, local_context);
         if (!isSharedCatalogTable(table_))
             return;
         catalog_node = SharedCatalog::CatalogNode::get(local_context);
-        if (is_deferred_shared_catalog_table(table_))
-            resolveStorageProxyLoading(table_);
+        if (can_register_owner(table_))
+            castStorage<StorageSharedCatalogMergeTree>(table_, DeferredTable::Load)->activateForQuery();
     };
-    auto has_deferred_shared_catalog_table = [&](const DatabaseAtomic & db, const String & table_name_) TSA_REQUIRES(db.mutex)
+    auto is_prepared = [&](const DatabaseAtomic & db, const String & table_name_) TSA_REQUIRES(db.mutex)
     {
         const auto it = db.tables.find(table_name_);
-        return it != db.tables.end() && is_deferred_shared_catalog_table(it->second);
+        return it == db.tables.end() || !can_register_owner(it->second);
     };
 
     std::unique_lock<std::mutex> db_lock;
@@ -387,9 +392,9 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
         db_lock = std::unique_lock{mutex};
     while (!inside_database)
     {
-        load_shared_catalog_table(*this, table_name);
+        prepare_shared_catalog_table(*this, table_name);
         if (exchange)
-            load_shared_catalog_table(other_db, to_table_name);
+            prepare_shared_catalog_table(other_db, to_table_name);
 
         if (this < &other_db)
         {
@@ -402,9 +407,8 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
             db_lock = std::unique_lock{mutex};
         }
 
-        /// The names can refer to other tables than the loaded ones only if the caller does not hold the DDL guards of them.
-        if (!has_deferred_shared_catalog_table(*this, table_name)
-            && !(exchange && has_deferred_shared_catalog_table(other_db, to_table_name)))
+        /// The names can refer to other tables than the prepared ones only if the caller does not hold their DDL guards.
+        if (is_prepared(*this, table_name) && (!exchange || is_prepared(other_db, to_table_name)))
             break;
         db_lock.unlock();
         other_db_lock.unlock();
@@ -484,7 +488,7 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     /// `Replicated` database below. They stay here, because the owner may move only after every check that can refuse the
     /// rename, and the checks hold only under the mutexes: moved before that, the owner of a table that stays where it is
     /// would be wrong until the rollback, or for good if the server stops. They cannot wait for the mutexes: nothing that a
-    /// request needs resolves a table, and the tables are loaded above. If Keeper is not available, other queries of the
+    /// request needs resolves a table, and the tables are prepared above. If Keeper is not available, other queries of the
     /// databases wait until the retries (`insert_keeper_max_retries`) end. Only a `SharedCatalogMergeTree` table that moves
     /// to another database pays for that.
     move_attachment(table, *this, other_db);
