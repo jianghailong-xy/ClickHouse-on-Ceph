@@ -16,6 +16,7 @@ using namespace scmt_test;
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
+    extern const int NETWORK_ERROR;
 }
 
 namespace
@@ -77,9 +78,11 @@ struct OrphanEnv : OpEnv
     OrphanScanner scanner(const OrphanScannerSettings & settings) const { return OrphanScanner(root, settings, getLogger("OrphanScannerTest")); }
 
     /// A GC leader with a scan in every round, and no grace.
-    std::unique_ptr<GarbageCollector> scanningGc(TableStorageResolver table_storage = {}, BlobsetStorageResolver blobset_storage = {}) const
+    std::unique_ptr<GarbageCollector> scanningGc(
+        TableStorageResolver table_storage = {}, BlobsetStorageResolver blobset_storage = {}, size_t max_retries = 10) const
     {
         GarbageCollectorSettings settings;
+        settings.max_retries = max_retries;
         settings.interval_ms = 0;
         settings.old_parts_lifetime_ms = 0;
         settings.orphans.scan_interval_ms = 1;
@@ -373,4 +376,59 @@ TEST(CatalogOrphanScan, LogEndsBeforeTheAppliedPosition)
     env.zk->remove(env.paths.logEntry(tip - 1));
     EXPECT_TRUE(gc->runRound().latched);
     EXPECT_NE(env.latch().find("reason: log_position\n"), String::npos) << env.latch();
+}
+
+/// A failed check ends the round even if the latch cannot be created. Otherwise the round would skip the table, raise the
+/// generation above the recorded one, and so hide the restore from the next round.
+TEST(CatalogOrphanScan, LatchCannotBeCreated)
+{
+    OrphanEnv env;
+    const UUID zombie = env.zombieBlobset();
+    env.state.raiseGeneration(100);
+    const String generation_path = CatalogPaths::gcGenerationPath(env.root);
+    const String generation = env.zk->get(generation_path);
+    auto gc = env.scanningGc({}, {}, /*max_retries=*/ 0);
+    {
+        FailPointGuard lost("scmt_m_gc_latch_before");
+        EXPECT_TRUE(aborts([&] { gc->runRound(); }));
+    }
+    EXPECT_EQ(env.latch(), "");
+    EXPECT_EQ(env.zk->get(generation_path), generation);
+    EXPECT_TRUE(env.blobExists(zombie));
+
+    EXPECT_TRUE(gc->runRound().latched);
+    EXPECT_NE(env.latch().find("reason: gc_generation\n"), String::npos) << env.latch();
+}
+
+/// The rounds that cannot read a meta store go on with the other tables and raise the generation. Once the store is back, it is
+/// compared with what Keeper had before them.
+TEST(CatalogOrphanScan, MetaStoreIsUnavailableForSomeRounds)
+{
+    for (const bool generation : {true, false})
+    {
+        OrphanEnv env;
+        if (generation)
+            env.state.raiseGeneration(2);
+        else
+            env.meta_store->putIfAbsent("snapshots/" + toString(env.harness.table_uuid) + "/1000-1/root.bin", "");
+
+        bool available = false;
+        const BlobsetStorage storage{env.object_storage, env.meta_store};
+        auto gc = env.scanningGc([&](const String &) -> BlobsetStorage
+        {
+            if (!available)
+                throw Exception(ErrorCodes::NETWORK_ERROR, "The disk is unavailable");
+            return storage;
+        });
+        for (size_t i = 0; i < 3; ++i)
+        {
+            const auto stats = gc->runRound();
+            EXPECT_FALSE(stats.latched);
+            EXPECT_EQ(stats.errors, 1u);
+        }
+
+        available = true;
+        EXPECT_TRUE(gc->runRound().latched);
+        EXPECT_NE(env.latch().find(generation ? "reason: gc_generation\n" : "reason: log_position\n"), String::npos) << env.latch();
+    }
 }

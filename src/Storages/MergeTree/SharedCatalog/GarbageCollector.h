@@ -195,7 +195,7 @@ private:
     template <typename F>
     auto retryUnknown(Round & round, const char * what, F && step);
 
-    /// `M-GC-LATCH` (protocol section 8.5), then throws `ABORTED`, which ends the round.
+    /// `M-GC-LATCH` (protocol section 8.5), then throws `ABORTED`, which ends the round, also if the latch could not be created.
     [[noreturn]] void latch(Round & round, const String & reason, const String & details);
 
     /// The regression checks (protocol section 8.5): compares Keeper with the meta stores of all tables. Latches GC if Keeper
@@ -292,6 +292,12 @@ private:
     /// The value of the last `M-GC-GENERATION` of this process. Another value in Keeper means that another process led GC
     /// since, or that Keeper was restored. Guarded by `round_mutex`.
     std::optional<UInt64> last_generation;
+    /// The generation before the first of the consecutive rounds of this process. Guarded by `round_mutex`.
+    UInt64 first_generation = 0;
+    /// What the regression checks have compared with Keeper since `first_generation`: a meta store that cannot be read is
+    /// compared later, with what Keeper had then. Guarded by `round_mutex`.
+    SetWithMemoryTracking<String> verified_stores;
+    SetWithMemoryTracking<UUID> verified_tables;
     /// Guarded by `round_mutex`.
     OrphanScanner orphan_scanner;
 };

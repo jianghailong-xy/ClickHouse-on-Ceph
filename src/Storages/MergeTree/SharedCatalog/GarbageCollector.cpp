@@ -321,21 +321,29 @@ void GarbageCollector::latch(Round & round, const String & reason, const String 
         path, fmt::format("format version: 1\nreason: {}\ndetails: {}\n", reason, one_line), zkutil::CreateMode::Persistent));
 
     Coordination::Requests late_copy;
-    retryUnknown(round, "M-GC-LATCH", [&]
+    try
     {
-        /// `scmt_m_gc_latch_late` (fault-injection test plan, section 3.2): the first `multi` is held back, and sent after the
-        /// outcome is resolved.
-        fiu_do_on(FailPoints::scmt_m_gc_latch_late, { late_copy = ops; });
+        retryUnknown(round, "M-GC-LATCH", [&]
+        {
+            /// `scmt_m_gc_latch_late` (fault-injection test plan, section 3.2): the first `multi` is held back, and sent after the
+            /// outcome is resolved.
+            fiu_do_on(FailPoints::scmt_m_gc_latch_late, { late_copy = ops; });
 
-        Coordination::Responses responses;
-        const auto code = catalogTryMulti(CatalogWriteId::MGcLatch, *round.zk, ops, responses);
-        /// `ZNODEEXISTS`: an attempt whose response was lost, or an operator, created it.
-        if (code == Coordination::Error::ZOK || code == Coordination::Error::ZNODEEXISTS)
-            return;
-        if (zkutil::getFailedOpIndex(code, responses) == 0)
-            throw Exception(ErrorCodes::ABORTED, "M-GC-LATCH failed: this process is no longer the GC leader; the round stops");
-        throw zkutil::KeeperException::fromPath(code, path);
-    });
+            Coordination::Responses responses;
+            const auto code = catalogTryMulti(CatalogWriteId::MGcLatch, *round.zk, ops, responses);
+            /// `ZNODEEXISTS`: an attempt whose response was lost, or an operator, created it.
+            if (code == Coordination::Error::ZOK || code == Coordination::Error::ZNODEEXISTS)
+                return;
+            if (zkutil::getFailedOpIndex(code, responses) == 0)
+                throw Exception(ErrorCodes::ABORTED, "M-GC-LATCH failed: this process is no longer the GC leader; the round stops");
+            throw zkutil::KeeperException::fromPath(code, path);
+        });
+    }
+    catch (const Coordination::Exception & e)
+    {
+        /// The check failed, whether or not the latch exists. An exception of Keeper would only skip a table or a disk.
+        throw Exception(ErrorCodes::ABORTED, "GC found that {}, and could not create `{}`: {}; the round stops", details, path, e.message());
+    }
     if (!late_copy.empty())
         sendLateCopy(CatalogWriteId::MGcLatch, *round.zk, late_copy, UUIDHelpers::Nil, log);
 
@@ -360,10 +368,14 @@ void GarbageCollector::useStorage(Round & round, const BlobsetStorage & storage)
         if (state.getOrCreateClusterId(round.cluster_id) != round.cluster_id)
             latch(round, "cluster_id", fmt::format(
                 "the `cluster_id` of `{}` in Keeper is not the one recorded in the meta store: Keeper was replaced", root));
-        if (const auto recorded = state.generation(); recorded && *recorded > round.previous_generation)
+        /// The rounds that could not read this store have raised the generation in Keeper, so it is compared with the one
+        /// before them.
+        const UInt64 known_generation = verified_stores.contains(identity) ? round.previous_generation : first_generation;
+        if (const auto recorded = state.generation(); recorded && *recorded > known_generation)
             latch(round, "gc_generation", fmt::format(
                 "`gc_generation` was {} in Keeper before this round, and the meta store has {}: Keeper was restored from an older state",
-                round.previous_generation, *recorded));
+                known_generation, *recorded));
+        verified_stores.insert(identity);
         round.checked_stores.insert(identity);
         known_storages.insert_or_assign(identity, storage);
     }
@@ -401,9 +413,14 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
     auto & zk = *round.zk;
     round.cluster_id = zk.get(CatalogPaths::clusterIdPath(root));
     round.previous_generation = parseGcGeneration(zk.get(CatalogPaths::gcGenerationPath(root)));
-    const bool led_last_round = last_generation == round.previous_generation;
-    if (!led_last_round)
+    if (last_generation != round.previous_generation)
+    {
+        /// The first round, or another process led GC since the last one: everything is checked anew.
         orphan_scanner.reset();
+        verified_stores.clear();
+        verified_tables.clear();
+        first_generation = round.previous_generation;
+    }
 
     for (const auto & table_uuid : table_uuids)
     {
@@ -422,7 +439,7 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
             if (const auto it = tables.find(table_uuid); it != tables.end())
                 known = it->second->tailer->appliedPosition();
             /// What this process published since its last round is at or below the position it applied.
-            if (!led_last_round)
+            if (!verified_tables.contains(table_uuid))
                 for (const auto & key : storage.meta_store->listKeys(CatalogSnapshotKeys::table(table_uuid)))
                     known = std::max(known.value_or(0),
                         CatalogSnapshotKeys::positionOfDirectory(CatalogSnapshotKeys::directoryNameOf(table_uuid, key)));
@@ -431,6 +448,7 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
                 latch(round, "log_position", fmt::format(
                     "GC knows position {} of table {}, which is after the last entry of its log in Keeper: Keeper was restored from an older state",
                     *known, table_uuid));
+            verified_tables.insert(table_uuid);
         }
         catch (const Exception & e)
         {
@@ -462,7 +480,8 @@ GarbageCollectorRoundStats GarbageCollector::runRound()
         /// Only an operator removes the latch (protocol section 8.5): no deletion until then.
         LOG_WARNING(log, "GC is latched (`{}` exists): no GC round until an operator removes it", CatalogPaths::gcLatchPath(root));
         round.stats.latched = true;
-        orphan_scanner.reset();
+        /// After the latch is removed everything is checked anew.
+        last_generation.reset();
         return round.stats;
     }
 
@@ -475,7 +494,7 @@ GarbageCollectorRoundStats GarbageCollector::runRound()
         /// The round latched GC and ended there. The reason is in the log and in `R/gc/latch`.
         if (!round.stats.latched)
             throw;
-        orphan_scanner.reset();
+        last_generation.reset();
     }
     LOG_INFO(log, "GC round done: {}", round.stats.toString());
     return round.stats;
