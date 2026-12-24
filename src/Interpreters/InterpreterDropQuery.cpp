@@ -76,6 +76,7 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int ASYNC_LOAD_CANCELED;
+    extern const int UNFINISHED;
 }
 
 namespace ActionLocks
@@ -108,9 +109,10 @@ static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatab
         return;
 
     String entry;
-    if (database.getEngineName() == "Replicated")
+    const auto txn = context->getZooKeeperMetadataTransaction();
+    const auto * replicated_database = dynamic_cast<const DatabaseReplicated *>(&database);
+    if (replicated_database)
     {
-        const auto txn = context->getZooKeeperMetadataTransaction();
         if (!txn || txn->getTaskZooKeeperPath().empty())
         {
             LOG_INFO(getLogger("InterpreterDropQuery"),
@@ -118,6 +120,12 @@ static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatab
                 table->getStorageID().getNameForLogs(), backQuoteIfNeed(database.getDatabaseName()));
             return;
         }
+        /// `CREATE OR REPLACE` drops its new table if it failed. The answer to the commit that publishes the table can be lost,
+        /// and then the database has the table: its catalog must stay. If the commit was not applied, the cleanup after the last
+        /// replica finds the catalog in its record (`DatabaseReplicated::recordCatalogOfInitialQuery`).
+        if (txn->isInitialQuery() && txn->isFailed())
+            throw Exception(ErrorCodes::UNFINISHED,
+                "Not dropping {}: it is not known whether the database has committed it", table->getStorageID().getNameForLogs());
         entry = fs::path(txn->getTaskZooKeeperPath()).filename().string();
     }
 
@@ -127,6 +135,11 @@ static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatab
     else
         /// `checkTableCanBeDropped` has already loaded a table of a database with `lazy_load_tables`.
         castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load)->markDroppedInCatalog(entry);
+
+    /// The table that `CREATE OR REPLACE` drops has no stub in the database, but a record. The metadata transaction is
+    /// committed by now, or does not have the table.
+    if (replicated_database && txn->isInitialQuery() && txn->isCreateOrReplaceQuery())
+        replicated_database->removeRecordOfCatalog(table->getStorageID().uuid, *txn);
 }
 
 

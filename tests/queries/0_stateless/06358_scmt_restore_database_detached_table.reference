@@ -1,0 +1,7 @@
+detached	['database','replicated']	live
+replica removed	['database']	live
+restored	['database','replicated']	live
+5
+dropped by the other database	['replicated']	live
+5
+database dropped	[]	dropped

@@ -27,6 +27,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -217,7 +218,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
     String catalog_definition_,
-    bool is_initial_replicated_query)
+    const ZooKeeperMetadataTransactionPtr & initial_replicated_txn)
     : MergeTreeData(
           table_id_,
           metadata_,
@@ -319,15 +320,21 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree");
         catalog_node = SharedCatalog::CatalogNode::get(getContext());
         checkCatalogRoot(*catalog_node, *catalog_paths, table_id_);
-        if (!expectsExistingState(mode))
-            createCatalogIfNotExists(metadata_, context_);
-        loadBucketMap(context_);
+
         /// In a `Replicated` database, the initial query registers the owner before it commits the table to the database.
         /// The other replicas, the recovery of a lost replica and `ATTACH DATABASE` load a table that the database has:
         /// its activation checks the owner.
         const auto database = DatabaseCatalog::instance().getDatabase(table_id_.database_name);
-        if (!typeid_cast<const DatabaseReplicated *>(database.get()) || is_initial_replicated_query)
-            registerAttachmentInCatalog(catalog_node);
+        const auto * replicated_database = typeid_cast<const DatabaseReplicated *>(database.get());
+        /// Before the catalog exists: if the query fails after this, the record tells the cleanup of the database about it.
+        if (replicated_database && initial_replicated_txn)
+            replicated_database->recordCatalogOfInitialQuery(table_id_.uuid, *initial_replicated_txn);
+
+        if (!expectsExistingState(mode))
+            createCatalogIfNotExists(metadata_, context_);
+        loadBucketMap(context_);
+        if (!replicated_database || initial_replicated_txn)
+            registerAttachmentInCatalog(catalog_node, initial_replicated_txn);
     }
 
     /// The definition of a table on the node is known from here on: a `Replicated` database composes the statement of the
@@ -1567,13 +1574,19 @@ std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::m
     return SharedCatalog::makeCatalogZooKeeperGetter(node, query_context ? query_context : getContext(), name, log.load());
 }
 
-void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node)
+void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(
+    const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ZooKeeperMetadataTransactionPtr & initial_replicated_txn)
 {
     node->checkNotZombie();
     const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
     std::function<bool()> can_register;
     if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
-        can_register = [replicated] { return replicated->hasReplicaInKeeper(); };
+    {
+        if (!initial_replicated_txn)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Only an initial query registers a `Replicated` database in the catalog of table {}",
+                getStorageID().getNameForLogs());
+        can_register = [replicated, initial_replicated_txn] { return replicated->canCommitInitialQuery(*initial_replicated_txn); };
+    }
     SharedCatalog::CatalogAttachments::registerAttachment(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::registerAttachmentInCatalog"), *catalog_paths,
         SharedCatalog::CatalogAttachments::databaseOwner(*database), can_register,

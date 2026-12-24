@@ -99,6 +99,11 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
   keeps the first `multi` back as the lost copy, and `scmt_drop_range_before_late_copy` (P) pauses after the drop is
   resolved, so the test inserts into the partition before the late copy is sent (`05994_scmt_drops_fault_injection`).
+- `scmt_register_attachment_after_basis` (P, `P1.19`): the registration of an attachment owner pauses after it has read
+  `T/attachments` and `T/dropped`; another replica of the database cancels the query, and the registration refuses
+  (`06359_scmt_owner_of_cancelled_query`). `database_replicated_fail_before_metadata_commit` and
+  `database_replicated_lose_answer_of_metadata_commit` end the initial query of a `Replicated` database before or after its
+  metadata transaction: the cleanup of the database finds the catalog (`06357_scmt_owners_without_table_in_database`).
 - `scmt_drop_after_basis` (P, `P1.14`): `M-DROP-RANGE` and `M-PART-DROP` pause after their basis is taken; another
   node commits a range drop, a `TRUNCATE`, or drops the same part. The paused commit fails on `CHECK_NOT_EXISTS` of the
   fence, on its versioned `check` or `set`, on `table_fence`, or on the record removal, and retries on a new basis or
