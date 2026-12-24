@@ -1,0 +1,23 @@
+-- the partition is replaced, the others stay
+0	new	20	190
+1	other	2	401
+20	190
+0	3
+-- the removed rows can be inserted again, those of the other partition are deduplicated
+0	new	20	190
+0	old	2	201
+1	other	2	401
+-- again, and a partition of the table with itself: one header and two parts in the log for each
+0	new	20	190
+1	other	2	401
+6
+-- an empty source is refused unless it is allowed
+2
+0	20
+-- refused
+-- after a restart of the table
+0	new	20	190
+1
+-- system.part_log
+NewPart	8	64
+RemovePart	6	44
