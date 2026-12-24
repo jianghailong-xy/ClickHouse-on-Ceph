@@ -225,8 +225,8 @@ one commit. Resolution, on a new session:
 5. If neither can decide (the blobset is gone or the guard is another one, and the log was truncated past the committer's
    applied position), the outcome stays unknown. This includes a node that loaded a snapshot after the `commit_id` was
    registered (section 10.6): the snapshot does not tell which groups it replaced, so the applier reports such a commit as unknown,
-   never as not applied, unless its group follows the snapshot. Then an insert raises `UNKNOWN_STATUS_OF_INSERT`, as `ReplicatedMergeTree` does; other
-   operations raise a retryable exception that says so.
+   never as not applied, unless its group follows the snapshot. An unknown outcome of an insert is `UNKNOWN_STATUS_OF_INSERT`,
+   as in `ReplicatedMergeTree`; other operations raise a retryable exception that says so.
 
 A committer never reports success before resolution says "applied". An insert is acknowledged only after the node has
 also applied its own group (design §5.10).
