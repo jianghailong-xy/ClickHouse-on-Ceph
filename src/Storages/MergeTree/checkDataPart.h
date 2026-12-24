@@ -26,6 +26,15 @@ bool isIOErrorException(std::exception_ptr exception_ptr);
 bool isQueryCancellation(std::exception_ptr exception_ptr);
 
 /// True for an object store answering "this object does not exist" (S3 NoSuchKey, Azure HTTP 404).
+/// Whether the error describes the disk or the configuration of this server rather than the contents of
+/// the backup. The files of the part have already been copied from the backup to the destination disk, so
+/// an OS-level failure while accessing them is a failure of that disk (no space, readonly filesystem,
+/// permissions, I/O error, ...) - except for a missing file, which means the backup does not contain it.
+/// `UNIQUE_KEY_DENSE_INDEX_UNREADABLE` means that `unique_key_index.sst` could not be validated on the
+/// destination disk and was left in place for a retry (a corrupt one is rebuilt instead), so it says
+/// nothing about the backup either.
+bool isDestinationSideError(const Exception & e);
+
 /// Disjoint from isRetryableException: both providers classify not-found as non-retryable.
 bool isObjectStorageNotFoundException(std::exception_ptr exception_ptr);
 

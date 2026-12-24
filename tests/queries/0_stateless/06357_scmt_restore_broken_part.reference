@@ -1,0 +1,30 @@
+BACKUP_CREATED
+-- the setting does nothing if no part is broken
+RESTORED
+0	2	1
+1	3	33
+2	4	86
+-- a transient failure to load a part is not reported as a broken part
+Injected network error
+0
+-- neither is a failure of the destination
+Injected failure to write a file
+0
+-- a broken part without the setting
+0
+0
+0
+-- a broken part with the setting is refused
+does not support `restore_broken_parts_as_detached`
+NOT_IMPLEMENTED
+0
+0
+-- instead: the other partitions
+RESTORED
+0	2	1
+2	4	86
+-- instead: through a MergeTree table, which keeps the broken part as a detached one
+RESTORED
+1
+0	2	1
+2	4	86

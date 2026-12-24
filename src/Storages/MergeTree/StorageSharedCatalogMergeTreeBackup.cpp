@@ -24,6 +24,7 @@
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestoreSettings.h>
 #include <Backups/RestorerFromBackup.h>
+#include <Common/ErrnoException.h>
 #include <Common/Exception.h>
 #include <Common/assert_cast.h>
 #include <Common/FailPoint.h>
@@ -44,6 +45,7 @@
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/MergeTree/SharedCatalog/AdoptedPart.h>
 #include <Storages/MergeTree/SharedCatalog/AttachCommit.h>
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
@@ -71,7 +73,9 @@ namespace ErrorCodes
     extern const int BACKUP_NOT_FOUND;
     extern const int CANNOT_BACKUP_TABLE;
     extern const int CANNOT_RESTORE_TABLE;
+    extern const int CANNOT_WRITE_TO_FILE_DESCRIPTOR;
     extern const int LOGICAL_ERROR;
+    extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
@@ -82,6 +86,9 @@ namespace FailPoints
 {
     extern const char scmt_op_before_final_commit[];
     extern const char scmt_op_after_final_commit[];
+    /// Throws a `NETWORK_ERROR` once while loading a part that `RESTORE` has written.
+    extern const char scmt_restore_load_part_network_error[];
+    extern const char restore_part_inject_no_space_error[];
 }
 
 namespace Setting
@@ -660,24 +667,51 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
         referFiles(*source.source, part_storage);
     else
         copyFiles(joinBackupPath(data_path_in_backup, source.name), part_storage);
-    writeFilesOfNewTable(
-        source.info, metadata_snapshot->getMetadataVersion(), part_storage, query_context->getReadSettings(), query_context->getWriteSettings());
+    /// Called in a `catch` around a step that reads the part.
+    auto rethrow_with_refusal = [&]
+    {
+        /// The setting can only concern a broken part. A transient failure, or one of the destination, says nothing about the backup.
+        const auto * exception = current_exception_cast<const Exception *>();
+        if (!restore_broken_parts_as_detached || isRetryableException(std::current_exception())
+            || (exception && isDestinationSideError(*exception)))
+            throw;
+        /// The setting is not supported: the protocol has no write that adds a part to the catalog as a detached one (`M-DETACH`
+        /// takes an active part, whose data was read), and a part that cannot be read must not become active.
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "Part {} of the backup is broken, and {} does not support `restore_broken_parts_as_detached`. To get the other data, "
+            "restore the other partitions into a new table with the `PARTITIONS` clause, or, if the backup is not an in-place one, "
+            "restore it into a `MergeTree` table with this setting and copy the rows with `INSERT ... SELECT`. Cause: {}",
+            source.name, storage->getName(), getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+    };
+
+    try
+    {
+        writeFilesOfNewTable(
+            source.info, metadata_snapshot->getMetadataVersion(), part_storage, query_context->getReadSettings(), query_context->getWriteSettings());
+    }
+    catch (...)
+    {
+        rethrow_with_refusal();
+    }
     part_storage.commitTransaction();
 
     MutableDataPartPtr part;
     try
     {
+        fiu_do_on(FailPoints::scmt_restore_load_part_network_error,
+        {
+            throw Exception(ErrorCodes::NETWORK_ERROR, "Injected network error while loading restored part {}", source.name);
+        });
+        fiu_do_on(FailPoints::restore_part_inject_no_space_error,
+        {
+            ErrnoException::throwWithErrno(
+                ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR, ENOSPC, "Injected failure to write a file of part {} restored from backup", source.name);
+        });
         part = storage->loadWrittenPart(source.info, part_uuid, part_dir, blobset.manifestKey(part_uuid), *metadata_snapshot);
     }
     catch (...)
     {
-        if (!restore_broken_parts_as_detached)
-            throw;
-        /// The protocol has no write that adds a part to the catalog as a detached one: `M-DETACH` takes an active part, whose data was
-        /// read. A part that cannot be read must not become active, not even between two commits.
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "Part {} of the backup is broken, and restoring it as a detached part (`restore_broken_parts_as_detached`) is not implemented yet for {}: {}",
-            source.name, storage->getName(), getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        rethrow_with_refusal();
     }
 
     CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, blobset, *metadata_snapshot, basis.layout_version);
