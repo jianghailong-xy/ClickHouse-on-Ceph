@@ -23,7 +23,7 @@ $CLICKHOUSE_CLIENT -q "SELECT count(), sum(n) FROM t"
 $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS text_log"
 $CLICKHOUSE_CLIENT -q "
     SELECT count() FROM system.text_log
-    WHERE event_date >= yesterday() AND query_id = '$query_id' AND message LIKE 'The head of % was written by an earlier attempt'"
+    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR AND query_id = '$query_id' AND message LIKE 'The head of % was written by an earlier attempt'"
 
 echo "another writer created the key"
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT rados_head_write_retry_with_other_id"
