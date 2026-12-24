@@ -35,10 +35,11 @@ struct OperationCommitRequest
     bool replace = false;
     /// Target partitions of `REPLACE`; empty for `ATTACH`.
     VectorWithMemoryTracking<String> partitions;
-    /// Regular parts, without a block range: it follows from the sequence number of the part node.
+    /// `b'`: the new blobset of the operation in the target, `writing`; every manifest of the new parts is in it.
+    Blobset blobset;
+    /// Regular parts, without a block range: it follows from the sequence number of the part node. A part lists `b'` and, when
+    /// its manifest refers to objects of the source table, their blobsets, which the operation references.
     VectorWithMemoryTracking<CatalogPartRecord> parts;
-    /// Set for a copy across tenants of one Keeper cluster: the new blobset `b'` of the target, `writing`.
-    std::optional<Blobset> copied_blobset;
 };
 
 struct OperationCommitResult
@@ -53,14 +54,15 @@ struct OperationCommitResult
 /// The final commit of `ATTACH` / `REPLACE PARTITION FROM` on one Keeper cluster (work item `P5.4`; protocol
 /// section 9.4): `M-OP-COMMIT-ATTACH` or `M-OP-COMMIT-REPLACE`. The operations:
 ///  1. `set T_s/ops/<o> v<w> {state: committed}`, the guard;
-///  2. for a copy across tenants: `COMMIT-BLOBSET(b')`;
+///  2. `COMMIT-BLOBSET(b')`;
 ///  3. `LAYOUT-CHECK` on `T_t`;
 ///  4. `FENCE-CHECK(Q_t)` (`ATTACH`) or `FENCE-BUMP(Q_t)` (`REPLACE`);
 ///  5. per part `ADD-PART(u, blobsets)`;
 ///  6. `GROUP(ATTACH {source table, op}; u, ...)` or `GROUP(DROP_RANGE {partitions, fences, source table, op}; u, ...)`.
 ///
-/// A layout or fence conflict is retried on a new basis of the target; the operation's references stay. An unknown
-/// outcome is resolved by the guard (protocol section 3.7).
+/// A fence conflict is retried on a new basis of the target; the operation's references stay. A new layout is definitive: the
+/// manifests were written with the metadata of the old one (`I-LAYOUT`). An unknown outcome is resolved by the guard, and by the
+/// `commit_id` in the log if GC abandoned the operation meanwhile (protocol section 3.7).
 class OperationCommit
 {
 public:
@@ -94,6 +96,9 @@ private:
     void buildOps(const ZooKeeperWithFaultInjection & zookeeper);
     OperationCommitResult resultApplied(UInt64 position) const;
     OperationCommitResult resultFromApplier();
+    /// Resolves an unknown outcome; nullopt if the commit did not apply yet and can be sent again. Throws
+    /// `SCMT_OPERATION_ABANDONED` if it did not apply and never will.
+    std::optional<OperationCommitResult> resolveOutcome();
     OperationCommitResult failDefinitively(int code, const String & message);
 
     OperationCommitRequest request;

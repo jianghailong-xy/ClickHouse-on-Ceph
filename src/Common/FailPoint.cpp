@@ -172,6 +172,7 @@ namespace DB
     PAUSEABLE_ONCE(scmt_merge_after_claim) \
     ONCE(scmt_patch_after_blob_write) \
     ONCE(scmt_patch_after_manifest_write) \
+    REGULAR(scmt_attach_from_another_cluster) \
     ONCE(scmt_attach_copy_after_blob_write) \
     ONCE(scmt_attach_copy_after_manifest_write) \
     ONCE(scmt_restore_attach_after_blob_write) \

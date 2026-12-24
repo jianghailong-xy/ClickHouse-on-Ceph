@@ -69,14 +69,16 @@ struct AttachCommitResult
 ///  6. per part `ADD-PART(u, blobsets)`;
 ///  7. `GROUP(ATTACH ...)` or `GROUP(DROP_RANGE ...)`.
 ///
-/// Nothing but the guard depends on data that a retry could compute again, so every failed check is definitive: the blobset is
-/// abandoned and the exception fails the restore. An unknown outcome is resolved by the guard (protocol section 3.7).
+/// For a restore, every failed check is definitive: the blobset is abandoned and the exception fails the restore. A copy retries a
+/// fence conflict on a new basis, as `OperationCommit`. An unknown outcome is resolved by the guard (protocol section 3.7), and for a
+/// copy by the `commit_id` in the log if GC abandoned the operation meanwhile.
 class AttachCommit
 {
 public:
     using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
 
-    /// `operation` is the running `restore` operation in the target table; the commit is its batch `batch`.
+    /// `operation` is the running `restore` operation in the target table, and the commit is its batch `batch`; or it is the running
+    /// `copy` operation, whose only commit this is (`batch` is 0).
     AttachCommit(
         AttachCommitRequest request_, MultiStepOperation & operation_, UInt64 batch_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_);
 
@@ -102,6 +104,10 @@ private:
     void buildOps(const ZooKeeperWithFaultInjection & zookeeper);
     AttachCommitResult resultApplied(UInt64 position) const;
     AttachCommitResult resultFromApplier();
+    bool isCopy() const;
+    /// Resolves an unknown outcome; nullopt if the commit did not apply yet and can be sent again. Throws
+    /// `SCMT_OPERATION_ABANDONED` if it did not apply and never will.
+    std::optional<AttachCommitResult> resolveOutcome();
     /// Abandons the blobset and throws, unless a lost copy of the commit applied.
     AttachCommitResult failDefinitively(int code, const String & message);
 

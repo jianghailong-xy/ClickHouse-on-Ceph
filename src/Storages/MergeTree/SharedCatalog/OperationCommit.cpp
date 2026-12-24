@@ -14,6 +14,7 @@
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Core/UUID.h>
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <ctime>
@@ -28,7 +29,6 @@ namespace DB::ErrorCodes
 {
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
-    extern const int SCMT_OPERATION_ABANDONED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -50,22 +50,24 @@ OperationCommit::OperationCommit(
     , max_retries(max_retries_)
     , log(getLogger("SharedCatalogOperationCommit"))
 {
-    if (request.replace && request.partitions.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "REPLACE PARTITION FROM names at least one target partition");
-    if (!request.replace && request.parts.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "ATTACH PARTITION FROM commits at least one part");
+    if (request.replace == request.partitions.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "REPLACE PARTITION FROM names its target partitions, ATTACH PARTITION FROM does not");
+    if (request.parts.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The final commit of operation {} commits at least one part", operation.id());
     if (operation.currentRecord().kind != (request.replace ? OperationKind::Replace : OperationKind::Attach))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} is not an attach or replace of the source table", operation.id());
     for (const auto & part : request.parts)
     {
         if (part.kind != CatalogPartKind::Regular || part.has_explicit_range)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM is not a regular part without a block range", part.part_uuid);
-        if (part.blobsets.empty())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM lists no blobset", part.part_uuid);
-        if (request.copied_blobset
-            && std::find(part.blobsets.begin(), part.blobsets.end(), request.copied_blobset->id()) == part.blobsets.end())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a tenant copy does not list its committing blobset {}",
-                part.part_uuid, request.copied_blobset->id());
+        if (std::find(part.blobsets.begin(), part.blobsets.end(), request.blobset.id()) == part.blobsets.end())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM does not list its committing blobset {}",
+                part.part_uuid, request.blobset.id());
+        /// R3: a reference is added only while another one keeps the blobset, here that of the operation.
+        for (const auto & blobset : part.blobsets)
+            if (blobset != request.blobset.id() && !operation.references(blobset))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM uses blobset {}, which operation {} does not reference",
+                    part.part_uuid, blobset, operation.id());
     }
 }
 
@@ -83,14 +85,11 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     /// 1. The guard.
     add(operation.commitGuard(), OpKind::OperationGuard);
 
-    /// 2. A copy across tenants of one Keeper cluster.
-    if (request.copied_blobset)
-    {
-        const auto & blobset = *request.copied_blobset;
-        add(zkutil::makeSetRequest(CatalogPaths::blobsetPath(request.root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0),
-            OpKind::CommitBlobset);
-        add(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(request.root, request.owner_node, blobset.id()), -1), OpKind::RemoveAttempt);
-    }
+    /// 2. `COMMIT-BLOBSET(b')`.
+    const auto & blobset = request.blobset;
+    add(zkutil::makeSetRequest(CatalogPaths::blobsetPath(request.root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0),
+        OpKind::CommitBlobset);
+    add(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(request.root, request.owner_node, blobset.id()), -1), OpKind::RemoveAttempt);
 
     /// 3. `LAYOUT-CHECK`.
     add(zkutil::makeCheckRequest(request.paths.layoutVersion(), static_cast<int32_t>(request.basis.layout_version)), OpKind::LayoutCheck);
@@ -144,8 +143,7 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     header.wall_time_sec = static_cast<UInt64>(::time(nullptr));
     header.attach_table = request.source_table;
     header.attach_operation = request.operation_id;
-    if (request.copied_blobset)
-        header.committing_blobset = request.copied_blobset->id();
+    header.committing_blobset = blobset.id();
     if (request.replace)
     {
         header.type = CatalogLogGroupType::DropRange;
@@ -178,19 +176,34 @@ OperationCommitResult OperationCommit::resultFromApplier()
     return resultApplied(*position);
 }
 
+std::optional<OperationCommitResult> OperationCommit::resolveOutcome()
+{
+    const auto applied = operation.tryResolveCommitGuard();
+    if (applied)
+        return *applied ? std::make_optional(resultFromApplier()) : std::nullopt;
+
+    /// GC abandoned the operation: before the commit, or after it because the owner looked dead. No copy of the commit applies any
+    /// more, so the log decides.
+    if (const auto status = tailer.syncAndApplyToTip(); status != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "GC abandoned operation {}, and the outcome of its final commit is unknown: the catalog of the target table is not applied "
+            "(applier status {})", operation.id(), static_cast<int>(status));
+    const auto position = tailer.lookupRegisteredCommit(request.commit_id);
+    if (!position)
+        operation.throwCommitAbandoned();
+    operation.commitAppliedAndAbandoned();
+    return resultApplied(*position);
+}
+
 OperationCommitResult OperationCommit::failDefinitively(int code, const String & message)
 {
-    if (request.copied_blobset
-        && !InsertCommit::abandonOwn(get_zookeeper, request.root, *request.copied_blobset, message, max_retries, log))
-    {
-        LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the final commit of operation {} applied",
-            request.copied_blobset->id(), operation.id());
-        if (!operation.resolveCommitGuard())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `committed`, but operation {} is not committed",
-                request.copied_blobset->id(), operation.id());
-        return resultFromApplier();
-    }
-    throw Exception(code, "{}", message);
+    if (InsertCommit::abandonOwn(get_zookeeper, request.root, request.blobset, message, max_retries, log))
+        throw Exception(code, "{}", message);
+
+    LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the final commit of operation {} applied", request.blobset.id(), operation.id());
+    if (auto result = resolveOutcome())
+        return *result;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `committed`, but operation {} is not committed", request.blobset.id(), operation.id());
 }
 
 OperationCommitResult OperationCommit::run()
@@ -200,14 +213,7 @@ OperationCommitResult OperationCommit::run()
 
     auto result = commit();
     if (late_copy)
-    {
-        Coordination::Responses late_responses;
-        const auto late_code = catalogTryMulti(write_id, *get_zookeeper(), *late_copy, late_responses);
-        if (late_code == Coordination::Error::ZOK)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The late copy of the commit {} applied after the commit was resolved", request.commit_id);
-        LOG_INFO(log, "The late copy of the commit {} failed as expected: {} on {}",
-            request.commit_id, late_code, (*late_copy)[zkutil::getFailedOpIndex(late_code, late_responses)]->getPath());
-    }
+        sendLateCopy(write_id, *get_zookeeper(), *late_copy, request.commit_id, log);
     return result;
 }
 
@@ -227,8 +233,8 @@ OperationCommitResult OperationCommit::commit()
         {
             if (outcome_unknown)
             {
-                if (operation.resolveCommitGuard())
-                    return resultFromApplier();
+                if (auto result = resolveOutcome())
+                    return *result;
                 outcome_unknown = false;
             }
 
@@ -289,8 +295,8 @@ OperationCommitResult OperationCommit::commit()
                 break;
             case OpKind::CommitBlobset:
                 if (code == Coordination::Error::ZBADVERSION || is_missing)
-                    throw Exception(ErrorCodes::ABORTED, "Blobset {} was abandoned, the copy of operation {} was not applied",
-                        request.copied_blobset->id(), operation.id());
+                    throw Exception(ErrorCodes::ABORTED, "Blobset {} was abandoned, the final commit of operation {} was not applied",
+                        request.blobset.id(), operation.id());
                 break;
             case OpKind::RemoveAttempt:
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The attempt node {} of a `writing` blobset is missing: {}", failed_path, code);
@@ -299,11 +305,16 @@ OperationCommitResult OperationCommit::commit()
             case OpKind::RangeFenceBump:
                 if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNODEEXISTS)
                 {
-                    /// Protocol section 9.4: a conflict on the target; re-validate and retry on a new basis.
+                    /// Protocol section 9.4: a conflict on the target; validate again and retry on a new basis.
+                    /// `ZNODEEXISTS` is the failure on an absent fence: the first range drop created it.
                     tailer.syncAndApplyToTip();
                     const auto basis = tailer.commitBasis();
                     if (!basis)
                         return failDefinitively(ErrorCodes::ABORTED, "The catalog of the target table is not applied");
+                    if (basis->layout_version != request.basis.layout_version)
+                        return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                            "An `ALTER` of the target table that changes the layout was committed after position {}, while the parts were "
+                            "attached; retry the query", request.basis.position));
                     request.basis = *basis;
                     ops.clear();
                     ++new_bases;

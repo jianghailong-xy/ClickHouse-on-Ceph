@@ -662,6 +662,27 @@ bool MultiStepOperation::resolveCommitGuard()
     throwAbandoned("the final commit", current);
 }
 
+std::optional<bool> MultiStepOperation::tryResolveCommitGuard()
+{
+    auto zk = get_zookeeper();
+    return commitGuardApplied(readRecord(*zk));
+}
+
+void MultiStepOperation::commitAppliedAndAbandoned()
+{
+    if (record_version < 0 || record.state != OperationState::Running)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The final commit of multi-step operation {} needs a running operation", op_id);
+    record.state = OperationState::Abandoned;
+}
+
+void MultiStepOperation::throwCommitAbandoned()
+{
+    /// Nothing to abandon in the destructor.
+    record.state = OperationState::Abandoned;
+    throw Exception(ErrorCodes::SCMT_OPERATION_ABANDONED,
+        "The multi-step operation {} of `{}` was abandoned before its final commit applied; nothing was committed", op_id, paths.root);
+}
+
 bool MultiStepOperation::resolveBackupActivation()
 {
     auto zk = get_zookeeper();
