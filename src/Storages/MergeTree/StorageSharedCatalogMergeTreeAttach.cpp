@@ -498,6 +498,16 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
         records.push_back(std::move(record));
     }
 
+    {
+        /// The limits are checked for the statement as a whole, against the parts that this node knows, as for an insert.
+        std::optional<MergeTreePartInfo> replaced_range;
+        if (replace)
+            replaced_range.emplace(
+                *partition_id, 0, MergeTreePartInfo::MAX_BLOCK_NUMBER, MergeTreePartInfo::MAX_LEVEL, /*mutation_=*/ MergeTreePartInfo::MAX_BLOCK_NUMBER);
+        auto parts_lock = lockParts();
+        throwIfTableSizeLimitsExceededForReplacement(parts_lock, new_parts, replaced_range);
+    }
+
     /// 4. The final commit.
     const UUID commit_id = UUIDHelpers::generateV4();
     const bool log_removed_parts = replace && getContext()->getPartLog() != nullptr;

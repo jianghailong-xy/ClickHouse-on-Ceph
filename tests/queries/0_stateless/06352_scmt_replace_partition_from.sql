@@ -70,3 +70,17 @@ WHERE database = currentDatabase() AND table = 'dst' AND partition_id = '0' GROU
 DROP TABLE src;
 DROP TABLE dst;
 DROP TABLE dst_day;
+
+SELECT '-- the limits of the table size are checked for the statement as a whole';
+CREATE TABLE limit_src (p UInt64, x UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY x SETTINGS disk = 'local_disk_2';
+CREATE TABLE limit_dst (p UInt64, x UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY x SETTINGS disk = 'local_disk_2', max_table_size_rows = 10;
+INSERT INTO limit_dst SELECT 1, number FROM numbers(20);
+INSERT INTO limit_src SELECT 1, number FROM numbers(5);
+-- The table is above the limit, but this makes it smaller.
+ALTER TABLE limit_dst REPLACE PARTITION 1 FROM limit_src;
+INSERT INTO limit_src SELECT 1, number FROM numbers(100, 6);
+ALTER TABLE limit_dst REPLACE PARTITION 1 FROM limit_src; -- { serverError TABLE_SIZE_LIMIT_EXCEEDED }
+ALTER TABLE limit_dst ATTACH PARTITION 1 FROM limit_src; -- { serverError TABLE_SIZE_LIMIT_EXCEEDED }
+SELECT count() FROM limit_dst;
+DROP TABLE limit_src SYNC;
+DROP TABLE limit_dst SYNC;

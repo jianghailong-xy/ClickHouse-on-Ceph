@@ -124,6 +124,7 @@ ALTER TABLE src_day ATTACH PARTITION 202601 FROM dst_month; -- { serverError BAD
 
 SELECT '-- a source with another structure or engine';
 ALTER TABLE dst ATTACH PARTITION ('2026-01-01', 1) FROM src_day; -- { serverError INCOMPATIBLE_COLUMNS }
+SET scmt_forbid_non_replaced_merge_tree = 0;
 CREATE TABLE plain (d Date, x UInt8, k UInt64) ENGINE = MergeTree ORDER BY k;
 ALTER TABLE dst_all ATTACH PARTITION tuple() FROM plain; -- { serverError NOT_IMPLEMENTED }
 

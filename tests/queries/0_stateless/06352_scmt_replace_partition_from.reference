@@ -21,3 +21,5 @@
 -- system.part_log
 NewPart	8	64
 RemovePart	6	44
+-- the limits of the table size are checked for the statement as a whole
+5
