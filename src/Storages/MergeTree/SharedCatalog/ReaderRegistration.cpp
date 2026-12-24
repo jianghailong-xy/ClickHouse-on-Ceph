@@ -465,6 +465,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
     /// and truncates the log while the node is between its decision to register and its reads.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_node_start_before_snapshot_read);
 
+    bool loading_snapshot = false;
     try
     {
         /// A registration of a node that was truncated while its reader node existed (protocol section 10.6) removes
@@ -512,7 +513,9 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
                         paths.root, pointer.root, pointer.position);
                 try
                 {
+                    loading_snapshot = true;
                     loaded = snapshot_loader(pointer);
+                    loading_snapshot = false;
                 }
                 catch (const Exception & e)
                 {
@@ -654,7 +657,14 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
     }
     catch (const Exception & e)
     {
-        if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
+        if (loading_snapshot)
+        {
+            /// Not a record of the catalog, whose bytes in Keeper are final: the object may be readable later, or GC may publish
+            /// another snapshot. The node does not serve without a registration, and the next attempt loads the latest one.
+            std::lock_guard lock(mutex);
+            ++consecutive_failures;
+        }
+        else if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
             stop_table(fmt::format("unreadable catalog record: {}", e.message()));
         throw;
     }

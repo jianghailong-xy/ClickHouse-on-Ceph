@@ -464,6 +464,33 @@ TEST(ReaderRegistration, SnapshotDeletedWhileLoading)
     EXPECT_EQ(errorCodeOf([&] { broken.registration->tryRegisterOnce(); }), ErrorCodes::FILE_DOESNT_EXIST);
 }
 
+/// A snapshot that cannot be read does not stop the table for good, unlike a damaged record of the catalog in Keeper: the node
+/// serves nothing, tries again, and registers once the snapshot can be read (`P1.17`).
+TEST(ReaderRegistration, UnreadableSnapshotIsLoadedAgain)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    reference.add(harness, "s1");                                /// 2
+    const UInt64 tip = reference.add(harness, "s2");             /// 4
+    publishAndTruncate(harness, tip, tip);
+
+    TableNode node(harness, &reference, "n1", reference.at.at(2));
+    for (const int code : {ErrorCodes::CORRUPTED_DATA, ErrorCodes::UNKNOWN_FORMAT_VERSION})
+    {
+        node.load_hook = [code](const CatalogSnapshotPointer &) { throw Exception(code, "The snapshot object cannot be read"); };
+        EXPECT_EQ(errorCodeOf([&] { node.registration->tryRegisterOnce(); }), code);
+        EXPECT_EQ(node.registration->phase(), ReaderPhase::Unregistered);
+        EXPECT_FALSE(node.registration->checkServingGate());
+        EXPECT_EQ(countReaders(harness), 0u);
+    }
+
+    node.load_hook = {};
+    EXPECT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    EXPECT_EQ(node.registration->registeredPositions()->applied, tip);
+    EXPECT_TRUE(node.registration->checkServingGate());
+}
+
 /// Unknown outcomes of `M-READER-REGISTER` (protocol 10.3): applied with the response lost, not applied, and the
 /// session lost with the response. At most one reader node of the node exists afterwards.
 TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)

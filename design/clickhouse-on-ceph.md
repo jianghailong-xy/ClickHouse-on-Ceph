@@ -1835,7 +1835,8 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Commits that a snapshot overtook.** A node that loaded a snapshot answered "not applied" for its own commit among the
   replaced log entries, so a commit with a lost response could be issued twice. Such an outcome is now unknown
   (protocol section 3.6, step 5).
-- **Damaged or missing snapshots.** The node does not serve the table and tries again; there is no way around the snapshot. A purge
+- **Damaged or missing snapshots.** The node does not serve the table and tries again, at startup and in the background (a damaged
+  record in Keeper stops the table for good, a snapshot object does not); there is no way around the snapshot. A purge
   whose snapshot objects are lost does not finish: GC reports an error in every round and deletes nothing that it cannot name.
 - **`system.scmt_catalog`** takes the truncation from `T/snapshot` in Keeper, so `lag` is right for a node that the truncation overtook.
   `system.scmt_gc` has four new columns: snapshots published, logs truncated, entries deleted, snapshot objects deleted.
