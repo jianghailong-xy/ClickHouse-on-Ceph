@@ -1,0 +1,13 @@
+-- the first two tables are truncated, the third has no snapshot
+2
+-- UNDROP of a truncated table
+0	20	570
+3	10	45
+0	20	570
+1	20	590
+3	10	45
+-- purge, which stops once at each step
+catalogs left: 0
+0
+blobsets left: 0
+objects left: 0
