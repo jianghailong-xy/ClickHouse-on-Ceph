@@ -21,6 +21,7 @@
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OperationCommit.h>
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
 #include <Storages/MergeTree/SharedCatalog/PatchCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
@@ -60,6 +61,7 @@ namespace DB::ErrorCodes
     extern const int ABORTED;
     extern const int BACKUP_NOT_FOUND;
     extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
     extern const int SCMT_OPERATION_ABANDONED;
 }
 
@@ -443,6 +445,85 @@ struct SchedulerEnv
         return MultiStepOperation::start(root, harness.table_uuid, request, getter(), {}, log);
     }
 
+    /// GC abandons the operation at `op_path` when its owner has written the state `when` and reads the record: the operation gets a
+    /// getter that does it.
+    std::function<ZooKeeperWithFaultInjectionPtr()> abandoningGetter(std::shared_ptr<String> op_path, OperationState when) const
+    {
+        return [this, op_path, when]()
+        {
+            String data;
+            if (!op_path->empty() && harness.writer_zk->tryGet(*op_path, data))
+            {
+                auto record = OperationRecord::parse(data);
+                if (record.state == when)
+                {
+                    record.state = OperationState::Abandoned;
+                    record.reason = "owner dead";
+                    harness.writer_zk->set(*op_path, record.serialize());
+                }
+            }
+            return zk();
+        };
+    }
+
+    /// `M-OP-PIN` of `ATTACH PARTITION FROM` in this table, and `M-OP-REF` of `blobsets`.
+    std::unique_ptr<MultiStepOperation> pinAttach(
+        const VectorWithMemoryTracking<UUID> & blobsets, MultiStepOperation::ZooKeeperGetter get_zookeeper = {}) const
+    {
+        MultiStepOperation::PinRequest request;
+        request.owner = registry->owner();
+        request.own_records = registry->ownRecords();
+        request.applied_position = tailer->appliedPosition().value();
+        auto operation = MultiStepOperation::pin(
+            root, harness.table_uuid, request, get_zookeeper ? std::move(get_zookeeper) : getter(), {}, log);
+        operation->reference(blobsets);
+        return operation;
+    }
+
+    std::unique_ptr<MultiStepOperation> startCopy(MultiStepOperation::ZooKeeperGetter get_zookeeper = {}) const
+    {
+        MultiStepOperation::StartRequest request;
+        request.kind = OperationKind::Copy;
+        request.owner = registry->owner();
+        request.own_records = registry->ownRecords();
+        return MultiStepOperation::start(
+            root, harness.table_uuid, request, get_zookeeper ? std::move(get_zookeeper) : getter(), {}, log);
+    }
+
+    /// `M-OP-COMMIT-ATTACH` into this table of one part that refers to `source_blobsets`.
+    OperationCommitResult commitAttach(
+        MultiStepOperation & operation, const String & seed, const VectorWithMemoryTracking<UUID> & source_blobsets, UUID * blobset_id = nullptr)
+    {
+        auto bs = Blobset::create(*zk(), root, *registry, harness.table_uuid, "attach", "local", "");
+        if (blobset_id)
+            *blobset_id = bs.id();
+        CatalogPartRecord record;
+        record.part_uuid = scmt_test::makeUUID(seed);
+        record.partition_id = "1";
+        record.storage_type = CatalogPartStorageType::PlainObject;
+        record.manifest_blobset = bs.id();
+        record.blobsets.push_back(bs.id());
+        record.blobsets.insert(record.blobsets.end(), source_blobsets.begin(), source_blobsets.end());
+        record.rows = 1;
+        record.bytes = 10;
+        record.creation_time_sec = 1000;
+        OperationCommitRequest request{
+            .root = root,
+            .paths = paths,
+            .owner_node = registry->nodeId(),
+            .owner_incarnation = registry->incarnation(),
+            .basis = tailer->stateSnapshot().commitBasis(),
+            .commit_id = UUIDHelpers::generateV4(),
+            .source_table = harness.table_uuid,
+            .operation_id = operation.id(),
+            .replace = false,
+            .partitions = {},
+            .blobset = bs,
+            .parts = {std::move(record)},
+        };
+        return OperationCommit(std::move(request), operation, getter(), *tailer, /*max_retries=*/ 5).run();
+    }
+
     /// Batch `batch` of a restore with one part per partition, at level 3. `extra_blobsets` belong to the in-place backup.
     AttachCommitResult attach(
         MultiStepOperation & operation, UInt64 batch, const String & seed, const Strings & partitions, const CatalogCommitBasis & basis,
@@ -463,6 +544,8 @@ struct SchedulerEnv
             .parts = {},
             .in_place_backup = backup,
             .copied_table = {},
+            .replace = false,
+            .partitions = {},
         };
         for (const auto & partition : partitions)
         {
@@ -2829,3 +2912,98 @@ TEST(SharedCatalogAttachCommit, ConflictsAbandonTheBatch)
     env.tailer->syncAndApplyToTip();
     EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 2u);
 }
+
+/// The answer of the final commit is lost, and GC abandons the operation before its owner reads the record. The log tells whether the
+/// commit applied (protocol section 3.7): then the statement succeeds and GC cleans the operation up.
+TEST(SharedCatalogOperationCommit, OutcomeOfAnAbandonedOperationIsReadFromTheLog)
+{
+    SchedulerEnv env;
+    const UUID source = env.insertPart("source", "1");
+    const VectorWithMemoryTracking<UUID> source_blobsets = env.tailer->stateSnapshot().findActivePart(source)->blobsets;
+
+    for (const bool applied : {true, false})
+    {
+        const String suffix = applied ? "after" : "before";
+        const auto abandon_when = applied ? OperationState::Committed : OperationState::Running;
+        {
+            const auto op_path = std::make_shared<String>();
+            auto operation = env.pinAttach(source_blobsets, env.abandoningGetter(op_path, abandon_when));
+            *op_path = operation->path();
+            const String failpoint = "scmt_m_op_commit_attach_" + suffix;
+            FailPointInjection::enableFailPoint(failpoint);
+            SCOPE_EXIT({ FailPointInjection::disableFailPoint(failpoint); });
+            UUID blobset;
+            const int code = errorCodeOf([&] { env.commitAttach(*operation, "attached-" + suffix, source_blobsets, &blobset); });
+            EXPECT_EQ(code, applied ? 0 : ErrorCodes::SCMT_OPERATION_ABANDONED);
+            EXPECT_EQ(operation->state(), OperationState::Abandoned);
+            EXPECT_EQ(env.blobsetState(blobset), applied ? "C" : "W");
+        }
+        {
+            const auto op_path = std::make_shared<String>();
+            auto operation = env.startCopy(env.abandoningGetter(op_path, abandon_when));
+            *op_path = operation->path();
+            const String failpoint = "scmt_m_attach_copy_" + suffix;
+            FailPointInjection::enableFailPoint(failpoint);
+            SCOPE_EXIT({ FailPointInjection::disableFailPoint(failpoint); });
+            const int code = errorCodeOf([&]
+            {
+                env.attach(*operation, /*batch=*/ 0, "copied-" + suffix, {"1"}, env.tailer->stateSnapshot().commitBasis());
+            });
+            EXPECT_EQ(code, applied ? 0 : ErrorCodes::SCMT_OPERATION_ABANDONED);
+        }
+        env.tailer->syncAndApplyToTip();
+        const auto state = env.tailer->stateSnapshot();
+        EXPECT_EQ(state.findActivePart(scmt_test::makeUUID("attached-" + suffix)) != nullptr, applied);
+        EXPECT_EQ(state.findActivePart(scmt_test::makeUUID("copied-" + suffix + "-1")) != nullptr, applied);
+    }
+}
+
+/// `M-ATTACH-COPY` between two Keeper clusters (protocol section 9.4): the operation in the source holds its blobsets, the one in the
+/// target guards the commit, and neither cluster has anything of the other.
+TEST(SharedCatalogOperationCommit, CopyAcrossKeeperClusters)
+{
+    SchedulerEnv source;
+    SchedulerEnv target;
+    const UUID part = source.insertPart("source", "1");
+    const auto blobsets = source.tailer->stateSnapshot().findActivePart(part)->blobsets;
+    target.insertPart("old", "1");
+
+    auto pinned = source.pinAttach(blobsets);
+    const String reference = CatalogPaths::blobsetRefPath(source.root, blobsets.at(0), operationRefId(pinned->id()));
+    EXPECT_TRUE(source.zk()->exists(reference));
+    auto copy = target.startCopy();
+    EXPECT_FALSE(target.zk()->exists(target.paths.op(pinned->id())));
+    EXPECT_FALSE(source.zk()->exists(source.paths.op(copy->id())));
+
+    const auto basis = target.tailer->stateSnapshot().commitBasis();
+    /// Dropped after the basis: the commit is sent again on a new one.
+    target.dropRange({"1"});
+    target.attach(*copy, /*batch=*/ 0, "copied", {"1"}, basis);
+    EXPECT_EQ(copy->state(), OperationState::Committed);
+    copy->finishBatches();
+    pinned->markDone();
+    EXPECT_TRUE(pinned->releaseAndFinish());
+
+    EXPECT_FALSE(source.zk()->exists(reference));
+    EXPECT_FALSE(source.zk()->exists(source.paths.op(pinned->id())));
+    EXPECT_FALSE(target.zk()->exists(target.paths.op(copy->id())));
+    EXPECT_EQ(source.tailer->stateSnapshot().activeParts().size(), 1u);
+    EXPECT_EQ(target.tailer->stateSnapshot().activeParts().size(), 1u);
+    source.assertCleanCatalog();
+    target.assertCleanCatalog();
+}
+
+/// LOGICAL_ERROR aborts in debug and sanitizer builds.
+#ifndef DEBUG_OR_SANITIZER_BUILD
+/// R3: a part refers only to blobsets that the operation references.
+TEST(SharedCatalogOperationCommit, RefusesBlobsetsWithoutAReference)
+{
+    SchedulerEnv env;
+    const UUID source = env.insertPart("source", "1");
+    const UUID other = env.insertPart("other", "1");
+    const auto state = env.tailer->stateSnapshot();
+    auto operation = env.pinAttach(state.findActivePart(source)->blobsets);
+    EXPECT_EQ(errorCodeOf([&] { env.commitAttach(*operation, "attached", state.findActivePart(other)->blobsets); }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_EQ(operation->state(), OperationState::Running);
+}
+#endif
