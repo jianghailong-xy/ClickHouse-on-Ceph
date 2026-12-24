@@ -54,7 +54,7 @@ function definition_reads_from_catalog()
     $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS text_log"
     $CLICKHOUSE_CLIENT -q "
         SELECT count() FROM system.text_log
-        WHERE event_date >= yesterday() AND logger_name = 'SharedCatalog' AND message LIKE '%$1%reading it from the catalog%'"
+        WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR AND logger_name = 'SharedCatalog' AND message LIKE '%$1%reading it from the catalog%'"
 }
 
 $CLICKHOUSE_CLIENT $ddl -q "CREATE DATABASE ${db} ENGINE = Replicated('${zk_path}', 's1', 'r1')"

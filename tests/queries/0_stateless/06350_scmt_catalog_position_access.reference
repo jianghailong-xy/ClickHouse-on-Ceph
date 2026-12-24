@@ -1,0 +1,4 @@
+-- without the grant
+ACCESS_DENIED
+-- with the grant
+1

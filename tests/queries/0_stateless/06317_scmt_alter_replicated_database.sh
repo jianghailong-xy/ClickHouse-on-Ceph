@@ -74,7 +74,7 @@ q "SELECT loading_dependencies_table FROM system.tables WHERE database = '${db}'
 q "SELECT count(), any(toTypeName(x)), max(v) FROM ${db}.t"
 uuid=$(q "SELECT uuid FROM system.tables WHERE database = '${db}' AND name = 't'")
 q "SYSTEM FLUSH LOGS text_log"
-q "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND logger_name = 'SharedCatalog' AND message LIKE '%${uuid}%reading it from the catalog%'"
+q "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR AND logger_name = 'SharedCatalog' AND message LIKE '%${uuid}%reading it from the catalog%'"
 q "ALTER TABLE ${db}.t DROP COLUMN v"
 q "SELECT loading_dependencies_table FROM system.tables WHERE database = '${db}' AND name = 't'"
 q "DROP DICTIONARY ${db}.dict"
