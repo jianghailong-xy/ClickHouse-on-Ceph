@@ -1818,6 +1818,20 @@ covers the database and the catalog. A record whose catalog does not have the ow
 to remove. If the last replica is removed after a query has recorded the catalog and before it creates it, an empty catalog
 without an owner can stay. A table that was detached `PERMANENTLY` before these records existed has none.
 
+**Databases without a DDL log.** The owner is the UUID of the database, and only the server that has the database writes it.
+`DROP DATABASE` issues the drop below, with an empty `e`, for each loaded table as `DROP TABLE` does, and then for the catalogs
+that the database can own without a loaded table:
+
+- of every detached table, `PERMANENTLY` or not: its definition is still in the metadata directory of the database;
+- of a `CREATE TABLE` or `ATTACH TABLE` that failed after it had registered the owner: the query writes a local record with the
+  UUIDs of the database and the table before it creates the catalog, and removes the record once the database has the table.
+
+It does so under the exclusive DDL lock of the database, after the last loaded table is dropped and before the metadata of the
+database is removed. As in step 3 below, the owner is always removed, also from a catalog that stays `live` by the entry of an
+`UNDROP TABLE`, and a legacy catalog without `T/attachments` stays `live`. If Keeper is not available, the statement fails, the
+database stays with its detached tables, and the next `DROP DATABASE` goes on: a catalog that is dropped already is left as it
+is. A database that has no such catalogs does not need Keeper to be dropped.
+
 An attachment moves between logical databases in one `multi`: `set T/attachments v<a> {unchanged}`, create the
 destination owner if it is absent, remove the source owner, and apply the same `T/dropped` check as registration.
 Destination creation precedes source removal, so no interval has no owner. If the source is absent and the destination
