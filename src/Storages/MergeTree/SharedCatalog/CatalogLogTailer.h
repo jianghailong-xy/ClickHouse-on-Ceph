@@ -123,11 +123,24 @@ public:
     /// Waits until at least `target_count` session re-establishments have been completed by the tailer.
     bool waitForSessionReestablishments(UInt64 target_count, std::optional<UInt64> timeout_ms = std::nullopt) const;
 
+    /// What the applier captured when a valid group with a registered `commit_id` was applied.
+    struct RegisteredCommit
+    {
+        /// The applied group's end sequence number.
+        UInt64 position = 0;
+        /// The parts added by the group (`part_uuid` -> `min_block`), captured when the group was applied so that a
+        /// committer resolving an unknown outcome still learns their block numbers if a later merge, drop or `DETACH`
+        /// has already removed them from the active set.
+        MapWithMemoryTracking<UUID, UInt64> added_parts;
+    };
+
     /// Registers a `commit_id` before issuing a commit `multi` (protocol section 3.6, step 4).
     void registerCommitId(const UUID & commit_id);
     void unregisterCommitId(const UUID & commit_id);
     /// Returns the applied group end position if a valid group with `commit_id` was applied since registration.
     std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
+    /// Returns the end position and the parts added by the group if a valid group with `commit_id` was applied since registration.
+    std::optional<RegisteredCommit> findRegisteredCommit(const UUID & commit_id) const;
 
     /// Records the parts that the group of the commit `commit_id` removes (`CatalogState::activePartsRemovedBy`), for
     /// `system.part_log` of the node that commits (work item `P6.1`). Must be called before the commit is sent.
@@ -202,8 +215,8 @@ private:
     CatalogTailerStatus tailer_status = CatalogTailerStatus::Running;
     std::optional<CatalogSnapshotPointer> latest_snapshot;
     std::optional<CatalogDroppedRecord> latest_dropped;
-    /// Value is `std::nullopt` while registered and not yet observed, or the applied group's end position.
-    MapWithMemoryTracking<UUID, std::optional<UInt64>> registered_commits;
+    /// Value is `std::nullopt` while registered and not yet observed, or the applied group's end position and added parts.
+    MapWithMemoryTracking<UUID, std::optional<RegisteredCommit>> registered_commits;
     /// By `commit_id` (`recordRemovedParts`).
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<CatalogPartRecord>> recorded_removals;
     int fatal_error_code = 0;

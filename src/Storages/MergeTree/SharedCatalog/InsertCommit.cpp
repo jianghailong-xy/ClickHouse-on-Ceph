@@ -20,6 +20,7 @@ namespace DB::FailPoints
 {
     extern const char scmt_insert_commit_before_multi[];
     extern const char scmt_insert_commit_lose_response[];
+    extern const char scmt_insert_commit_before_resolve[];
     extern const char scmt_insert_dedup_conflict[];
 }
 
@@ -168,8 +169,8 @@ InsertCommitResult InsertCommit::resultFromApplier()
     /// Section 3.6, step 4: after a `sync`, the applier applies the log to its tip, and it reports the header with the
     /// registered `commit_id` if the group was applied since the registration.
     const auto status = tailer.syncAndApplyToTip();
-    const auto position = tailer.lookupRegisteredCommit(request.commit_id);
-    if (!position)
+    const auto applied_commit = tailer.findRegisteredCommit(request.commit_id);
+    if (!applied_commit)
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
             "The commit {} of blobset {} applied, but the catalog log applier did not find its group (applier status {}): "
             "the outcome of the insert is unknown",
@@ -179,19 +180,19 @@ InsertCommitResult InsertCommit::resultFromApplier()
     result.parts.resize(request.parts.size());
     result.attempts = attempts;
     result.unknown_outcomes = unknown_outcomes;
-    result.position = *position;
+    result.position = applied_commit->position;
 
-    /// The applied group is the copy of the `multi` that applied; its parts are the ones whose records the applier
-    /// derived from their part nodes, with the same block numbers as `path_created` would have given.
-    const auto state = tailer.stateSnapshot();
+    /// The applied group is the copy of the `multi` that applied; its parts and block numbers were captured by the applier
+    /// when the group was applied (with the same block numbers as `path_created` would have given), before any later merge,
+    /// drop or `DETACH` could remove them from the active set.
     for (size_t i = 0; i < request.parts.size(); ++i)
     {
-        if (const auto * applied = state.findActivePart(request.parts[i].record.part_uuid))
-            result.parts[i] = {InsertCommitPartOutcome::Committed, applied->min_block};
-        else if (state.isPartKnown(request.parts[i].record.part_uuid))
-            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
-                "Part {} of the commit {} applied but is no longer active at position {}", request.parts[i].record.part_uuid, request.commit_id,
-                state.position().value_or(0));
+        if (const auto it = applied_commit->added_parts.find(request.parts[i].record.part_uuid); it != applied_commit->added_parts.end())
+            result.parts[i] = {InsertCommitPartOutcome::Committed, it->second};
+        else if (!deduplicated[i])
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "Part {} of the applied commit {} was neither committed in the group at position {} nor deduplicated",
+                request.parts[i].record.part_uuid, request.commit_id, applied_commit->position);
         else
             result.parts[i] = {InsertCommitPartOutcome::Deduplicated, 0};
     }
@@ -352,6 +353,8 @@ InsertCommitResult InsertCommit::run()
         std::optional<KeeperFeatureFlag> missing_feature;
         try
         {
+            if (outcome_unknown)
+                FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_commit_before_resolve);
             auto zookeeper = get_zookeeper();
             if (outcome_unknown)
             {
