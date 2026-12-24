@@ -1,0 +1,11 @@
+-- a table is detached permanently, and the database is dropped
+detached	1 owners	live
+5
+database dropped	0 owners	dropped
+-- the table is detached, not permanently
+database dropped	0 owners	dropped
+-- Keeper is not available: the database stays with its table, and can be dropped later
+KEEPER_EXCEPTION
+drop failed	1 owners	live
+7
+database dropped	0 owners	dropped

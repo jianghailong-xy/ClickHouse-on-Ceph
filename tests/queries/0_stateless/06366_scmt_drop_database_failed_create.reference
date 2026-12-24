@@ -1,0 +1,8 @@
+-- CREATE TABLE fails, and another one with the same name does not
+Injecting a failure before the commit of a table
+tables	0
+failed	1 owners	live
+-- the database is renamed and attached again: it still knows the catalog
+5
+failed	0 owners	dropped
+created	0 owners	dropped

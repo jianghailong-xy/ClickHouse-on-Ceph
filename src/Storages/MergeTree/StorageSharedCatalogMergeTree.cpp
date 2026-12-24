@@ -20,6 +20,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
+#include <Databases/DatabaseAtomic.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IStoragePolicy.h>
@@ -330,6 +331,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         /// Before the catalog exists: if the query fails after this, the record tells the cleanup of the database about it.
         if (replicated_database && initial_replicated_txn)
             replicated_database->recordCatalogOfInitialQuery(table_id_.uuid, *initial_replicated_txn);
+        else if (const auto * atomic_database = dynamic_cast<const DatabaseAtomic *>(database.get()); atomic_database && !replicated_database)
+            atomic_database->recordUncommittedSharedCatalogTable(table_id_);
 
         if (!expectsExistingState(mode))
             createCatalogIfNotExists(metadata_, context_);

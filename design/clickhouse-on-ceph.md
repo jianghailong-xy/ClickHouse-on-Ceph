@@ -1174,7 +1174,10 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   again: the catalog lives as long as the database, and is dropped with its last replica. The same holds for the catalog of a
   `CREATE TABLE` that failed after it had registered the owner, and of a table that `CREATE OR REPLACE TABLE` replaced and did
   not drop. The database has no stub of these tables, so it records their catalogs in its own Keeper, before the owner is
-  registered and in the transaction that removes the stub (protocol section 11.4).
+  registered and in the transaction that removes the stub (protocol section 11.4). In a database without a DDL log, `DROP
+  DATABASE` removes the owner for its detached tables, which it finds by their definitions on disk, and for the failed `CREATE
+  TABLE` and `ATTACH TABLE` queries, which it finds by local records in `shared_catalog/uncommitted_tables/`. It does this before
+  it removes the database, and fails if Keeper is not available: the database then stays, and can be dropped later.
 - `DROP TABLE` removes the database's attachment and marks the table dropped in Keeper (`tables/<uuid>/dropped`) only
   when no other attachment remains. The state is tagged with the database log entry, so that a replica that executes an
   older `DROP` or `UNDROP` entry late does not undo a newer one. `InterpreterDropQuery` does this before the table is
@@ -1824,6 +1827,22 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the fifth `P1.19` follow-up (detached tables of an `Atomic` database, 2026-12-25)
+
+- **`DROP DATABASE` of a database without a DDL log finds every catalog of the database.** It removed the owner only for the
+  loaded tables. For a detached table, `PERMANENTLY` or not, the owner stayed, and the catalog was never dropped. Now it also
+  takes the tables whose definitions are left in the metadata directory of the database (section 5.12, protocol section 11.4).
+- **A `CREATE TABLE` or `ATTACH TABLE` that fails after it registered the owner** leaves a local record, and `DROP DATABASE` finds
+  the catalog by it. The query does not drop the catalog itself: with an explicit UUID the catalog can be older than the query,
+  and a drop could purge its data. So the empty catalog of a failed `CREATE TABLE` lives as long as the database, as in a
+  `Replicated` database.
+- **Keeper is needed** to drop a database that has such catalogs. Without it the statement fails and the database stays.
+- **Not covered.** Owners that were left by databases dropped before this change stay, and nothing on the server names them.
+- **No protocol change.** The operations of `M-TABLE-CREATE` and `M-TABLE-DROP` are the same, so the model did not change. No
+  commit check, fence, the `refs` rule (R1), or the GC horizon protocol changed.
+- **Verification.** `06365_scmt_drop_database_detached_table` and `06366_scmt_drop_database_failed_create` (failpoint
+  `database_atomic_fail_before_table_commit`).
 
 ### Changes in `P1.17` (snapshots and log truncation, 2026-12-25)
 

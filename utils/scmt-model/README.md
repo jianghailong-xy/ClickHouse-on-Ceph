@@ -1207,7 +1207,7 @@ Nodes, leaders, assignments, and tables:
 | `M-CANCEL` | `cancelMergeAssignment` | `SchedCancel` | `assign`, `assign_drop`, `patch_mutate` |
 | `M-BOOTSTRAP` | `CatalogNode::bootstrap` | `StartPlain` (`BootOps`) | `boot` |
 | `M-TABLE-CREATE` | `createCatalogIfNotExists` (`src/Storages/MergeTree/StorageSharedCatalogMergeTree.cpp`), `CatalogAttachments::registerAttachment` | `StartPlain` (`TableCreateOps`), `TableAttach`, `AttachDbCheck` | `lifecycle`, `attachments`, `attach_dbremove`, `attach_dbremove_undrop` |
-| `M-TABLE-DROP`, `M-TABLE-UNDROP` | `CatalogAttachments::dropAttachmentAndMarkDropped`, `CatalogAttachments::dropAttachmentOfDroppedDatabase`, `TableLifecycle::markUndropped` | `TableDrop`, `TableUndrop` | `lifecycle`, `attachments`, `attach_move`, `attach_dbremove`, `attach_dbremove_undrop` |
+| `M-TABLE-DROP`, `M-TABLE-UNDROP` | `CatalogAttachments::dropAttachmentAndMarkDropped`, `CatalogAttachments::dropAttachmentOfDroppedDatabase` (`DatabaseReplicated`, `DatabaseAtomic::dropSharedCatalogsWithoutLoadedTable`), `TableLifecycle::markUndropped` | `TableDrop`, `TableUndrop` | `lifecycle`, `attachments`, `attach_move`, `attach_dbremove`, `attach_dbremove_undrop` |
 | attachment move (`M-TABLE-CREATE`) | `CatalogAttachments::moveAttachment` (`DatabaseAtomic::renameTable`) | `TableMove` (`MoveOps`) | `attach_move` |
 | records of catalogs without a stub (11.4) | `DatabaseReplicated::recordCatalogOfInitialQuery`, `commitCreateTable`, `removeDetachedPermanentlyFlag`, `detachTablePermanently`; `dropSharedCatalogTablesOfLastReplica` | `DbStep`; `TableDrop` (`CatalogListed`) | `db_catalogs`, `db_given_up` |
 | `M-BUCKET-MAP` | `commitBucketMap` | `StartPlain` (`BmapOps`) | `bucket_map` |
