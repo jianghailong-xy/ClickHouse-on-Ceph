@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/escapeForFileName.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -14,6 +15,11 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+
+namespace DB::FailPoints
+{
+    extern const char scmt_register_attachment_after_basis[];
+}
 
 namespace DB::ErrorCodes
 {
@@ -140,10 +146,11 @@ void registerAttachment(
                     "Cannot attach table to catalog {}: its drop state is not live", paths.root);
             if (zk.exists(own_path))
                 return;
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_register_attachment_after_basis);
             if (can_register && !can_register())
                 throw Exception(ErrorCodes::UNKNOWN_DATABASE,
-                    "Cannot attach table to catalog {}: the replica of its database was removed from Keeper, or the database is "
-                    "restored while another replica of it is active ({})", paths.root, owner);
+                    "Cannot attach table to catalog {}: the replica of its database was removed from Keeper, another replica has cancelled "
+                    "the query, or the database is restored while another replica of it is active ({})", paths.root, owner);
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeSetRequest(container, container_data, container_stat.version));
@@ -405,7 +412,7 @@ bool dropAttachmentOfDroppedDatabase(
     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::dropAttachmentOfDroppedDatabase");
     const auto outcome = dropAttachment(get_zookeeper, paths, owner, /*entry=*/ "", is_still_dropped, max_retries, log);
     if (outcome == DropOutcome::NoRegistry)
-        LOG_WARNING(log, "Not marking catalog {} dropped by database cleanup: it predates the attachment registry", paths.root);
+        LOG_WARNING(log, "Not marking catalog {} dropped by database cleanup: it does not exist, or predates the attachment registry", paths.root);
     return outcome != DropOutcome::AnotherCleanupFinished;
 }
 

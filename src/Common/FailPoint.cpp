@@ -193,6 +193,7 @@ namespace DB
     PAUSEABLE_ONCE(scmt_detach_after_basis) \
     PAUSEABLE_ONCE(scmt_mutation_after_basis) \
     PAUSEABLE_ONCE(scmt_alter_after_basis) \
+    PAUSEABLE_ONCE(scmt_register_attachment_after_basis) \
     PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
     PAUSEABLE_ONCE(scmt_m_op_commit_attach_late) \
@@ -635,6 +636,8 @@ namespace DB
     ONCE(database_replicated_drop_after_removing_keeper_failed) \
     ONCE(database_replicated_drop_after_replicas_tombstone) \
     ONCE(database_replicated_restore_table_created_by_other_replica) \
+    ONCE(database_replicated_fail_before_metadata_commit) \
+    ONCE(database_replicated_lose_answer_of_metadata_commit) \
     PAUSEABLE_ONCE(mt_mutate_task_pause_in_prepare) \
     PAUSEABLE_ONCE(mt_mutate_task_pause_after_ttl_mode_selection) \
     PAUSEABLE(mt_mutate_task_pause_before_rename_part) \
