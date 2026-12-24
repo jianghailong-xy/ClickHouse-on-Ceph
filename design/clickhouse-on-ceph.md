@@ -1984,7 +1984,7 @@ Status and evidence of each: plan section 7, "Decision record".
   although the database could have the table.
 - **Model.** Configurations `db_catalogs` and `db_given_up`, four mutants and three witnesses.
 - **Verification.** `06357_scmt_owners_without_table_in_database` (the cleanup, with failpoints before and after the commit of
-  the metadata transaction) and `06358_scmt_restore_database_detached_table`.
+  the metadata transaction), `06358_scmt_restore_database_detached_table`, and `06359_scmt_owner_of_cancelled_query`.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 

@@ -1,0 +1,5 @@
+another replica has cancelled the query
+cancelled	[]	live
+uncommitted
+r1 dropped	[]	live
+r2 dropped	[]	dropped

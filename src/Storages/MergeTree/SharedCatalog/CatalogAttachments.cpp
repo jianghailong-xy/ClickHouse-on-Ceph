@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/escapeForFileName.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -14,6 +15,11 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+
+namespace DB::FailPoints
+{
+    extern const char scmt_register_attachment_after_basis[];
+}
 
 namespace DB::ErrorCodes
 {
@@ -140,6 +146,7 @@ void registerAttachment(
                     "Cannot attach table to catalog {}: its drop state is not live", paths.root);
             if (zk.exists(own_path))
                 return;
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_register_attachment_after_basis);
             if (can_register && !can_register())
                 throw Exception(ErrorCodes::UNKNOWN_DATABASE,
                     "Cannot attach table to catalog {}: the replica of its database was removed from Keeper, another replica has cancelled "
