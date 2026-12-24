@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
@@ -41,6 +42,12 @@ namespace FailPoints
     extern const char scmt_gc_between_deleting_and_object_delete[];
     extern const char scmt_gc_after_n_object_deletes[];
     extern const char scmt_gc_between_object_delete_and_remove_blobset[];
+    extern const char scmt_gc_snapshot_every_commit[];
+    extern const char scmt_m_log_delete_late[];
+    extern const char scmt_m_snapshot_publish_late[];
+    extern const char scmt_snapshot_between_write_and_publish[];
+    extern const char scmt_table_purge_after_log_removed[];
+    extern const char scmt_table_purge_before_snapshots_removed[];
     extern const char scmt_table_purge_between_steps[];
 }
 }
@@ -91,10 +98,12 @@ String GarbageCollectorRoundStats::toString() const
         "leader {}, latched {}, generation {}, tables {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
-        "backups deleted {}, tables purged {}, errors {}",
+        "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
+        "tables purged {}, errors {}",
         leader, latched, generation, tables, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
-        operation_refs_released, released_records_processed, backups_deleted, tables_purged, errors);
+        operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
+        logs_truncated, log_entries_deleted, tables_purged, errors);
 }
 
 struct GarbageCollector::Round
@@ -114,6 +123,10 @@ struct GarbageCollector::TableState
     std::unique_ptr<CatalogLogTailer> tailer;
     /// The range drops (`removal_position/partition`) whose deduplication hashes GC cleared already.
     SetWithMemoryTracking<String> cleared_dedup;
+    /// Where the snapshots of the table are. The disk of a table never changes.
+    std::shared_ptr<ICatalogMetaStore> snapshot_store;
+    /// This collector deleted the log entries below this position. An entry that an earlier leader left is deleted too.
+    UInt64 log_deleted_below = 0;
 };
 
 GarbageCollector::GarbageCollector(
@@ -121,12 +134,14 @@ GarbageCollector::GarbageCollector(
     NodeOwner owner_,
     ZooKeeperGetter get_zookeeper_,
     BlobsetStorageResolver resolve_storage_,
+    SnapshotStoreResolver resolve_snapshot_store_,
     GarbageCollectorSettings settings_,
     LoggerPtr log_)
     : root(std::move(root_))
     , owner(std::move(owner_))
     , get_zookeeper(std::move(get_zookeeper_))
     , resolve_storage(std::move(resolve_storage_))
+    , resolve_snapshot_store(std::move(resolve_snapshot_store_))
     , settings(std::move(settings_))
     , log(std::move(log_))
     , election(root + "/leaders/gc", owner, log)
@@ -376,9 +391,13 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     auto & table = tables[table_uuid];
     if (!table)
     {
-        table = std::make_unique<TableState>();
+        auto created = std::make_unique<TableState>();
+        /// A new leader continues from the latest snapshot, whose pending-removal list has the parts that its predecessors
+        /// did not collect (protocol section 5.4).
+        auto initial_state = loadPublishedState(round, paths, table_uuid, *created);
         CatalogLogTailer::FaultInjectingZooKeeperGetter getter = get_zookeeper;
-        table->tailer = std::make_unique<CatalogLogTailer>(paths, getter);
+        created->tailer = std::make_unique<CatalogLogTailer>(paths, getter, std::move(initial_state));
+        table = std::move(created);
     }
 
     /// Before the horizon: an operation abandoned now no longer pins in this round (protocol section 9.6).
@@ -387,7 +406,13 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     auto & tailer = *table->tailer;
     const GcApplyAtLeast apply_at_least = [&](UInt64 position) -> UInt64
     {
-        const auto status = tailer.syncAndApplyToTip(settings.max_retries);
+        auto status = tailer.syncAndApplyToTip(settings.max_retries);
+        if (status == CatalogTailerStatus::Truncated)
+        {
+            /// This collector was the leader before, and another one truncated the log since.
+            tailer.resetFromState(loadPublishedState(round, paths, table_uuid, *table));
+            status = tailer.syncAndApplyToTip(settings.max_retries);
+        }
         if (status != CatalogTailerStatus::Running)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                 "GC's applier of table {} stopped (status {}) below gc_horizon {}", table_uuid, static_cast<int>(status), position);
@@ -405,7 +430,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         }
         catch (const Exception & e)
         {
-            /// GC's applier stopped: the table is being purged (or its log was truncated).
+            /// GC's applier stopped: the table is being purged.
             if (e.code() == ErrorCodes::TABLE_IS_READ_ONLY)
             {
                 LOG_INFO(log, "Skipping table {} in this round: {}", table_uuid, e.message());
@@ -426,6 +451,222 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     }
 
     collectRemovedParts(round, table_uuid, *table, collect_below);
+
+    /// After the collection, so that the pending-removal list of the snapshot is short.
+    snapshotAndTruncate(round, table_uuid, *table);
+}
+
+std::shared_ptr<ICatalogMetaStore> GarbageCollector::snapshotStore(Round & round, const CatalogTablePaths & paths, TableState & table)
+{
+    if (!table.snapshot_store)
+        table.snapshot_store = resolve_snapshot_store(round.zk->get(paths.metadata()));
+    return table.snapshot_store;
+}
+
+CatalogState GarbageCollector::loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table)
+{
+    const auto pointer = CatalogSnapshotPointer::parse(round.zk->get(paths.snapshot()));
+    if (pointer.root.empty())
+        return {};
+    return loadCatalogSnapshot(*snapshotStore(round, paths, table), table_uuid, pointer);
+}
+
+void GarbageCollector::publishSnapshot(
+    Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table, const CatalogState & state)
+{
+    auto & zk = *round.zk;
+    const auto store = snapshotStore(round, paths, table);
+
+    /// The objects first (protocol section 10.1, precondition). Until the pointer names them, no node reads them.
+    const auto published = CatalogSnapshotPointer::parse(zk.get(paths.snapshot()));
+    const auto written = writeCatalogSnapshot(
+        *store, table_uuid, state, round.stats.generation, published.root, settings.snapshot_retention);
+
+    fiu_do_on(FailPoints::scmt_snapshot_between_write_and_publish,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before M-SNAPSHOT-PUBLISH of `{}`", written.root);
+    });
+
+    CatalogSnapshotPointer pointer;
+    Coordination::Requests late_copy;
+    retryUnknown(round, "M-SNAPSHOT-PUBLISH", [&]
+    {
+        for (size_t attempt = 0;; ++attempt)
+        {
+            zk.sync(paths.snapshot());
+            Coordination::Stat stat;
+            pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot(), &stat));
+            /// Our values mean that an earlier attempt applied (protocol section 3.7).
+            if (pointer.root == written.root)
+                return;
+            if (pointer.root != published.root)
+            {
+                checkFence(round);
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "Protocol violation: the snapshot `{}` of `{}` was published during a GC round of another leader", pointer.root, paths.root);
+            }
+
+            pointer.position = written.position;
+            pointer.root = written.root;
+            pointer.checksum = written.checksum;
+            Coordination::Requests ops;
+            ops.emplace_back(zkutil::makeSetRequest(paths.snapshot(), pointer.serialize(), stat.version));
+
+            /// `scmt_m_snapshot_publish_late` (fault-injection test plan, section 3.2): the first `multi` is held back, and sent
+            /// after the outcome is resolved.
+            bool lose = false;
+            fiu_do_on(FailPoints::scmt_m_snapshot_publish_late, { lose = true; });
+            if (lose)
+            {
+                late_copy = fence(round);
+                late_copy.insert(late_copy.end(), ops.begin(), ops.end());
+                continue;
+            }
+
+            size_t failed = 0;
+            const auto code = fencedMulti(round, CatalogWriteId::MSnapshotPublish, ops, failed);
+            if (code == Coordination::Error::ZOK)
+                return;
+            /// A registration or an operation pin in between: the objects stay valid (protocol section 10.1).
+            if (code == Coordination::Error::ZBADVERSION && attempt < settings.max_retries)
+                continue;
+            throw zkutil::KeeperException::fromPath(code, paths.snapshot());
+        }
+    });
+    if (!late_copy.empty())
+        sendLateCopy(CatalogWriteId::MSnapshotPublish, zk, late_copy, UUIDHelpers::Nil, log);
+
+    ++round.stats.snapshots_published;
+    LOG_DEBUG(log, "Published the snapshot `{}` of table {}: {} partitions written, {} unchanged",
+        written.root, table_uuid, written.partitions_written, written.partitions_reused);
+
+    round.stats.snapshot_objects_deleted += removeOldCatalogSnapshots(*store, table_uuid, pointer, settings.snapshot_retention);
+}
+
+void GarbageCollector::snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table)
+{
+    const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
+    auto & zk = *round.zk;
+
+    UInt64 min_entries = settings.snapshot_min_log_entries;
+    fiu_do_on(FailPoints::scmt_gc_snapshot_every_commit, { min_entries = 1; });
+
+    auto pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot()));
+    if (const auto applied = table.tailer->appliedPosition(); applied && *applied > pointer.position && *applied - pointer.position >= min_entries)
+        publishSnapshot(round, paths, table_uuid, table, table.tailer->stateSnapshot());
+
+    /// `old_parts_lifetime` is measured from the `ctime` of the entry that removed a part (protocol section 8.6), so the entries
+    /// of the parts that still wait for it are kept. Without this bound the parts would be collected earlier, which is not
+    /// a matter of safety. The horizon is no bound: a long query does not hold the log.
+    const TruncationLimiter limit = [&](UInt64 bound) -> UInt64
+    {
+        if (settings.old_parts_lifetime_ms <= 0)
+            return bound;
+        SetWithMemoryTracking<UInt64> positions;
+        for (const auto & [_, removed] : table.tailer->pendingRemovals())
+            if (removed.removal_position < bound)
+                positions.insert(removed.removal_position);
+        std::vector<String> entry_paths;
+        for (const auto position : positions)
+            entry_paths.push_back(paths.logEntry(position));
+        if (entry_paths.empty())
+            return bound;
+        auto entries = zk.exists(entry_paths);
+        size_t i = 0;
+        for (const auto position : positions)
+        {
+            const auto & entry = entries[i++];
+            if (entry.error == Coordination::Error::ZOK && round.clock_ms - entry.stat.ctime < settings.old_parts_lifetime_ms)
+                return position;
+        }
+        return bound;
+    };
+
+    LogTruncationResult truncation;
+    for (size_t attempt = 0; attempt < 3; ++attempt)
+    {
+        if (stop_requested.load())
+            throw Exception(ErrorCodes::ABORTED, "The GC round stops before M-TRUNCATE: this catalog node shuts down");
+        truncation = truncateCatalogLog(zk, paths, limit, fence(round), parseOperationPin, log);
+        if (truncation.status != LogTruncationResult::Status::Conflict)
+            break;
+    }
+    if (truncation.status == LogTruncationResult::Status::Truncated)
+    {
+        ++round.stats.logs_truncated;
+        LOG_DEBUG(log, "Truncated the log of table {} below {}", table_uuid, truncation.truncated_below);
+    }
+    /// `truncated_below` never moves back, so what the pointer had before a conflict or an unknown outcome is still announced.
+    deleteTruncatedEntries(round, paths, table, truncation.truncated_below);
+}
+
+void GarbageCollector::deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below)
+{
+    if (table.log_deleted_below >= truncated_below)
+        return;
+    std::vector<String> entry_paths;
+    for (const auto & [sequence, entry_path] : listLogEntries(round, paths))
+        if (sequence < truncated_below)
+            entry_paths.push_back(entry_path);
+    deleteLogEntries(round, entry_paths);
+    table.log_deleted_below = truncated_below;
+}
+
+std::vector<std::pair<UInt64, String>> GarbageCollector::listLogEntries(Round & round, const CatalogTablePaths & paths)
+{
+    std::vector<std::pair<UInt64, String>> entries;
+    for (const auto & name : round.zk->getChildren(paths.log()))
+    {
+        const auto sequence = CatalogPaths::tryParseLogEntrySequence(name);
+        if (!sequence)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.log());
+        entries.emplace_back(*sequence, paths.logEntry(*sequence));
+    }
+    std::sort(entries.begin(), entries.end());
+    return entries;
+}
+
+void GarbageCollector::deleteLogEntries(Round & round, const std::vector<String> & entry_paths)
+{
+    for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
+    {
+        const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
+        std::vector<String> batch(entry_paths.begin() + begin, entry_paths.begin() + end);
+        Coordination::Requests late_copy;
+        retryUnknown(round, "M-LOG-DELETE", [&]
+        {
+            while (!batch.empty())
+            {
+                Coordination::Requests ops;
+                for (const auto & entry_path : batch)
+                    ops.emplace_back(zkutil::makeRemoveRequest(entry_path, -1));
+
+                /// `scmt_m_log_delete_late` (fault-injection test plan, section 3.2).
+                bool lose = false;
+                fiu_do_on(FailPoints::scmt_m_log_delete_late, { lose = true; });
+                if (lose)
+                {
+                    late_copy = fence(round);
+                    late_copy.insert(late_copy.end(), ops.begin(), ops.end());
+                    continue;
+                }
+
+                size_t failed = 0;
+                const auto code = fencedMulti(round, CatalogWriteId::MLogDelete, ops, failed);
+                if (code == Coordination::Error::ZOK)
+                {
+                    round.stats.log_entries_deleted += batch.size();
+                    return;
+                }
+                /// Removed already: by an attempt whose response was lost, or by an earlier leader.
+                if (code != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+                batch.erase(batch.begin() + failed);
+            }
+        });
+        if (!late_copy.empty())
+            sendLateCopy(CatalogWriteId::MLogDelete, *round.zk, late_copy, UUIDHelpers::Nil, log);
+    }
 }
 
 void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon)
@@ -1134,72 +1375,49 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in the purge of table {} after it became `purging`", table_uuid);
     });
 
-    /// Step 2 without snapshots (they come with `P1.17`): the log is the only description of the parts that are no
-    /// longer in `T/parts` (consumed by a merge, dropped by `DROP PART`), so no entry is removed before every part it
-    /// names was collected. The log is never truncated before `P1.17`, so its remaining entries, together with the
-    /// records under `T/parts`, name every part that can still hold a reference. Every part is collected without the
-    /// horizon condition: the table is dropped (protocol section 11.4, step 4). Then the entries are removed and
-    /// `T/log` itself; `ZNOTEMPTY` means a lagging node committed meanwhile, and its parts are collected next.
-    for (size_t pass = 0;; ++pass)
+    /// The state of a table that is purged is not in `tables`: its applier stops when the table is `purging`.
+    TableState table;
+    tables.erase(table_uuid);
+
+    /// Step 6 removes `T/snapshot` before the snapshots, and `T/metadata`, which says where they are, after them. Without the
+    /// pointer an earlier round has done steps 2 to 5.
+    if (zk.exists(paths.snapshot()))
     {
-        zk.sync(paths.log());
-        Strings entries;
-        const auto log_code = zk.tryGetChildren(paths.log(), entries);
-        if (log_code == Coordination::Error::ZNONODE)
-            break;
-        if (log_code != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(log_code, paths.log());
+        const auto final_state = purgeLog(round, paths, table_uuid, table);
 
-        std::vector<std::pair<UInt64, String>> sequences;
-        for (const auto & name : entries)
+        fiu_do_on(FailPoints::scmt_table_purge_after_log_removed,
         {
-            const auto sequence = CatalogPaths::tryParseLogEntrySequence(name);
-            if (!sequence)
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.log());
-            sequences.emplace_back(*sequence, paths.logEntry(*sequence));
-        }
-        std::sort(sequences.begin(), sequences.end());
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in the purge of table {} after its log was removed", table_uuid);
+        });
 
+        /// Step 3: no operation can pin the table any more (`M-OP-PIN` checks `T/log`), so the listing of `T/ops/*` is
+        /// complete. Every operation is abandoned, whether or not its owner is alive, and its references are released through
+        /// `R/gc/released/*`, which this round's `M-GC-RELEASED` processes. An error stops the purge before the subtree is
+        /// removed, so no batch record is lost while its references exist.
+        collectOperations(round, paths, /*purge=*/ true);
+
+        /// Steps 4 and 5, without the horizon condition: every part of the final state (active, detached, pending removal), and
+        /// every record under `T/parts`. No commit can add a part any more: each creates a log entry, which fails with `ZNONODE`.
         MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> parts;
-        auto add_part = [&](const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets)
-        {
-            auto & known = parts[part_uuid];
-            for (const auto & blobset_uuid : blobsets)
-                if (std::find(known.begin(), known.end(), blobset_uuid) == known.end())
-                    known.push_back(blobset_uuid);
-        };
-
-        std::vector<String> entry_paths;
-        for (const auto & [_, entry_path] : sequences)
-            entry_paths.push_back(entry_path);
-        for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
-        {
-            const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
-            auto responses = zk.tryGet(std::vector<String>(entry_paths.begin() + begin, entry_paths.begin() + end));
-            for (size_t i = 0; i < responses.size(); ++i)
-            {
-                if (responses[i].error != Coordination::Error::ZOK)
-                    throw zkutil::KeeperException::fromPath(responses[i].error, entry_paths[begin + i]);
-                if (catalogLogEntryKind(responses[i].data) == CatalogLogEntryKind::PartNode)
-                {
-                    const auto part = CatalogPartRecord::parse(responses[i].data);
-                    add_part(part.part_uuid, part.blobsets);
-                }
-            }
-        }
+        for (const auto & [part_uuid, part] : final_state.activeParts())
+            parts.emplace(part_uuid, part.blobsets);
+        for (const auto & [part_uuid, part] : final_state.detachedParts())
+            parts.emplace(part_uuid, part.blobsets);
+        for (const auto & [part_uuid, part] : final_state.pendingRemovals())
+            parts.emplace(part_uuid, part.blobsets);
 
         Strings records;
-        if (zk.tryGetChildren(paths.parts(), records) == Coordination::Error::ZOK)
+        const auto records_code = zk.tryGetChildren(paths.parts(), records);
+        if (records_code != Coordination::Error::ZOK && records_code != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(records_code, paths.parts());
+        for (const auto & name : records)
         {
-            for (const auto & name : records)
-            {
-                UUID part_uuid;
-                if (!tryParse(part_uuid, name))
-                    throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.parts());
-                String data;
-                if (zk.tryGet(paths.part(part_uuid), data))
-                    add_part(part_uuid, CatalogPartStateRecord::parse(data).blobsets);
-            }
+            UUID part_uuid;
+            if (!tryParse(part_uuid, name))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected child `{}` of {}", name, paths.parts());
+            String data;
+            if (!parts.contains(part_uuid) && zk.tryGet(paths.part(part_uuid), data))
+                parts.emplace(part_uuid, CatalogPartStateRecord::parse(data).blobsets);
         }
 
         for (const auto & [part_uuid, blobsets] : parts)
@@ -1209,29 +1427,55 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
             for (const auto & blobset_uuid : blobsets)
                 deleteUnreferencedBlobset(round, blobset_uuid);
         }
+    }
 
-        /// `M-LOG-DELETE` of every listed entry: each group was created by one `multi`, so the listing has whole groups.
-        for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
-        {
-            const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
-            std::vector<String> batch(entry_paths.begin() + begin, entry_paths.begin() + end);
-            retryUnknown(round, "M-LOG-DELETE", [&]
-            {
-                while (!batch.empty())
-                {
-                    Coordination::Requests ops;
-                    for (const auto & entry_path : batch)
-                        ops.emplace_back(zkutil::makeRemoveRequest(entry_path, -1));
-                    size_t failed = 0;
-                    const auto code = fencedMulti(round, CatalogWriteId::MLogDelete, ops, failed);
-                    if (code == Coordination::Error::ZOK)
-                        return;
-                    if (code != Coordination::Error::ZNONODE)
-                        throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
-                    batch.erase(batch.begin() + failed);
-                }
-            });
-        }
+    /// Step 6: the rest of the subtree, including the `readers/*` of lagging nodes, then the snapshots, then `T` with
+    /// `T/dropped` and `T/metadata` in one `multi`: a round that stops in between leaves what the next one needs to go on.
+    for (const auto & child : zk.getChildren(paths.root))
+    {
+        const String path = paths.root + "/" + child;
+        if (path != paths.dropped() && path != paths.metadata())
+            removeSubtree(round, path);
+    }
+
+    fiu_do_on(FailPoints::scmt_table_purge_before_snapshots_removed,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in the purge of table {} before its snapshots were removed", table_uuid);
+    });
+
+    checkFence(round);
+    round.stats.snapshot_objects_deleted += removeAllCatalogSnapshots(*snapshotStore(round, paths, table), table_uuid);
+    removeSubtree(round, paths.root);
+    ++round.stats.tables_purged;
+    LOG_INFO(log, "Purged dropped table {}", table_uuid);
+}
+
+CatalogState GarbageCollector::purgeLog(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table)
+{
+    auto & zk = *round.zk;
+
+    /// Step 2 (protocol section 11.4): the log is applied to its tip and a snapshot is published there before an entry is
+    /// removed, so that the snapshot and the records under `T/parts` describe every part once the log is gone. The entries that a
+    /// round removed before it stopped are at or below the position of the published snapshot.
+    zk.sync(paths.snapshot());
+    auto state = loadPublishedState(round, paths, table_uuid, table);
+    for (size_t pass = 0;; ++pass)
+    {
+        zk.sync(paths.log());
+        if (!zk.exists(paths.log()))
+            return state;
+
+        const auto entries = listLogEntries(round, paths);
+        applyLogEntries(round, entries, state);
+
+        const auto pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot()));
+        if (state.hasPosition() && (pointer.root.empty() || *state.position() > pointer.position))
+            publishSnapshot(round, paths, table_uuid, table, state);
+
+        std::vector<String> entry_paths;
+        for (const auto & [_, entry_path] : entries)
+            entry_paths.push_back(entry_path);
+        deleteLogEntries(round, entry_paths);
 
         const bool log_removed = retryUnknown(round, "M-TABLE-PURGE", [&]() -> bool
         {
@@ -1246,40 +1490,63 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
             throw zkutil::KeeperException::fromPath(code, paths.log());
         });
         if (log_removed)
-            break;
-        LOG_INFO(log, "A node committed into table {} while it was purged (pass {}): collecting its parts", table_uuid, pass + 1);
+            return state;
+        LOG_INFO(log, "A node committed into table {} while it was purged (pass {}): applying its commits", table_uuid, pass + 1);
     }
+}
 
-    /// Step 3: no operation can pin the table any more (`M-OP-PIN` checks `T/log`), so the listing of `T/ops/*` is
-    /// complete. Every operation is abandoned, whether or not its owner is alive, and its references are released through
-    /// `R/gc/released/*`, which this round's `M-GC-RELEASED` processes. An error stops the purge before the subtree is
-    /// removed, so no batch record is lost while its references exist.
-    collectOperations(round, paths, /*purge=*/ true);
+void GarbageCollector::applyLogEntries(Round & round, const std::vector<std::pair<UInt64, String>> & entries, CatalogState & state)
+{
+    /// The entries the state does not have yet. Each group was created by one `multi`, so the listing has whole groups.
+    std::vector<String> entry_paths;
+    for (const auto & [sequence, entry_path] : entries)
+        if (sequence >= state.nextExpectedSequence())
+            entry_paths.push_back(entry_path);
+    const UInt64 first = state.nextExpectedSequence();
 
-    /// From here on no commit can add a part (each commit creates a log entry, which now fails with `ZNONODE`). Records
-    /// that remain under `T/parts` belong to commits that applied before the log was removed.
-    Strings records;
-    if (zk.tryGetChildren(paths.parts(), records) == Coordination::Error::ZOK)
+    std::optional<CatalogLogHeader> header;
+    UInt64 header_sequence = 0;
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
     {
-        for (const auto & name : records)
+        const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
+        auto responses = round.zk->tryGet(std::vector<String>(entry_paths.begin() + begin, entry_paths.begin() + end));
+        for (size_t i = 0; i < responses.size(); ++i)
         {
-            UUID part_uuid;
-            String data;
-            if (!tryParse(part_uuid, name) || !zk.tryGet(paths.part(part_uuid), data))
+            const String & entry_path = entry_paths[begin + i];
+            if (responses[i].error != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(responses[i].error, entry_path);
+            const UInt64 sequence = CatalogPaths::parseLogEntrySequence(entry_path.substr(entry_path.rfind('/') + 1));
+            if (sequence != first + begin + i)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing before {}", first + begin + i, entry_path);
+
+            if (!header)
+            {
+                header = CatalogLogHeader::parse(responses[i].data);
+                header_sequence = sequence;
+            }
+            else
+                parts.push_back(CatalogPartRecord::parse(responses[i].data));
+
+            if (parts.size() < header->part_count)
                 continue;
-            const auto blobsets = CatalogPartStateRecord::parse(data).blobsets;
-            collectPart(round, paths, part_uuid, blobsets, /*purge=*/ true);
-            ++round.stats.parts_collected;
-            for (const auto & blobset_uuid : blobsets)
-                deleteUnreferencedBlobset(round, blobset_uuid);
+            try
+            {
+                state.applyGroup(header_sequence, *header, parts);
+            }
+            catch (const Exception & e)
+            {
+                /// A group that every applier skips (protocol section 5.3). The parts it adds have records under `T/parts`.
+                if (e.code() != ErrorCodes::LOGICAL_ERROR || state.position() != header_sequence + header->part_count)
+                    throw;
+                tryLogCurrentException(log, "Skipped a log group of a table that is purged");
+            }
+            header.reset();
+            parts.clear();
         }
     }
-
-    /// Step 6: the rest of the subtree, including the `readers/*` of lagging nodes. There are no snapshots yet (`P1.17`).
-    removeSubtree(round, paths.root);
-    tables.erase(table_uuid);
-    ++round.stats.tables_purged;
-    LOG_INFO(log, "Purged dropped table {}", table_uuid);
+    if (header)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The last group of the log, at sequence {}, is not complete", header_sequence);
 }
 
 void GarbageCollector::removeSubtree(Round & round, const String & path)

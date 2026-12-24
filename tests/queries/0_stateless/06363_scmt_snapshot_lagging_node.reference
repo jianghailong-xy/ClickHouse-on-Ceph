@@ -1,0 +1,13 @@
+log entries: [2]
+-- the reader node of the server vanishes and the registration waits; the applier of the server is paused
+-- another node starts from the snapshot and commits; the server does not apply it
+10	45
+20	1565
+running	2	2	2	4
+-- no reader holds the log: GC truncates it past the server
+log entries: [6]
+running	2	2	2	4
+-- the server loads the newer snapshot and converges
+20	1565
+running	6	6	6	0
+21	1865

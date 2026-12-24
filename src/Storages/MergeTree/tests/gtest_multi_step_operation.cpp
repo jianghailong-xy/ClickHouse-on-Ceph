@@ -529,6 +529,7 @@ TEST(CatalogGarbageCollector, StopEndsTheRoundAndTheNextLeaderResumes)
             stopped->requestStop();
             return BlobsetStorage{env.object_storage, env.meta_store};
         },
+        [&](const String &) { return env.meta_store; },
         env.gc->getSettings(), getLogger("GarbageCollectorTest"));
     EXPECT_EQ(errorCodeOf([&] { stopped->runRound(); }), ErrorCodes::ABORTED);
     EXPECT_NE(env.blobExists(first), env.blobExists(second));

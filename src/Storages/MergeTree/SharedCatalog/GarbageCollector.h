@@ -17,11 +17,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace DB::SharedCatalog
 {
 
 class CatalogLogTailer;
+class CatalogState;
 
 /// Settings of the GC leader (server configuration `shared_catalog.gc.*`, design sections 5.6, 5.12, 5.16).
 struct GarbageCollectorSettings
@@ -44,6 +47,10 @@ struct GarbageCollectorSettings
     size_t remove_batch = 100;
     /// Objects per delete request.
     size_t object_delete_batch = 100;
+    /// A snapshot of a table is published once its log has this many entries after the previous one (design section 5.8).
+    UInt64 snapshot_min_log_entries = 1000;
+    /// `snapshot_retention`: how many published snapshots of a table are kept, with the latest one.
+    size_t snapshot_retention = 3;
 };
 
 /// What one round did, for `SYSTEM SCMT GC` and the log.
@@ -69,6 +76,11 @@ struct GarbageCollectorRoundStats
     /// In-place backups (`P5.5`) deleted by GC: backups that an abandoned operation left `writing`, and deletions that a
     /// process did not finish.
     UInt64 backups_deleted = 0;
+    /// Snapshots (`P1.17`): `M-SNAPSHOT-PUBLISH`, the objects of older snapshots, `M-TRUNCATE` and `M-LOG-DELETE`.
+    UInt64 snapshots_published = 0;
+    UInt64 snapshot_objects_deleted = 0;
+    UInt64 logs_truncated = 0;
+    UInt64 log_entries_deleted = 0;
     UInt64 tables_purged = 0;
     UInt64 errors = 0;
 
@@ -87,9 +99,13 @@ struct BlobsetStorage
 /// node or its namespace differs: GC then deletes nothing of that blobset (fail closed).
 using BlobsetStorageResolver = std::function<BlobsetStorage(const String & storage, const String & objects_namespace)>;
 
+/// The meta store of the disk of a table, which has its snapshots, from the content of `T/metadata`: GC works without the
+/// table object. Throws if the disk cannot be found.
+using SnapshotStoreResolver = std::function<std::shared_ptr<ICatalogMetaStore>(const String & table_metadata)>;
+
 /// The GC leader of one Keeper cluster (work item `P1.15`; design sections 5.6, 5.9, 5.12, 5.16; protocol sections
-/// 8.5–8.8, 9.6, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6; the orphan scan, the regression checks against
-/// the meta store and snapshots are `P1.16` and `P1.17`.
+/// 8.5–8.8, 9.6, 10.1, 10.2, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6, snapshots and log truncation
+/// (`P1.17`, design section 5.8); the orphan scan and the regression checks against the meta store are `P1.16`.
 ///
 /// A round (`runRound`), on the leader only (`CatalogLeaderElection` under `R/leaders/gc`):
 ///  1. `sync`, then no round while `R/gc/latch` exists.
@@ -106,7 +122,8 @@ using BlobsetStorageResolver = std::function<BlobsetStorage(const String & stora
 ///     are not abandoned (`parseOperationPin`), then step 1 for every part removed
 ///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`), `M-DEDUP-CLEAR` for the partitions of
 ///     parts covered by a range drop, and step 2 (`M-GC-DELETE`, the objects of the journal, the journal,
-///     `M-GC-REMOVE-BLOBSET`) for their blobsets. A table whose `T/dropped` is `purging`, or `dropped` for longer than
+///     `M-GC-REMOVE-BLOBSET`) for their blobsets. Then a snapshot, if the log grew enough since the last one
+///     (`M-SNAPSHOT-PUBLISH`), and the truncation of the log up to it (`M-TRUNCATE`, `M-LOG-DELETE`). A table whose `T/dropped` is `purging`, or `dropped` for longer than
 ///     the drop delay, is purged instead (`M-TABLE-PURGE`).
 ///  5. Step 3: the attempts of every node (`R/nodes/*/attempts/*`): `M-GC-ABANDON` for a `writing` blobset whose
 ///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
@@ -127,6 +144,7 @@ public:
         NodeOwner owner_,
         ZooKeeperGetter get_zookeeper_,
         BlobsetStorageResolver resolve_storage_,
+        SnapshotStoreResolver resolve_snapshot_store_,
         GarbageCollectorSettings settings_,
         LoggerPtr log_);
     ~GarbageCollector();
@@ -173,6 +191,19 @@ private:
     void collectTable(Round & round, const UUID & table_uuid);
     void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
 
+    /// The meta store of the snapshots of the table.
+    std::shared_ptr<ICatalogMetaStore> snapshotStore(Round & round, const CatalogTablePaths & paths, TableState & table);
+    /// The state in the latest published snapshot; an empty state if there is none.
+    CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table);
+    /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
+    /// older than the last `snapshot_retention`.
+    void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table, const CatalogState & state);
+    void snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table);
+    /// `M-LOG-DELETE` (protocol section 10.2) of the entries below `truncated_below`, which the pointer announces already.
+    void deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below);
+    std::vector<std::pair<UInt64, String>> listLogEntries(Round & round, const CatalogTablePaths & paths);
+    void deleteLogEntries(Round & round, const std::vector<String> & entry_paths);
+
     /// `M-GC-COLLECT-PART`. `purge`: the table is purged; the record may be detached (version 1).
     void collectPart(Round & round, const CatalogTablePaths & paths, const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets, bool purge);
     /// Step 2 for a candidate blobset: returns true if it is gone (deleted now or before), false if still referenced.
@@ -199,6 +230,9 @@ private:
 
     /// `M-TABLE-PURGE` (protocol section 11.4).
     void purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging);
+    /// Step 2 of the purge: removes `T/log` and returns the final state of the table.
+    CatalogState purgeLog(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table);
+    void applyLogEntries(Round & round, const std::vector<std::pair<UInt64, String>> & entries, CatalogState & state);
     void removeSubtree(Round & round, const String & path);
 
     BlobsetStorage resolveStorage(Round & round, const String & storage, const String & objects_namespace);
@@ -207,6 +241,7 @@ private:
     const NodeOwner owner;
     const ZooKeeperGetter get_zookeeper;
     const BlobsetStorageResolver resolve_storage;
+    const SnapshotStoreResolver resolve_snapshot_store;
     const GarbageCollectorSettings settings;
     const LoggerPtr log;
 

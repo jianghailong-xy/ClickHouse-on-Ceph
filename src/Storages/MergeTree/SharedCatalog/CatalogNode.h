@@ -51,6 +51,8 @@ namespace DB::SharedCatalog
 ///             <blobset_owner_timeout_ms>600000</blobset_owner_timeout_ms>
 ///             <old_parts_lifetime_ms>480000</old_parts_lifetime_ms>
 ///             <drop_delay_sec>...</drop_delay_sec>               <!-- default: `database_atomic_delay_before_drop_table_sec` -->
+///             <snapshot_min_log_entries>1000</snapshot_min_log_entries> <!-- a snapshot of a table per so many log entries -->
+///             <snapshot_retention>3</snapshot_retention>         <!-- snapshots kept per table -->
 ///         </gc>
 ///     </shared_catalog>
 class ReaderRegistry;

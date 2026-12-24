@@ -938,18 +938,32 @@ validated snapshot plus the log after it.
   version and full metadata, pending mutations, the last finished mutations (for `system.mutations`), and the
   **pending-removal list**: parts removed from the catalog but
   not yet collected, with their removal positions. With that list, log truncation never loses information GC needs.
-- **Format.** Per-partition snapshot objects in the meta pool (`snapshots/<table_uuid>/<position>/<partition_id>`),
-  plus a root object listing them. A partition object is rewritten only if the partition changed since the previous
+- **Format.** Per-partition snapshot objects in the meta pool
+  (`snapshots/<table_uuid>/<position>-<gc_generation>/<partition_id>`), plus a root object (`root.bin` in the same directory)
+  listing them with their checksums. The GC generation is new in every round, so each attempt to write a snapshot has its own
+  directory, and the leftovers of an attempt that failed, or that a former leader still writes, never collide with it. A
+  partition object is rewritten only if the partition changed since the previous
   snapshot; unchanged partitions are referenced from the new root. On RADOS, partition objects use omap, one key per
   part. A snapshot of a table with 1 million parts therefore rewrites only changed partitions.
 - **Validation.** The snapshotter (on the GC leader) builds snapshot `S2` from snapshot `S1` plus the log. Before
-  publishing, it loads `S2` back and compares its state checksum with the state it computed by replay. Only then is
-  the `snapshot` pointer updated (versioned `set`). The last `snapshot_retention` (default 3) snapshots are kept.
+  publishing, it loads `S2` back and compares its state checksum with the state it computed by replay, and also the lists that
+  the state checksum does not cover (pending removals, finished mutations). Only then is
+  the `snapshot` pointer updated (versioned `set`). A snapshot is made once the log has
+  `shared_catalog.gc.snapshot_min_log_entries` (default 1000) entries after the previous one. The last
+  `shared_catalog.gc.snapshot_retention` (default 3) snapshots are kept.
+- **Retention.** The root names the directories of the snapshots before it. After a publication, GC lists the objects of the
+  table (`listKeys`, section 5.15) and deletes those at or below the position of the pointer that none of the kept snapshots uses:
+  older snapshots and attempts that were not published. It never deletes an object above the position it published, so a
+  former leader that continues cannot delete an object of a snapshot of its successor.
 - **Log retention.** GC reads the `snapshot` pointer (version `w`), calls `sync`, lists `readers/*` and `ops/*`, and
   computes `T = min(latest validated snapshot position, minimum applied position over readers/*, minimum pinned position
   over non-abandoned ops/*)`. It then sets `truncated_below = T` in the `snapshot` pointer **with expected version
   `w`**, and only after that deletes log nodes below `T`. Query pins do not hold the log: removed parts are carried in
-  the pending-removal list.
+  the pending-removal list. For the hygiene of section 5.6, GC also keeps the entries that removed parts which still wait for
+  `old_parts_lifetime`, because the age of a removal is the age of its entry in Keeper time.
+- **Commits that a node overtook.** A node that loads a snapshot does not see the groups between its old position and the
+  snapshot. If the outcome of one of its commits is unknown at that moment, the log can no longer tell it, and the commit ends
+  with an unknown outcome (protocol section 3.6, step 5) instead of being issued again.
 - **Starting node.** A node reads the `snapshot` pointer (position `S`, version `w`) and `gc_horizon` (value `H`,
   version `u`), then registers in one `multi`: `create readers/<reader_id>` with applied position `S` and pinned
   position `max(S, H)`, a same-value `set` of `gc_horizon` with expected version `u`, and a same-value `set` of the
@@ -1254,7 +1268,7 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   returns to version 0" beyond the version values (the history of a node is not in the tree); the references of other
   tables' parts to the table's blobsets (another table's log is needed); and `I-BS1`'s "every attempt leaves `writing`
   eventually" (a liveness property). It does not read snapshots yet, so a log truncated below a position other than 0
-  is an exception (`NOT_IMPLEMENTED`) until `P1.17` publishes and loads snapshots.
+  is an exception (`NOT_IMPLEMENTED`): starting the check from a snapshot is a follow-up of `P1.17`.
 
 ### 5.14 Backup
 
@@ -1318,6 +1332,7 @@ and `local_blob_storage`).
 |-----------|----------|-------------------|------------|----------------------|
 | `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
 | `get`, `getRange`, `remove` | all; `remove` by GC only | read / remove | `GetObject` / `DeleteObject` | file read / unlink |
+| `listKeys(directory)` | snapshot objects of one table, by GC only | object listing in the tenant namespace, filtered by prefix (`P1R.14`) | `ListObjectsV2` with the prefix | list the directory recursively |
 | `mapCreate(key, entries, payload)` | omap manifests | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
 | `mapAppend(key, entries)` | blobset journals | `omap_set2` (no read-modify-write) | write-once chunk `key/<uuid>` | file per chunk in a directory |
 | `mapRead(key, keys or all)` | journals, omap manifests | `omap_get_vals2` (paginated) / `omap_get_vals_by_keys2` | list `key/` + get chunks | list directory |
@@ -1829,6 +1844,33 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Verification.** `06361_scmt_drop_database_detached_table` and `06362_scmt_drop_database_failed_create` (failpoint
   `database_atomic_fail_before_table_commit`).
 
+### Changes in `P1.17` (snapshots and log truncation, 2026-12-25)
+
+- **Snapshots.** The GC leader writes a snapshot of each table once its log has `shared_catalog.gc.snapshot_min_log_entries` (1000)
+  entries after the previous one, loads it back, compares, publishes the pointer (`M-SNAPSHOT-PUBLISH`), announces the truncation
+  (`M-TRUNCATE`), and only then deletes entries (`M-LOG-DELETE`). Encodings: appendix A of the protocol specification.
+- **One directory per attempt.** The keys have the GC generation next to the position. With the position alone, a failed attempt and
+  the next leader would write different bytes to the same write-once key: a detached part or a pending removal that GC has
+  already collected can differ at the same position.
+- **Retention needs a listing.** `ICatalogMetaStore` gets `listKeys` (section 5.15), because the objects of unpublished attempts are
+  named nowhere. GC deletes nothing above the position it published.
+- **Removals that wait for `old_parts_lifetime` hold the log.** The age of a removal comes from the `ctime` of its log entry.
+- **`M-DEDUP-CLEAR` without its header.** The bound of the hashes that a range drop removes was the `mzxid` of the header. Once the
+  header is truncated, it is the `mzxid` of the newer of the two fences of the partition (protocol section 11.6).
+- **The purge publishes first.** `M-TABLE-PURGE` deleted the log without a snapshot, and found the parts in `T/parts` only. It now
+  publishes the final snapshot before it deletes entries, so a purge that stops between any two steps still knows every blobset.
+- **Commits that a snapshot overtook.** A node that loaded a snapshot answered "not applied" for its own commit among the
+  replaced log entries, so a commit with a lost response could be issued twice. Such an outcome is now unknown
+  (protocol section 3.6, step 5).
+- **Damaged or missing snapshots.** The node does not serve the table and tries again, at startup and in the background (a damaged
+  record in Keeper stops the table for good, a snapshot object does not); there is no way around the snapshot. A purge
+  whose snapshot objects are lost does not finish: GC reports an error in every round and deletes nothing that it cannot name.
+- **`system.scmt_catalog`** takes the truncation from `T/snapshot` in Keeper, so `lag` is right for a node that the truncation overtook.
+  `system.scmt_gc` has four new columns: snapshots published, logs truncated, entries deleted, snapshot objects deleted.
+- **Not carried by a snapshot.** The list of skipped log groups in `system.scmt_catalog` starts anew. It is a diagnostic of the node.
+- **Limits.** `SYSTEM CHECK SCMT CATALOG` refuses a truncated log (a follow-up task). Partition objects are loaded one after another.
+  Objects that a former leader writes after the purge of the table stay until the orphan scan (`P1.16`).
+
 ### Changes in the `P5.3` follow-up (`restore_broken_parts_as_detached`, 2026-12-25)
 
 - **Decided: not supported.** A restore that meets a broken part with the setting fails with a final error that says what to
@@ -1926,7 +1968,7 @@ Status and evidence of each: plan section 7, "Decision record".
   serve wrote none. Now the node that commits the removal writes it. For a drop, the parts come from the application of the
   commit's own group (`CatalogLogTailer::recordRemovedParts`), so they include parts that other nodes committed just before it.
 - **`system.mutations`** (section 9.1): `parts_postpone_reasons` is filled, and the data of a snapshot has the finished mutations, so
-  that a node that starts from a snapshot keeps the history. Snapshots are written by `P1.17`, which has to serialize them.
+  that a node that starts from a snapshot keeps the history. `P1.17` serializes them.
 - **Other events of `system.part_log`.** `NewPart` has the committed name of a part whose bucket the node does not serve (before, the
   temporary one); `MutatePart` has the times of the mutation; the removal of applied patch parts is no longer logged as a
   merge, only as `RemovePart`. The entries of `P6.1` are gone from the allow-list: two tests pass, one asserts part names.
@@ -3162,7 +3204,6 @@ Status and evidence of each: plan section 7, "Decision record".
   disk so it can verify the OSD permission exception from physical part removal. With local metadata,
   the blob remover reports that exception after the SQL command commits the local metadata change.
 
-
 ### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
 
 - Sections 4.1, 4.2 and 4.4 are implemented: `ReadBufferFromRados` (sequential reads, seeks, right-bounded and
@@ -3605,7 +3646,6 @@ Gaps found while writing the project plan:
   security, quotas, backup, system tables, verification sections.
 - Phase plan: protocol P0 first; catalog on S3/MinIO with RADOS as a parallel track; merge nodes as a server role;
   mutation and `ALTER` fences in the merge-service phase; logical-range baseline before physical buckets.
-
 
 ### Changes in `P1R.8` (pool headroom and cancelled rollback, 2026-12-07)
 

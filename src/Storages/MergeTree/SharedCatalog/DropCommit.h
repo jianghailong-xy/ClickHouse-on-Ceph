@@ -147,7 +147,8 @@ public:
     /// `czxid` is below the `czxid` of the drop's header at `header_sequence`, so that the same data can be inserted
     /// again. Returns the number of hashes removed. GC issues the same write when it collects the covered parts, in
     /// case the issuer died first (work item `P1.15`): then `fence_ops` is its `GC-FENCE`, which leads every `multi`,
-    /// and a failure of the fence throws.
+    /// and a failure of the fence throws. If the header was truncated since (`P1.17`), the bound is the `mzxid` of the newer of
+    /// the range fence of the partition and the table fence.
     static size_t clearDeduplication(
         const ZooKeeperGetter & get_zookeeper,
         const CatalogTablePaths & paths,

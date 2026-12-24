@@ -1,0 +1,11 @@
+scmt_snapshot_between_write_and_publish: all rows, objects <= 7: 1
+scmt_m_snapshot_publish_before: all rows, objects <= 7: 1
+scmt_m_snapshot_publish_after: all rows, objects <= 7: 1
+scmt_m_snapshot_publish_late: all rows, objects <= 7: 1
+scmt_m_truncate_before: all rows, objects <= 7: 1
+scmt_m_truncate_after: all rows, objects <= 7: 1
+scmt_m_truncate_late: all rows, objects <= 7: 1
+scmt_m_log_delete_before: all rows, objects <= 7: 1
+scmt_m_log_delete_after: all rows, objects <= 7: 1
+scmt_m_log_delete_late: all rows, objects <= 7: 1
+0

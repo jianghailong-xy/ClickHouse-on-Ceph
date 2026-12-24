@@ -63,7 +63,7 @@ sit at every boundary:
 | `scmt_m_insert_before` | B | Commit not sent. | `retry` once; then client error; abandon. | sh |
 | `scmt_m_insert_after` | A | Commit applied, response lost. | Resolution 3.6 step 3: blobset `committed` → applied; the insert is acknowledged after the node applied its group; a retried client `INSERT` with insert dedup returns no duplicate rows. | sh |
 | `scmt_m_insert_late` | L | Commit lost, applied after the re-issued commit. | Step 2: the re-issued commit fails on the guard or succeeds first; the late copy fails on `set ... v0` of the blobset; exactly one group in the log. | int |
-| `scmt_m_insert_after_unresolvable` | A + log truncated | Blobset gone and log truncated past the applied position (3.6 step 5). | `UNKNOWN_STATUS_OF_INSERT`; the test forces truncation with `M-TRUNCATE` between. | int |
+| `scmt_m_insert_after_unresolvable` | A + log truncated | Blobset gone and log truncated past the applied position (3.6 step 5). | `UNKNOWN_STATUS_OF_INSERT`; the test forces truncation with `M-TRUNCATE` between. `P1.17`: `CatalogSnapshotGc.CommitOvertakenByASnapshotHasAnUnknownOutcome` does it with real GC rounds, for an insert and for a mutation, whose node loads the snapshot. | gtest |
 | `scmt_insert_before_ack` | P | Committed, own group not yet applied. | Acknowledged only after own group is applied (design §5.10). Kill here (X): data present after restart, client got an error or `UNKNOWN_STATUS_OF_INSERT`, never a silent loss. | int |
 | `scmt_insert_dedup_conflict` | `REGULAR` | The dedup node exists at commit. | `ZNODEEXISTS` on dedup → abandon, return the existing part's result (7.1 "On failure"). | sh |
 
@@ -133,7 +133,7 @@ Keeper write and the object delete of every step:
 | `scmt_gc_orphan_scan_between_list_and_recheck` | P | Step 4, a blob written after the listing. | `M-GC-ORPHAN-RECHECK` re-checks against `journals` and the blobset; `orphan_grace` and the fraction latch (`M-GC-LATCH`) hold. |
 | `scmt_gc_orphan_fraction_trip` | `REGULAR` | Many objects look orphaned (restored Keeper, section 14). | Latch is created, GC stops deleting; nothing deleted. |
 | `scmt_gc_zombie_leader` | P | GC leader loses its session, continues. | `GC-FENCE` (8.5, 11.6): all its writes fail; generation (`M-GC-GENERATION`) mismatches; no deletion by the old leader. |
-| `scmt_m_log_delete_after`, `scmt_m_truncate_after` | A | 10.2. | Re-read the pointer; `truncated_below ≤ applied + 1` (I-T1); a node below `truncated_below` stops serving and reloads the snapshot (10.6). |
+| `scmt_m_log_delete_after`, `scmt_m_truncate_after`, `scmt_m_log_delete_late`, `scmt_m_truncate_late`, `scmt_gc_before_truncate` | A, L, P | 10.2. | Re-read the pointer; `truncated_below ≤ applied + 1` (I-T1); a node below `truncated_below` stops serving and reloads the snapshot (10.6). `P1.17`: `06361_scmt_snapshot_faults` and `06363_scmt_snapshot_lagging_node`; a reader or a pin between the listing and the `set` in `CatalogSnapshotGc`. |
 
 Safety assertions for the whole group are those of design §10 invariants: no blob deleted while reachable or readable
 by a pinned reader; no reference to a `deleting` or `abandoned` blobset; no reader pinned below an acted-on horizon.
@@ -159,11 +159,11 @@ commit (atomic `REPLACE`).
 
 | Group | Failpoints | Assertion |
 |-------|------------|-----------|
-| Snapshots / truncation | `scmt_m_snapshot_publish_before/after/late`, `scmt_snapshot_between_write_and_publish` (X) | Orphan snapshot object is collected; pointer is the guard; concurrent publishers: one wins. |
+| Snapshots / truncation | `scmt_m_snapshot_publish_before/after/late`, `scmt_snapshot_between_write_and_publish` (X), `scmt_gc_snapshot_every_commit` (`REGULAR`: the threshold is 1) | Orphan snapshot object is collected; pointer is the guard; concurrent publishers: one wins. `P1.17`: `06361_scmt_snapshot_faults`, gtests `CatalogSnapshotGc`. |
 | Readers | `scmt_m_reader_register_before/after`, `scmt_m_reader_update_after`, `scmt_reader_node_vanished` (P: the reader node is removed while the node tails the log) | Registration retried until pinned; a vanished reader node leads the node to re-register or stop serving (10.6), never to read below the horizon. |
 | Node registry | `scmt_m_node_start_after`, `scmt_m_node_heartbeat_after`, `scmt_node_zombie` (P: heartbeat paused past session expiry, then resumed) | Process ID in the node decides applied/taken over (3.7, 11.1); zombie stops all catalog work. |
 | Leaders | `scmt_m_leader_candidate_after`, `scmt_leader_paused_after_win` (P), `scmt_m_assign_after`, `scmt_m_claim_after`, `scmt_m_cancel_after`, `scmt_m_reassign_after` | Duplicate candidates removed; a paused ex-leader's writes fail on its fence; duplicate assignments are harmless (one consuming commit wins). `P2.9` runs `_before` and `_after` of the writes of the merge queue: `06331_scmt_merge_queue_keeper_faults`, and with `M-REASSIGN` in `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`. |
-| Table lifecycle | `scmt_m_table_create_after`, `scmt_m_table_drop_after`, `scmt_m_table_undrop_after`, `scmt_table_purge_between_steps` (X; `REGULAR`, so that a test holds its own table in `purging` whatever other catalogs the server purges), `scmt_m_bootstrap_after`, `scmt_m_bucket_map_after` | Read-and-resolve per 3.7; purge resumes; readers of a table being purged stop (10.6, N6). |
+| Table lifecycle | `scmt_m_table_create_after`, `scmt_m_table_drop_after`, `scmt_m_table_undrop_after`, `scmt_table_purge_between_steps` (X; `REGULAR`, so that a test holds its own table in `purging` whatever other catalogs the server purges), `scmt_table_purge_after_log_removed` and `scmt_table_purge_before_snapshots_removed` (X; `06362_scmt_snapshot_purge`), `scmt_m_bootstrap_after`, `scmt_m_bucket_map_after` | Read-and-resolve per 3.7; purge resumes; readers of a table being purged stop (10.6, N6). |
 | Dedup | `scmt_m_dedup_cleanup_after`, `scmt_m_dedup_clear_after` | Cleanup of a node that a lost commit later wants: step 2 of 3.6's exception holds (every reaction ends in a commit of the same blobset or `M-ABANDON-OWN`). |
 
 ## 4. Keeper-level fault paths {#keeper-faults}

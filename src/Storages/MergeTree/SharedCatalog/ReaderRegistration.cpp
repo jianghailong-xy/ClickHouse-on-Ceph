@@ -18,6 +18,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
+    extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_ZOOKEEPER;
@@ -30,6 +31,8 @@ namespace FailPoints
     extern const char scmt_node_start_before_snapshot_read[];
     extern const char scmt_reader_node_vanished[];
     extern const char scmt_gc_after_listing_readers[];
+    extern const char scmt_gc_before_truncate[];
+    extern const char scmt_m_truncate_late[];
     extern const char scmt_gc_before_horizon_advance[];
 }
 }
@@ -462,6 +465,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
     /// and truncates the log while the node is between its decision to register and its reads.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_node_start_before_snapshot_read);
 
+    bool loading_snapshot = false;
     try
     {
         /// A registration of a node that was truncated while its reader node existed (protocol section 10.6) removes
@@ -507,7 +511,29 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
                     throw Exception(ErrorCodes::NOT_IMPLEMENTED,
                         "Reader registration of `{}` needs snapshot {} at position {}, but no snapshot loader is configured",
                         paths.root, pointer.root, pointer.position);
-                loaded = snapshot_loader(pointer);
+                try
+                {
+                    loading_snapshot = true;
+                    loaded = snapshot_loader(pointer);
+                    loading_snapshot = false;
+                }
+                catch (const Exception & e)
+                {
+                    if (e.code() != ErrorCodes::FILE_DOESNT_EXIST)
+                        throw;
+                    /// GC published `snapshot_retention` snapshots while the node loaded this one: load the latest one.
+                    zk->sync(paths.snapshot());
+                    String current_data;
+                    if (!zk->tryGet(paths.snapshot(), current_data))
+                        return stop_table("`snapshot` is missing (the table is being purged)");
+                    if (CatalogSnapshotPointer::parse(current_data).root == pointer.root)
+                        throw;
+                    LOG_INFO(log, "The snapshot `{}` of `{}` was deleted while it was loaded: loading the latest one", pointer.root, paths.root);
+                    std::lock_guard lock(mutex);
+                    ++counters.conflicts;
+                    ++consecutive_failures;
+                    return ReaderRegisterResult::Conflict;
+                }
                 if (loaded.position() != std::optional<UInt64>(pointer.position))
                     throw Exception(ErrorCodes::LOGICAL_ERROR,
                         "Snapshot {} of `{}` loaded at position {}, expected {}",
@@ -631,7 +657,14 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
     }
     catch (const Exception & e)
     {
-        if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
+        if (loading_snapshot)
+        {
+            /// Not a record of the catalog, whose bytes in Keeper are final: the object may be readable later, or GC may publish
+            /// another snapshot. The node does not serve without a registration, and the next attempt loads the latest one.
+            std::lock_guard lock(mutex);
+            ++consecutive_failures;
+        }
+        else if (e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION || e.code() == ErrorCodes::CORRUPTED_DATA)
             stop_table(fmt::format("unreadable catalog record: {}", e.message()));
         throw;
     }
@@ -1399,6 +1432,34 @@ MapWithMemoryTracking<String, CatalogReaderRecord> listReaders(ZooKeeperWithFaul
     return result;
 }
 
+namespace
+{
+
+/// The pinned positions of the operations `T/ops/*` that pin (protocol sections 10.2, 10.5).
+VectorWithMemoryTracking<UInt64> listOperationPins(
+    ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, const OpPinParser & op_pin_parser)
+{
+    VectorWithMemoryTracking<UInt64> op_pins;
+    Strings ops_children;
+    const auto ops_code = zk.tryGetChildren(paths.ops(), ops_children);
+    if (ops_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(ops_code, paths.ops());
+    if (!ops_children.empty() && !op_pin_parser)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "GC of `{}` cannot evaluate the pins of {} multi-step operations", paths.root, ops_children.size());
+    for (const auto & op_id : ops_children)
+    {
+        String data;
+        if (!zk.tryGet(paths.op(op_id), data))
+            continue;
+        if (auto pin = op_pin_parser(op_id, data))
+            op_pins.push_back(*pin);
+    }
+    return op_pins;
+}
+
+}
+
 UInt64 computeGcHorizon(
     const MapWithMemoryTracking<String, CatalogReaderRecord> & readers,
     const VectorWithMemoryTracking<UInt64> & op_pins,
@@ -1436,26 +1497,7 @@ HorizonAdvanceResult advanceGcHorizon(
 
     const auto readers = listReaders(zk, paths);
 
-    VectorWithMemoryTracking<UInt64> op_pins;
-    Strings ops_children;
-    const auto ops_code = zk.tryGetChildren(paths.ops(), ops_children);
-    if (ops_code != Coordination::Error::ZOK)
-        throw zkutil::KeeperException::fromPath(ops_code, paths.ops());
-    if (!ops_children.empty())
-    {
-        if (!op_pin_parser)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-                "GC of `{}` cannot evaluate the pins of {} multi-step operations; the horizon is not advanced",
-                paths.root, ops_children.size());
-        for (const auto & op_id : ops_children)
-        {
-            String data;
-            if (!zk.tryGet(paths.op(op_id), data))
-                continue;
-            if (auto pin = op_pin_parser(op_id, data))
-                op_pins.push_back(*pin);
-        }
-    }
+    const auto op_pins = listOperationPins(zk, paths, op_pin_parser);
 
     /// Adversary "GC lists readers before a reader registered" (design section 10).
     FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_after_listing_readers);
@@ -1525,6 +1567,98 @@ HorizonAdvanceResult advanceGcHorizon(
     }
     /// A failed `GC-FENCE`: this GC leader is fenced out; anything else is unexpected.
     throw zkutil::KeeperException::fromPath(responses[failed]->error, ops[failed]->getPath());
+}
+
+LogTruncationResult truncateCatalogLog(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const TruncationLimiter & limit,
+    const Coordination::Requests & fence_ops,
+    const OpPinParser & op_pin_parser,
+    LoggerPtr log)
+{
+    LogTruncationResult result;
+
+    /// The pointer before the lists: a reader or operation that registers after this read moves its version `w`.
+    zk.sync(paths.snapshot());
+    Coordination::Stat snapshot_stat;
+    auto pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot(), &snapshot_stat));
+    result.truncated_below = pointer.truncated_below;
+    if (pointer.position <= pointer.truncated_below)
+        return result;
+
+    UInt64 bound = pointer.position;
+    for (const auto & [_, record] : listReaders(zk, paths))
+        bound = std::min(bound, record.positions.applied);
+    for (const auto pin : listOperationPins(zk, paths, op_pin_parser))
+        bound = std::min(bound, pin);
+
+    /// Adversary "a reader registers while GC computes the truncation" (fault-injection test plan, section 7).
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_before_truncate);
+
+    if (bound > pointer.truncated_below && limit)
+        bound = std::min(bound, limit(bound));
+    /// A reader may have applied `truncated_below - 1` only (I-T1); then there is nothing to truncate.
+    if (bound <= pointer.truncated_below)
+        return result;
+
+    pointer.truncated_below = bound;
+    Coordination::Requests ops = fence_ops;
+    ops.emplace_back(zkutil::makeSetRequest(paths.snapshot(), pointer.serialize(), snapshot_stat.version));
+
+    /// `scmt_m_truncate_late` (fault-injection test plan, section 3.2): Keeper applies a lost copy of the `multi` after this one.
+    bool send_late_copy = false;
+    fiu_do_on(FailPoints::scmt_m_truncate_late, { send_late_copy = true; });
+
+    Coordination::Responses responses;
+    Coordination::Error code = Coordination::Error::ZOK;
+    try
+    {
+        code = catalogTryMulti(CatalogWriteId::MTruncate, zk, ops, responses);
+    }
+    catch (const zkutil::KeeperException & e)
+    {
+        if (!Coordination::isHardwareError(e.code))
+            throw;
+        /// Unknown outcome (protocol section 3.7): our values in the pointer mean applied. With the session gone nothing is
+        /// deleted now: the next round reads what the pointer says.
+        result.status = LogTruncationResult::Status::Unknown;
+        if (zk.expired())
+            return result;
+        try
+        {
+            zk.sync(paths.snapshot());
+            if (CatalogSnapshotPointer::parse(zk.get(paths.snapshot())) != pointer)
+            {
+                result.status = LogTruncationResult::Status::Conflict;
+                return result;
+            }
+        }
+        catch (const zkutil::KeeperException & reread_error)
+        {
+            if (!Coordination::isHardwareError(reread_error.code))
+                throw;
+            return result;
+        }
+    }
+
+    if (code != Coordination::Error::ZOK)
+    {
+        const size_t failed = zkutil::getFailedOpIndex(code, responses);
+        /// A registration, an operation pin or a publication in between: recompute.
+        if (failed == fence_ops.size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
+        {
+            result.status = LogTruncationResult::Status::Conflict;
+            return result;
+        }
+        throw zkutil::KeeperException::fromPath(responses[failed]->error, ops[failed]->getPath());
+    }
+
+    if (send_late_copy)
+        sendLateCopy(CatalogWriteId::MTruncate, zk, ops, UUIDHelpers::Nil, log);
+    result.status = LogTruncationResult::Status::Truncated;
+    result.truncated_below = bound;
+    return result;
 }
 
 }

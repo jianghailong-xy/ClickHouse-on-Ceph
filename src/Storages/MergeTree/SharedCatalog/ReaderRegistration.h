@@ -506,4 +506,38 @@ HorizonAdvanceResult advanceGcHorizon(
     const Coordination::Requests & fence_ops = {},
     const OpPinParser & op_pin_parser = {});
 
+/// The outcome of one `M-TRUNCATE` attempt.
+struct LogTruncationResult
+{
+    enum class Status : UInt8
+    {
+        /// `truncated_below` was raised; the entries below it may be deleted.
+        Truncated = 0,
+        /// Nothing to truncate, nothing written.
+        Unchanged = 1,
+        /// `ZBADVERSION` on `T/snapshot`: a registration, an operation pin or a publication in between; recompute.
+        Conflict = 2,
+        /// The outcome is not known: nothing is deleted before a later round reads the pointer.
+        Unknown = 3,
+    };
+
+    Status status = Status::Unchanged;
+    /// `truncated_below` as the pointer is known to have it.
+    UInt64 truncated_below = 0;
+};
+
+/// Returns a position at most `bound` that the truncation may reach: what GC needs of the log for itself.
+using TruncationLimiter = std::function<UInt64(UInt64 bound)>;
+
+/// `M-TRUNCATE` (protocol section 10.2): reads `T/snapshot` (`S`, `T`, version `w`), `sync`, lists readers and operations;
+/// `T' = min(S, applied of every reader, pinned of every operation that is not abandoned)`, lowered by `limit`; if `T' > T`,
+/// one `multi` of `fence_ops` (the caller's `GC-FENCE`) and `set T/snapshot v<w> {S, truncated_below: T'}`.
+LogTruncationResult truncateCatalogLog(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const TruncationLimiter & limit,
+    const Coordination::Requests & fence_ops,
+    const OpPinParser & op_pin_parser,
+    LoggerPtr log);
+
 }

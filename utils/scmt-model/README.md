@@ -1140,7 +1140,7 @@ Every Keeper write of the catalog goes through `CatalogKeeper.h` (`catalogTryMul
 (`src/Storages/MergeTree/SharedCatalog/CatalogWriteId.h`). The tables below have every `CatalogWriteId`, where it is issued
 (files in `src/Storages/MergeTree/SharedCatalog/` unless a path is given), and the action of `SCMT.tla` that applies its
 operation list, with the fragment that builds the list in parentheses. "Backup" means that `SCMTBackup.tla` models the
-write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-24.
+write too; section 9.8 of the specification has those actions. The three tables were made from the code on 2026-12-24, and the rows of `P1.17` on 2026-12-25.
 
 Commits. A client of the model sends the operation list (`StartPlain`, `StartBlob`, `StartMerge`, `WorkerCommit`), Keeper
 applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reissue` are the unknown outcome:
@@ -1176,8 +1176,10 @@ Garbage collection, operations, and readers:
 | `M-GC-RELEASED` | `collectReleased` | `GCReleased`; backup | `op_attach`, `backup` |
 | `M-GC-OP-ABANDON`, `M-GC-OP-CLEANUP` | `collectOperation`, `cleanupOperation` | `GCOpAbandon`, `GCOpCleanup`; backup | `op_attach`, `backup`, `bk_delete` |
 | `M-HORIZON-ADVANCE` | `advanceGcHorizon` (`ReaderRegistration.cpp`) | `GCHzList`, `GCHzWrite` | `reader`, `trunc` |
-| `M-LOG-DELETE` | `GarbageCollector::purgeTable` (only for a purged table) | `PurgeLog`; `GCLogDelete` for a live table | `lifecycle`, `trunc` |
-| `M-TABLE-PURGE` | `purgeTable`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
+| `M-SNAPSHOT-PUBLISH` | `GarbageCollector::publishSnapshot` | `GCSnapshot`; `PurgeLog` for a purged table | `trunc`, `op_trunc`, `reader`; `lifecycle` |
+| `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2` |
+| `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
+| `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
 | `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`; backup | `op_*`, `purge_shared` |
 | `M-OP-START` | `doStart` | `OpCopyStart`, `OpRestoreStart`; backup | `op_copy`, `backup` |
 | `M-OP-REF` | `reference` | `OpRefBatch`; backup | `op_*` |
@@ -1211,11 +1213,26 @@ Nodes, leaders, assignments, and tables:
 | `M-BUCKET-MAP` | `commitBucketMap` | `StartPlain` (`BmapOps`) | `bucket_map` |
 | `M-BUCKET-MAP-SHARED-CREATE` | `ensureSharedBucketMap` (`BucketMap.cpp`) | not modelled: two single `create`s, no `multi`. `ZNODEEXISTS` means done, the node is never removed, and whoever creates it writes the same map for the same number of buckets | |
 
-Five writes have a `CatalogWriteId` but no code yet. The model has them:
+The writes of snapshots and truncation (`P1.17`) were compared with these actions on 2026-12-25. The operation lists are the
+same: the fence, then `set T/snapshot` with the version read (`GCSnapshot` keeps `truncated_below`, `GCTruncWrite` keeps the
+position); the fence, then the removals. Four differences need no change of the model:
+
+- The code publishes the position that GC applied, which can be below the tip; the model publishes the tip. A commit writes
+  neither `T/snapshot` nor what GC reads for it, so a publication below the tip is a publication at the tip followed by the
+  commits.
+- `GCSnapshot` reads the pointer and writes it in one step, and a failure of the `set` is a violation. In the code a registration
+  or a pin can come in between; it reads the pointer again and issues the `set` with the new version. Only the last try applies.
+- `truncateCatalogLog` may choose a lower `T'` than the bound (`old_parts_lifetime`), and GC deletes entries below any
+  `truncated_below` that the pointer has, also of an earlier leader. Both only make `ldel` lag behind the pointer, as it does in the
+  model between `GCTruncWrite` and `GCLogDelete`.
+- `PurgeLog` is one step. The code publishes, deletes the entries in batches, and removes `T/log`, which fails while a lagging node's
+  entry is left (`ZNOTEMPTY`); then it applies that entry and publishes again. An entry is deleted only after a snapshot at or after
+  it was published, so a purge that stops in between leaves each part in the snapshot, in the log, or under `T/parts`.
+
+Three writes have a `CatalogWriteId` but no code yet. The model has them:
 
 | Write | Model | Plan item |
 |-------|-------|-----------|
-| `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE` | `GCSnapshot`; `GCTruncList`, `GCTruncWrite` | `P1.17` |
 | `M-GC-LATCH`, `M-GC-ORPHAN-RECHECK` | `GCRoundStart` (`LatchOps`); `GCOrphanList`, `GCOrphanCheck`, `GCOrphanDelete` | `P1.16` |
 | `M-DEDUP-CLEANUP` | `GCDedupCleanup` | `P1.10` |
 
@@ -1228,7 +1245,13 @@ the parent of the shared maps. Two more are only sent by failpoints of tests (`I
 The late copy of a `multi` (K12) is the adversary `ConnLoss` of the model. In the implementation, the failpoints
 `scmt_m_<write>_late` of `merge`, `patch`, `drop_range`, `part_drop`, `detach`, `drop_detached`, `attach_detached`, `mutation`,
 `alter`, `restore_attach`, `attach_copy`, `op_commit_attach`, and `op_commit_replace` hold back the first `multi` of the commit and send it after the outcome was resolved. A late copy that applies is a
-`LOGICAL_ERROR`, the counterpart of `InvExactlyOnce`.
+`LOGICAL_ERROR`, the counterpart of `InvExactlyOnce`. `scmt_m_snapshot_publish_late`, `scmt_m_truncate_late` and `scmt_m_log_delete_late`
+do the same for the writes of GC on `T/snapshot` and `T/log`.
+
+`Resolve` decides an unknown outcome by the whole log, as if no entry was ever deleted. In the code, a node that loads a snapshot
+after the log was truncated past it does not see the groups in between. `CatalogLogTailer::lookupRegisteredCommit` then raises an
+unknown outcome for the commits that were registered before (specification section 3.6, step 5), and never answers "not applied",
+which would let the client issue the commit again: the client of the model that stops without an answer.
 
 The model's `M-NODE-START` is one step, so its lost response is not represented: the code resolves it by the process
 ID, which is new at every start, and a late application fails on the version or on the existence of the record.

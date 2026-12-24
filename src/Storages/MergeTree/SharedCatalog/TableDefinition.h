@@ -11,6 +11,8 @@
 namespace DB
 {
 class ASTCreateQuery;
+class IDisk;
+using DiskPtr = std::shared_ptr<IDisk>;
 }
 
 namespace DB::SharedCatalog
@@ -51,6 +53,11 @@ namespace TableDefinition
 
     /// The full statement of `stub`: a copy of it, expanded with `definition` (`expandStub`).
     ASTPtr compose(const ASTCreateQuery & stub, const String & definition);
+
+    /// The disk of the table with `definition`, chosen as the table chooses it (its `disk` or `storage_policy`, or the default of
+    /// the `merge_tree` section of the server). GC finds the snapshots of a table with it, on a node that may not have the
+    /// table (`P1.17`). A custom disk of the definition that the node does not have yet is created.
+    DiskPtr disk(const String & definition, const ContextPtr & context);
 }
 
 /// The table metadata text of the catalog: `T/metadata`, and the metadata of the `CREATE_TABLE` group (protocol section
@@ -69,6 +76,8 @@ struct CatalogTableMetadataText
     static String serializeRecord(const String & text);
     /// Throws `CORRUPTED_DATA` if the text has no columns.
     static CatalogTableMetadataText parse(const String & text);
+    /// Parses the content of the node `T/metadata`.
+    static CatalogTableMetadataText parseRecord(const String & data);
 };
 
 /// The node's local metadata cache (design section 5.12): a non-authoritative copy of the definition of every
