@@ -42,7 +42,9 @@ function q()
 # A statement that failed before the failpoint never pauses at it.
 function wait_pause()
 {
-    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $1 PAUSE" || echo "$1 is not reached"
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $1 PAUSE" && return
+    echo "$1 is not reached"
+    exit 1
 }
 
 function triggered()
