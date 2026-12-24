@@ -1,0 +1,111 @@
+# shellcheck shell=bash
+# A `SharedCatalogMergeTree` catalog of its own, for a test that latches GC: the root in Keeper is not the one of the server, and
+# the only node is `clickhouse-local`. Every call of `node` is a new process on the same data directory, with the GC settings of
+# the last call of `gc_config`. The test sources it after `shell_config.sh`.
+
+catalog_root="/clickhouse/${CLICKHOUSE_TEST_UNIQUE_NAME}"
+sessions_root="${catalog_root}_sessions"
+disk_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_blobs/"
+disk_definition="disk = disk(name = '${CLICKHOUSE_TEST_UNIQUE_NAME}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${disk_path}')"
+node_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_node"
+backup_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_objects"
+rm -rf "$disk_path" "$node_dir" "$backup_dir"
+mkdir -p "$node_dir" "$backup_dir"
+# An absolute path, because the objects are copied from inside the directory of the disk.
+backup_dir=$(cd "$backup_dir" && pwd)
+
+keeper_host=$($CLICKHOUSE_CLIENT -q "SELECT host FROM system.zookeeper_connection WHERE name = 'default'")
+keeper_port=$($CLICKHOUSE_CLIENT -q "SELECT port FROM system.zookeeper_connection WHERE name = 'default'")
+# The test configuration enables Keeper authentication at random, see `05999_scmt_gc_leader_fence_and_failpoints.sh`.
+keeper_identity=""
+env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
+keeper_client=(${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port")
+[ -n "$keeper_identity" ] && keeper_client+=(--identity "$keeper_identity")
+identity_xml=""
+[ -n "$keeper_identity" ] && identity_xml="<identity>${keeper_identity}</identity>"
+
+function keeper()
+{
+    "${keeper_client[@]}" -q "$1"
+}
+
+function drop_catalog()
+{
+    keeper "rmr '${catalog_root}'" > /dev/null 2>&1 ||:
+    keeper "rmr '${sessions_root}'" > /dev/null 2>&1 ||:
+    rm -rf "$disk_path" "$node_dir" "$backup_dir"
+}
+
+# `$1`: settings of `shared_catalog.gc`, for example `<orphan_grace_ms>0</orphan_grace_ms>`.
+function gc_config()
+{
+    cat > "$node_dir/config.xml" <<XML
+<clickhouse>
+    <zookeeper>
+        <node>
+            <host>${keeper_host}</host>
+            <port>${keeper_port}</port>
+        </node>
+        ${identity_xml}
+        <!-- Every \`clickhouse-local\` has the same server UUID, which names the session. -->
+        <sessions_path>${sessions_root}</sessions_path>
+    </zookeeper>
+    <shared_catalog>
+        <root>${catalog_root}</root>
+        <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}</node_id>
+        <gc_leader_eligible>true</gc_leader_eligible>
+        <gc>
+            <interval_ms>0</interval_ms>
+            <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+            <drop_delay_sec>0</drop_delay_sec>
+            <orphan_scan_interval_ms>1</orphan_scan_interval_ms>
+            <orphan_max_fraction>1</orphan_max_fraction>
+            $1
+        </gc>
+    </shared_catalog>
+    <custom_local_disks_base_directory>${CLICKHOUSE_DISKS_FILES}</custom_local_disks_base_directory>
+</clickhouse>
+XML
+}
+
+# The catalog node of the process lives as long as a table uses it. A query that needs it over several statements, as GC and
+# `system.scmt_gc` do, starts with `$load_table`: tables are loaded in the background.
+load_table="SELECT * FROM d.t FORMAT Null;"
+
+function node()
+{
+    ${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_dir/data" --log-level=fatal \
+        --async_insert=0 --max_insert_threads=1 --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 \
+        --database_atomic_wait_for_drop_and_detach_synchronously=1 -q "$1"
+}
+
+function list_blobsets()
+{
+    keeper "ls '${catalog_root}/blobsets'" | tr ' ' '\n' | grep . | sort
+}
+
+# Runs the insert `$1` of one part, and sets `new_blobset` to its blobset.
+function insert_part()
+{
+    local before
+    before=$(list_blobsets)
+    node "$1"
+    new_blobset=$(comm -13 <(echo "$before") <(list_blobsets))
+}
+
+function objects_of()
+{
+    find "$disk_path" -type f -path "*$1*" | wc -l
+}
+
+# Keeps a copy of the objects of `$1`, and brings them back later: as if a writer that GC declared dead went on after GC had
+# deleted its blobset.
+function save_objects()
+{
+    (cd "$disk_path" && find . -type f -path "*$1*" -print0 | xargs -0 cp --parents -t "$backup_dir")
+}
+
+function bring_back_objects()
+{
+    (cd "$backup_dir" && find . -type f -path "*$1*" -print0 | xargs -0 cp --parents -t "$disk_path")
+}

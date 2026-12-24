@@ -85,6 +85,6 @@ for i in 1 2 3; do q "DROP TABLE scmt_purge_$i"; done
 echo "catalogs left: $(gc_until "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND has(${uuids}, name)" 0)"
 q "SELECT count() FROM system.fail_points WHERE enabled AND name IN ('${failpoints//[[:space:]]/\', \'}')"
 echo "blobsets left: $(gc_until "SELECT count() FROM system.scmt_blobsets WHERE has(${uuids}, toString(\`table\`))" 0)"
-# The local metadata of the dropped tables is not an object.
-echo "objects left: $(find "$disk_path" -type f | wc -l)"
+# The local metadata of the dropped tables is not an object, and GC keeps its state and the records of what it deleted.
+echo "objects left: $(find "$disk_path" -type f ! -path "*/scmt/meta/gc_state/*" ! -path "*/scmt/meta/tombstones/*" ! -path "*/scmt/meta/orphans/*" | wc -l)"
 rm -rf "$disk_path"

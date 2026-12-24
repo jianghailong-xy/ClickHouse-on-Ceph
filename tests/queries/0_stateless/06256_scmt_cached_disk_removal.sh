@@ -68,5 +68,6 @@ for _ in $(seq 1 300); do
 done
 echo "blobset_gone=${blobset_gone}"
 
-files_after=$(find "$blob_path" -type f | wc -l)
+# GC keeps its state and the records of what it deleted in the meta store.
+files_after=$(find "$blob_path" -type f ! -path "*/scmt/meta/gc_state/*" ! -path "*/scmt/meta/tombstones/*" ! -path "*/scmt/meta/orphans/*" | wc -l)
 echo "files_after=${files_after}"
