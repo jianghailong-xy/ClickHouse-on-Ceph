@@ -46,6 +46,9 @@ namespace MergeTreeSetting
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
+    extern const int NOT_ENOUGH_SPACE;
+    extern const int SUPPORT_IS_DISABLED;
+    extern const int UNIQUE_KEY_DENSE_INDEX_UNREADABLE;
     extern const int UNKNOWN_PART_TYPE;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int CANNOT_ALLOCATE_MEMORY;
@@ -80,6 +83,14 @@ bool isNotEnoughMemoryErrorCode(int code)
         || code == ErrorCodes::CANNOT_ALLOCATE_MEMORY
         || code == ErrorCodes::CANNOT_MUNMAP
         || code == ErrorCodes::CANNOT_MREMAP;
+}
+
+bool isDestinationSideError(const Exception & e)
+{
+    if (const auto * errno_exception = dynamic_cast<const ErrnoException *>(&e))
+        return errno_exception->getErrno() != ENOENT;
+    return e.code() == ErrorCodes::NOT_ENOUGH_SPACE || e.code() == ErrorCodes::SUPPORT_IS_DISABLED
+        || e.code() == ErrorCodes::UNIQUE_KEY_DENSE_INDEX_UNREADABLE;
 }
 
 bool isRetryableException(std::exception_ptr exception_ptr)
