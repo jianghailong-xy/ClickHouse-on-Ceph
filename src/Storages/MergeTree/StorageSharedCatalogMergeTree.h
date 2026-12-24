@@ -137,6 +137,12 @@ public:
     void startup() override;
     void shutdown(bool is_drop) override;
 
+    /// Activates the table for a query that finds it not activated, unless an activation failed already; throws the
+    /// retryable `SCMT_TABLE_NOT_SERVED` if the table is not activated then.
+    void activateForQuery() const;
+    /// An activated table has registered its owner in the catalog and does not do it again.
+    bool isActivated() const { return activated.load(std::memory_order_acquire); }
+
     void read(
         QueryPlan & query_plan,
         const Names & column_names,
@@ -325,9 +331,6 @@ private:
     bool tryActivateUnlocked();
     bool tryActivate();
     void runActivationTask();
-    /// Activates the table for a query that finds it not activated, unless an activation failed already; throws the
-    /// retryable `SCMT_TABLE_NOT_SERVED` if the table is not activated then.
-    void activateForQuery() const;
     /// Starts the applier, builds the working set and registers the node as a reader of the table. Keeper may fail here:
     /// the applier, the working set task and the registry thread catch up later.
     void startServing();

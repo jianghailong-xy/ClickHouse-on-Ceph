@@ -1909,10 +1909,10 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         LOG_TEST(log, "Existing table {}", name);
 
         UUID local_replicated_id = UUIDHelpers::Nil;
-        if (existing_tables_it->table()->supportsReplication()
-            /// Checked before the next one, which loads a deferred table: the definition of this one may not be known on the
-            /// node, and the recovery does not need it.
-            || isSharedCatalogTable(existing_tables_it->table())
+        /// The first check loads no table, unlike the next ones: the definition of a `SharedCatalogMergeTree` table may not
+        /// be known on the node, and the recovery does not need it.
+        if (isSharedCatalogTable(existing_tables_it->table())
+            || existing_tables_it->table()->supportsReplication()
             || castStorage<StorageKeeperMap>(resolveStorageProxyLoading(existing_tables_it->table()), DeferredTable::Skip))
         {
             /// Check if replicated tables have the same UUID

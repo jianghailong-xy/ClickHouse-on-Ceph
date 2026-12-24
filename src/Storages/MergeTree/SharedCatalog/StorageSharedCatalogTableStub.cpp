@@ -32,9 +32,8 @@ namespace ErrorCodes
 
 StorageSharedCatalogTableStub::StorageSharedCatalogTableStub(
     const StorageID & table_id_, String engine_name_, CreateTable create_table_, ContextPtr context_)
-    : StorageTableProxy(table_id_)
+    : StorageTableProxy(table_id_, std::move(engine_name_))
     , WithContext(context_->getGlobalContext())
-    , engine_name(std::move(engine_name_))
     , create_table(std::move(create_table_))
     , log(getLogger("StorageSharedCatalogTableStub (" + table_id_.getNameForLogs() + ")"))
 {
@@ -176,19 +175,24 @@ void StorageSharedCatalogTableStub::undropInCatalog() const
 
 bool isSharedCatalogTable(const StoragePtr & table)
 {
-    return dynamic_cast<const StorageSharedCatalogTableStub *>(table.get())
-        || castStorage<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip);
+    if (const auto * stand_in = dynamic_cast<const StorageTableProxy *>(table.get()))
+        return SharedCatalog::TableDefinition::isSharedCatalogEngine(stand_in->getEngineName());
+    /// No other proxy has such a table behind it.
+    return dynamic_cast<const StorageSharedCatalogMergeTree *>(table.get()) != nullptr;
 }
 
 void rejectOnClusterForSharedCatalogTable(const StoragePtr & table, const String & cluster, const ContextPtr & context)
 {
     const bool on_cluster
         = !cluster.empty() || (context->isDDLOrOnClusterInternal() && !context->getClientInfo().is_replicated_database_internal);
-    if (on_cluster && table && isSharedCatalogTable(table))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "`ON CLUSTER` is not supported for an `ALTER`, `DELETE` or `UPDATE` of table {} with the engine {}: the change is committed to the "
-            "shared catalog of the table and is in effect on every node already. Run the query on one node without `ON CLUSTER`",
-            table->getStorageID().getNameForLogs(), table->getName());
+    if (!on_cluster || !isSharedCatalogTable(table))
+        return;
+    /// `getName` of a table that is not loaded yet is not its engine.
+    const auto * stand_in = dynamic_cast<const StorageTableProxy *>(table.get());
+    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+        "`ON CLUSTER` is not supported for an `ALTER`, `DELETE` or `UPDATE` of table {} with the engine {}: the change is committed to the "
+        "shared catalog of the table and is in effect on every node already. Run the query on one node without `ON CLUSTER`",
+        table->getStorageID().getNameForLogs(), stand_in ? stand_in->getEngineName() : table->getName());
 }
 
 }
