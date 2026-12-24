@@ -253,15 +253,24 @@ void AlterConversions::addMutationCommand(const MutationCommand & command, const
         /// record the drop under A, and erase the mapping of A to B.
         auto dropped_column_name = command.column_name;
         auto it = std::ranges::find(rename_map, command.column_name, &RenamePair::rename_to);
+        bool drops_readded_column = false;
         if (it != rename_map.end())
         {
             dropped_column_name = it->rename_from;
             rename_map.erase(it);
         }
+        else if (std::ranges::any_of(rename_map, [&](const auto & entry)
+                 { return entry.rename_from == command.column_name && entry.rename_to != command.column_name; }))
+        {
+            /// The source column has already been renamed away. This command drops or clears a new column that
+            /// reuses its old name, not the source column that a surviving rename still reads.
+            drops_readded_column = true;
+        }
 
         /// The reader returns the replacement column's defaults instead of the stored values.
         value_updated_columns.insert(dropped_column_name);
-        dropped_columns.emplace(std::move(dropped_column_name));
+        if (!drops_readded_column)
+            dropped_columns.emplace(std::move(dropped_column_name));
     }
     else if (command.type == READ_COLUMN)
     {
