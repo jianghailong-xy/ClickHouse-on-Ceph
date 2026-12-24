@@ -1278,6 +1278,9 @@ otherwise the statement fails with `SCMT_OPERATION_ABANDONED`.
 The final commit is one `multi` for all parts, so that `REPLACE PARTITION` is atomic (design §5.7). Its size is about
 three operations per part and one more for each reused blobset; section 14 asks `P0.9` to measure it.
 
+A server serves the tables of one Keeper cluster (design §6), so no statement names tables on two of them. The copy
+below is implemented and tested, but SQL reaches it only with the failpoint `scmt_attach_from_another_cluster`.
+
 `M-ATTACH-COPY`: when the source and the target are on different Keeper clusters (design §5.6, "Sharing scope"), one
 `multi` cannot span both. The pinning operation holds the source on its own cluster. On the target's cluster the owner
 creates a `copy` operation record `T_t/ops/<o'>` (`M-OP-START`), copies the data into a new blobset `b'` there, and
@@ -1610,7 +1613,7 @@ Compared with the commit path (12 operations for a one-part insert, section 12.3
 Keeper memory is unchanged (the nodes exist anyway). The provisional default `Δ` of `P0.7` was 30 s. `P0.9` measures the Keeper operations
 capacity with the synthetic workload and sets the rule used to choose `Δ`: reader updates must stay below 10% of the
 measured sustained write capacity at the target (`N`, `T`); if the 10,000-table row exceeds it, the default becomes
-60 s, and beyond that the tables are assigned to several Keeper clusters (design §6, risk R3). The effect of `Δ` on
+60 s, and beyond that the tables need separate installations, each with its own Keeper cluster (design §6, risk R3). The effect of `Δ` on
 the system is bounded: log truncation and horizon advance lag by at most `Δ`, small against `old_parts_lifetime`.
 
 **Numbers from `P0.9`** (2026-12-01, `design/keeper-capacity/report.md`). One Keeper server, `force_sync` on, 90 s of
@@ -1625,7 +1628,7 @@ The 10,000-table row at `Δ` = 30 s (3,333 operations per second) needs a capaci
 at that state, so by the rule **the default `Δ` is 60 s**. At 60 s (1,667 operations per second, needing 16,700) the
 row passes against the reader-only capacity and fails against the commit and mixed loads. The host was heavily shared,
 so these are not capacity limits: `P1.25` re-measures on dedicated hardware and decides whether such a deployment
-needs several Keeper clusters. A reader node takes about 0.57 KB of Keeper memory.
+fits one Keeper cluster, which is all that an installation has (design §6). A reader node takes about 0.57 KB of Keeper memory.
 
 `M-READER-UNREGISTER`, when the node stops serving the table (the table is dropped or detached on the node, or the
 node shuts down):

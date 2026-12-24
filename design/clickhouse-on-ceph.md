@@ -864,9 +864,10 @@ even a round in progress.
   needed for safety in the protocol model.
 - A blob missing on read nevertheless raises a retryable exception, never marks a part broken.
 
-**Sharing scope.** Blobsets live in one Keeper cluster (`/clickhouse/scmt/blobsets/`). If tables are spread over
-several Keeper clusters (section 6), sharing parts between tables on different Keeper clusters is not allowed; such
-`ATTACH PARTITION FROM` / `REPLACE PARTITION FROM` copy the data. The same applies across tenants (section 4.10).
+**Sharing scope.** Blobsets live in one Keeper cluster (`/clickhouse/scmt/blobsets/`). A server
+serves the tables of one Keeper cluster (section 6), so all tables that one statement can name are on the same one, and
+parts are never shared between Keeper clusters. Across tenants (section 4.10) `ATTACH PARTITION FROM` /
+`REPLACE PARTITION FROM` copy the data.
 
 **Trade-off of blobset granularity.** A mutated part keeps its source blobset alive, including files of columns it
 rewrote, until no part references that blobset. Merges eventually rewrite data into new blobsets, so the overhead is
@@ -911,7 +912,8 @@ does not affect a multi-hour operation.
      the operation version and records its blobsets under `backups/<backup_id>/batches/<k>`, which a backup deletion
      later releases); copying backups copy the blobs and manifests, then remove the references. The operation record
      is removed last.
-   - Across Keeper clusters one `multi` cannot cover both tables: the owner copies the data into a new blobset on the
+   - Across Keeper clusters (not reachable from SQL, because a server serves one, section 6) one `multi` cannot cover
+     both tables: the owner copies the data into a new blobset on the
      target's cluster and commits it there, guarded by an operation record of kind `copy` in the target table, so it
      cannot commit after GC of that cluster abandoned it (protocol specification, `M-ATTACH-COPY`). An in-place
      `RESTORE` is guarded the same way, by a `restore` record in the new table that every batch sets.
@@ -1125,8 +1127,8 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     the stub (`DatabaseReplicated::getTablesForBackup`). `RESTORE` into a `Replicated` database creates the table from
     the full statement, with a new UUID and a new catalog (section 5.14), and stores the stub; `RESTORE` into an `Atomic`
     database stores the full statement.
-  - Since the database never stores catalog-owned metadata, it does not matter whether the table's catalog is on the
-    database's Keeper cluster or on an auxiliary one (section 6).
+  - Since the database never stores catalog-owned metadata, the database itself can be on an auxiliary Keeper cluster
+    (`Replicated('<name>:<path>', ...)`). The catalogs of its tables are still on the server's main one (section 6).
 - UDFs use the Keeper-backed storage (`user_defined_zookeeper_path`); named collections use Keeper storage;
   dictionaries are created by DDL in `Replicated` databases.
 - **Catalog attachments and drop ownership.** `T/attachments/<owner>` is a persistent record of each logical database
@@ -1372,9 +1374,12 @@ operations per commit: 12 for a one-part insert including its intent, `4 + 5k` f
 for a merge of five parts. P1
 measures Keeper operations per second, latency, and memory at the target part count and insert rate.
 
-If one Keeper cluster is not enough, tables are assigned to several Keeper clusters (the table's Keeper path can
-already name an auxiliary ZooKeeper). Blob sharing is then limited to tables on the same Keeper cluster
-(section 5.6).
+**One Keeper cluster per server** (decision of 2026-12-24, section 13). A server serves the `SharedCatalogMergeTree`
+tables of one Keeper cluster, its main one (`<zookeeper>`). A table does not choose its Keeper cluster: the engine takes
+no Keeper path, and an engine argument that names an auxiliary ZooKeeper is refused, as is any path. Growth beyond one
+Keeper cluster means a separate installation, with its own servers, Keeper cluster, and data location: the garbage
+collection of an installation knows only the blobsets in its own Keeper cluster (section 5.6). Data moves between
+installations by copying (`README.md`, "Copying data to another installation").
 
 ## 7. G2 — Elastic shards
 
@@ -1792,6 +1797,23 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Decision: one Keeper cluster per server (2026-12-24, follow-up of `P5.4`)
+
+- **Decision of the account owner.** One server serves the `SharedCatalogMergeTree` tables of one Keeper cluster. Several
+  catalog clusters per server are not part of this project; they can be added later. Growth beyond one Keeper cluster
+  means a separate installation (section 6).
+- **Reason.** The planned limit of about 500 thousand active parts per Keeper cluster is not measured yet; `P1.25`
+  measures it. Until then nothing shows that an installation needs a second cluster.
+- **Corrected.** Section 6 said that tables can be assigned to several Keeper clusters, and that the Keeper path of a
+  table can name an auxiliary ZooKeeper. Neither was ever implemented: `CatalogNode` is one object per server and uses
+  the server's main Keeper cluster. Sections 5.6, 5.7 and 5.12, the protocol specification, and the plan are corrected too.
+- **An auxiliary ZooKeeper today.** All engines of the family refuse `'<name>:<path>'` in the engine arguments, and
+  create nothing. A `Replicated` database on an auxiliary Keeper works, with the catalogs of its tables on the main one.
+  The server setting `shared_catalog.root` is not validated: with `<name>:<path>` the server starts, but creating a table
+  fails with `Session expired`, because the invalid path closes the server's Keeper session.
+- **Kept.** The copy between Keeper clusters (`M-ATTACH-COPY`, protocol section 9.4) and its tests stay. SQL reaches it
+  only with the failpoint `scmt_attach_from_another_cluster`.
+
 ### Changes in `P5.4` (`ATTACH` and `REPLACE PARTITION FROM`, 2026-12-24)
 
 - **Statements.** `ATTACH PARTITION ... FROM`, `ATTACH PARTITION ALL FROM`, `REPLACE PARTITION ... FROM`, and with them
@@ -1805,8 +1827,8 @@ Status and evidence of each: plan section 7, "Decision record".
   retried it: the parts are already written for the old layout, and no `ALTER` converts a part that is not in the catalog.
 - **Unknown outcome after an abandonment.** GC abandons committed operations of an owner that looks dead too, so the record of
   an abandoned operation does not tell its owner whether the commit applied. The log of the target table does.
-- **Copies.** Tables on different disks or tenants copy the data. A server has one catalog cluster, so tables on different
-  Keeper clusters cannot meet in one statement yet; the copy between clusters (`M-ATTACH-COPY`) is implemented, reached from
+- **Copies.** Tables on different disks or tenants copy the data. A server serves one Keeper cluster (section 6), so tables on different
+  Keeper clusters cannot meet in one statement; the copy between clusters (`M-ATTACH-COPY`) is implemented, reached from
   SQL with the failpoint `scmt_attach_from_another_cluster`, and tested on two clusters by
   `SharedCatalogOperationCommit.CopyAcrossKeeperClusters`.
 - **Pending lightweight updates.** The statement is refused while the source partition has patch parts that are not applied

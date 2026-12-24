@@ -112,7 +112,7 @@ the target state.)
 
 At 60 s the row costs 1,667 operations per second and needs 16,700. The reader-only capacity at the target state
 (25,700) meets that; the commit mix (8,300) and the mixed load (5,700) do not. This run cannot decide whether such a
-deployment needs several Keeper clusters. The worst row (`a` = 1.0, 8,333 operations per second at 60 s, needing
+deployment fits one Keeper cluster. The worst row (`a` = 1.0, 8,333 operations per second at 60 s, needing
 83,000) exceeds every measurement taken with `force_sync` on.
 
 ## Not established
