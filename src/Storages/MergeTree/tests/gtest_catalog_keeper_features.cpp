@@ -12,6 +12,7 @@
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
+#include <Storages/MergeTree/tests/scmt_test_operations.h>
 
 #include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -189,12 +190,15 @@ TEST(CatalogKeeperFeatures, InsertAfterUnknownOutcome)
 TEST(CatalogKeeperFeatures, GarbageCollectorRound)
 {
     FeaturesEnv env;
+    TempDirGuard dir("scmt_features");
+    const auto object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", dir.path.string(), false));
+    const BlobsetStorage storage{object_storage, createPlainCatalogMetaStore(object_storage, "scmt/")};
     GarbageCollectorSettings settings;
     settings.interval_ms = 0;
     /// One session, as the leader's candidate is ephemeral.
     auto session = std::make_shared<ZooKeeperWithFaultInjection>(env.harness.newSession().first);
     GarbageCollector gc(env.root, env.registry.owner(), [session] { return session; },
-        [](const String &, const String &) { return BlobsetStorage{}; }, [](const String &) { return nullptr; }, settings, getLogger("CatalogKeeperFeatures"));
+        [&](const String &, const String &) { return storage; }, [&](const String &) { return storage; }, settings, getLogger("CatalogKeeperFeatures"));
 
     const auto before = gc.runRound();
     ASSERT_TRUE(before.leader);

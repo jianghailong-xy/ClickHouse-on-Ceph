@@ -24,15 +24,16 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
     {
         {"root", make_intrusive<DataTypeString>(), "The catalog root `R` (`shared_catalog.root`)."},
         {"latched", make_intrusive<DataTypeUInt8>(),
-            "The fail-closed latch `R/gc/latch` exists: all deletion stopped (the orphan-fraction trip or a failed "
-            "regression check, protocol sections 8.9, 8.10)."},
+            "The fail-closed latch `R/gc/latch` exists: all deletion stopped (a failed regression check, or a finding of the "
+            "orphan scan, protocol sections 8.5, 8.9), until an operator removes it."},
+        {"latch_data", make_intrusive<DataTypeString>(), "The content of the latch: the reason and the details."},
         {"eligible", make_intrusive<DataTypeUInt8>(),
             "This node is a candidate for the GC leadership (`shared_catalog.gc_leader_eligible`)."},
         {"is_leader", make_intrusive<DataTypeUInt8>(), "This process is the current GC leader under `R/leaders/gc`."},
         {"last_round", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeDateTime>()),
             "When the last GC round of this process finished. NULL before the first round."},
         {"last_round_leader", nullable_uint8(), "The last round found this process the leader (0: another node is)."},
-        {"last_round_latched", nullable_uint8(), "The last round stopped at the latch before doing any work."},
+        {"last_round_latched", nullable_uint8(), "The last round found the latch and did nothing, or created it and stopped."},
         {"generation", nullable_uint64(), "The `gc_generation` of the last round."},
         {"tables", nullable_uint64(), "Tables the last round looked at."},
         {"horizons_advanced", nullable_uint64(), "`gc_horizon` nodes the last round advanced."},
@@ -52,6 +53,14 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
         {"logs_truncated", nullable_uint64(), "Tables whose `truncated_below` the last round raised."},
         {"log_entries_deleted", nullable_uint64(), "Log entries deleted, of truncated logs and of purged tables."},
         {"tables_purged", nullable_uint64(), "Dropped tables purged from the catalog."},
+        {"orphan_scans_finished", nullable_uint64(), "Disks whose orphan scan the last round finished."},
+        {"orphan_objects_scanned", nullable_uint64(), "Objects the orphan scan looked at in the last round."},
+        {"orphan_candidates", nullable_uint64(),
+            "Objects of deleted blobsets and purged tables that the finished scans found. They are deleted after `gc.orphan_grace_ms`."},
+        {"orphan_objects_deleted", nullable_uint64(), "Orphaned objects deleted."},
+        {"orphan_objects_unattributed", nullable_uint64(),
+            "Scanned objects of which neither Keeper nor GC knows anything, for example of another catalog root. They are never deleted."},
+        {"tombstones_expired", nullable_uint64(), "Records of deleted blobsets and purged tables that the last round removed."},
         {"errors", nullable_uint64(), "Steps of the last round that failed and are retried by the next one."},
     };
 }
@@ -64,12 +73,14 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
         return;
 
     auto zookeeper = node->getZooKeeper();
-    const bool latched = zookeeper->exists(SharedCatalog::CatalogPaths::gcLatchPath(node->root()));
+    String latch_data;
+    const bool latched = zookeeper->tryGet(SharedCatalog::CatalogPaths::gcLatchPath(node->root()), latch_data);
     const auto last = node->lastGcRound();
 
     size_t i = 0;
     res_columns[i++]->insert(node->root());
     res_columns[i++]->insert(static_cast<UInt8>(latched));
+    res_columns[i++]->insert(latch_data);
     res_columns[i++]->insert(static_cast<UInt8>(node->isGcLeaderEligible()));
     res_columns[i++]->insert(static_cast<UInt8>(node->isGcLeader()));
     if (!last)
@@ -101,6 +112,12 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
     res_columns[i++]->insert(stats.logs_truncated);
     res_columns[i++]->insert(stats.log_entries_deleted);
     res_columns[i++]->insert(stats.tables_purged);
+    res_columns[i++]->insert(stats.orphans.scans_finished);
+    res_columns[i++]->insert(stats.orphans.objects_scanned);
+    res_columns[i++]->insert(stats.orphans.candidates);
+    res_columns[i++]->insert(stats.orphans.objects_deleted);
+    res_columns[i++]->insert(stats.orphans.objects_unattributed);
+    res_columns[i++]->insert(stats.orphans.tombstones_expired);
     res_columns[i++]->insert(stats.errors);
 }
 

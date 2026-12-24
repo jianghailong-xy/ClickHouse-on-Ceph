@@ -168,9 +168,42 @@ public:
         return keys;
     }
 
+    VectorWithMemoryTracking<ListedObject> listPage(const String & directory, const String & start_after, size_t limit) override
+    {
+        auto objects = listObjectsAfter(storage, prefix + directory + "/", start_after.empty() ? "" : prefix + start_after, limit);
+        for (auto & object : objects)
+            object.key = object.key.substr(prefix.size());
+        return objects;
+    }
+
+    void removeKeys(const VectorWithMemoryTracking<String> & keys) override
+    {
+        /// The limit of one delete request of S3.
+        constexpr size_t batch = 1000;
+        for (size_t begin = 0; begin < keys.size(); begin += batch)
+        {
+            StoredObjects objects;
+            for (size_t i = begin; i < std::min(keys.size(), begin + batch); ++i)
+                objects.emplace_back(prefix + keys[i]);
+            storage->removeObjectsIfExist(objects);
+        }
+    }
+
+    String identity() const override
+    {
+        return fmt::format("{}\n{}\n{}", storage->getName(), storage->getObjectsNamespace(), prefix);
+    }
+
     void raiseMonotonic(const String & key, UInt64 value) override
     {
+        /// Every value has its own object, and the largest one counts, so a late writer with a lower value changes nothing.
         putIfAbsent(fmt::format("{}/{:020}", key, value), "");
+        const auto largest = readMonotonic(key);
+        VectorWithMemoryTracking<String> lower;
+        for (const auto & object_key : listKeys(key))
+            if (object_key < fmt::format("{}/{:020}", key, *largest))
+                lower.push_back(object_key);
+        removeKeys(lower);
     }
 
     std::optional<UInt64> readMonotonic(const String & key) override

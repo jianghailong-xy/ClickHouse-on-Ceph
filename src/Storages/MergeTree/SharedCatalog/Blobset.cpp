@@ -126,6 +126,7 @@ Blobset::Intent Blobset::prepareIntent(
 
     /// Protocol §8.2.
     Intent intent;
+    intent.root = root;
     intent.id = id;
     intent.record = record.str();
     intent.ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetPath(root, id), intent.record, zkutil::CreateMode::Persistent));
@@ -140,7 +141,7 @@ Blobset::Intent Blobset::prepareIntent(
 
 Blobset Blobset::fromAppliedIntent(Intent intent)
 {
-    return Blobset(intent.id, std::move(intent.record), std::move(intent.tracking));
+    return Blobset(intent.id, std::move(intent.root), std::move(intent.record), std::move(intent.tracking));
 }
 
 Blobset Blobset::create(

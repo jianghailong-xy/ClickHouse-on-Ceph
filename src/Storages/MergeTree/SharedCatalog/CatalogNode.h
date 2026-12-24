@@ -53,6 +53,19 @@ namespace DB::SharedCatalog
 ///             <drop_delay_sec>...</drop_delay_sec>               <!-- default: `database_atomic_delay_before_drop_table_sec` -->
 ///             <snapshot_min_log_entries>1000</snapshot_min_log_entries> <!-- a snapshot of a table per so many log entries -->
 ///             <snapshot_retention>3</snapshot_retention>         <!-- snapshots kept per table -->
+///             <!-- The orphan scan (`P1.16`, design section 5.6): from the end of a scan to the next one (0: no scans), and
+///                  from the end of a scan to the deletion of what it found, in Keeper time. -->
+///             <orphan_scan_interval_ms>86400000</orphan_scan_interval_ms>
+///             <orphan_grace_ms>86400000</orphan_grace_ms>
+///             <!-- GC latches when a scan finds more orphans than this fraction of the objects and than
+///                  `orphan_fraction_min_count`, or more than `orphan_max_count`. -->
+///             <orphan_max_fraction>0.01</orphan_max_fraction>
+///             <orphan_fraction_min_count>1000</orphan_fraction_min_count>
+///             <orphan_max_count>1000000</orphan_max_count>
+///             <orphan_scan_objects_per_round>100000</orphan_scan_objects_per_round>
+///             <!-- How long GC remembers a deleted blobset; must exceed the time that a process works on without noticing
+///                  that it lost its node record. -->
+///             <tombstone_lifetime_ms>604800000</tombstone_lifetime_ms>
 ///         </gc>
 ///     </shared_catalog>
 class ReaderRegistry;

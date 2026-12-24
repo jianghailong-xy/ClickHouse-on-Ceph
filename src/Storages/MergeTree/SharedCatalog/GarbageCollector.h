@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/OrphanScanner.h>
 
 #include <Common/Logger.h>
 #include <Common/MapWithMemoryTracking.h>
@@ -51,12 +52,15 @@ struct GarbageCollectorSettings
     UInt64 snapshot_min_log_entries = 1000;
     /// `snapshot_retention`: how many published snapshots of a table are kept, with the latest one.
     size_t snapshot_retention = 3;
+    /// Step 4, the orphan scan.
+    OrphanScannerSettings orphans;
 };
 
 /// What one round did, for `SYSTEM SCMT GC` and the log.
 struct GarbageCollectorRoundStats
 {
     bool leader = false;
+    /// `R/gc/latch` exists: found at the start of the round, or created by it.
     bool latched = false;
     UInt64 generation = 0;
     UInt64 tables = 0;
@@ -82,6 +86,7 @@ struct GarbageCollectorRoundStats
     UInt64 logs_truncated = 0;
     UInt64 log_entries_deleted = 0;
     UInt64 tables_purged = 0;
+    OrphanScannerStats orphans;
     UInt64 errors = 0;
 
     String toString() const;
@@ -99,17 +104,19 @@ struct BlobsetStorage
 /// node or its namespace differs: GC then deletes nothing of that blobset (fail closed).
 using BlobsetStorageResolver = std::function<BlobsetStorage(const String & storage, const String & objects_namespace)>;
 
-/// The meta store of the disk of a table, which has its snapshots, from the content of `T/metadata`: GC works without the
-/// table object. Throws if the disk cannot be found.
-using SnapshotStoreResolver = std::function<std::shared_ptr<ICatalogMetaStore>(const String & table_metadata)>;
+/// The storage of the disk of a table, whose meta store has its snapshots, from the content of `T/metadata`: GC works without
+/// the table object. Throws if the disk cannot be found.
+using TableStorageResolver = std::function<BlobsetStorage(const String & table_metadata)>;
 
 /// The GC leader of one Keeper cluster (work item `P1.15`; design sections 5.6, 5.9, 5.12, 5.16; protocol sections
-/// 8.5–8.8, 9.6, 10.1, 10.2, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6, snapshots and log truncation
-/// (`P1.17`, design section 5.8); the orphan scan and the regression checks against the meta store are `P1.16`.
+/// 8.5–8.9, 9.6, 10.1, 10.2, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6, snapshots and log truncation
+/// (`P1.17`, design section 5.8), the orphan scan and the regression checks against the meta store (`P1.16`).
 ///
 /// A round (`runRound`), on the leader only (`CatalogLeaderElection` under `R/leaders/gc`):
-///  1. `sync`, then no round while `R/gc/latch` exists.
-///  2. `M-GC-GENERATION`: the round's `gc_generation` version `w_gen`. From here every `multi` starts with `GC-FENCE`:
+///  1. `sync`, then no round while `R/gc/latch` exists. Then the regression checks (`checkRegression`): Keeper must know everything
+///     that GC recorded in the meta stores. If it does not, it was restored from an older state or replaced: `M-GC-LATCH`,
+///     and nothing is deleted until an operator removes the latch.
+///  2. `M-GC-GENERATION`, also recorded in the meta stores: the round's `gc_generation` version `w_gen`. From here every `multi` starts with `GC-FENCE`:
 ///     `check R/leaders/gc/<c>`, `check R/gc_generation v<w_gen>`, `check-absent R/gc/latch`. A failed fence ends the
 ///     round: the leader lost its candidate (a session loss), another round bumped the generation, or the latch is set.
 ///  3. `M-GC-CLOCK`: the round's Keeper time, the `mtime` of `R/gc/clock`, against which owner heartbeats, the age of
@@ -129,6 +136,9 @@ using SnapshotStoreResolver = std::function<std::shared_ptr<ICatalogMetaStore>(c
 ///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
 ///  6. `M-GC-RELEASED`: step 2 for the blobsets of every `R/gc/released/*` record, which is removed once each of them is
 ///     still referenced or deleted (protocol section 8.7).
+///  7. Step 4: the orphan scan (`OrphanScanner`), which can latch GC too.
+///
+/// Before GC removes the node of a blobset or of a table, it leaves a tombstone in the meta store (`GcMetaState`).
 ///
 /// Objects are deleted only of a blobset read as `deleting` or `abandoned`, which by R1 has no reference and can never
 /// get one, and only keys that name that blobset. Every write's unknown outcome is resolved by reading the state after
@@ -144,7 +154,7 @@ public:
         NodeOwner owner_,
         ZooKeeperGetter get_zookeeper_,
         BlobsetStorageResolver resolve_storage_,
-        SnapshotStoreResolver resolve_snapshot_store_,
+        TableStorageResolver resolve_table_storage_,
         GarbageCollectorSettings settings_,
         LoggerPtr log_);
     ~GarbageCollector();
@@ -185,19 +195,39 @@ private:
     template <typename F>
     auto retryUnknown(Round & round, const char * what, F && step);
 
+    /// `M-GC-LATCH` (protocol section 8.5), then throws `ABORTED`, which ends the round.
+    [[noreturn]] void latch(Round & round, const String & reason, const String & details);
+
+    /// The regression checks (protocol section 8.5): compares Keeper with the meta stores of all tables. Latches GC if Keeper
+    /// lacks something that a meta store or this process knows. A table whose meta store cannot be checked is left out of
+    /// the round.
+    void checkRegression(Round & round, const VectorWithMemoryTracking<UUID> & table_uuids);
+    /// Compares the `cluster_id` and the `gc_generation` of Keeper with those of the meta store, once per round. Everything that
+    /// a round deletes is in a storage that went through here before. Throws if the meta store cannot be read.
+    void useStorage(Round & round, const BlobsetStorage & storage);
+    /// Records the generation of the round in the meta store, once per round.
+    void recordGeneration(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store);
+    /// Whether the log of the table has reached `position`.
+    bool keeperKnowsPosition(Round & round, const CatalogTablePaths & paths, UInt64 position);
+
+    /// Step 4.
+    void scanForOrphans(Round & round);
+    /// `M-GC-ORPHAN-RECHECK` (protocol section 8.9).
+    void recheckOrphans(Round & round, const std::vector<String> & node_paths);
+
     void bumpGeneration(Round & round);
     void readClock(Round & round);
 
     void collectTable(Round & round, const UUID & table_uuid);
     void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
 
-    /// The meta store of the snapshots of the table.
-    std::shared_ptr<ICatalogMetaStore> snapshotStore(Round & round, const CatalogTablePaths & paths, TableState & table);
+    /// The storage of the disk of the table.
+    const BlobsetStorage & tableStorage(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     /// The state in the latest published snapshot; an empty state if there is none.
-    CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table);
+    CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
     /// older than the last `snapshot_retention`.
-    void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table, const CatalogState & state);
+    void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, const CatalogState & state);
     void snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table);
     /// `M-LOG-DELETE` (protocol section 10.2) of the entries below `truncated_below`, which the pointer announces already.
     void deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below);
@@ -231,9 +261,11 @@ private:
     /// `M-TABLE-PURGE` (protocol section 11.4).
     void purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging);
     /// Step 2 of the purge: removes `T/log` and returns the final state of the table.
-    CatalogState purgeLog(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, TableState & table);
+    CatalogState purgeLog(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     void applyLogEntries(Round & round, const std::vector<std::pair<UInt64, String>> & entries, CatalogState & state);
     void removeSubtree(Round & round, const String & path);
+
+    void runLedRound(Round & round);
 
     BlobsetStorage resolveStorage(Round & round, const String & storage, const String & objects_namespace);
 
@@ -241,7 +273,7 @@ private:
     const NodeOwner owner;
     const ZooKeeperGetter get_zookeeper;
     const BlobsetStorageResolver resolve_storage;
-    const SnapshotStoreResolver resolve_snapshot_store;
+    const TableStorageResolver resolve_table_storage;
     const GarbageCollectorSettings settings;
     const LoggerPtr log;
 
@@ -252,6 +284,16 @@ private:
     std::mutex round_mutex;
     /// GC's own appliers of the tables' logs, kept across rounds. Guarded by `round_mutex`.
     MapWithMemoryTracking<UUID, std::unique_ptr<TableState>> tables;
+    /// The disk of a table never changes. Guarded by `round_mutex`.
+    MapWithMemoryTracking<UUID, BlobsetStorage> table_storages;
+    /// The storages that the rounds of this process used, by the identity of the meta store: the orphan scan covers them.
+    /// Guarded by `round_mutex`.
+    MapWithMemoryTracking<String, BlobsetStorage> known_storages;
+    /// The value of the last `M-GC-GENERATION` of this process. Another value in Keeper means that another process led GC
+    /// since, or that Keeper was restored. Guarded by `round_mutex`.
+    std::optional<UInt64> last_generation;
+    /// Guarded by `round_mutex`.
+    OrphanScanner orphan_scanner;
 };
 
 }

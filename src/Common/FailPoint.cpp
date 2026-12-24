@@ -201,6 +201,8 @@ namespace DB
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
     PAUSEABLE_ONCE(scmt_m_truncate_late) \
     PAUSEABLE_ONCE(scmt_m_log_delete_late) \
+    PAUSEABLE_ONCE(scmt_m_gc_latch_late) \
+    PAUSEABLE_ONCE(scmt_m_gc_orphan_recheck_late) \
     PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
     PAUSEABLE_ONCE(scmt_patch_after_basis) \
     PAUSEABLE_ONCE(scmt_check_table_before_part) \
