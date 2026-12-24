@@ -16,6 +16,7 @@ namespace DB::SharedCatalog
 ///  - `scmt_object_storage_delete_error`: fails on `removeObjectIfExists` / `removeObjectsIfExist`;
 ///  - `scmt_object_storage_list_omit_recent`: hides objects recently written through this wrapper from `listObjects` /
 ///    `iterate` (eventual listing).
+/// The first three skip the objects that GC writes for itself (`scmt/meta/{gc_state,tombstones,orphans}/`).
 ///
 /// When no failpoint is enabled, all calls delegate directly to the underlying storage, except that a read of a blob
 /// that does not exist fails with the retryable `SCMT_BLOB_MISSING` (work item `P1.13`, design section 5.6), whatever
