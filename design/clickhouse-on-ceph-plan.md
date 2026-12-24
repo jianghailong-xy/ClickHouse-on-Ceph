@@ -83,7 +83,7 @@ Exit:
 - [ ] GC: removed parts, unreferenced blobsets, abandoned attempts, orphan scan (two-phase, latch), Keeper
       regression detection all exercised by tests; no object remains after `DROP TABLE` plus GC.
 - [x] Snapshot validation and log truncation exercised; a node restarted from a snapshot converges (`P1.17`:
-      `06360_scmt_snapshot_restart` to `06363_scmt_snapshot_lagging_node`, gtests `CatalogSnapshotObjects` and
+      `06361_scmt_snapshot_faults` to `06364_scmt_snapshot_restart`, gtests `CatalogSnapshotObjects` and
       `CatalogSnapshotGc`).
 - [ ] Manifest conformance suite passes on the plain-object layout.
 - [ ] Keeper operations per second, latency, and memory measured at 500 thousand active parts and the target

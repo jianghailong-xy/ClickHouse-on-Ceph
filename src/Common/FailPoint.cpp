@@ -232,6 +232,7 @@ namespace DB
     ONCE(scmt_table_purge_before_snapshots_removed) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_multi_request) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_ephemeral_create) \
+    ONCE(scmt_restore_load_part_network_error) \
     ONCE(scmt_object_storage_write_error) \
     ONCE(scmt_object_storage_write_lost_reply) \
     ONCE(scmt_object_storage_read_error) \

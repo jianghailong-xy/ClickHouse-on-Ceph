@@ -1302,6 +1302,14 @@ cluster and Keeper cluster) keeps `backup-<id>` references until the backup is d
   `layout_version` and the fences of its partitions, so a batch is never committed twice or after the restore was abandoned,
   never with an outdated layout, and never after a `DROP PARTITION` that ran during the restore. A restore that fails keeps
   the batches it committed, as with `MergeTree`.
+- **Broken parts in a `RESTORE`.** `restore_broken_parts_as_detached` is not supported. A part of the backup that cannot
+  be loaded fails the `RESTORE`; with the setting, the error is `NOT_IMPLEMENTED` and says that it is not supported. The
+  catalog has no write that adds a part as detached (protocol section 7.4: `M-DETACH` takes an active part), and such a
+  write is not worth its protocol, model and test cost. The setting changes nothing while no part is broken. A transient
+  failure to load a part keeps its own error. To get the other data of such a backup, restore the other partitions into a
+  new table with the `PARTITIONS` clause, which works for both kinds of backup. From a copying backup, all parts that are not
+  broken can be recovered: restore into a `MergeTree` table with the setting and `allow_different_table_def`, then copy the
+  rows with `INSERT ... SELECT`.
 - **The catalog of a restored table is always its own.** The table that `RESTORE` creates has a new UUID, so a new catalog:
   `RESTORE` never attaches the catalog of the source, also when the source was dropped, or is still there under the same
   name in another database. A restore into an existing table (`allow_non_empty_tables`, or an empty one) adds the parts to
@@ -1843,6 +1851,14 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Not carried by a snapshot.** The list of skipped log groups in `system.scmt_catalog` starts anew. It is a diagnostic of the node.
 - **Limits.** `SYSTEM CHECK SCMT CATALOG` refuses a truncated log (a follow-up task). Partition objects are loaded one after another.
   Objects that a former leader writes after the purge of the table stay until the orphan scan (`P1.16`).
+
+### Changes in the `P5.3` follow-up (`restore_broken_parts_as_detached`, 2026-12-25)
+
+- **Decided: not supported.** A restore that meets a broken part with the setting fails with a final error that says what to
+  do instead (section 5.14). No protocol, model, or catalog write changed.
+- **Transient failures.** A retryable failure to load a restored part (network, timeout, memory) was reported as a broken
+  part when the setting was on. It now keeps its own error. Failpoint `scmt_restore_load_part_network_error`.
+- **Verification.** `06360_scmt_restore_broken_part`.
 
 ### Decision: one Keeper cluster per server (2026-12-24, follow-up of `P5.4`)
 
@@ -3169,7 +3185,6 @@ Status and evidence of each: plan section 7, "Decision record".
   disk so it can verify the OSD permission exception from physical part removal. With local metadata,
   the blob remover reports that exception after the SQL command commits the local metadata change.
 
-
 ### Changes in `P1R.6` (`ReadBufferFromRados` and `WriteBufferFromRados`, 2026-12-06)
 
 - Sections 4.1, 4.2 and 4.4 are implemented: `ReadBufferFromRados` (sequential reads, seeks, right-bounded and
@@ -3612,7 +3627,6 @@ Gaps found while writing the project plan:
   security, quotas, backup, system tables, verification sections.
 - Phase plan: protocol P0 first; catalog on S3/MinIO with RADOS as a parallel track; merge nodes as a server role;
   mutation and `ALTER` fences in the merge-service phase; logical-range baseline before physical buckets.
-
 
 ### Changes in `P1R.8` (pool headroom and cancelled rollback, 2026-12-07)
 
