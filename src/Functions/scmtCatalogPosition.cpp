@@ -3,6 +3,7 @@
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnString.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Functions/FunctionAccessCheck.h>
 #include <Functions/FunctionFactory.h>
 #include <Functions/FunctionHelpers.h>
 #include <Functions/IFunction.h>
@@ -28,14 +29,15 @@ namespace
   * table (work item `P1.13`, design section 5.10). An insert is acknowledged after the node applied it, so the value
   * read after an insert is a valid `scmt_min_catalog_version` for a later query on any node.
   */
-class FunctionScmtCatalogPosition final : public IFunction, WithContext
+class FunctionScmtCatalogPosition final : public IFunction
 {
 public:
     static constexpr auto name = "scmtCatalogPosition";
 
     static FunctionPtr create(ContextPtr context_) { return std::make_shared<FunctionScmtCatalogPosition>(context_); }
 
-    explicit FunctionScmtCatalogPosition(ContextPtr context_) : WithContext(context_) {}
+    /// Keeps the access rights of the user and not the context: a stored expression may outlive the query context.
+    explicit FunctionScmtCatalogPosition(ContextPtr context_) : access_check(context_) {}
 
     String getName() const override { return name; }
     size_t getNumberOfArguments() const override { return 2; }
@@ -56,8 +58,8 @@ public:
         const String table_name = checkAndGetColumnConst<ColumnString>(arguments[1].column.get())->getValue<String>();
 
         /// The position says how far the table changed, the same as reading it.
-        getContext()->checkAccess(AccessType::SELECT, database_name, table_name);
-        const auto table = DatabaseCatalog::instance().getTable({database_name, table_name}, getContext());
+        access_check.check(AccessType::SELECT, database_name, table_name);
+        const auto table = DatabaseCatalog::instance().getTable({database_name, table_name}, Context::getGlobalContextInstance());
         const auto * storage = dynamic_cast<const StorageSharedCatalogMergeTree *>(table.get());
         if (!storage)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Function {} needs a `SharedCatalogMergeTree` table, {} is {}",
@@ -69,6 +71,9 @@ public:
                 "The catalog of table {} is not applied on this node now; retry", table->getStorageID().getNameForLogs());
         return DataTypeUInt64().createColumnConst(input_rows_count, *position);
     }
+
+private:
+    const FunctionAccessCheck access_check;
 };
 
 }
