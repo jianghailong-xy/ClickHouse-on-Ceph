@@ -338,6 +338,8 @@ private:
     /// Starts the applier, builds the working set and registers the node as a reader of the table. Keeper may fail here:
     /// the applier, the working set task and the registry thread catch up later.
     void startServing();
+    /// Loads the snapshot that `T/snapshot` names into the applier, if there is one (design section 5.8, `Starting node`).
+    void applyLatestSnapshot();
     /// Stops what `startServing` started; called under `activation_mutex`, or by the destructor.
     void deactivateUnlocked() noexcept;
 

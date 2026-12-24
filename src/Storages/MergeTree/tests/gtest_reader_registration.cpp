@@ -24,6 +24,7 @@
 namespace DB::ErrorCodes
 {
     extern const int CORRUPTED_DATA;
+    extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int SCMT_TABLE_NOT_SERVED;
@@ -43,7 +44,7 @@ struct FailPointGuard
 };
 
 /// The test's model of the table: a reference state applied by the test itself, with copies at every position, used as
-/// the "validated snapshots" that `P1.17` will load from the meta store.
+/// the validated snapshots of the meta store (their objects are tested in `gtest_catalog_snapshot.cpp`).
 struct ReferenceLog
 {
     CatalogState state;
@@ -114,6 +115,8 @@ struct TableNode
     std::unique_ptr<CatalogLogTailer> tailer;
     ReaderRegistrationPtr registration;
     std::function<UInt64()> epoch_hook;
+    /// Called before a snapshot is loaded.
+    std::function<void(const CatalogSnapshotPointer &)> load_hook;
     /// `AppliedLimitGetter`: the limit while the metadata of the applied position is not in use.
     std::atomic<UInt64> applied_limit{NO_LIMIT};
     static constexpr UInt64 NO_LIMIT = std::numeric_limits<UInt64>::max();
@@ -140,7 +143,12 @@ struct TableNode
             /*incarnation_=*/1,
             [this] { return wrap(session()); },
             *tailer,
-            [this](const CatalogSnapshotPointer & pointer) { return reference->load(pointer); },
+            [this](const CatalogSnapshotPointer & pointer)
+            {
+                if (load_hook)
+                    load_hook(pointer);
+                return reference->load(pointer);
+            },
             settings,
             [this] { return epoch_hook ? epoch_hook() : 0; },
             [this]
@@ -421,6 +429,39 @@ TEST(ReaderRegistration, StartingNodeOlderThanHorizonReloadsSnapshotAndGates)
     EXPECT_EQ(node.tailer->appliedPosition(), tip);
     EXPECT_TRUE(node.registration->checkServingGate());
     EXPECT_TRUE(node.tailer->stateSnapshot().sharedStateEquals(reference.state));
+}
+
+/// GC deletes a snapshot while a node loads it, because it published `snapshot_retention` newer ones: the node loads the latest
+/// one (`P1.17`). A missing snapshot that is still the latest one is an error.
+TEST(ReaderRegistration, SnapshotDeletedWhileLoading)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    reference.add(harness, "s1");                                /// 2
+    const UInt64 first = reference.add(harness, "s2");           /// 4
+    const UInt64 second = reference.add(harness, "s3");          /// 6
+    publishAndTruncate(harness, first, first);
+
+    TableNode node(harness, &reference, "n1", reference.at.at(2));
+    size_t loads = 0;
+    node.load_hook = [&](const CatalogSnapshotPointer & pointer)
+    {
+        ++loads;
+        if (pointer.position != first)
+            return;
+        publishAndTruncate(harness, second, second);
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "The snapshot object does not exist");
+    };
+    EXPECT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Conflict);
+    EXPECT_EQ(countReaders(harness), 0u);
+    EXPECT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    EXPECT_EQ(loads, 2u);
+    EXPECT_EQ(node.registration->registeredPositions()->applied, second);
+
+    TableNode broken(harness, &reference, "n2", reference.at.at(2));
+    broken.load_hook = [](const CatalogSnapshotPointer &) { throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "The snapshot object does not exist"); };
+    EXPECT_EQ(errorCodeOf([&] { broken.registration->tryRegisterOnce(); }), ErrorCodes::FILE_DOESNT_EXIST);
 }
 
 /// Unknown outcomes of `M-READER-REGISTER` (protocol 10.3): applied with the response lost, not applied, and the

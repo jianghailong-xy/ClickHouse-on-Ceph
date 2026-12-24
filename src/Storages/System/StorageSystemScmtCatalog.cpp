@@ -24,6 +24,39 @@
 namespace DB
 {
 
+namespace
+{
+
+/// The number of entries of `T/log` from `next` on, or nullopt if there is no log. The entries that are not truncated are
+/// consecutive, but GC deletes the truncated ones at any time, so the number of children says nothing about the tip: search it.
+std::optional<UInt64> logEntriesFrom(
+    zkutil::ZooKeeper & zookeeper,
+    const SharedCatalog::CatalogTablePaths & paths,
+    UInt64 next,
+    const std::optional<SharedCatalog::CatalogSnapshotPointer> & snapshot)
+{
+    if (!zookeeper.exists(paths.log()))
+        return std::nullopt;
+    /// The position itself is the end of a group that the snapshot has: the entries of a truncated applier start after it.
+    const UInt64 start = snapshot ? std::max(next, snapshot->truncated_below) : next;
+    const auto has = [&](UInt64 count) { return count == 0 || zookeeper.exists(paths.logEntry(start + count - 1)); };
+    UInt64 present = 0;
+    UInt64 absent = 1;
+    while (has(absent))
+    {
+        present = absent;
+        absent *= 2;
+    }
+    while (absent - present > 1)
+    {
+        const UInt64 middle = present + (absent - present) / 2;
+        (has(middle) ? present : absent) = middle;
+    }
+    return start - next + present;
+}
+
+}
+
 ColumnsDescription StorageSystemScmtCatalog::getColumnsDescription()
 {
     return ColumnsDescription
@@ -46,7 +79,7 @@ ColumnsDescription StorageSystemScmtCatalog::getColumnsDescription()
         {"truncated_below", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt64>()),
             "Entries below this position were removed from the log by snapshot truncation."},
         {"lag", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt64>()),
-            "Log entries committed past the applied position (the tip of `T/log` minus `next_expected_sequence`). "
+            "Log entries committed past the applied position (the end of `T/log` minus `next_expected_sequence`). "
             "NULL when `T/log` cannot be stat'ed (for example the table is being purged)."},
         {"skipped_groups", make_intrusive<DataTypeUInt64>(),
             "Log groups the applier skipped because a defense-in-depth check of protocol section 5.3 failed."},
@@ -94,20 +127,10 @@ void StorageSystemScmtCatalog::fillData(MutableColumns & res_columns, ContextPtr
             const auto table_uuid = table->getStorageID().uuid;
             const SharedCatalog::CatalogTablePaths paths(SharedCatalog::CatalogPaths::tablePath(catalog_root, table_uuid));
 
-            /// The lag is the only field that needs Keeper: the number of children of `T/log` (the entries are
-            /// consecutive from 0, so it is the tip position).
-            std::optional<UInt64> lag;
-            {
-                if (!zookeeper)
-                    zookeeper = context->getZooKeeper();
-                Coordination::Stat stat;
-                if (zookeeper->exists(paths.log(), &stat))
-                {
-                    const UInt64 tip = stat.numChildren;
-                    const UInt64 next = tailer->nextExpectedSequence();
-                    lag = tip > next ? tip - next : 0;
-                }
-            }
+            /// The lag is the only field that needs Keeper.
+            if (!zookeeper)
+                zookeeper = context->getZooKeeper();
+            const auto lag = logEntriesFrom(*zookeeper, paths, tailer->nextExpectedSequence(), tailer->latestSnapshot());
 
             const auto status = tailer->status();
             const auto snapshot = tailer->latestSnapshot();
