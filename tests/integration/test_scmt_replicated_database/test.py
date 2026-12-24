@@ -7,6 +7,8 @@
 # - a stopped server whose replica, the last one of the database, is removed: when the server starts again, its table does
 #   not attach the catalog again, which another database keeps live (`06349_scmt_removed_database_replica` detaches the
 #   database instead);
+# - tables that are not loaded yet after a restart (`lazy_load_tables`) and move to another database, whose activation in the
+#   background must not register the old database again;
 # - `SYSTEM RESTORE DATABASE REPLICA` of a removed database with two replicas, which attaches the catalog again;
 # - a lost replica that recovers: it matches the table by UUID, and its drop of a table that left the database is local
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
@@ -385,6 +387,43 @@ def test_attachment_rename_and_exchange_with_restart(started_cluster):
     assert drop_state(u_uuid) == "dropped"
     assert catalog_owners(t_uuid) == set()
     assert catalog_owners(u_uuid) == set()
+
+
+def test_rename_right_after_restart(started_cluster):
+    # The first use of the tables after a restart is their move to another database. The activation of a table registers its
+    # database as an owner of the catalog, in the background, and must not bring the old database back after the owner moved.
+    # The tables are not loaded at that moment (`lazy_load_tables`), so the move itself starts the activation.
+    count = 10
+    for database in ("restart_a", "restart_b"):
+        node1.query(
+            f"CREATE DATABASE {database} ENGINE = Atomic SETTINGS lazy_load_tables = 1"
+        )
+    for i in range(count):
+        node1.query(
+            f"CREATE TABLE restart_a.t{i} (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        )
+    uuids = [table_uuid(node1, "restart_a", f"t{i}") for i in range(count)]
+
+    node1.restart_clickhouse()
+    assert (
+        node1.query(
+            "SELECT DISTINCT engine FROM system.tables WHERE database = 'restart_a'"
+        )
+        == "TableProxy\n"
+    )
+    node1.query(
+        "".join(f"RENAME TABLE restart_a.t{i} TO restart_b.t{i};" for i in range(count))
+    )
+
+    # A query returns only after the activation of the table, so no registration is in flight below.
+    for i in range(count):
+        assert node1.query(f"SELECT count() FROM restart_b.t{i}") == "0\n"
+    owner = database_owner(node1, "restart_b")
+    assert [catalog_owners(uuid) for uuid in uuids] == [{owner}] * count
+
+    node1.query("DROP DATABASE restart_b SYNC")
+    node1.query("DROP DATABASE restart_a SYNC")
+    assert [drop_state(uuid) for uuid in uuids] == ["dropped"] * count
 
 
 def test_drop_last_replica_retry_after_failure(started_cluster):
