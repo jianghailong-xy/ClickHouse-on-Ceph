@@ -154,6 +154,20 @@ public:
         return removed;
     }
 
+    VectorWithMemoryTracking<String> listKeys(const String & directory) override
+    {
+        VectorWithMemoryTracking<String> keys;
+        for (const auto & entry : list(directory))
+        {
+            String key = entry->getPath().substr(prefix.size());
+            /// `LocalObjectStorage` stages an object next to its place, in any directory below.
+            if (storage->getType() == ObjectStorageType::Local && key.contains("/.tmp_"))
+                continue;
+            keys.push_back(std::move(key));
+        }
+        return keys;
+    }
+
     void raiseMonotonic(const String & key, UInt64 value) override
     {
         putIfAbsent(fmt::format("{}/{:020}", key, value), "");
