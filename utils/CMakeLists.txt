@@ -34,6 +34,11 @@ if (ENABLE_RADOS_VERIFY)
     add_subdirectory (rados-verify)
 endif ()
 
+# P1.25: the load generator of the Keeper sizing measurement of the shared catalog
+if (ENABLE_SCMT_KEEPER_BENCH)
+    add_subdirectory (keeper-bench/scmt)
+endif ()
+
 # Not used in packages
 if (ENABLE_UTILS)
     add_subdirectory (memcpy-bench)

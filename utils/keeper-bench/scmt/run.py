@@ -125,7 +125,7 @@ def four_letter(port, command):
 
 
 class Keeper:
-    def __init__(self, binary, directory, servers, force_sync=True):
+    def __init__(self, binary, directory, servers, force_sync=True, settings=None):
         self.binary = binary
         self.directory = directory
         self.ports = [19181 + i for i in range(servers)]
@@ -141,7 +141,8 @@ class Keeper:
             os.makedirs(path)
             with open(os.path.join(path, "keeper.xml"), "w") as f:
                 f.write(template.replace("@DIR@", path).replace("@PORT@", str(port))
-                        .replace("@ID@", str(i + 1)).replace("@FORCE_SYNC@", str(force_sync).lower()).replace("@SERVERS@", raft))
+                        .replace("@ID@", str(i + 1)).replace("@FORCE_SYNC@", str(force_sync).lower()).replace("@SERVERS@", raft)
+                        .replace("@SETTINGS@", "".join(f"<{k}>{v}</{k}>" for k, v in (settings or {}).items())))
 
     def start(self):
         started = time.monotonic()
