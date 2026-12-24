@@ -105,7 +105,7 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
   `database_replicated_lose_answer_of_metadata_commit` end the initial query of a `Replicated` database before or after its
   metadata transaction: the cleanup of the database finds the catalog (`06357_scmt_owners_without_table_in_database`).
   `database_atomic_fail_before_table_commit` does the same in a database without a DDL log
-  (`06362_scmt_drop_database_failed_create`).
+  (`06366_scmt_drop_database_failed_create`).
 - `scmt_drop_after_basis` (P, `P1.14`): `M-DROP-RANGE` and `M-PART-DROP` pause after their basis is taken; another
   node commits a range drop, a `TRUNCATE`, or drops the same part. The paused commit fails on `CHECK_NOT_EXISTS` of the
   fence, on its versioned `check` or `set`, on `table_fence`, or on the record removal, and retries on a new basis or

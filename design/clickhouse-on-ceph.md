@@ -1841,7 +1841,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Not covered.** Owners that were left by databases dropped before this change stay, and nothing on the server names them.
 - **No protocol change.** The operations of `M-TABLE-CREATE` and `M-TABLE-DROP` are the same, so the model did not change. No
   commit check, fence, the `refs` rule (R1), or the GC horizon protocol changed.
-- **Verification.** `06361_scmt_drop_database_detached_table` and `06362_scmt_drop_database_failed_create` (failpoint
+- **Verification.** `06365_scmt_drop_database_detached_table` and `06366_scmt_drop_database_failed_create` (failpoint
   `database_atomic_fail_before_table_commit`).
 
 ### Changes in `P1.17` (snapshots and log truncation, 2026-12-25)
