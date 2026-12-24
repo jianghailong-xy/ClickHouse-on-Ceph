@@ -1,0 +1,28 @@
+-- EXCHANGE TABLES in one database
+not loaded	7	of	7
+other	TableProxy
+other	TableProxy
+lazy_a.t1	[2]
+lazy_a.t2	[1]
+-- EXCHANGE TABLES of two databases
+not loaded	7	of	7
+other	TableProxy
+other	TableProxy
+lazy_a.t1	[1]
+lazy_b.t1	[2]
+-- RENAME TABLE to another database
+not loaded	7	of	7
+other	TableProxy
+other	TableProxy
+lazy_b.t3	[1]
+-- RENAME TABLE to another database, in the other order of the databases
+not loaded	7	of	7
+other	TableProxy
+other	TableProxy
+lazy_a.t4	[1]
+-- a table that cannot be loaded is renamed: only the optional symlink to its data needs it to be loaded
+not loaded	6	of	6
+UNKNOWN_TABLE
+other	TableProxy
+other	TableProxy
+lazy_b.t5	[1]

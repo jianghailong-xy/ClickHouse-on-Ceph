@@ -1,0 +1,34 @@
+-- RENAME TABLE in one database
+not loaded	4	of	4
+x	owners	['a']
+1
+-- RENAME TABLE to another database
+not loaded	4	of	4
+x	owners	['b']
+not loaded	4	of	4
+1
+x	owners	['b']
+-- EXCHANGE TABLES of two databases, with a table of another engine
+not loaded	4	of	4
+x	owners	['a']
+1	0
+-- EXCHANGE TABLES of two databases
+not loaded	4	of	4
+x	owners	['b']
+y	owners	['a']
+2	1
+-- a failed EXCHANGE TABLES restores the owner of the first table
+the source owner is not registered
+y	owners	['a']
+2	1
+-- a refused RENAME TABLE leaves the owner
+not loaded	4	of	4
+TABLE_ALREADY_EXISTS
+y	owners	['a']
+-- ON CLUSTER is refused with the name of the engine
+not loaded	4	of	4
+with the engine SharedCatalogMergeTree
+-- DROP TABLE of the only owner drops the catalog
+not loaded	4	of	4
+x	drop state	01
+y	drop state	01
