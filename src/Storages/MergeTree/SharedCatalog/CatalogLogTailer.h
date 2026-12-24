@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 
 #include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
@@ -111,7 +112,8 @@ public:
     CatalogTailerStatus syncAndApplyToTip(size_t max_retries = 10);
 
     /// Replaces the applied state after loading a snapshot at `new_state.position()` and resumes `Running`
-    /// status so tailing continues from `new_state.nextExpectedSequence()`.
+    /// status so tailing continues from `new_state.nextExpectedSequence()`. If that skips log entries, the outcome of every
+    /// registered commit that was not applied yet can no longer be learned from the log, unless its group follows.
     void resetFromState(CatalogState new_state);
 
     /// Waits until `appliedPosition() >= target_position` or the tailer leaves `Running` / stops / times out.
@@ -137,10 +139,13 @@ public:
     /// Registers a `commit_id` before issuing a commit `multi` (protocol section 3.6, step 4).
     void registerCommitId(const UUID & commit_id);
     void unregisterCommitId(const UUID & commit_id);
-    /// Returns the applied group end position if a valid group with `commit_id` was applied since registration.
-    std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id) const;
-    /// Returns the end position and the parts added by the group if a valid group with `commit_id` was applied since registration.
-    std::optional<RegisteredCommit> findRegisteredCommit(const UUID & commit_id) const;
+    /// Returns the applied group end position if a valid group with `commit_id` was applied since registration. Throws
+    /// if there was none, but `resetFromState` skipped log entries since the registration: the group may be one of them, and
+    /// "not applied" would let the caller commit again (protocol section 3.6, step 5). The error code of that exception is
+    /// `unknown_outcome_error_code`, or `UNKNOWN_STATUS_OF_TRANSACTION` if it is 0.
+    std::optional<UInt64> lookupRegisteredCommit(const UUID & commit_id, int unknown_outcome_error_code = 0) const;
+    /// Returns the end position and the parts added by the group; otherwise the same as `lookupRegisteredCommit`.
+    std::optional<RegisteredCommit> findRegisteredCommit(const UUID & commit_id, int unknown_outcome_error_code = 0) const;
 
     /// Records the parts that the group of the commit `commit_id` removes (`CatalogState::activePartsRemovedBy`), for
     /// `system.part_log` of the node that commits (work item `P6.1`). Must be called before the commit is sent.
@@ -217,6 +222,8 @@ private:
     std::optional<CatalogDroppedRecord> latest_dropped;
     /// Value is `std::nullopt` while registered and not yet observed, or the applied group's end position and added parts.
     MapWithMemoryTracking<UUID, std::optional<RegisteredCommit>> registered_commits;
+    /// Registered commits that were not observed before `resetFromState` skipped log entries.
+    SetWithMemoryTracking<UUID> overtaken_commits;
     /// By `commit_id` (`recordRemovedParts`).
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<CatalogPartRecord>> recorded_removals;
     int fatal_error_code = 0;

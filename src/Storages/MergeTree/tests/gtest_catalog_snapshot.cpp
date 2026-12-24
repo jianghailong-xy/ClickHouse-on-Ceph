@@ -1,4 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
+#include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
 
 #include <gtest/gtest.h>
@@ -14,6 +16,8 @@ namespace DB::ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FILE_ALREADY_EXISTS;
     extern const int FILE_DOESNT_EXIST;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 using namespace scmt_test;
@@ -801,4 +805,116 @@ TEST(CatalogSnapshotGc, PurgeOfATableWithoutASnapshot)
     EXPECT_FALSE(env.exists(env.paths.root));
     EXPECT_FALSE(env.blobExists(part.manifest_blobset));
     EXPECT_EQ(env.snapshotObjects(), 0u);
+}
+
+/// The node loads a snapshot that is after its own commit, whose response was lost: the log cannot tell whether the commit applied
+/// (protocol section 3.6, step 5). The committer must say so, neither "not applied" nor a second copy of the commit.
+TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
+    env.add("p1");
+    CatalogLogTailer tailer(env.paths, CatalogLogTailer::RawZooKeeperGetter([session = env.zk] { return session; }));
+    ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+    /// Runs when the committer comes back after the lost response.
+    const auto overtake = [&]
+    {
+        env.reference = env.startedNode();
+        env.gcRound();
+        ASSERT_EQ(env.pointer().position, *env.reference.position());
+        ASSERT_EQ(env.pointer().truncated_below, *env.reference.position());
+        ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Truncated);
+        tailer.resetFromState(env.published());
+    };
+
+    /// A mutation: its guard `T/mutation_fence` changed, so only the log could decide.
+    {
+        MutationCommitRequest request;
+        request.table_root = env.paths.root;
+        request.issuer_node = env.owner_registry.nodeId();
+        request.issuer_incarnation = env.owner_registry.incarnation();
+        request.commit_id = UUIDHelpers::generateV4();
+        request.commands = "UPDATE k = k + 1 WHERE 1";
+        size_t calls = 0;
+        const auto getter = [&]
+        {
+            if (++calls == 2)
+            {
+                /// One more group, so that the log after the snapshot does not have the mutation.
+                env.reference = env.startedNode();
+                env.add("p2");
+                overtake();
+            }
+            return env.getter()();
+        };
+        FailPointGuard fault("scmt_m_mutation_after");
+        EXPECT_EQ(errorCodeOf([&] { MutationCommit(request, getter, tailer, [](const CatalogState &) {}, 5).run(); }),
+            ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+        EXPECT_EQ(calls, 2u);
+        EXPECT_EQ(env.startedNode().pendingMutations().size(), 1u);
+        EXPECT_EQ(env.startedNode().mutationFenceVersion(), 1u);
+    }
+
+    /// An insert whose part was dropped and collected meanwhile: its guard, the blobset, is gone.
+    {
+        const auto blobset = Blobset::create(*env.getter()(), env.root, env.owner_registry, env.harness.table_uuid, "insert", "local", "");
+        InsertCommitPart part;
+        part.record = makePart("inserted", "202612");
+        part.record.manifest_blobset = blobset.id();
+        part.record.blobsets = {blobset.id()};
+        InsertCommitRequest request
+        {
+            .root = env.root,
+            .paths = env.paths,
+            .blobset = blobset,
+            .owner_node = env.owner_registry.nodeId(),
+            .owner_incarnation = env.owner_registry.incarnation(),
+            .basis_position = *tailer.appliedPosition(),
+            .layout_version = 0,
+            .commit_id = UUIDHelpers::generateV4(),
+            .parts = {part},
+        };
+        size_t calls = 0;
+        const auto getter = [&]
+        {
+            if (++calls == 2)
+            {
+                env.reference = env.startedNode();
+                EXPECT_NE(env.reference.findActivePart(part.record.part_uuid), nullptr);
+                env.dropPart(part.record);
+                for (size_t round = 0; round < 5 && env.exists(CatalogPaths::blobsetPath(env.root, blobset.id())); ++round)
+                    env.gcRound();
+                EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, blobset.id())));
+                overtake();
+            }
+            return env.getter()();
+        };
+        FailPointGuard fault("scmt_m_insert_after");
+        EXPECT_EQ(errorCodeOf([&] { InsertCommit(std::move(request), getter, tailer, 5).run(); }), ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
+        EXPECT_EQ(calls, 2u);
+    }
+
+    /// Only a commit that was registered before the reset, and whose group does not follow it, is in doubt.
+    const UUID before = makeUUID("before");
+    const UUID after = makeUUID("after");
+    const UUID later = makeUUID("later");
+    tailer.registerCommitId(before);
+    tailer.registerCommitId(later);
+    env.reference = env.startedNode();
+    env.add("p3");
+    overtake();
+    tailer.registerCommitId(after);
+    EXPECT_EQ(tailer.lookupRegisteredCommit(after), std::nullopt);
+    EXPECT_EQ(errorCodeOf([&] { tailer.lookupRegisteredCommit(before); }), ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+    auto header = makeHeader(CatalogLogGroupType::AddParts, "later");
+    header.commit_id = later;
+    const UInt64 position = env.commit(header, {makePart("p4", "202612")});
+    ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+    EXPECT_EQ(tailer.lookupRegisteredCommit(later), position);
+    EXPECT_EQ(errorCodeOf([&] { tailer.lookupRegisteredCommit(before); }), ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+    /// A reset that does not skip entries leaves no doubt.
+    tailer.unregisterCommitId(before);
+    tailer.registerCommitId(before);
+    tailer.resetFromState(tailer.stateSnapshot());
+    EXPECT_EQ(tailer.lookupRegisteredCommit(before), std::nullopt);
 }

@@ -222,8 +222,10 @@ one commit. Resolution, on a new session:
    log applier before sending the `multi`, and the applier reports every applied header with a registered `commit_id`;
    after a `sync`, the node applies the log to its tip, and the answer is known. (Reading the log from the applied
    position at resolution time would miss a group that the applier applied in the meantime.)
-5. If neither can decide (the blobset is gone, and the log was truncated past the committer's applied position), the
-   outcome stays unknown: an insert raises `UNKNOWN_STATUS_OF_INSERT`, as `ReplicatedMergeTree` does; other
+5. If neither can decide (the blobset is gone or the guard is another one, and the log was truncated past the committer's
+   applied position), the outcome stays unknown. This includes a node that loaded a snapshot after the `commit_id` was
+   registered (section 10.6): the snapshot does not tell which groups it replaced, so the applier reports such a commit as unknown,
+   never as not applied, unless its group follows the snapshot. Then an insert raises `UNKNOWN_STATUS_OF_INSERT`, as `ReplicatedMergeTree` does; other
    operations raise a retryable exception that says so.
 
 A committer never reports success before resolution says "applied". An insert is acknowledged only after the node has
@@ -1497,8 +1499,9 @@ the state at `S`), and `truncated_below` (`T`). `M-TABLE-CREATE` writes
 `{position: 0, root: none, checksum: none, truncated_below: 0}`: `state(0)` is the `CREATE_TABLE` group, which is not
 truncated before a real snapshot exists (I-T1), and loading it means applying that entry (section 5.3).
 
-Precondition: the snapshot objects of position `S2` are written with `putIfAbsent` and validated by loading them back
-(design §5.8); the pending-removal list follows section 8.10.
+Precondition: the snapshot objects of position `S2`, GC's applied position, are written with `putIfAbsent` and validated by
+loading them back (design §5.8); the pending-removal list follows section 8.10. `S2 > S`. The objects of an attempt are in a
+directory named by `S2` and the generation of the GC round, so no two attempts write the same object.
 
 Operations:
 
@@ -1506,7 +1509,11 @@ Operations:
 2. `set T/snapshot v<w> {position: S2, root, checksum, truncated_below: T}` (`T` unchanged).
 
 On failure: 2, `ZBADVERSION`: a registration or truncation in between. Re-read, retry; the snapshot objects stay valid.
-After success, snapshots older than the last `snapshot_retention` are deleted from the meta store.
+If another root was published since GC read the pointer, the round is that of a former leader, and `GC-FENCE` fails.
+After success, the objects at or below `S2` that none of the last `snapshot_retention` snapshots uses are deleted from the meta
+store. These deletions are not fenced. A leader that lost its leadership after the publication can only delete objects at
+or below its own `S2` that its own snapshot and those kept before it do not use, and no later snapshot can refer to such an
+object: a snapshot refers only to its own objects and to those that the snapshot before it refers to.
 
 ### 10.2 `M-TRUNCATE`, `M-LOG-DELETE`
 
@@ -1514,7 +1521,8 @@ GC reads `T/snapshot` (version `w`), calls `sync`, lists `T/readers/*` and `T/op
 `T' = min(S, the minimum applied position over readers, the minimum pinned position over pinning operations that are
 not abandoned)`. It requires `T' ≥ T`; otherwise nothing is written. Registration (`M-READER-REGISTER`) and pinning
 (`M-OP-PIN`) do a same-value `set` of `T/snapshot`, so a reader or operation that registers after GC read version `w`
-makes `M-TRUNCATE` fail and be recomputed.
+makes `M-TRUNCATE` fail and be recomputed. GC may use a lower `T'`: any value between `T` and the bound is safe. It keeps the
+entries that removed parts which still wait for `old_parts_lifetime` (section 8.6).
 
 `M-TRUNCATE`:
 
@@ -1529,7 +1537,9 @@ After success, `M-LOG-DELETE`, in batches:
 2. `remove T/log/entry-<seq>` for every `seq` of the batch, all below `T'`.
 
 With `TRY_REMOVE` where available; otherwise, after a `ZNONODE`, the entries already removed are left out of the
-batch. Query pins do not hold the log: removed parts are carried in the pending-removal list (design §5.8).
+batch. Query pins do not hold the log: removed parts are carried in the pending-removal list (design §5.8). Every entry below
+the `truncated_below` that the pointer has may be deleted by any later leader, because the value never decreases. `T'` is the end of
+a group, so the first entry left can be the last part node of a truncated group; no applier reads it.
 
 ### 10.3 `M-READER-REGISTER`
 
@@ -1889,7 +1899,8 @@ the state is `purging`.
 1. Point of no return: `set T/dropped v<x> {state: purging, entry}`. `ZBADVERSION`: an `UNDROP` (or a later `DROP`)
    in between; re-read.
 2. No more commits: apply `T/log` to its tip and publish a snapshot at the tip (`M-SNAPSHOT-PUBLISH`), so that the
-   snapshot and the records under `T/parts` describe every part even after the log is gone; then remove the entries and
+   snapshot and the records under `T/parts` describe every part even after the log is gone; then remove the entries
+   (`M-LOG-DELETE`; `truncated_below` stays as it is, because no node may load a table that is purged) and
    `remove T/log`. `ZNOTEMPTY`: a lagging node committed meanwhile; apply the new entries, publish again, remove them,
    retry. Once `T/log` is gone every commit fails, because each creates a log entry (`ZNONODE`), and so does every
    `M-OP-PIN` (operation 6).
@@ -1901,7 +1912,8 @@ the state is `purging`.
    and a query that reads a collected blob gets a retryable exception.
 5. `M-GC-DELETE` for their blobsets; blobsets shared with other tables stay referenced.
 6. The rest of the subtree, including `T/readers/*` of lagging nodes, with `REMOVE_RECURSIVE` where available; the
-   snapshots of the table in the meta store; finally `T`.
+   snapshots of the table in the meta store; finally `T`. `T/dropped` and `T/metadata` go last, with `T` in one `multi`: a later
+   round needs them to resume the purge and to find the disk of the snapshots. A round that finds no `T/snapshot` resumes here.
 
 A replica that replays the `CREATE` entry after the purge initializes an empty catalog for the UUID, and the
 following `DROP` entry purges it again. This is harmless.
@@ -1996,7 +2008,10 @@ between `P0` and its header active (section 7.4), and a retry of one of them mus
 1. `remove T/dedup/<q>/<h>` for every such hash of the batch.
 
 `ZNONODE`: removed meanwhile (by the window cleanup); retry without it. If the issuer dies first, GC does the same when
-it collects the covered parts, with `GC-FENCE` in each `multi`. Until the hashes are gone, an identical insert into
+it collects the covered parts, with `GC-FENCE` in each `multi`. If the header was truncated meanwhile (section 10.2), GC takes
+as the bound of `q` the higher `mzxid` of `T/table_fence` and `T/fences/<q>`. The drop's `multi` set one of them, and only range
+drops set them, so the bound is the `zxid` of this drop or of a later one of `q`, which removes the hashes created before it
+too. Until the hashes are gone, an identical insert into
 the dropped partition is deduplicated; `ReplicatedMergeTree`, which clears before committing the drop, has the
 symmetric window.
 
@@ -2416,6 +2431,17 @@ Keeper memory per part low (design section 6).
   (1 to 128 of `[A-Za-z0-9_-]`); a node that is a replica of two shards; a shard index out of range; a count larger
   than the remaining bytes (before it allocates). Sizes (`system.scmt_catalog_format_check`): the initial map of 16
   buckets is 42 bytes, 4 shards of 2 replicas over 16 buckets 85 bytes, a reference 20 bytes.
+- **Snapshot objects** in the meta store (`P1.17`), implemented by `CatalogSnapshot.*`:
+  `snapshots/<table_uuid>/<position>-<gc_generation>/<name>`, where `<name>` is the partition ID as `escapeForFileName` writes it, or
+  `root.bin` (an escaped partition ID has no dot). Both kinds start with the format version, the kind byte and the table UUID. A
+  partition object (`'Q'`): the partition ID, the number of active parts and each as the string of its part node, the detached
+  parts likewise, and the number of pending removals and each as the part UUID, the removal position, a byte for "covered by a
+  range drop", and the blobset list. The root (`'S'`): the position, the catalog format, the metadata, the versions of `metadata`, `layout_version`,
+  `mutation_fence` and `table_fence`, the last conversion layout, the range fences and the patch fences (partition ID, version),
+  the pending mutations and the finished ones (with the finish time and a byte for "killed"), the partitions (ID, name of the
+  directory that has the object, 16-byte `sipHash128` of the object), the directories of the snapshots before this one that are
+  kept, newest first, and the 16-byte `sipHash128` of all bytes before it. A missing object, a wrong checksum, table, partition or
+  position, and trailing bytes are errors: a node never loads a part of a snapshot.
 - **`R/blobsets/<b>`** (`P1.7`, `P1.9`): format version, one state byte (`'W'` writing, `'C'` committed, `'A'`
   abandoned, `'D'` deleting; redundant with the Keeper data version, as for part records), the owner's node ID as a
   string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the
