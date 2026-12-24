@@ -194,8 +194,8 @@ std::optional<Violations> CatalogCheck::run()
         add("I-T1", paths.snapshot(), fmt::format("truncated_below {} is above the snapshot position {}", snapshot.truncated_below, snapshot.position));
     if (snapshot.truncated_below > 0)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "The log of the catalog {} is truncated below {}: the checker applies the log from entry 0 and does not load "
-            "snapshots yet (work item P1.17)", paths.root, snapshot.truncated_below);
+            "The log of the catalog {} is truncated below {}: the checker applies the log from entry 0 and does not start "
+            "from a snapshot yet", paths.root, snapshot.truncated_below);
 
     checkTableChildren();
 

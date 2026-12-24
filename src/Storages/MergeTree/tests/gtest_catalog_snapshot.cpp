@@ -620,10 +620,11 @@ TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
         size_t writes = 0;
         env.harness.writer_control->on_multi = [&, session = observer](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
         {
+            /// Not the reads of the log, which are a `multi` too.
             const bool of_snapshot = std::ranges::any_of(requests, [&](const auto & request)
             {
-                const auto path = request->getPath();
-                return path == env.paths.snapshot() || path.starts_with(env.paths.log() + "/");
+                return (dynamic_cast<const Coordination::SetRequest *>(request.get()) && request->getPath() == env.paths.snapshot())
+                    || (dynamic_cast<const Coordination::RemoveRequest *>(request.get()) && request->getPath().starts_with(env.paths.log() + "/"));
             });
             if (of_snapshot && writes++ == lost_before)
                 for (const auto & candidate : session->getChildren(candidates))
@@ -908,7 +909,10 @@ TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
     EXPECT_EQ(errorCodeOf([&] { tailer.lookupRegisteredCommit(before); }), ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
     auto header = makeHeader(CatalogLogGroupType::AddParts, "later");
     header.commit_id = later;
-    const UInt64 position = env.commit(header, {makePart("p4", "202612")});
+    auto later_part = makePart("p4", "202612");
+    later_part.manifest_blobset = env.committedBlobset(/*part_ref=*/ false);
+    later_part.blobsets = {later_part.manifest_blobset};
+    const UInt64 position = env.commit(header, {later_part});
     ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
     EXPECT_EQ(tailer.lookupRegisteredCommit(later), position);
     EXPECT_EQ(errorCodeOf([&] { tailer.lookupRegisteredCommit(before); }), ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
