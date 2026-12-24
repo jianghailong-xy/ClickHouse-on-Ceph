@@ -384,7 +384,8 @@ TEST_F(ManifestWriterTest, RoundTrip)
     EXPECT_TRUE(col.blob_key.starts_with(toString(attempt.id()) + "/"));
     EXPECT_EQ(col.size, 6);
     EXPECT_EQ(proj.size, 10);
-    CatalogMap expected{{col.blob_key, ""}, {proj.blob_key, ""}, {key, ""}};
+    /// The value of each entry is the catalog root, for the orphan scan.
+    CatalogMap expected{{col.blob_key, attempt.catalogRoot()}, {proj.blob_key, attempt.catalogRoot()}, {key, attempt.catalogRoot()}};
     EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), expected);
     DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, key, object_storage);
     EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
@@ -439,7 +440,7 @@ TEST_F(ManifestWriterTest, ReusesBlobsOfAnotherPart)
     EXPECT_EQ(source.getReferencedBlobsets(), VectorWithMemoryTracking<UUID>{source_attempt.id()});
 
     /// Only the written blob and the manifest belong to the blobset of the mutation.
-    CatalogMap journal{{saved.files.at("y.bin").blob_key, ""}, {attempt.manifestKey(part), ""}};
+    CatalogMap journal{{saved.files.at("y.bin").blob_key, attempt.catalogRoot()}, {attempt.manifestKey(part), attempt.catalogRoot()}};
     EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), journal);
 
     DataPartStorageFromManifest reader("table", "all_1_1_0_5", manifest_store, attempt.manifestKey(part), object_storage);

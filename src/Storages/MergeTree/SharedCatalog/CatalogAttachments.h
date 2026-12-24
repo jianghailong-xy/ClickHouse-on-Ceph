@@ -78,6 +78,9 @@ void dropAttachmentAndMarkDropped(
 /// every catalog, so a new database that has the owner registered it after the answer, and the version changed.
 /// Returns false, without a write, if `is_still_dropped` does.
 ///
+/// Also `M-TABLE-DROP` by `DROP DATABASE` of a database without a DDL log, for the catalogs of its detached tables. Its owner is
+/// the UUID of the database, which no other database gets, so `is_still_dropped` is always true there.
+///
 /// Differs from a `DROP TABLE` also in what it leaves live: a catalog without the registry, which cannot prove that it
 /// has no other owner, and a catalog that an `UNDROP TABLE` entry made live, from which it only removes the owner.
 bool dropAttachmentOfDroppedDatabase(

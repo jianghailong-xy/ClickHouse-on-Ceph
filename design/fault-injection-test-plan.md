@@ -104,6 +104,8 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
   (`06359_scmt_owner_of_cancelled_query`). `database_replicated_fail_before_metadata_commit` and
   `database_replicated_lose_answer_of_metadata_commit` end the initial query of a `Replicated` database before or after its
   metadata transaction: the cleanup of the database finds the catalog (`06357_scmt_owners_without_table_in_database`).
+  `database_atomic_fail_before_table_commit` does the same in a database without a DDL log
+  (`06366_scmt_drop_database_failed_create`).
 - `scmt_drop_after_basis` (P, `P1.14`): `M-DROP-RANGE` and `M-PART-DROP` pause after their basis is taken; another
   node commits a range drop, a `TRUNCATE`, or drops the same part. The paused commit fails on `CHECK_NOT_EXISTS` of the
   fence, on its versioned `check` or `set`, on `table_fence`, or on the record removal, and retries on a new basis or
@@ -128,8 +130,9 @@ Keeper write and the object delete of every step:
 | `scmt_gc_after_n_object_deletes` | X | Partial deletion. | Re-run deletes the rest; deleting a missing object is not an error. |
 | `scmt_gc_between_object_delete_and_remove_blobset` | X | All objects deleted, node `R/blobsets/<b>` stays. | `M-GC-REMOVE-BLOBSET` removes it; `ZNOTEMPTY` handled (8.10). |
 | `scmt_m_gc_abandon_after` | A | Step 3. | Abandon of a blobset whose owner commits concurrently: exactly one wins on the blobset `v0`; if the commit won, the blobset is not deleted (3.6 step 3). |
-| `scmt_gc_orphan_scan_between_list_and_recheck` | P | Step 4, a blob written after the listing. | `M-GC-ORPHAN-RECHECK` re-checks against `journals` and the blobset; `orphan_grace` and the fraction latch (`M-GC-LATCH`) hold. |
-| `scmt_gc_orphan_fraction_trip` | `REGULAR` | Many objects look orphaned (restored Keeper, section 14). | Latch is created, GC stops deleting; nothing deleted. |
+| `scmt_gc_orphan_scan_between_list_and_recheck` | P | Step 4, a blob written after the listing. | `M-GC-ORPHAN-RECHECK` re-checks against `journals` and the blobset; `orphan_grace` and the fraction latch (`M-GC-LATCH`) hold. `P1.16`: `06367_scmt_orphan_scan`. |
+| `scmt_gc_orphan_fraction_trip` | `REGULAR` | Many objects look orphaned (restored Keeper, section 14). | Latch is created, GC stops deleting; nothing deleted. `P1.16`: `06368_scmt_gc_keeper_regression`. |
+| `scmt_m_gc_latch_late`, `scmt_m_gc_orphan_recheck_late` | L | 8.5, 8.9: the response is lost and a copy arrives later. | The latch is read back; the recheck writes nothing, so its copy changes nothing. `P1.16`: `06368_scmt_gc_keeper_regression`, `06367_scmt_orphan_scan`. |
 | `scmt_gc_zombie_leader` | P | GC leader loses its session, continues. | `GC-FENCE` (8.5, 11.6): all its writes fail; generation (`M-GC-GENERATION`) mismatches; no deletion by the old leader. |
 | `scmt_m_log_delete_after`, `scmt_m_truncate_after`, `scmt_m_log_delete_late`, `scmt_m_truncate_late`, `scmt_gc_before_truncate` | A, L, P | 10.2. | Re-read the pointer; `truncated_below ≤ applied + 1` (I-T1); a node below `truncated_below` stops serving and reloads the snapshot (10.6). `P1.17`: `06361_scmt_snapshot_faults` and `06363_scmt_snapshot_lagging_node`; a reader or a pin between the listing and the `set` in `CatalogSnapshotGc`. |
 

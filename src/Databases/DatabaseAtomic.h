@@ -48,6 +48,8 @@ public:
             bool exchange,
             bool dictionary) override;
 
+    void createTable(ContextPtr context, const String & table_name, const StoragePtr & table, const ASTPtr & query) override;
+
     void dropTable(ContextPtr context, const String & table_name, bool sync) override;
     void dropTableImpl(ContextPtr context, const String & table_name, bool sync);
 
@@ -58,6 +60,18 @@ public:
     String getTableDataPath(const ASTCreateQuery & query) const override;
 
     void drop(ContextPtr /*context*/) override;
+
+    /// Records on disk that `table_id` is about to register this database as an owner of its shared catalog, so that `DROP
+    /// DATABASE` finds the catalog if the query fails after that. Nothing if the metadata directory has the table already:
+    /// `ATTACH DATABASE` and the short `ATTACH TABLE` load it from there. `createTable` removes the record.
+    void recordUncommittedSharedCatalogTable(const StorageID & table_id) const;
+
+    /// Removes this database from the owners of the shared catalogs that it can own without having the table loaded: those of
+    /// detached tables, also detached `PERMANENTLY`, and of tables whose `CREATE` or `ATTACH` failed after it had registered
+    /// the owner. A catalog without another owner is marked dropped. For `DROP DATABASE` of a database without a DDL log, after
+    /// its loaded tables are dropped and before the database is: nothing knows of these catalogs after that. Needs Keeper only
+    /// if there are such catalogs. If it throws, the database stays, and the next `DROP DATABASE` does the rest.
+    void dropSharedCatalogsWithoutLoadedTable(ContextPtr query_context);
 
     DatabaseTablesIteratorPtr getTablesIterator(ContextPtr context, const FilterByNameFunction & filter_by_table_name, bool skip_not_loaded) const override;
 

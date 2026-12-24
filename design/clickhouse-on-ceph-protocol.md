@@ -579,6 +579,8 @@ the restore commit and of in-place backups checks.
 - **I-OP.** Every `multi` of a multi-step operation, including the final commit and the commits of a restore or a copy
   on another Keeper cluster, checks or sets its record at the version its owner last wrote; GC changes that version
   before it touches the operation's references. So no commit of an operation applies after its abandonment.
+- **I-TS.** If the node of a blobset that existed is gone, the meta store has a tombstone of the blobset (section 8.7),
+  unless Keeper was restored to an older state or replaced, or the tombstone expired (section 8.9).
 - **I-GC.** Every `multi` of the GC leader, except `M-GC-LATCH` and `M-GC-GENERATION` (which check what they can),
   includes `GC-FENCE`.
 
@@ -1021,14 +1023,18 @@ servers by a wide margin. It is hygiene, not safety (design §5.6).
 
 A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before any write that can lead to a deletion:
 
-1. Regression checks, after `sync` (design §5.6, step 4): the value of `R/cluster_id` equals `cluster_id` of
-   `gc_state` in the meta store; the value of `R/gc_generation` is not below the meta store's; for every table, the
-   position of the latest snapshot in the meta store is not above the sequence number of the last entry of `T/log`;
-   tables whose `T/dropped` is `purging` are skipped, because the purge removes their log before their snapshots
-   (section 11.4). On the first round of a deployment, `gc_state` does not exist yet and GC creates it from Keeper's
-   values. `gc_state` is one object per catalog root, named by configuration, not by `cluster_id`: a replaced Keeper
-   with a new `cluster_id` must find the old state and fail the check.
-2. If a check fails: `M-GC-LATCH` with the reason; no deletion until an operator decides.
+1. Regression checks, after `sync` (design §5.6, step 4), for every meta store that the round uses: the value of
+   `R/cluster_id` equals `cluster_id` of `gc_state` in the meta store; the value of `R/gc_generation` is not below the
+   meta store's; for every table, neither the position of the latest snapshot in the meta store nor the position that GC
+   itself applied is above the end of the log (the last entry of `T/log`, or `position` of `T/snapshot` if the entries were deleted); tables whose `T/dropped` is `purging` are
+   skipped, because the purge removes their log before their snapshots (section 11.4). On the first round of a
+   deployment, `gc_state` does not exist yet and GC creates it from Keeper's values. `gc_state` is one object per catalog
+   root, named by configuration, not by `cluster_id`: a replaced Keeper with a new `cluster_id` must find the old state
+   and fail the check. The round does nothing with the tables and the blobsets of a meta store that it could not check. The
+   round then raises `R/gc_generation` all the same, so a later round of this leader compares such a meta store with the
+   generation before the first of these rounds.
+2. If a check fails: `M-GC-LATCH` with the reason; no deletion until an operator decides. The round also ends if `M-GC-LATCH`
+   itself fails: a round that went on would raise `R/gc_generation` and hide the finding from the next one.
 3. `M-GC-GENERATION`, then `raiseMonotonic(gc_state, g + 1)` in the meta store. If the meta store already holds a
    higher value: `M-GC-LATCH`.
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
@@ -1039,6 +1045,9 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
 
 1. `check R/leaders/gc/<c>`.
 2. `create R/gc/latch {reason, details}`.
+
+It is written by a failed regression check, by a scan with too many candidates, and by a scan that finds a blobset that
+Keeper forgot (section 8.9). The round ends with it.
 
 `ZNODEEXISTS`: already latched. Only an operator removes the latch (`remove R/gc/latch`). While it exists, every
 `GC-FENCE` fails, so no deletion-enabling write of GC succeeds, including those of a round in progress (section 13).
@@ -1107,13 +1116,19 @@ deleted while referenced (K8, R1).
 On failure: 3, `ZNOTEMPTY`: still referenced; not a candidate any more. 2, `ZBADVERSION`: an earlier attempt applied
 (the state is `deleting`); continue below.
 
-Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal, then:
+Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal. Then it writes the
+**tombstone** of `b` to the meta store: a durable record that GC ended this blobset, which a restore of Keeper does not
+undo (`tombstones/<root>/blobsets/<b>`). Only then:
 
 `M-GC-REMOVE-BLOBSET` (also for `abandoned` blobsets, section 8.8):
 
 1. `GC-FENCE`.
 2. `remove R/blobsets/<b> v2` for `deleting`, `remove R/blobsets/<b> v1` for `abandoned`.
 3. For `abandoned`: `remove R/nodes/<owner>/attempts/<b>`.
+
+This is the only write that removes a blobset node, so a blobset without a node has a tombstone (I-TS). The order of
+the objects and the tombstone does not matter: the blobset is `deleting` or `abandoned`, which no write undoes. The purge of a table writes the tombstone of the table in the same
+way before it removes the table's snapshots (section 11.4, step 6). Tombstones cost the commit path nothing.
 
 Deleting an object twice, or after a zombie leader did, is harmless (design §5.16).
 
@@ -1144,16 +1159,36 @@ On failure: 2, `ZBADVERSION`: the owner committed or abandoned meanwhile; re-rea
 
 ### 8.9 `M-GC-ORPHAN-RECHECK`: step 4, orphan scan
 
-The orphan scan lists objects (design §4.6), calls `sync` after listing each batch, and records as candidates (meta
-store `orphans/<scan_id>`) the objects whose blobset node does not exist; too many candidates trip `M-GC-LATCH`
-(design §5.6). After `orphan_grace`, per batch of candidates:
+The orphan scan lists objects (design §4.6), calls `sync` after listing each batch, and reads which of their blobsets
+have no node; then it looks for the tombstones of those (section 8.7). The absence of a node alone proves nothing,
+because a restored Keeper has forgotten blobsets that are committed, and no comparison of Keeper with the meta store
+shows it once the restore point lies after the meta store's last write (section 14). So an object is deleted only if GC
+recorded that it ended the blobset:
+
+| Node | Tombstone | Meaning | Action |
+|------|-----------|---------|--------|
+| exists | any | in use, or steps 2 and 3 delete it | none |
+| none | exists | a zombie wrote it after GC deleted the blobset, or GC stopped in between | candidate |
+| none | none, and the blobset's journal names this catalog root | GC never ended this blobset: Keeper was restored or replaced | `M-GC-LATCH` |
+| none | none otherwise | the blobset of another catalog root in the same object storage, or no journal to tell | counted, never deleted |
+
+Every entry of a journal names the catalog root of its writer, so that several roots can share an object storage. Snapshot
+objects are treated the same way with the node `T` and the tombstone of the table, but a table without either is only counted.
+
+Candidates are recorded in the meta store (`orphans/<root>/<scan_id>`). More of them than `orphan_max_fraction` of the
+objects (once they are more than `orphan_fraction_min_count`: in a small storage one zombie exceeds any fraction) or than `orphan_max_count` trip `M-GC-LATCH` (design §5.6). After `orphan_grace`, per batch of candidates:
 
 1. `GC-FENCE`.
-2. For each blobset `b` of the batch: `check-absent R/blobsets/<b>`.
+2. For each blobset `b` of the batch: `check-absent R/blobsets/<b>` (`check-absent T` for the snapshots of a table).
 
 After success, GC deletes the batch's objects. `ZNODEEXISTS` at operation 2 means that a blobset node exists for an
 object found without one, which the protocol excludes (the node is created before the first object, and UUIDs are
-never reused): violation, and `M-GC-LATCH`.
+never reused), unless Keeper was restored in between: `M-GC-LATCH`. The write only checks, so its unknown outcome is resolved by
+issuing it again, and a late copy of it changes nothing.
+
+GC removes a tombstone once it is older than `tombstone_lifetime` and a scan that started after it has completed. A zombie
+that writes even later leaves objects without a node and without a tombstone; the scan then latches although nothing is lost, which is the safe
+side.
 
 ### 8.10 Candidate bookkeeping
 
@@ -1828,6 +1863,20 @@ covers the database and the catalog. A record whose catalog does not have the ow
 to remove. If the last replica is removed after a query has recorded the catalog and before it creates it, an empty catalog
 without an owner can stay. A table that was detached `PERMANENTLY` before these records existed has none.
 
+**Databases without a DDL log.** The owner is the UUID of the database, and only the server that has the database writes it.
+`DROP DATABASE` issues the drop below, with an empty `e`, for each loaded table as `DROP TABLE` does, and then for the catalogs
+that the database can own without a loaded table:
+
+- of every detached table, `PERMANENTLY` or not: its definition is still in the metadata directory of the database;
+- of a `CREATE TABLE` or `ATTACH TABLE` that failed after it had registered the owner: the query writes a local record with the
+  UUIDs of the database and the table before it creates the catalog, and removes the record once the database has the table.
+
+It does so under the exclusive DDL lock of the database, after the last loaded table is dropped and before the metadata of the
+database is removed. As in step 3 below, the owner is always removed, also from a catalog that stays `live` by the entry of an
+`UNDROP TABLE`, and a legacy catalog without `T/attachments` stays `live`. If Keeper is not available, the statement fails, the
+database stays with its detached tables, and the next `DROP DATABASE` goes on: a catalog that is dropped already is left as it
+is. A database that has no such catalogs does not need Keeper to be dropped.
+
 An attachment moves between logical databases in one `multi`: `set T/attachments v<a> {unchanged}`, create the
 destination owner if it is absent, remove the source owner, and apply the same `T/dropped` check as registration.
 Destination creation precedes source removal, so no interval has no owner. If the source is absent and the destination
@@ -1912,7 +1961,7 @@ the state is `purging`.
    and a query that reads a collected blob gets a retryable exception.
 5. `M-GC-DELETE` for their blobsets; blobsets shared with other tables stay referenced.
 6. The rest of the subtree, including `T/readers/*` of lagging nodes, with `REMOVE_RECURSIVE` where available; the
-   snapshots of the table in the meta store; finally `T`. `T/dropped` and `T/metadata` go last, with `T` in one `multi`: a later
+   tombstone of the table (section 8.7), then the snapshots of the table in the meta store; finally `T`. `T/dropped` and `T/metadata` go last, with `T` in one `multi`: a later
    round needs them to resume the purge and to find the disk of the snapshots. A round that finds no `T/snapshot` resumes here.
 
 A replica that replays the `CREATE` entry after the purge initializes an empty catalog for the UUID, and the
@@ -2073,7 +2122,7 @@ Every Keeper write or check stated in design §5.4–§5.9 and §9, and where th
 | §5.6 | owner liveness by node heartbeat and incarnation, in Keeper time | 8.4, `M-NODE-START`, `M-NODE-HEARTBEAT`, `M-GC-CLOCK` |
 | §5.6 | R1, R2, R3 | section 6 |
 | §5.6 | GC steps 1, 2, 3, 4 | `M-GC-COLLECT-PART`; `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`; `M-GC-ABANDON`; `M-GC-ORPHAN-RECHECK` |
-| §5.6 | `sync` before orphan checks; two-phase deletion; latch | 8.9, `M-GC-LATCH` |
+| §5.6 | `sync` before orphan checks; tombstones; two-phase deletion; latch | 8.7, 8.9, `M-GC-LATCH` |
 | §5.6 | `cluster_id`, `gc_generation`, snapshot-position check | 8.5, `M-GC-GENERATION` |
 | §5.7 | pin through the horizon protocol | `M-OP-PIN` |
 | §5.7 | references in batches, `CREATE_IF_NOT_EXISTS` on retry, no source check | `M-OP-REF` |
@@ -2182,7 +2231,8 @@ a commit check, a fence, rule R1, or the GC horizon protocol of revision 6; item
     that a lagging node cannot commit into a table being purged (design §5.12 did not order these steps).
 16. **Keeper time is the clock of the receiving Keeper server** (K10), not the leader's; liveness comparisons include
     the clock offset between Keeper servers. Only hygiene depends on it.
-17. **`gc_state` in the meta store is named by configuration, one per catalog root**, not by `cluster_id`, so that a
+17. **An orphan needs a tombstone** (section 8.9, `P1.16`): the orphan scan deletes an object only if GC recorded in the
+    meta store that it ended the blobset, not because the blobset node is absent. **`gc_state` in the meta store is named by configuration, one per catalog root**, not by `cluster_id`, so that a
     replaced Keeper finds the old state.
 18. **Range drops clear the deduplication nodes of the dropped partitions** (`M-DEDUP-CLEAR`), as
     `ReplicatedMergeTree` does, so that the same data can be inserted again after `DROP PARTITION` (design §5.11 did not
@@ -2230,17 +2280,19 @@ For the model (`P0.2`–`P0.4`):
   `M-OP-COMMIT-ATTACH`: the new parts are numbered above every range drop before their group (design §5.5), and the
   operation validates nothing that a fence version protects. Operation 1 of `M-OP-RELEASE`: removing the batch
   already makes the owner's release and GC's cleanup of a batch exclusive, so the check only stops the owner early.
-- Answered by `P0.4`: Keeper restored to a point after the last `gc_generation` bump loses data written after the
-  restore point unless the runbook rule below is followed. Only the snapshot-position check of section 8.5 catches such
-  a restore, and only until new commits make the log longer than the newest snapshot position again; a round in
-  progress passes `GC-FENCE`, and a new round passes the regression check. The orphan scan then sees the lost
-  blobsets' objects as orphans and deletes them after `orphan_grace`, unless the fraction trips the latch. The model
-  (`utils/scmt-model`) shows it with the restore point inside a GC round and between rounds (configurations
-  `restore_b`, `restore_b_idle`), and shows that a restore point before the last bump is safe (`restore_a`) and that
-  the runbook rule makes every restore safe (`restore_latched`). No comparison of Keeper with the meta store can detect
-  a restore point after the meta store's last write; the candidate defence for `P1.16` stays a stricter threshold for
-  journal objects without a blobset node (normally only zombie writers produce them), and until it exists the runbook
-  rule is required.
+- Answered by `P0.4` and `P1.16`: Keeper restored to a point after the last `gc_generation` bump. The regression checks of
+  section 8.5 cannot see such a restore once new commits make the log longer than the newest snapshot position again; a
+  round in progress passes `GC-FENCE`, and a new round passes the checks. The orphan scan then met the objects of blobsets
+  that Keeper forgot. Since `P1.16` it deletes only what has a tombstone (section 8.9), so it latches instead: the model
+  (`utils/scmt-model`) passes with the restore point inside a GC round and between rounds (`restore_b`, `restore_b_idle`,
+  `restore_b_zombie`), and fails without the tombstone (`mut_orphan_no_tombstone`).
+- Open, found by `P1.16`: a blobset that was `writing` at the restore point and that the lost history committed is
+  `writing` again in the restored Keeper. Its owner's self-cleanup, or GC once the owner is dead, abandons it (sections
+  8.3, 8.8) and GC deletes its objects, although the commit was acknowledged. Only a restore point after the last
+  `gc_generation` bump is affected; an older one latches GC in the first round. The model shows it (`restore_b_open`). Nothing in Keeper
+  or the meta store tells such an attempt from one that failed, so a defence needs a durable record of the commit outside Keeper:
+  one more object per commit, written before the commit is acknowledged. Until the owner of the project decides on that cost, the
+  runbook rule below is required for this case.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.
@@ -2303,7 +2355,10 @@ Backups and restores of partitions with patch parts stay refused while patches a
 restoring patch parts would need their versions kept in order with the data versions of the restored parts.
 
 For `P6.3` (runbook): before restoring Keeper from a backup, stop all GC-eligible nodes, and create `R/gc/latch` in the
-restored Keeper before starting them again.
+restored Keeper before starting them again. The orphan scan and the regression checks latch GC without this rule
+too, except for the open item above. Before removing the latch, the operator resolves its cause, because the same check latches GC
+again otherwise: raise `R/gc_generation` above the value in the meta store; for tables whose snapshots are newer than their log, and for
+blobsets that Keeper forgot, recover or delete the objects.
 
 ## 15. Review record
 
@@ -2454,6 +2509,15 @@ Keeper memory per part low (design section 6).
   table UUID (nil if none), the target partitions (a varint count, then strings), the backup ID as a string (empty if
   none), the restore progress `batch` as a varint, and for `abandoned` the reason as a string. Every change is a
   versioned `set` of the whole record. `<o>` is a random UUID in its text form.
+- **`R/gc/latch`** (`P1.16`): text, so that an operator can read and create it with a Keeper client: the lines `format version: 1`,
+  `reason: <word>`, `details: <text>`. Any data, also none, latches GC; only `system.scmt_gc` reads it.
+- **GC state in the meta store** (`P1.16`), where `<root>` is the catalog root as `escapeForFileName` writes it:
+  `gc_state/<root>/cluster_id` (the text of `R/cluster_id`, written once), `gc_state/<root>/generation` (`raiseMonotonic`),
+  `tombstones/<root>/blobsets/<b>` and `tombstones/<root>/tables/<t>` (the UUID without dashes; only the existence counts), and
+  `orphans/<root>/<scan_id>/<n>-<count>`, where `<scan_id>` is `<time>-<generation>` and `<time>` the end of the scan in Keeper time,
+  milliseconds, 20 digits. A list of candidates is the format version, then per object one byte (`'B'` a blob in the object storage of
+  the disk, `'M'` an object of the meta store) and its key as a string. The object `orphans/<root>/<scan_id>/done` is written last; without it
+  the lists are not used. The value of every entry of `journals/<b>` is `R` (empty before `P1.16`).
 - **Blobset lists** (`P1.20`): `T/ops/<o>/batches/<k>`, `R/gc/released/<release_id>` and `R/backups/<id>/batches/<k>`:
   format version, a varint count, then the blobset UUIDs. `<k>` is the batch number in decimal; the `release_id` of
   `M-OP-RELEASE` and `M-GC-OP-CLEANUP` is `<o>-<k>`. The containers `T/ops/<o>/batches` have no data.

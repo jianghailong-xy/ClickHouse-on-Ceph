@@ -299,7 +299,7 @@ struct SnapshotEnv : OpEnv
     {
         return std::make_unique<GarbageCollector>(root, registry.owner(), getter(),
             [storage = object_storage, meta = meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
-            [meta = meta_store](const String &) { return meta; },
+            [storage = object_storage, meta = meta_store](const String &) { return BlobsetStorage{storage, meta}; },
             gc_settings, getLogger("CatalogSnapshotTest"));
     }
 

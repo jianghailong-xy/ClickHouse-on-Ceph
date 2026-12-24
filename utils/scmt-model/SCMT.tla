@@ -78,7 +78,7 @@ VARIABLES
     ldel,   \* part 2: ldel[t]: entries of log[t] below ldel[t] are deleted
     dead,   \* part 2: closed Keeper sessions <<x, s>> of readers, GC and scheduler processes
     sc,     \* part 3: sc[x], the election state of GC or scheduler process x
-    ms,     \* part 3: the meta store: gc_state and the latest snapshot positions
+    ms,     \* part 3: the meta store: gc_state, the latest snapshot positions, the tombstones
     ks,     \* part 3: a Keeper backup and its restore (adversary 5)
     hv,     \* part 3: history for the invariants of part 3
     nd      \* part 3: the process of the writer node (node registry, restarts)
@@ -1584,6 +1584,17 @@ GCDelete(g, b) ==
                   /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
+\* The tombstone of a blobset (8.7): GC writes it to the meta store before
+\* M-GC-REMOVE-BLOBSET, which is the only write that removes a blobset
+\* node, so the absence of a node that GC removed has a durable proof that
+\* a restore of Keeper does not undo.  Only the orphan scan reads it.
+\* Mutant TOMBSTONE_AFTER_REMOVE: GC writes it after the removal and can
+\* stop in between.
+TombWrite(b) ==
+    IF "orphan" \notin On THEN UNCHANGED ms
+    ELSE \/ ms' = [ms EXCEPT !.tomb = @ \cup {b}]
+         \/ "TOMBSTONE_AFTER_REMOVE" \in Bugs /\ UNCHANGED ms
+
 \* The objects of a deleting or abandoned blobset (those listed in its
 \* journal, and any that a zombie wrote before) are deleted, then
 \* M-GC-REMOVE-BLOBSET (8.7, 8.8): GC-FENCE, remove the node v2 or v1, and
@@ -1601,7 +1612,8 @@ GCDestroy(g, b) ==
                /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
     /\ objs' = objs \ {b}
     /\ del' = del \cup {b}
-    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, ldel, dead, sc, ms, ks, nd>>
+    /\ TombWrite(b)
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, ldel, dead, sc, ks, nd>>
 
 \* M-GC-ABANDON (8.8): GC-FENCE, set v0 abandoned, remove refs, for an
 \* attempt whose owner GC declares dead.  Owner liveness is hygiene (8.4):
@@ -1624,13 +1636,22 @@ GCAbandon(g, b) ==
                   /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
-\* The orphan scan (8.9): list objects, sync, and record as candidates the
-\* objects whose blobset node does not exist; after orphan_grace, GC-FENCE
-\* and check-absent per candidate, then delete.  Every blobset node has
-\* objects (written after M-INTENT), and zombies add more (objs; part 3:
-\* also the objects of the blobsets that a Keeper restore lost).  Mutant
-\* ORPHAN_CHECK_BEFORE_LIST: the existence check is not ordered after the
-\* listing, as if the nodes were read before the objects were listed.
+\* M-GC-LATCH (8.5).
+CandOps(g) == IF Elect THEN CandCheck(g, "lead") ELSE <<>>
+LatchOps(g, why) == CandOps(g) \o << Op("create", <<"latch">>, 0, [why |-> why], "latch") >>
+
+\* The orphan scan (8.9): list objects, sync, and look for the blobset node
+\* of each.  An object whose blobset has no node is an orphan only if the
+\* blobset has a tombstone: GC itself ended it.  Without one, Keeper forgot
+\* a blobset that GC never removed (Keeper was restored or replaced):
+\* M-GC-LATCH, and nothing is deleted.  The orphans are deleted after
+\* orphan_grace, GC-FENCE, and check-absent per candidate.  Every blobset
+\* node has objects (written after M-INTENT), and zombies add more (objs;
+\* part 3: also the objects of the blobsets that a Keeper restore lost).
+\* Mutant ORPHAN_NO_TOMBSTONE: every object without a node is an orphan.
+\* Mutant ORPHAN_CHECK_BEFORE_LIST: the existence check is not ordered
+\* after the listing, as if the nodes were read before the objects were
+\* listed.
 Listed == NodeBs \cup objs
 
 GCOrphanList(g) ==
@@ -1642,9 +1663,16 @@ GCOrphanList(g) ==
 GCOrphanCheck(g) ==
     /\ GCRun(g) /\ gc[g].orph.ph = "listed"
     /\ LET C == IF "ORPHAN_CHECK_BEFORE_LIST" \in Bugs THEN Listed \ gc[g].orph.L ELSE gc[g].orph.L \ NodeBs
-       IN gc' = [gc EXCEPT ![g].orph = IF C = {} THEN OR0(gc[g].orph.n)
-                                       ELSE [OR0(gc[g].orph.n) EXCEPT !.ph = "cands", !.C = C]]
-    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+           lostC == IF "ORPHAN_NO_TOMBSTONE" \in Bugs THEN {} ELSE C \ ms.tomb
+           rl == Multi(LatchOps(g, "lost blobset"), zk, LR)
+       IN IF lostC # {}
+          THEN /\ zk' = rl.zk
+               /\ gc' = [gc EXCEPT ![g].orph = OR0(gc[g].orph.n), ![g].fl = @ \cup {"latched", "lostbs"}]
+               /\ hv' = IF rl.ok THEN TermGC(g) ELSE hv
+          ELSE /\ gc' = [gc EXCEPT ![g].orph = IF C = {} THEN OR0(gc[g].orph.n)
+                                               ELSE [OR0(gc[g].orph.n) EXCEPT !.ph = "cands", !.C = C]]
+               /\ UNCHANGED <<zk, hv>>
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
 \* M-GC-ORPHAN-RECHECK; ZNODEEXISTS is a violation (and M-GC-LATCH).
 GCOrphanDelete(g, b) ==
@@ -1655,7 +1683,7 @@ GCOrphanDelete(g, b) ==
           THEN /\ objs' = objs \ {b}
                /\ del' = del \cup {b}
                /\ gc' = [gc EXCEPT ![g].orph = IF rest = {} THEN OR0(gc[g].orph.n) ELSE [@ EXCEPT !.C = rest],
-                                   ![g].fl = @ \cup {"orphan"}]
+                                   ![g].fl = @ \cup {"orphan"} \cup (IF ks.ph = "restored" THEN {"orphanrst"} ELSE {})]
                /\ hv' = TermGC(g)
           ELSE /\ gc' = IF FenceFail(res) THEN Fenced(g) ELSE Viol(g, "orphan")
                /\ UNCHANGED <<objs, del, hv>>
@@ -1827,8 +1855,6 @@ GCBackupDelete(g, o) ==
 (* store write are one step: a write in between only makes a versioned    *)
 (* multi fail.                                                             *)
 (***************************************************************************)
-CandOps(g) == IF Elect THEN CandCheck(g, "lead") ELSE <<>>
-LatchOps(g, why) == CandOps(g) \o << Op("create", <<"latch">>, 0, [why |-> why], "latch") >>
 
 GCRoundStart(g) ==
     /\ Rounds /\ GCOn /\ gc[g].viol = {} /\ (Elect => sc[g].ld) /\ gc[g].rd = "idle" /\ gc[g].nr < Lim.gr
@@ -3099,7 +3125,9 @@ ZombieWrite(c) ==
 (* loss and ended its round); "kQuiet" restricts kB to the restore points *)
 (* that the snapshot check of 8.5 can detect (no GC round in progress, a  *)
 (* snapshot beyond the restore point in the meta store, and no request in *)
-(* progress, so no commit overtakes it); "kLatch" adds the runbook rule    *)
+(* progress, so no commit overtakes it); "kNoOpen" excludes the restore     *)
+(* points at which a blobset was writing that the lost history committed;  *)
+(* "kLatch" adds the runbook rule                                          *)
 (* (P6.3: the operator creates the latch in the restored Keeper before GC *)
 (* starts again).  Fields of ks:                                           *)
 (*   ph    "none" | "taken" | "restored"; zk, log, st, ldel: the backup    *)
@@ -3127,6 +3155,8 @@ KRestore ==
     /\ "kA" \in On => zk[<<"gen">>].d.g > ks.gen
     /\ "kB" \in On => zk[<<"gen">>].d.g = ks.gen
     /\ "kIdle" \in On \/ "kQuiet" \in On => \A g \in GCs : gc[g].rd = "idle"
+    /\ "kNoOpen" \in On => \A b \in NodeBs : BsSt(b) = "committed" /\ <<"bs", b>> \in DOMAIN ks.zk
+                                              => ks.zk[<<"bs", b>>].d.st # "writing"
     /\ "kQuiet" \in On => /\ \A c \in Clients : cl[c].ph = "done"
                          /\ \E t \in Tables : ms.snap[t] > Len(ks.log[t]) - 1
     /\ LET lostBs == {b \in NodeBs : <<"bs", b>> \notin DOMAIN ks.zk}
@@ -3190,7 +3220,7 @@ TablesNodes ==
 
 HV0 == [top |-> [r \in {"gc"} \cup {SR(t) : t \in Tables} |-> -1], ovl |-> FALSE, gcw |-> {}, adone |-> {},
         dc |-> {}, lbad |-> {}, purged |-> {}]
-MS0 == [cid |-> "", gen |-> -1, snap |-> [t \in Tables |-> 0]]
+MS0 == [cid |-> "", gen |-> -1, snap |-> [t \in Tables |-> 0], tomb |-> {}]
 
 Init ==
     /\ log = [t \in Tables |-> IF t \in Fresh THEN <<>> ELSE << [HD EXCEPT !.type = "CREATE_TABLE", !.cid = "create"] >>]
@@ -3558,6 +3588,10 @@ InvLeaderTerms == ~hv.ovl
 \* and that data is recoverable from the object storage).
 InvRestoreSafe == ks.ph = "restored" => (del \ ks.d0) \cap ks.new = {}
 
+\* The orphan scan reports a lost blobset only after a Keeper restore: in
+\* every other history, a blobset without a node has a tombstone (8.9).
+InvLostOnlyAfterRestore == ks.ph # "restored" => \A g \in GCs : "lostbs" \notin gc[g].fl
+
 \* The table lifecycle (11.3, 11.4): one CREATE_TABLE per log, at position
 \* 0 (a second M-TABLE-CREATE attaches to the catalog); M-TABLE-PURGE never
 \* starts on a table that an UNDROP entry later than the DROP it acts on
@@ -3765,6 +3799,10 @@ WitNodeRestarted == "retry" \notin nd.fl
 \* After a Keeper restore, a regression check latched GC; a GC round was in
 \* progress at the restore; the restore point lay inside a GC round.
 WitRestoreLatched == ~(ks.ph = "restored" /\ <<"latch">> \in DOMAIN zk /\ \E g \in GCs : "latched" \in gc[g].fl)
+\* The orphan scan latched GC on a blobset that Keeper forgot.
+WitLostBlobset == \A g \in GCs : "lostbs" \notin gc[g].fl
+\* The orphan scan deleted the objects of a zombie after a Keeper restore.
+WitOrphanAfterRestore == \A g \in GCs : "orphanrst" \notin gc[g].fl
 WitRestoreInRound == ~(ks.ph = "restored" /\ ks.inr)
 WitBackupInRound == ~(ks.ph = "restored" /\ ks.bir)
 \* A table was purged completely; a blobset it shared with another table

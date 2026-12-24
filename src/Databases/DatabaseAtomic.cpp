@@ -19,6 +19,8 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
+#include <Storages/MergeTree/SharedCatalog/UncommittedTables.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <base/isSharedPtrUnique.h>
 #include <Common/PoolId.h>
@@ -44,6 +46,7 @@ namespace Setting
 
 namespace FailPoints
 {
+    extern const char database_atomic_fail_before_table_commit[];
     extern const char rename_database_after_dependency_check[];
 }
 
@@ -60,6 +63,7 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int UNFINISHED;
+    extern const int FAULT_INJECTED;
 }
 
 
@@ -202,6 +206,76 @@ StoragePtr DatabaseAtomic::detachTable(ContextPtr /* context */, const String & 
     }
 
     return detached_table;
+}
+
+void DatabaseAtomic::createTable(ContextPtr local_context, const String & table_name, const StoragePtr & table, const ASTPtr & query)
+{
+    DatabaseOrdinary::createTable(local_context, table_name, table, query);
+    /// From here on, the metadata of the table leads `DROP DATABASE` to the catalog.
+    if (isSharedCatalogTable(table))
+        SharedCatalog::UncommittedTables::remove(db_uuid, table->getStorageID().uuid);
+}
+
+void DatabaseAtomic::recordUncommittedSharedCatalogTable(const StorageID & table_id) const
+{
+    const auto db_disk = getDisk();
+    const String metadata_file_path = getObjectMetadataPath(table_id.table_name);
+    if (db_disk->existsFile(metadata_file_path))
+    {
+        const auto query = parseQueryFromMetadata(log, getContext(), db_disk, metadata_file_path);
+        if (query->as<const ASTCreateQuery &>().uuid == table_id.uuid)
+            return;
+    }
+    SharedCatalog::UncommittedTables::add(db_uuid, table_id.uuid);
+}
+
+void DatabaseAtomic::dropSharedCatalogsWithoutLoadedTable(ContextPtr query_context)
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseAtomic::dropSharedCatalogsWithoutLoadedTable");
+    const auto db_disk = getDisk();
+    /// The drop leaves the metadata on such a disk, and the database can be attached again.
+    if (db_disk->isReadOnly())
+        return;
+
+    /// The definitions of the loaded tables are gone, so those that are left belong to detached tables.
+    auto table_uuids = SharedCatalog::UncommittedTables::list(db_uuid);
+    if (db_disk->existsDirectory(getMetadataPath()))
+    {
+        for (const auto it = db_disk->iterateDirectory(getMetadataPath()); it->isValid(); it->next())
+        {
+            const String file_name = it->name();
+            if (file_name.starts_with('.') || !file_name.ends_with(".sql"))
+                continue;
+            const String metadata_file_path = getMetadataPath() + file_name;
+            const String statement = readMetadataFile(db_disk, metadata_file_path);
+            /// Most tables are of other engines: do not parse them.
+            if (!statement.contains("SharedCatalog"))
+                continue;
+            const auto query = parseQueryFromMetadata(log, query_context, metadata_file_path, statement);
+            const auto & create = query->as<const ASTCreateQuery &>();
+            if (SharedCatalog::TableDefinition::isSharedCatalogTable(create)
+                && std::ranges::find(table_uuids, create.uuid) == table_uuids.end())
+                table_uuids.push_back(create.uuid);
+        }
+    }
+    if (table_uuids.empty())
+        return;
+
+    const auto catalog_node = SharedCatalog::CatalogNode::get(query_context);
+    catalog_node->checkNotZombie();
+    const auto get_zookeeper = SharedCatalog::makeCatalogZooKeeperGetter(
+        catalog_node, query_context, "DatabaseAtomic::dropSharedCatalogsWithoutLoadedTable", log);
+    const auto owner = SharedCatalog::CatalogAttachments::databaseOwner(*this);
+    const size_t max_retries = query_context->getSettingsRef()[Setting::insert_keeper_max_retries];
+    for (const auto & table_uuid : table_uuids)
+    {
+        /// The UUID of the database is the owner, and no other database gets it.
+        SharedCatalog::CatalogAttachments::dropAttachmentOfDroppedDatabase(
+            get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
+            owner, /*is_still_dropped=*/ [] { return true; }, max_retries, log);
+        SharedCatalog::MetadataCache::remove(table_uuid);
+        SharedCatalog::UncommittedTables::remove(db_uuid, table_uuid);
+    }
 }
 
 void DatabaseAtomic::dropTable(ContextPtr local_context, const String & table_name, bool sync)
@@ -561,6 +635,12 @@ void DatabaseAtomic::commitCreateTable(const ASTCreateQuery & query, const Stora
         not_in_use = cleanupDetachedTables();
         assertDetachedTableNotInUse(query.uuid);
         chassert(DatabaseCatalog::instance().hasUUIDMapping(query.uuid));
+
+        if (!DatabaseCatalog::isPredefinedDatabase(database_name))
+            fiu_do_on(FailPoints::database_atomic_fail_before_table_commit,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting a failure before the commit of a table");
+            });
 
         auto txn = query_context->getZooKeeperMetadataTransaction();
         if (txn && !query_context->isInternalSubquery())

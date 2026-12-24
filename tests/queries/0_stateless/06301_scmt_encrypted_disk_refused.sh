@@ -137,7 +137,8 @@ ${CLICKHOUSE_BINARY} local --config-file "$work_dir/node1/config.xml" --path "$w
 "
 
 blobsets_before=$("${keeper_client[@]}" -q "ls '${isolated_root}/blobsets'" | wc -w)
-files_before=$(find "$gc_blob_path" -type f | wc -l)
+# GC keeps its state and the records of what it deleted in the meta store.
+files_before=$(find "$gc_blob_path" -type f ! -path "*/scmt/meta/gc_state/*" ! -path "*/scmt/meta/tombstones/*" ! -path "*/scmt/meta/orphans/*" | wc -l)
 if [ "$blobsets_before" -lt 1 ] || [ "$files_before" -lt 1 ]; then
     echo "setup_failed blobsets_before=${blobsets_before} files_before=${files_before}"
     exit 1
@@ -153,6 +154,6 @@ grep -q "is not an unencrypted object storage" "$work_dir/gc.log" && echo "gc_en
 }
 
 blobsets_after=$("${keeper_client[@]}" -q "ls '${isolated_root}/blobsets'" | wc -w)
-files_after=$(find "$gc_blob_path" -type f | wc -l)
+files_after=$(find "$gc_blob_path" -type f ! -path "*/scmt/meta/gc_state/*" ! -path "*/scmt/meta/tombstones/*" ! -path "*/scmt/meta/orphans/*" | wc -l)
 [ "$blobsets_after" -eq "$blobsets_before" ] && echo "gc_blobset_kept=1" || echo "gc_blobset_kept=0 (${blobsets_before} -> ${blobsets_after})"
 [ "$files_after" -eq "$files_before" ] && echo "gc_files_preserved=1" || echo "gc_files_preserved=0 (${files_before} -> ${files_after})"

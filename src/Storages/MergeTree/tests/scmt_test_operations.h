@@ -88,7 +88,7 @@ struct OpEnv
         auto meta = meta_store;
         gc = std::make_unique<GarbageCollector>(root, gc_registry.owner(), getter(),
             [storage, meta](const String &, const String &) { return BlobsetStorage{storage, meta}; },
-            [meta](const String &) { return meta; },
+            [storage, meta](const String &) { return BlobsetStorage{storage, meta}; },
             settings, getLogger("MultiStepOperationTest"));
     }
 
@@ -223,7 +223,7 @@ struct OpEnv
         auto session = getter()();
         auto blobset = Blobset::create(*session, root, owner_registry, harness.table_uuid, "insert", "test_disk", "");
         const String blob = blobset.newBlobKey();
-        meta_store->mapAppend(blobset.journalKey(), {{blob, ""}});
+        meta_store->mapAppend(blobset.journalKey(), {{blob, root}});
         {
             auto out = object_storage->writeObject(StoredObject(blob), WriteMode::Rewrite);
             writeString("x", *out);

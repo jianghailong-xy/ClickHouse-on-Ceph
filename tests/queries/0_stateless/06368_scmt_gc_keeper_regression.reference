@@ -1,0 +1,29 @@
+-- two rounds record the state of GC
+latched=0	reason=	last_round_latched=0	blobsets_deleted=0	errors=0
+latched=0	reason=	last_round_latched=0	blobsets_deleted=0	errors=0
+cluster_id
+generation
+generations: 1
+-- gc_generation in Keeper is below the one in the meta store; the response of M-GC-LATCH is lost, or its copy comes late
+latched=1	reason=gc_generation	last_round_latched=1	blobsets_deleted=0	errors=0
+latched=1	reason=gc_generation	last_round_latched=1	blobsets_deleted=0	errors=0
+kept: 1
+latched=1	reason=gc_generation	last_round_latched=1	blobsets_deleted=0	errors=0
+latched=1	reason=gc_generation	last_round_latched=1	blobsets_deleted=0	errors=0
+latched=1	reason=gc_generation	last_round_latched=1	blobsets_deleted=0	errors=0
+kept: 1
+format version: N
+reason: gc_generation
+details: `gc_generation` was N in Keeper before this round, and the meta store has N: Keeper was restored from an older state
+
+-- the cluster_id in Keeper is not the one in the meta store
+latched=1	reason=cluster_id	last_round_latched=1	blobsets_deleted=0	errors=0
+kept: 1
+-- the meta store has a snapshot after the end of the log
+latched=1	reason=log_position	last_round_latched=1	blobsets_deleted=0	errors=0
+kept: 1
+-- everything is resolved: GC goes on
+latched=0	reason=	last_round_latched=0	blobsets_deleted=1	errors=0
+objects of the dropped partition: 0
+generations: 1
+1	10

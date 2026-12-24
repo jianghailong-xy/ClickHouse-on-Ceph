@@ -38,6 +38,13 @@ namespace DB::SharedCatalog
 namespace
 {
 
+/// The objects that GC writes for itself (`GcMetaState`, `OrphanScanner`). A round in the background writes them at any time,
+/// so it would consume a `ONCE` failpoint that a test armed for its own operation.
+bool isGcState(const String & path)
+{
+    return path.contains("scmt/meta/gc_state/") || path.contains("scmt/meta/tombstones/") || path.contains("scmt/meta/orphans/");
+}
+
 /// Called while an exception of a read of `object` is handled. If the object does not exist, throws the retryable
 /// `SCMT_BLOB_MISSING` instead (design section 5.6: a blob missing on read raises a retryable exception and never
 /// marks a part broken). Otherwise, or if the existence cannot be checked, rethrows the original exception.
@@ -188,6 +195,8 @@ private:
     void finalizeImpl() override
     {
         WriteBufferFromFileDecorator::finalizeImpl();
+        if (isGcState(path))
+            return;
         fiu_do_on(FailPoints::scmt_object_storage_write_lost_reply,
         {
             throw Exception(ErrorCodes::ABORTED, "Injected object storage lost write reply after persisting {}", path);
@@ -318,10 +327,13 @@ std::unique_ptr<ReadBufferFromFileBase> FaultInjectingObjectStorage::readObject(
     bool use_external_buffer,
     bool restrict_seek) const
 {
-    fiu_do_on(FailPoints::scmt_object_storage_read_error,
+    if (!isGcState(object.remote_path))
     {
-        throw Exception(ErrorCodes::ABORTED, "Injected object storage read error for {}", object.remote_path);
-    });
+        fiu_do_on(FailPoints::scmt_object_storage_read_error,
+        {
+            throw Exception(ErrorCodes::ABORTED, "Injected object storage read error for {}", object.remote_path);
+        });
+    }
     std::unique_ptr<ReadBufferFromFileBase> impl;
     try
     {
@@ -351,10 +363,13 @@ std::unique_ptr<WriteBufferFromFileBase> FaultInjectingObjectStorage::writeObjec
     size_t buf_size,
     const WriteSettings & write_settings)
 {
-    fiu_do_on(FailPoints::scmt_object_storage_write_error,
+    if (!isGcState(object.remote_path))
     {
-        throw Exception(ErrorCodes::ABORTED, "Injected object storage write error for {}", object.remote_path);
-    });
+        fiu_do_on(FailPoints::scmt_object_storage_write_error,
+        {
+            throw Exception(ErrorCodes::ABORTED, "Injected object storage write error for {}", object.remote_path);
+        });
+    }
 
     auto out = underlying->writeObject(object, mode, std::move(attributes), buf_size, write_settings);
 

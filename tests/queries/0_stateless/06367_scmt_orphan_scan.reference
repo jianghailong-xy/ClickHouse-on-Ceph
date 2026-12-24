@@ -1,0 +1,51 @@
+-- everything is in use
+latched=0	reason=	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+-- a zombie writes objects of a blobset that GC deleted: the scan records them, and they stay during the grace
+latched=0	reason=	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+objects of the dropped partition: 0
+latched=0	reason=	scans=1	candidates=all	deleted=0	unattributed=0	errors=0
+latched=0	reason=	scans=1	candidates=twice	deleted=0	unattributed=0	errors=0
+kept: 1
+-- after the grace they are checked again and deleted; a lost response and a late copy of the check change nothing
+0	0	1
+0
+objects: 0
+0	0	1
+0
+objects: 0
+0	0	1
+0
+objects: 0
+objects: 0
+-- an object that neither Keeper nor GC knows is not deleted
+latched=0	reason=	scans=1	candidates=0	deleted=0	unattributed=2	errors=0
+latched=0	reason=	scans=1	candidates=0	deleted=0	unattributed=2	errors=0
+objects: 2
+-- the snapshots of a purged table
+objects of the purged table: 0
+came back: 1
+latched=0	reason=	scans=1	candidates=0	deleted=all	unattributed=0	errors=0
+objects of the purged table: 0
+-- too many orphans latch GC, by the fraction and by the count, and nothing is deleted
+latched=1	reason=orphan_fraction	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+latched=1	reason=orphan_fraction	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+kept: 1
+latched=1	reason=orphan_count	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+latched=1	reason=orphan_count	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+kept: 1
+-- a small number of orphans does not latch GC, whatever the fraction
+latched=0	reason=	scans=1	candidates=all	deleted=0	unattributed=0	errors=0
+latched=0	reason=	scans=1	candidates=0	deleted=all	unattributed=0	errors=0
+-- Keeper forgets a committed blobset: GC latches, and deletes nothing, not even a dropped partition
+latched=1	reason=lost_blobset	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+latched=1	reason=lost_blobset	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+kept: 1
+format version: 1
+reason: lost_blobset
+details: The object <key> belongs to blobset <blobset> of this catalog root, which GC did not delete and Keeper does not have: Keeper was restored from an older state or replaced
+
+-- without the latch the same finding latches GC again, after the steps before the scan
+latched=1	reason=lost_blobset	scans=0	candidates=0	deleted=0	unattributed=0	errors=0
+kept: 1, the dropped partition: 0
+3	10
+4	10

@@ -58,6 +58,7 @@ public:
     struct Intent
     {
         UUID id;
+        String root;
         String record;
         Coordination::Requests ops;
         OwnRecordTracker::HandlePtr tracking;
@@ -93,6 +94,8 @@ public:
         const String & blob_namespace);
 
     UUID id() const { return blobset_id; }
+    /// The catalog root `R` whose `R/blobsets` has the record.
+    const String & catalogRoot() const { return catalog_root; }
     String newBlobKey() const;
     /// The blobset a blob key belongs to: the inverse of `newBlobKey`. Throws `CORRUPTED_DATA` for any other key.
     static UUID blobsetOfBlobKey(std::string_view blob_key);
@@ -111,11 +114,12 @@ public:
     static BlobsetState parseState(std::string_view data);
 
 private:
-    Blobset(UUID id_, String record_, OwnRecordTracker::HandlePtr tracking_)
-        : blobset_id(id_), record(std::move(record_)), tracking(std::move(tracking_))
+    Blobset(UUID id_, String catalog_root_, String record_, OwnRecordTracker::HandlePtr tracking_)
+        : blobset_id(id_), catalog_root(std::move(catalog_root_)), record(std::move(record_)), tracking(std::move(tracking_))
     {
     }
     UUID blobset_id;
+    String catalog_root;
     /// The record written by `M-INTENT`, state `writing`.
     String record;
     /// Shared by the copies of the handle: the attempt is tracked while one of them exists.

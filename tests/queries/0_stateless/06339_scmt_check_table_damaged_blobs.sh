@@ -88,13 +88,15 @@ PYTHON
 }
 
 # What the check must not change: the parts, the catalog, the objects (not those of the access check of the disk, which the disk
-# removes in the background: the objects of the table are in `scmt/` and in directories named by a UUID).
+# removes in the background: the objects of the table are in `scmt/` and in directories named by a UUID; nor what a round of GC
+# writes for itself: its generation, its tombstones and the list of its orphan scan).
 function state()
 {
     q "SELECT name, uuid, active FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_check_damaged' ORDER BY ALL"
     q "SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'scmt_check_damaged'"
     q "SELECT scmtCatalogPosition(currentDatabase(), 'scmt_check_damaged')"
-    find "${disk_path}scmt" "$disk_path"/*-*-*-*-* -type f -print0 | sort -z | xargs -0 md5sum
+    find "${disk_path}scmt" "$disk_path"/*-*-*-*-* -type f -not -path '*/scmt/meta/gc_state/*' -not -path '*/scmt/meta/tombstones/*' \
+        -not -path '*/scmt/meta/orphans/*' -print0 | sort -z | xargs -0 md5sum
 }
 
 # The result of the check by partition, and whether the message of the failed part has the given text.

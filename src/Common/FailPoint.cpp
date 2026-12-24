@@ -201,6 +201,8 @@ namespace DB
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
     PAUSEABLE_ONCE(scmt_m_truncate_late) \
     PAUSEABLE_ONCE(scmt_m_log_delete_late) \
+    PAUSEABLE_ONCE(scmt_m_gc_latch_late) \
+    PAUSEABLE_ONCE(scmt_m_gc_orphan_recheck_late) \
     PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
     PAUSEABLE_ONCE(scmt_patch_after_basis) \
     PAUSEABLE_ONCE(scmt_check_table_before_part) \
@@ -642,6 +644,7 @@ namespace DB
     ONCE(database_replicated_drop_after_removing_keeper_failed) \
     ONCE(database_replicated_drop_after_replicas_tombstone) \
     ONCE(database_replicated_restore_table_created_by_other_replica) \
+    ONCE(database_atomic_fail_before_table_commit) \
     ONCE(database_replicated_fail_before_metadata_commit) \
     ONCE(database_replicated_lose_answer_of_metadata_commit) \
     PAUSEABLE_ONCE(mt_mutate_task_pause_in_prepare) \
