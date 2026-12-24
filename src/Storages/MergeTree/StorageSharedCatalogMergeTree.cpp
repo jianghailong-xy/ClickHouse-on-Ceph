@@ -1849,10 +1849,6 @@ void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool
     commitDrop(std::move(request), query_context);
 }
 
-void StorageSharedCatalogMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("`REPLACE PARTITION`");
-}
 
 void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr &, const ASTPtr &, ContextPtr)
 {

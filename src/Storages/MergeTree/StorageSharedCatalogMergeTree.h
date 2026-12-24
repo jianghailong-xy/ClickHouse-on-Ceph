@@ -477,6 +477,7 @@ private:
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
     PartitionCommandsResultInfo attachPartition(
         const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
+    /// Work item `P5.4`, in `StorageSharedCatalogMergeTreeAttach.cpp`: `ATTACH` / `REPLACE PARTITION FROM`.
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;

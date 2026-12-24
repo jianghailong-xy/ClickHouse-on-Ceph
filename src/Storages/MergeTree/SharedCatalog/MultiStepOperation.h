@@ -235,7 +235,7 @@ public:
     void batchApplied(int32_t new_version);
     /// Resolves an unknown outcome of the commit of the next batch, as `resolveCommitGuard`.
     bool resolveBatchGuard();
-    /// `M-OP-FINISH` after the last batch (protocol section 9.7).
+    /// `M-OP-FINISH` after the last batch of a restore, or after the commit of a copy (protocol sections 9.4, 9.7).
     void finishBatches();
 
     /// `M-OP-BACKUP-CONVERT` (protocol section 9.7) for every referenced batch of an in-place backup: the references of the

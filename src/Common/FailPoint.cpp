@@ -193,6 +193,8 @@ namespace DB
     PAUSEABLE_ONCE(scmt_alter_after_basis) \
     PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
+    PAUSEABLE_ONCE(scmt_m_op_commit_attach_late) \
+    PAUSEABLE_ONCE(scmt_m_op_commit_replace_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
     PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
     PAUSEABLE_ONCE(scmt_patch_after_basis) \
