@@ -194,7 +194,7 @@ TEST(CatalogKeeperFeatures, GarbageCollectorRound)
     /// One session, as the leader's candidate is ephemeral.
     auto session = std::make_shared<ZooKeeperWithFaultInjection>(env.harness.newSession().first);
     GarbageCollector gc(env.root, env.registry.owner(), [session] { return session; },
-        [](const String &, const String &) { return BlobsetStorage{}; }, settings, getLogger("CatalogKeeperFeatures"));
+        [](const String &, const String &) { return BlobsetStorage{}; }, [](const String &) { return nullptr; }, settings, getLogger("CatalogKeeperFeatures"));
 
     const auto before = gc.runRound();
     ASSERT_TRUE(before.leader);
