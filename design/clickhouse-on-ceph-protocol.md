@@ -1767,7 +1767,8 @@ attach part of `M-TABLE-CREATE` is:
 1. If the owner already exists: nothing. If `T/attachments` does not exist, the catalog predates this registry: nothing
    is written, and automatic last-replica database-drop cleanup is forbidden for this catalog.
 2. Read `T/attachments` and `T/dropped` after `sync`. A `dropped` or `purging` state refuses the attachment. Then, for a
-   `Replicated` database, `sync` and check that this replica of the database exists; if not, refuse.
+   `Replicated` database, `sync` and check that this replica of the database exists; if not, refuse. A query also checks that
+   no other replica has given up waiting for it (the node `try` of its DDL entry exists), after which later queries run.
 3. `set T/attachments v<a> {unchanged}`; `create T/attachments/<owner> {catalog_format}`; and either
    `check T/dropped v<x>` when its state is `live`, or `check-not-exists T/dropped` when it is absent.
 
@@ -1780,9 +1781,10 @@ the owner and `T/dropped` after `sync`.
 tables is stopped, and the cleanup below removes the owner. A server that registered it again would leave an owner that
 nothing removes, and the catalog would never be dropped. Therefore only two operations register the owner:
 
-- the initial `CREATE TABLE` or `ATTACH TABLE` query, before it commits the table to the database;
+- the initial `CREATE TABLE` or `ATTACH TABLE` query, before it commits the table to the database, and after it has recorded
+  the catalog (below);
 - `SYSTEM RESTORE DATABASE REPLICA`, after it has created the database and this replica in Keeper, for each table that the
-  database has there. In step 2 it also refuses while another replica of the database has its `active` node: that replica can
+  database has there, attached or detached `PERMANENTLY`. In step 2 it also refuses while another replica of the database has its `active` node: that replica can
   execute a `DROP TABLE`, which removes the owner before it commits to the database. A replica creates this node after its
   own restore, before it executes queries, so replicas that are restored at once all register.
 
@@ -1793,6 +1795,25 @@ missing, or the state is not `live`, the table is not activated.
 The check in step 2 is not in the `multi`, because the database can be in another Keeper. It is made after the read of `a`,
 and every `M-TABLE-DROP` for the owner changes `a`, also if the owner is absent. If the replica is removed after the check,
 the cleanup runs later still: either it finds the owner, or it makes the `multi` of step 3 fail, and the next check refuses.
+
+**Catalogs without a stub.** The cleanup below must find every catalog that can have the owner. The database has a stub
+`<z>/metadata/<table>` only for a table that is committed and attached, `<z>` being its `<zookeeper_path>`. For every other
+such catalog it has a record `<z>/catalogs_without_stub/<t>`. The value is the reason, one of:
+
+- `uncommitted`: the initial `CREATE TABLE` or `ATTACH TABLE` query creates it before the catalog and the owner, in one `multi`
+  with checks of this replica and of the node `try` of its DDL entry. The metadata transaction that creates the stub removes
+  the record. If the query fails, or its outcome is unknown, the record stays, and the catalog lives until the database is
+  dropped;
+- `detached`: the metadata transaction of `DETACH TABLE PERMANENTLY` removes the stub and creates the record. The table can be
+  attached again, so the database stays an owner. `SYSTEM RESTORE DATABASE REPLICA` creates these records again from the
+  tables of its replica;
+- `replaced`: the metadata transaction of `CREATE OR REPLACE TABLE` creates the record of the table that it replaces. The query
+  removes it after the owner. If the outcome of the transaction is unknown, the query drops neither table.
+
+All of these writes check a replica of the database, so none of them can follow the removal of the last one, and no `multi`
+covers the database and the catalog. A record whose catalog does not have the owner does no harm: step 3 below finds nothing
+to remove. If the last replica is removed after a query has recorded the catalog and before it creates it, an empty catalog
+without an owner can stay. A table that was detached `PERMANENTLY` before these records existed has none.
 
 An attachment moves between logical databases in one `multi`: `set T/attachments v<a> {unchanged}`, create the
 destination owner if it is absent, remove the source owner, and apply the same `T/dropped` check as registration.
@@ -1808,12 +1829,12 @@ log replaces and which never replaces one (fail closed); an `entry` that does no
 to one replica that is not the last, the recovery of a lost replica, or a shutdown never writes `T/dropped` and never
 removes the attachment owner (`P1.19`). Recovery drops a shared table locally instead of moving it to the broken-tables
 database, so the replicated database's shared owner remains. When the last replica is removed,
-`DatabaseReplicated::drop` and `dropReplica` clean up the database, `<z>` being its `<zookeeper_path>`:
+`DatabaseReplicated::drop` and `dropReplica` clean up the database:
 
 1. In one `multi`: `set <z> v<read> DROPPED`, `remove <z>/replicas`, which fails while a replica is left, and
    `create <z>/tombstone-<random UUID>`. If `<z>` is `DROPPED` already, take the tombstone that is there. The root rejects a
    new database at the same Keeper path until step 4 has finished.
-2. Collect the UUIDs of the `SharedCatalogMergeTree` stubs from `<z>/metadata`.
+2. Collect the UUIDs of the `SharedCatalogMergeTree` stubs from `<z>/metadata`, and those of `<z>/catalogs_without_stub`.
 3. Issue the drop below for each of these catalogs, with an empty `e`. Between its reads and its `multi`, `sync` and check
    that the tombstone exists; if not, stop.
 4. Remove everything else below `<z>` in batches, each with `check <z>/tombstone-<UUID>`, then the tombstone and `<z>` in one

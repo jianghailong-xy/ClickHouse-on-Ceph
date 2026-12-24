@@ -1154,6 +1154,11 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   register the owner either, and it does not keep the catalog from being dropped, so its data can be purged. Registration
   checks the replica in the database's Keeper between its read and its write, and every drop changes the version that the
   write checks (protocol section 11.4).
+- **A catalog without a table in the database.** `DETACH TABLE PERMANENTLY` keeps the owner, because the table can be attached
+  again: the catalog lives as long as the database, and is dropped with its last replica. The same holds for the catalog of a
+  `CREATE TABLE` that failed after it had registered the owner, and of a table that `CREATE OR REPLACE TABLE` replaced and did
+  not drop. The database has no stub of these tables, so it records their catalogs in its own Keeper, before the owner is
+  registered and in the transaction that removes the stub (protocol section 11.4).
 - `DROP TABLE` removes the database's attachment and marks the table dropped in Keeper (`tables/<uuid>/dropped`) only
   when no other attachment remains. The state is tagged with the database log entry, so that a replica that executes an
   older `DROP` or `UNDROP` entry late does not undo a newer one. `InterpreterDropQuery` does this before the table is
@@ -1162,7 +1167,7 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   replica, never writes the drop state and never removes the shared attachment. When the last replica of a `Replicated`
   database is dropped, `DatabaseReplicated::drop` and `dropReplica` atomically set the database root to `DROPPED`, remove
   its last `replicas` node and create the tombstone `<zookeeper_path>/tombstone-<random UUID>`, collect the UUIDs of its
-  `SharedCatalogMergeTree` stubs from `<zookeeper_path>/metadata`, then remove the database's attachment from each catalog
+  `SharedCatalogMergeTree` stubs from `<zookeeper_path>/metadata` and of the catalogs that it recorded without a stub, then remove the database's attachment from each catalog
   and mark only catalogs with no other attachment dropped, and at last remove the database's subtree.
   The `DROPPED` root prevents another database from being created at that Keeper path while cleanup is incomplete. A later
   `SYSTEM DROP DATABASE REPLICA` repeats the catalog cleanup and the removal without requiring the original
@@ -1943,6 +1948,21 @@ Status and evidence of each: plan section 7, "Decision record".
   `test_start_after_removal_of_database_replica` stops the server; `test_restore_of_database_with_two_replicas` restores two
   replicas. The gtests `CatalogAttachments.DatabaseCleanupStopsRegistrationInFlight` and `DropStopsRegistrationInFlight` put the
   drop between the check and the write; `CheckOfAttachmentDoesNotRegister` covers the check of a loaded table.
+
+### Changes in the fourth `P1.19` follow-up (owners without a table in the database, 2026-12-25)
+
+- **The cleanup after the last replica finds every catalog of the database.** It took the catalogs from the stubs in
+  `<zookeeper_path>/metadata`. A table that was detached `PERMANENTLY`, a table whose `CREATE` failed after it had registered the
+  owner, and a table that `CREATE OR REPLACE` replaced and did not drop have none, so their owners stayed and their catalogs
+  were never dropped. The database now records them in `<zookeeper_path>/catalogs_without_stub` (protocol section 11.4). No
+  commit check, fence, the `refs` rule (R1), or the GC horizon protocol changed.
+- **`DETACH TABLE PERMANENTLY` keeps the owner** until the database is dropped (section 5.12).
+- **A query that another replica has given up does not register the owner**: a later query could have dropped the table.
+- **`CREATE OR REPLACE TABLE` whose commit has an unknown outcome does not drop the catalog of the new table.** Before, it did,
+  although the database could have the table.
+- **Model.** Configurations `db_catalogs` and `db_given_up`, four mutants and three witnesses.
+- **Verification.** `06357_scmt_owners_without_table_in_database` (the cleanup, with failpoints before and after the commit of
+  the metadata transaction) and `06358_scmt_restore_database_detached_table`.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 
