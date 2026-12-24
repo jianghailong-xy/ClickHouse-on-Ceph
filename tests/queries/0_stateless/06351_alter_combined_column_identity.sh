@@ -85,6 +85,8 @@ for engine in MergeTree SharedCatalogMergeTree; do
             'RENAME COLUMN b TO d|MODIFY COLUMN a String|RENAME COLUMN c TO b'
         test_alter "$engine" "$part_type" rename_add_drop_rename \
             'RENAME COLUMN a TO e|ADD COLUMN a UInt64 DEFAULT 7|DROP COLUMN a|RENAME COLUMN b TO a'
+        test_alter "$engine" "$part_type" rename_add_drop \
+            'ADD COLUMN f UInt64 DEFAULT 7|RENAME COLUMN c TO d|ADD COLUMN c UInt64 DEFAULT 7|DROP COLUMN c'
         test_alter "$engine" "$part_type" drop_rename_add_clear \
             'DROP COLUMN a|RENAME COLUMN c TO e|ADD COLUMN c UInt64 DEFAULT 7|CLEAR COLUMN c'
         test_alter "$engine" "$part_type" rename_add_clear \
