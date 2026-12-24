@@ -36,7 +36,7 @@ public:
     StorageSharedCatalogTableStub(const StorageID & table_id_, String engine_name_, CreateTable create_table_, ContextPtr context_);
 
     /// The engine is in the stub.
-    String getName() const override { return engine_name; }
+    String getName() const override { return getEngineName(); }
 
     /// The loaded table. Throws `SCMT_TABLE_NOT_SERVED` if the definition cannot be read from the catalog now.
     StoragePtr getNested() const override;
@@ -71,7 +71,6 @@ private:
     /// Reads the definition from the catalog and creates the table. Returns false, with `load_error` set, on failure.
     bool tryLoadUnlocked() const TSA_REQUIRES(load_mutex);
 
-    const String engine_name;
     const CreateTable create_table;
     const LoggerPtr log;
 
@@ -88,8 +87,10 @@ private:
     BackgroundSchedulePoolTaskHolder load_task;
 };
 
-/// Whether `table` is a table of the `SharedCatalog*MergeTree` family. The stand-in above is one, also before its definition
-/// is known; the stand-in of `lazy_load_tables` is loaded to find out.
+/// Whether `table` (which may be null) is a table of the `SharedCatalog*MergeTree` family. Never loads a table: the stand-in
+/// above and the stand-in of `lazy_load_tables` know the engine, which is in the `CREATE` query. So it can be asked under the
+/// mutex of a database, which loading a table can lock again, and about every table of a database. A table that it returns
+/// true for may therefore be not loaded yet.
 bool isSharedCatalogTable(const StoragePtr & table);
 
 /// Throws if an `ALTER`, `DELETE` or `UPDATE` of `table` (which may be null) is distributed with `ON CLUSTER`, on the initiator

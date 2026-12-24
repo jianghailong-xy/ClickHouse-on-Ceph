@@ -1136,8 +1136,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   race a last-user drop into purging a live catalog. An owner that cannot be matched to the database metadata fails
   closed and keeps the catalog live. A `RENAME TABLE` or `EXCHANGE TABLES` between databases transfers the owner in
   one `multi`, creating the destination before removing the source, so a concurrent last-user drop cannot use a moment
-  without an owner. Recovery of a lost replica instead drops a shared table locally, without moving it to the
-  broken-tables database; the replicated database's shared owner remains. Catalogs created before the attachment
+  without an owner. The table is loaded and activated first, because both register the database it is in. Recovery of a
+  lost replica instead drops a shared table locally, without moving it to the broken-tables database; the replicated
+  database's shared owner remains. Catalogs created before the attachment
   registry have no `T/attachments`: an automatic last-replica database drop leaves them live, because their complete
   set of owners is unknown.
 - **A table of a `Replicated` database whose replica was removed.** `SYSTEM DROP DATABASE REPLICA` can remove the last replica
@@ -1788,6 +1789,14 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P1.19` follow-up (moves of tables that are not loaded, 2026-12-24)
+
+- **No table is loaded under a database mutex to find out its engine.** The stand-in of `lazy_load_tables` keeps the engine
+  of its `CREATE` query. Before, `RENAME TABLE` and `EXCHANGE TABLES` of any lazy table with a subquery in its `TTL` hung.
+- **A table is loaded and activated before its owner moves to another database.** Both register the source database, and
+  did so after the move too: the catalog kept two owners and outlived the last `DROP TABLE`. A table that cannot be
+  activated is not moved: the query fails with the retryable `SCMT_TABLE_NOT_SERVED`, and the owner stays.
 
 ### Changes in `P5.3` (`DETACH` and `ATTACH`, 2026-12-24)
 

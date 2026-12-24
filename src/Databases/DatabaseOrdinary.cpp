@@ -817,8 +817,9 @@ void DatabaseOrdinary::loadTableLazy(
         return table;
     };
 
+    String engine_name = query.storage && query.storage->engine ? query.storage->engine->name : String{};
     auto proxy = std::make_shared<StorageTableProxy>(
-        table_id, std::move(get_nested), std::move(columns));
+        table_id, std::move(engine_name), std::move(get_nested), std::move(columns));
 
     attachTable(local_context, query.getTable(), proxy, table_data_path);
 }
