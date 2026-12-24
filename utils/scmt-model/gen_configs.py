@@ -73,12 +73,15 @@ ALL = ["TypeOK", "InvLogWellFormed", "InvNoSkippedGroup", "InvKeeperCoupled", "I
        "InvBlobsets", "InvNoCommitAfterAbandon", "InvNoDeleteReachable", "InvNoDeleteReadable", "InvH1", "InvT1",
        "InvNoServeTruncated", "InvOps", "InvGCSound",
        # part 3 (P0.4)
-       "InvLeaderTerms", "InvRestoreSafe", "InvLifecycle", "InvAttachments", "InvBucketMap", "InvBoot", "InvAssign",
+       "InvLeaderTerms", "InvRestoreSafe", "InvLostOnlyAfterRestore", "InvLifecycle", "InvAttachments", "InvBucketMap", "InvBoot", "InvAssign",
        "InvLogBound"]
 # After a Keeper restore the restored history has lost commits by definition: a committer's "applied", an operation's
 # commit, GC's own applied positions and horizon, and its record of collected parts can be newer than Keeper's state.
 RESTORE_EXCLUDED = ["InvExactlyOnce", "InvOps", "InvH1", "InvKeeperCoupled", "InvGCSound"]
 RESTORE = [i for i in ALL if i not in RESTORE_EXCLUDED]
+# With "zombie", a committer can learn from the lost history that GC abandoned its blobset, and then read it as writing
+# in the restored Keeper: it reports a violation to its user (an exception), and writes nothing.
+RESTORE_ZOMBIE = [i for i in RESTORE if i != "InvNoViolation"]
 
 # name: dict(parts, clients, bugs, lost, retries, maxlog, expect, invariants, about, readers, ops, on, lim)
 # expect: "pass" (no violation), or the name of the invariant TLC must report as violated.
@@ -300,8 +303,9 @@ mutant("mut_gc_delete_try_remove", "gc_mutate", "GC_DELETE_TRY_REMOVE", "InvR1R2
 mutant("mut_abandon_any_version", "gc_zombie", "ABANDON_ANY_VERSION", "InvGCSound",
        "M-GC-ABANDON sets the blobset with any version: GC abandons a committed blobset, and its removal of refs "
        "meets the part's reference (ZNOTEMPTY, which the specification excludes)")
-mutant("mut_orphan_check_before_list", "gc_zombie", "ORPHAN_CHECK_BEFORE_LIST", "InvGCSound",
-       "the orphan scan reads the blobset nodes before it lists the objects: objects of a new blobset are candidates")
+mutant("mut_orphan_check_before_list", "gc_zombie", "ORPHAN_CHECK_BEFORE_LIST", "InvLostOnlyAfterRestore",
+       "the orphan scan reads the blobset nodes before it lists the objects: a new blobset looks like one that Keeper "
+       "forgot")
 mutant("mut_horizon_ignores_readers", "reader", "HORIZON_IGNORES_READERS", "InvH1",
        "M-HORIZON-ADVANCE ignores the readers' pins")
 mutant("mut_horizon_any_version", "reader", "HORIZON_ANY_VERSION", "InvH1",
@@ -422,17 +426,26 @@ cfg("restore_a", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "restore point is deleted", lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kA"],
     lim=dict(gr=2, scan=1), invariants=RESTORE)
 cfg("restore_b", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
-    "open item of protocol specification 14: Keeper restored from a backup taken after the last M-GC-GENERATION: a "
-    "round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the "
-    "restore once commits overtake the snapshot; the orphan scan deletes objects of blobsets committed after the "
-    "restore point", lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB"], lim=dict(gr=2, scan=1),
-    invariants=RESTORE, expect="InvRestoreSafe")
+    "Keeper restored from a backup taken after the last M-GC-GENERATION: a round in progress passes GC-FENCE on the "
+    "restored Keeper, and the snapshot check of a new round misses the restore once commits overtake the snapshot; the "
+    "orphan scan finds a blobset without a node and without a tombstone and latches GC",
+    lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB"], lim=dict(gr=2, scan=1), invariants=RESTORE)
 cfg("restore_b_idle", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
-    "the open item without a round in progress at the restore (as when every GC process ended its round on the "
-    "session loss): the regression check of the next round misses the restore once commits overtake the snapshot, "
-    "and its orphan scan deletes objects of blobsets committed after the restore point",
+    "the same without a round in progress at the restore (as when every GC process ended its round on the session "
+    "loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its "
+    "orphan scan latches GC",
     lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kIdle"], lim=dict(gr=2, scan=1),
-    invariants=RESTORE, expect="InvRestoreSafe")
+    invariants=RESTORE)
+cfg("restore_b_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no "
+    "node, before and after the restore; no blobset that the lost history committed was writing at the restore point",
+    lost=0, on=["gc", "zombie", "rounds", "orphan", "snap", "kbackup", "kB", "kNoOpen"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE_ZOMBIE)
+cfg("restore_b_open", ["q1"], {"i1": INS("q1", "a")},
+    "open item of protocol specification 14: a blobset was writing at the restore point, after the last "
+    "M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, GC declares its "
+    "owner dead, abandons it, and deletes its objects", lost=0,
+    on=["gc", "zombie", "rounds", "snap", "kbackup", "kB"], lim=dict(gr=2), invariants=RESTORE_ZOMBIE, expect="InvRestoreSafe")
 cfg("restore_quiet", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check "
     "detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress",
@@ -442,6 +455,20 @@ cfg("restore_latched", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "the runbook rule for the open item: the operator creates R/gc/latch in the restored Keeper before GC starts "
     "again, so every GC write fails GC-FENCE", lost=0,
     on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kLatch"], lim=dict(gr=2, scan=1), invariants=RESTORE)
+# With dead owners a restore can also bring back a blobset that was writing and was committed later. The tombstone does not
+# protect it, so these configurations are the ones that need the checks before the scan and the runbook latch.
+cfg("restore_a_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "restore_a with owners declared dead and zombie writers: GC-FENCE and the regression check of the generation also keep a "
+    "blobset that was writing at the restore point and was committed after it",
+    lost=0, on=["gc", "zombie", "rounds", "orphan", "snap", "kbackup", "kA"], lim=dict(gr=2, scan=1), invariants=RESTORE_ZOMBIE)
+cfg("restore_quiet_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "restore_quiet with owners declared dead and zombie writers: the snapshot check also keeps such a blobset",
+    lost=0, on=["gc", "zombie", "rounds", "orphan", "snap", "kbackup", "kB", "kQuiet"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE_ZOMBIE)
+cfg("restore_latched_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "restore_latched with owners declared dead and zombie writers: the runbook rule also closes the open item (restore_b_open)",
+    lost=0, on=["gc", "zombie", "rounds", "orphan", "snap", "kbackup", "kB", "kLatch"], lim=dict(gr=2, scan=1),
+    invariants=RESTORE_ZOMBIE)
 cfg("readers2", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
     "two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against "
     "M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while "
@@ -584,15 +611,22 @@ mutant3("mut_gc_fence_by_owner", "gc_failover", "GC_FENCE_BY_OWNER", "InvLeaderT
 mutant3("mut_gc_fence_no_candidate", "gc_failover", "GC_FENCE_NO_CANDIDATE", "InvLeaderTerms",
         "GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer "
         "leader's")
-mutant3("mut_gc_fence_no_generation", "restore_a", "GC_FENCE_NO_GENERATION", "InvRestoreSafe",
+mutant3("mut_gc_fence_no_generation", "restore_a_zombie", "GC_FENCE_NO_GENERATION", "InvRestoreSafe",
         "GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point "
         "before its M-GC-GENERATION")
-mutant3("mut_regression_no_gen_check", "restore_a", "REGRESSION_NO_GEN_CHECK", "InvRestoreSafe",
+mutant3("mut_regression_no_gen_check", "restore_a_zombie", "REGRESSION_NO_GEN_CHECK", "InvRestoreSafe",
         "the regression check of a new round does not compare gc_generation with the meta store")
-mutant3("mut_regression_no_snap_check", "restore_quiet", "REGRESSION_NO_SNAP_CHECK", "InvRestoreSafe",
+mutant3("mut_regression_no_snap_check", "restore_quiet_zombie", "REGRESSION_NO_SNAP_CHECK", "InvRestoreSafe",
         "the regression check of a new round does not compare the snapshot positions of the meta store with the log")
-mutant3("mut_fence_ignores_latch", "restore_latched", "FENCE_IGNORES_LATCH", "InvRestoreSafe",
+mutant3("mut_fence_ignores_latch", "restore_latched_zombie", "FENCE_IGNORES_LATCH", "InvRestoreSafe",
         "GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress")
+mutant3("mut_orphan_no_tombstone", "restore_b", "ORPHAN_NO_TOMBSTONE", "InvRestoreSafe",
+        "the orphan scan takes every object without a blobset node for an orphan, without asking for the tombstone")
+mutant3("mut_orphan_no_tombstone_idle", "restore_b_idle", "ORPHAN_NO_TOMBSTONE", "InvRestoreSafe",
+        "the same without a round in progress at the restore")
+mutant3("mut_tombstone_after_remove", "gc_zombie", "TOMBSTONE_AFTER_REMOVE", "InvLostOnlyAfterRestore",
+        "GC removes the blobset node before it writes the tombstone and stops in between: the orphan scan takes the "
+        "objects of a zombie for those of a blobset that Keeper forgot")
 mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
         "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
         "old term applies late, after the process's candidate of a new session (or a late candidate create of its "
@@ -707,6 +741,10 @@ witness("w_node_zombie", "node", "WitNodeZombie", "the process finds itself a zo
 witness("w_node_removed", "node", "WitNodeRemoved", "GC removes the node record")
 witness("w_node_restarted", "node", "WitNodeRestarted", "M-NODE-START retries after a late heartbeat moved the version")
 witness("w_restore_latched", "restore_a", "WitRestoreLatched", "a regression check latches GC after the restore")
+witness("w_restore_lost_blobset", "restore_b", "WitLostBlobset",
+        "the orphan scan latches GC on a blobset that the restored Keeper does not have")
+witness("w_restore_orphan_deleted", "restore_b_zombie", "WitOrphanAfterRestore",
+        "the orphan scan deletes the objects of a zombie after the restore")
 witness("w_restore_in_round", "restore_a", "WitRestoreInRound", "Keeper is restored while a GC round is in progress")
 witness("w_backup_in_round", "restore_a", "WitBackupInRound", "the restore point lies inside a GC round")
 witness("w_backup_in_round_latched", "restore_latched", "WitBackupInRound",

@@ -66,7 +66,7 @@ w_dedup_lost	WitLostApplied	reachability in configuration dedup: a deduplicating
 mut_collect_ignores_horizon	InvNoDeleteReadable	mutant of configuration reader: GC collects parts removed after the horizon: a query of a registered reader loses its objects
 mut_gc_delete_try_remove	InvR1R2	mutant of configuration gc_mutate: M-GC-DELETE removes refs with TRY_REMOVE (K8): a blobset still referenced by a MUTATE result is deleted
 mut_abandon_any_version	InvGCSound	mutant of configuration gc_zombie: M-GC-ABANDON sets the blobset with any version: GC abandons a committed blobset, and its removal of refs meets the part's reference (ZNOTEMPTY, which the specification excludes)
-mut_orphan_check_before_list	InvGCSound	mutant of configuration gc_zombie: the orphan scan reads the blobset nodes before it lists the objects: objects of a new blobset are candidates
+mut_orphan_check_before_list	InvLostOnlyAfterRestore	mutant of configuration gc_zombie: the orphan scan reads the blobset nodes before it lists the objects: a new blobset looks like one that Keeper forgot
 mut_horizon_ignores_readers	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE ignores the readers' pins
 mut_horizon_any_version	InvH1	mutant of configuration reader: M-HORIZON-ADVANCE sets gc_horizon with any version: a registration between its listing and its write is missed
 mut_reg_no_horizon_set	InvH1	mutant of configuration reader: M-READER-REGISTER without the same-value set of gc_horizon
@@ -124,10 +124,15 @@ sched_drop	pass	the P1 interim path: two DROP PARTs committed by scheduler leade
 assign	pass	merge assignments: the scheduler leader assigns the same merge twice (as a lagging or zombie scheduler would), two workers claim (M-CLAIM, lost responses resolved by 3.7), commit (M-MERGE removing the assignment), lose the race for the sources, give up (M-RELEASE); the scheduler reassigns an owner it declares dead (M-REASSIGN) and cancels assignments whose sources are gone (M-CANCEL)
 node	pass	the node registry: heartbeats whose responses are lost and that apply late (K12), a restart of the process during an attempt (adversary 6: M-NODE-START with a new incarnation, the user retries the INSERT, deduplicated against the old attempt's late commit), GC abandoning attempts and removing the node record (M-NODE-REMOVE), the process finding itself a zombie
 restore_a	pass	Keeper restored from a backup taken before the last M-GC-GENERATION (adversary 5): GC-FENCE stops the round in progress on the generation, the regression check of the next round latches GC, nothing written after the restore point is deleted
-restore_b	InvRestoreSafe	open item of protocol specification 14: Keeper restored from a backup taken after the last M-GC-GENERATION: a round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the restore once commits overtake the snapshot; the orphan scan deletes objects of blobsets committed after the restore point
-restore_b_idle	InvRestoreSafe	the open item without a round in progress at the restore (as when every GC process ended its round on the session loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its orphan scan deletes objects of blobsets committed after the restore point
+restore_b	pass	Keeper restored from a backup taken after the last M-GC-GENERATION: a round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the restore once commits overtake the snapshot; the orphan scan finds a blobset without a node and without a tombstone and latches GC
+restore_b_idle	pass	the same without a round in progress at the restore (as when every GC process ended its round on the session loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its orphan scan latches GC
+restore_b_zombie	pass	the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no node, before and after the restore; no blobset that the lost history committed was writing at the restore point
+restore_b_open	InvRestoreSafe	open item of protocol specification 14: a blobset was writing at the restore point, after the last M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, GC declares its owner dead, abandons it, and deletes its objects
 restore_quiet	pass	Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress
 restore_latched	pass	the runbook rule for the open item: the operator creates R/gc/latch in the restored Keeper before GC starts again, so every GC write fails GC-FENCE
+restore_a_zombie	pass	restore_a with owners declared dead and zombie writers: GC-FENCE and the regression check of the generation also keep a blobset that was writing at the restore point and was committed after it
+restore_quiet_zombie	pass	restore_quiet with owners declared dead and zombie writers: the snapshot check also keeps such a blobset
+restore_latched_zombie	pass	restore_latched with owners declared dead and zombie writers: the runbook rule also closes the open item (restore_b_open)
 readers2	pass	two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while the other is pinned (adversary 7)
 op_cross	pass	ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the commit in the target table on its own basis, GC of both tables
 op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the operation, the copy record, or the copy's blobset while the owner goes on
@@ -154,10 +159,13 @@ patch_no_applied_check	pass	patch_merge without the checks of the applied patch 
 mut_op_copy_any_version	InvOps	mutant of configuration op_copy: M-ATTACH-COPY sets the copy record with any version: a zombie owner commits after GC abandoned the copy
 mut_gc_fence_by_owner	InvLeaderTerms	mutant of configuration gc_failover: GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create (K11) restores its leadership, and it starts a round after the newer leader's
 mut_gc_fence_no_candidate	InvLeaderTerms	mutant of configuration gc_failover: GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer leader's
-mut_gc_fence_no_generation	InvRestoreSafe	mutant of configuration restore_a: GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point before its M-GC-GENERATION
-mut_regression_no_gen_check	InvRestoreSafe	mutant of configuration restore_a: the regression check of a new round does not compare gc_generation with the meta store
-mut_regression_no_snap_check	InvRestoreSafe	mutant of configuration restore_quiet: the regression check of a new round does not compare the snapshot positions of the meta store with the log
-mut_fence_ignores_latch	InvRestoreSafe	mutant of configuration restore_latched: GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress
+mut_gc_fence_no_generation	InvRestoreSafe	mutant of configuration restore_a_zombie: GC-FENCE without the check of gc_generation: the round in progress goes on in Keeper restored to a point before its M-GC-GENERATION
+mut_regression_no_gen_check	InvRestoreSafe	mutant of configuration restore_a_zombie: the regression check of a new round does not compare gc_generation with the meta store
+mut_regression_no_snap_check	InvRestoreSafe	mutant of configuration restore_quiet_zombie: the regression check of a new round does not compare the snapshot positions of the meta store with the log
+mut_fence_ignores_latch	InvRestoreSafe	mutant of configuration restore_latched_zombie: GC-FENCE without the check-absent of R/gc/latch: the runbook latch does not stop the round in progress
+mut_orphan_no_tombstone	InvRestoreSafe	mutant of configuration restore_b: the orphan scan takes every object without a blobset node for an orphan, without asking for the tombstone
+mut_orphan_no_tombstone_idle	InvRestoreSafe	mutant of configuration restore_b_idle: the same without a round in progress at the restore
+mut_tombstone_after_remove	InvLostOnlyAfterRestore	mutant of configuration gc_zombie: GC removes the blobset node before it writes the tombstone and stops in between: the orphan scan takes the objects of a zombie for those of a blobset that Keeper forgot
 mut_sched_fence_by_owner	InvLeaderTerms	mutant of configuration sched_drop: SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its old term applies late, after the process's candidate of a new session (or a late candidate create of its closed session, K11) restored its fence
 mut_sched_fence_none	InvLeaderTerms	mutant of configuration sched_drop: the scheduler's multis and the interim path without SCHED-FENCE
 mut_merge_keeps_assignment	InvAssign	mutant of configuration assign: M-MERGE of a worker does not remove its assignment
@@ -215,6 +223,8 @@ w_node_zombie	WitNodeZombie	reachability in configuration node: the process find
 w_node_removed	WitNodeRemoved	reachability in configuration node: GC removes the node record
 w_node_restarted	WitNodeRestarted	reachability in configuration node: M-NODE-START retries after a late heartbeat moved the version
 w_restore_latched	WitRestoreLatched	reachability in configuration restore_a: a regression check latches GC after the restore
+w_restore_lost_blobset	WitLostBlobset	reachability in configuration restore_b: the orphan scan latches GC on a blobset that the restored Keeper does not have
+w_restore_orphan_deleted	WitOrphanAfterRestore	reachability in configuration restore_b_zombie: the orphan scan deletes the objects of a zombie after the restore
 w_restore_in_round	WitRestoreInRound	reachability in configuration restore_a: Keeper is restored while a GC round is in progress
 w_backup_in_round	WitBackupInRound	reachability in configuration restore_a: the restore point lies inside a GC round
 w_backup_in_round_latched	WitBackupInRound	reachability in configuration restore_latched: the restore point lies inside a GC round (the runbook latch)
