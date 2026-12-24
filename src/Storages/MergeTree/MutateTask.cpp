@@ -74,6 +74,7 @@
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
 
+#include <algorithm>
 #include <span>
 
 
@@ -1010,6 +1011,10 @@ static void splitAndModifyMutationCommands(
         NameSet dropped_columns;
         NameSet extra_columns_for_indices_and_projections;
 
+        /// Unlike the rename map, these commands are ordered. Keep the names a column has in the part after each of
+        /// them, so a `DROP` or `CLEAR` of a newly added column is not applied to the source column renamed away above.
+        auto command_part_columns = part_columns;
+
         if (clears_block_columns)
         {
             for (const auto & column_name : {BlockNumberColumn::name, BlockOffsetColumn::name})
@@ -1061,7 +1066,7 @@ static void splitAndModifyMutationCommands(
             else if (command.type == MutationCommand::READ_COLUMN)
             {
                 const auto name_in_part = nameInPart(command.column_name);
-                bool has_column = part_columns.has(name_in_part) || part_columns.hasNested(name_in_part)
+                bool has_column = command_part_columns.has(command.column_name) || command_part_columns.hasNested(command.column_name)
                     || part->getSerializationInfos().isMissingColumn(name_in_part);
                 if (has_column || command.read_for_patch)
                 {
@@ -1139,15 +1144,15 @@ static void splitAndModifyMutationCommands(
                 for_file_renames.push_back(command);
             }
             else if (bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets],
-                          has_column = part_columns.has(command.column_name),
-                          has_nested_column = share_nested && part_columns.hasNested(command.column_name);
+                          has_column = command_part_columns.has(command.column_name),
+                          has_nested_column = share_nested && command_part_columns.hasNested(command.column_name);
                      has_column || has_nested_column)
             {
                 if (command.type == MutationCommand::Type::DROP_COLUMN || command.type == MutationCommand::Type::RENAME_COLUMN)
                 {
                     if (has_nested_column)
                     {
-                        const auto & nested = part_columns.getNested(command.column_name);
+                        const auto & nested = command_part_columns.getNested(command.column_name);
                         chassert(!nested.empty());
                         for (const auto & nested_column : nested)
                             mutated_columns.emplace(nested_column.name);
@@ -1164,8 +1169,13 @@ static void splitAndModifyMutationCommands(
                             for_file_renames.push_back(command); /// For packed parts
                         }
                         else
+                        {
                             dropped_columns.emplace(command.column_name);
+                            command_part_columns.remove(command.column_name);
+                        }
                     }
+                    else
+                        command_part_columns.rename(command.column_name, command.rename_to);
                 }
             }
             else if (command.type == MutationCommand::Type::DROP_COLUMN)
@@ -2514,8 +2524,19 @@ static NameToNameVector collectFilesForRenames(
 
     const auto new_part_column_names = new_part->getColumns().getNameSet();
 
+    /// A rewritten column's cleanup examines every source column to handle streams shared by Nested columns.
+    /// Collect the actual drops and renames first: `add_rename` keeps the first operation for a source file, so a
+    /// `READ_COLUMN` next to a `RENAME COLUMN` must not claim the renamed column's old files as removed.
+    MutationCommands commands_in_file_order = commands_for_renames;
+    std::stable_partition(commands_in_file_order.begin(), commands_in_file_order.end(), [](const auto & command)
+    {
+        return command.type != MutationCommand::Type::UPDATE
+            && command.type != MutationCommand::Type::READ_COLUMN
+            && command.type != MutationCommand::Type::MATERIALIZE_COLUMN;
+    });
+
     /// Remove old data
-    for (const auto & command : commands_for_renames)
+    for (const auto & command : commands_in_file_order)
     {
         if (command.type == MutationCommand::Type::DROP_INDEX)
         {

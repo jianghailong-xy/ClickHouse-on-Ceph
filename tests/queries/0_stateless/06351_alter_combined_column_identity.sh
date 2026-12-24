@@ -79,9 +79,15 @@ for engine in MergeTree SharedCatalogMergeTree; do
     for part_type in Wide Compact; do
         test_alter "$engine" "$part_type" modify_and_rename \
             'MODIFY COLUMN c String|RENAME COLUMN b TO f'
+        test_alter "$engine" "$part_type" add_modify_rename \
+            'ADD COLUMN f UInt64 DEFAULT 7|MODIFY COLUMN a String|RENAME COLUMN c TO d'
+        test_alter "$engine" "$part_type" two_renames_and_modify \
+            'RENAME COLUMN b TO d|MODIFY COLUMN a String|RENAME COLUMN c TO b'
         test_alter "$engine" "$part_type" rename_add_drop_rename \
             'RENAME COLUMN a TO e|ADD COLUMN a UInt64 DEFAULT 7|DROP COLUMN a|RENAME COLUMN b TO a'
         test_alter "$engine" "$part_type" drop_rename_add_clear \
             'DROP COLUMN a|RENAME COLUMN c TO e|ADD COLUMN c UInt64 DEFAULT 7|CLEAR COLUMN c'
+        test_alter "$engine" "$part_type" rename_add_clear \
+            'DROP COLUMN c|CLEAR COLUMN a|RENAME COLUMN b TO d|ADD COLUMN b UInt64 DEFAULT 7|CLEAR COLUMN b'
     done
 done
