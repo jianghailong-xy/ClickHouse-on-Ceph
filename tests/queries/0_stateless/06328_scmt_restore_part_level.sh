@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tags: no-ordinary-database, no-fasttest
+# Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
 # no-fasttest: needs Keeper.
+# no-parallel: the style check requires it of every test with `SYSTEM DROP` (here `SYSTEM DROP SCMT BACKUP`).
 #
 # `FINAL` treats a part with a non-zero level as already collapsed. `RESTORE` into a `SharedCatalogMergeTree` table keeps the level
 # of a merged part only if the definition of the table was checked to be the same as in the backup; with
