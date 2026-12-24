@@ -2568,13 +2568,13 @@ RdNext(x) ==
 (*        (or its copy record), the running restore, was abandoned (-1:    *)
 (*        never); fl history                                               *)
 (***************************************************************************)
-OpPhases == {"init", "apply", "ref", "commit", "release", "convert", "activate", "bfinish", "backed",
+OpPhases == {"init", "apply", "ref", "intent", "commit", "release", "convert", "activate", "bfinish", "backed",
              "restore", "rfinish", "rabandon", "restored", "abandon", "done", "stopped",
              "cstart", "ccommit", "cdone", "cfinish"}
 OP0 == [ph |-> "init", pos |-> 0, P |-> -1, w |-> 0, src |-> EmptyFcn, sp |-> -1, B |-> <<>>,
         k |-> 1, bas |-> Basis(Empty), y |-> 0, rw |-> 0, tries |-> 0, out |-> "none", rout |-> "none",
         abAt |-> -1, rabAt |-> -1, fl |-> {}, cw |-> 0]
-CopyBs(o) == <<o, "cp">>       \* the blobset of a copy across Keeper clusters
+CopyBs(o) == <<o, "cp">>       \* the blobset b' of the new parts of an ATTACH, a REPLACE, or a copy across Keeper clusters
 
 \* M-OP-PIN (9.2): snapshot (T, w_s) and gc_horizon (H, u) of the source read
 \* after sync; A as for a registration; P = max(A, H); create the record and
@@ -2617,10 +2617,16 @@ OpApply(o) ==
                                ELSE [@ EXCEPT !.pos = zk[<<"snap", SrcT(o)>>].d.S, !.fl = @ \cup {"reload"}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
+\* The owner gives up before the commit applied: M-ABANDON-OWN(b') unless
+\* GC abandoned it already.
+OwnBlobsetAbandoned(o) ==
+    IF BsSt(CopyBs(o)) = "writing" THEN Multi(AbandonOps(CopyBs(o)), zk, log[TgtT(o)]).zk ELSE zk
+
 \* M-OP-ABANDON-OWN (9.5): set v<w> abandoned.  ZBADVERSION: GC abandoned it.
 OpAbandonOwn(o, why) ==
     LET n   == OpRec(o)
-        res == Multi(<< Op("set", n, op[o].w, [st |-> "abandoned", pin |-> op[o].P], "guard") >>, zk, log[SrcT(o)])
+        res == Multi(<< Op("set", n, op[o].w, [st |-> "abandoned", pin |-> op[o].P], "guard") >>,
+                     OwnBlobsetAbandoned(o), log[SrcT(o)])
     IN /\ zk' = res.zk
        /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = IF res.ok THEN "done" ELSE "stopped",
                                             !.out = IF res.ok THEN why ELSE "abandoned",
@@ -2659,11 +2665,11 @@ OpRefBatch(o) ==
                          Op("create", <<"ref", b, OpRef(o)>>, 0, "", "ref") >>
            res  == Multi(ops, zk, log[SrcT(o)])
            last == k = Len(op[o].B)
-           nx   == CASE OW[o].t = "backup" -> "convert" [] OW[o].t = "copy" -> "cstart" [] OTHER -> "commit"
+           nx   == CASE OW[o].t = "backup" -> "convert" [] OW[o].t = "copy" -> "cstart" [] OTHER -> "intent"
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
                        IF res.ok THEN [@ EXCEPT !.k = IF last THEN 1 ELSE k + 1, !.ph = IF last THEN nx ELSE "ref",
-                                                !.bas = IF last /\ nx = "commit" THEN Basis(st[TgtT(o)]) ELSE @]
+                                                !.bas = IF last /\ nx = "intent" THEN Basis(st[TgtT(o)]) ELSE @]
                        ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                        ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
@@ -2679,13 +2685,23 @@ Copies(o, tag) == LET us == SeqOf(DOMAIN op[o].src)
 ApplyNew(t, res, n0) ==
     IF Len(res.lg) > n0 THEN ApplyGroup(st[t], n0, res.lg[n0 + 1], SubSeq(res.lg, n0 + 2, Len(res.lg))) ELSE st[t]
 
+\* M-INTENT of b' in the target table: the manifests of the new parts are
+\* written into it (they refer to the objects of the sources).
+OpIntent(o) ==
+    /\ op[o].ph = "intent" /\ IntentOK(zk)
+    /\ zk' = Intent(zk, CopyBs(o))
+    /\ op' = [op EXCEPT ![o].ph = "commit"]
+    /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
 \* M-OP-COMMIT-ATTACH / M-OP-COMMIT-REPLACE (9.4) on the basis bas of the
-\* target: set the record v<w> committed (the guard), LAYOUT-CHECK,
-\* FENCE-CHECK(q) (ATTACH) or FENCE-BUMP(q) (REPLACE), ADD-PART of every copy
-\* with its source's blobsets, the group (ATTACH; DROP_RANGE of q with the
-\* copies as new parts).  Failures: the guard: GC abandoned it, stop;
-\* LAYOUT-CHECK, FENCE-*: re-validate on a new basis and retry; ADD-PART:
-\* violation.  The copies are validated against the basis (layout rule).
+\* target: set the record v<w> committed (the guard), COMMIT-BLOBSET(b'),
+\* LAYOUT-CHECK, FENCE-CHECK(q) (ATTACH) or FENCE-BUMP(q) (REPLACE), ADD-PART
+\* of every copy with b' and its source's blobsets, the group (ATTACH;
+\* DROP_RANGE of q with the copies as new parts).  Failures: the guard: GC
+\* abandoned it, stop; COMMIT-BLOBSET: GC abandoned b', and LAYOUT-CHECK (the
+\* manifests were written for the old layout): definitive; FENCE-*: retry on
+\* a new basis of the same layout; ADD-PART: violation.  The copies are validated against the
+\* basis (layout rule).
 \* FENCE-CHECK(q) of ATTACH has no mutant: no invariant depends on it, since
 \* the copies are numbered above every range drop before the group (design
 \* 5.5) and the operation validates nothing that a fence version protects.
@@ -2695,13 +2711,16 @@ OpCommit(o) ==
            T    == TgtT(o)
            rep  == OW[o].t = "replace"
            bas  == op[o].bas
-           recs == Copies(o, "cp")
+           b    == CopyBs(o)
+           own  == Copies(o, "cp")
+           recs == [i \in 1..Len(own) |-> [own[i] EXCEPT !.bss = {b} \cup @]]
            ok   == \A u \in DOMAIN op[o].src : op[o].src[u].lay >= bas.lastConv
            g    == IF "OP_COMMIT_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].w
            ops  == << Op("set", OpRec(o), g, [st |-> "committed", pin |-> op[o].P], "guard") >>
+                   \o (IF "OP_COMMIT_NO_BLOBSET" \in Bugs THEN <<>> ELSE [CommitBlobset(b) EXCEPT ![1].lb = "blobset"])
                    \o (IF "OP_NO_LAYOUT_CHECK" \in Bugs THEN <<>> ELSE LayoutCheck(T, bas.lay))
                    \o (IF rep THEN FenceBump(T, "fen", bas.fen, {q}, "fence") ELSE FenceCheck(T, bas.fen, bas.tf, {q}))
-                   \o MapCat(recs, LAMBDA r : AddPart(r, r.bss))
+                   \o MapCat(recs, LAMBDA r : AddPart(r, IF "OP_COMMIT_NO_SOURCE_REFS" \in Bugs THEN {b} ELSE r.bss))
                    \o Group(T, IF rep THEN [HD EXCEPT !.type = "DROP_RANGE", !.cid = o, !.Q = {q},
                                                       !.fv = [x \in {q} |-> Bump(bas.fen[q])]]
                                ELSE [HD EXCEPT !.type = "ATTACH", !.cid = o], recs)
@@ -2715,10 +2734,12 @@ OpCommit(o) ==
                            IF res.ok THEN [@ EXCEPT !.ph = "release", !.w = @ + 1, !.k = 1, !.out = "applied",
                                                     !.fl = @ \cup gone]
                            ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
-                           ELSE IF res.lb \in {"layout", "fence"}
-                                THEN IF op[o].tries < MaxRetries
+                           ELSE IF res.lb = "fence"
+                                THEN IF op[o].tries < MaxRetries /\ Basis(st[T]).lay = bas.lay
                                      THEN [@ EXCEPT !.tries = @ + 1, !.bas = Basis(st[T]), !.fl = @ \cup {res.lb}]
                                      ELSE [@ EXCEPT !.ph = "abandon", !.fl = @ \cup {res.lb}]
+                           ELSE IF res.lb \in {"blobset", "attempt", "layout"}
+                                THEN [@ EXCEPT !.ph = "abandon", !.fl = @ \cup {res.lb}]
                            ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
@@ -2733,23 +2754,29 @@ OpCopyStart(o) ==
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* M-ATTACH-COPY: set the copy record v<w'> committed (the guard),
-\* COMMIT-BLOBSET(b'), LAYOUT-CHECK and FENCE-CHECK(q) on the target, ADD-PART
-\* of every copy with {b'}, the group (ATTACH).  Failures: the guard: GC
-\* abandoned the copy, stop; 2-4: as M-MERGE operations 1-3, definitive:
-\* the owner abandons b' (unless GC did), the copy record, and the
-\* operation; 5: violation.
+\* COMMIT-BLOBSET(b'), LAYOUT-CHECK and FENCE-CHECK(q) (for REPLACE, "copyRep":
+\* FENCE-BUMP(q)) on the target, ADD-PART of every copy with {b'}, the group
+\* (ATTACH, or DROP_RANGE of q).  Failures: the guard: GC abandoned the copy,
+\* stop; FENCE-*: retry on a new basis, as M-OP-COMMIT-*; COMMIT-BLOBSET and
+\* LAYOUT-CHECK: definitive: the owner abandons b' (unless GC did), the copy
+\* record, and the operation; 5: violation.
 OpCopyCommit(o) ==
     /\ op[o].ph = "ccommit"
     /\ LET q    == OW[o].q
            T    == TgtT(o)
            b    == CopyBs(o)
            bas  == op[o].bas
+           rep  == "copyRep" \in On
            recs == [i \in 1..Len(Copies(o, "cc")) |-> [Copies(o, "cc")[i] EXCEPT !.bss = {b}]]
-           ops  == << Op("set", <<"cop", o>>, op[o].cw, [st |-> "committed", pin |-> -1], "guard") >>
+           ops  == << Op("set", <<"cop", o>>, IF "OP_COPY_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].cw,
+                         [st |-> "committed", pin |-> -1], "guard") >>
                    \o [CommitBlobset(b) EXCEPT ![1].lb = "blobset"]
-                   \o LayoutCheck(T, bas.lay) \o FenceCheck(T, bas.fen, bas.tf, {q})
+                   \o LayoutCheck(T, bas.lay)
+                   \o (IF rep THEN FenceBump(T, "fen", bas.fen, {q}, "fence") ELSE FenceCheck(T, bas.fen, bas.tf, {q}))
                    \o MapCat(recs, LAMBDA r : AddPart(r, {b}))
-                   \o Group(T, [HD EXCEPT !.type = "ATTACH", !.cid = o], recs)
+                   \o Group(T, IF rep THEN [HD EXCEPT !.type = "DROP_RANGE", !.cid = o, !.Q = {q},
+                                                      !.fv = [x \in {q} |-> Bump(bas.fen[q])]]
+                               ELSE [HD EXCEPT !.type = "ATTACH", !.cid = o], recs)
            res  == Multi(ops, zk, log[T])
            giveUp == Multi((IF BsSt(b) = "writing" THEN AbandonOps(b) ELSE <<>>)
                            \o << Op("set", <<"cop", o>>, op[o].cw, [st |-> "abandoned", pin |-> -1], "guard") >>,
@@ -2762,6 +2789,9 @@ OpCopyCommit(o) ==
           ELSE /\ UNCHANGED <<log, st>>
                /\ IF res.lb = "guard" THEN /\ op' = [op EXCEPT ![o].ph = "stopped", ![o].out = "abandoned"]
                                            /\ UNCHANGED zk
+                  ELSE IF res.lb = "fence" /\ op[o].tries < MaxRetries /\ Basis(st[T]).lay = bas.lay
+                  THEN /\ op' = [op EXCEPT ![o].tries = @ + 1, ![o].bas = Basis(st[T]), ![o].fl = @ \cup {res.lb}]
+                       /\ UNCHANGED zk
                   ELSE IF res.lb \in {"blobset", "attempt", "layout", "fence"}
                   THEN /\ zk' = IF giveUp.ok THEN giveUp.zk ELSE zk
                        /\ op' = [op EXCEPT ![o].ph = "abandon", ![o].fl = @ \cup {res.lb}]
@@ -2961,7 +2991,7 @@ BkRelease(o) ==
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 OpNext(o) ==
-    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpRefBatch(o) \/ OpCommit(o) \/ OpRelease(o)
+    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpRefBatch(o) \/ OpIntent(o) \/ OpCommit(o) \/ OpRelease(o)
     \/ OpConvert(o) \/ OpActivate(o) \/ OpBkFinish(o) \/ OpRestoreStart(o) \/ OpRestore(o)
     \/ OpCopyStart(o) \/ OpCopyCommit(o) \/ OpDone(o) \/ OpCopyFinish(o)
     \/ /\ op[o].ph = "abandon"
@@ -3405,7 +3435,7 @@ PinnedBss == UNION {LET H == zk[<<"gch", t>>].d.pos
                     IN UNION {st[t].rem[u].bss : u \in {v \in DOMAIN st[t].rem : st[t].rem[v].r > H}} :
                     t \in {t2 \in Tables : TblOK(t2)}}
 QueryBss == UNION {rd[x].qb : x \in {y \in Readers : rd[y].qp # -1 /\ Registered(y)}}
-OpBss == UNION {Bss(op[o].src) : o \in {p \in Ops : op[p].ph \in {"ref", "commit", "convert", "activate", "cstart", "ccommit"}
+OpBss == UNION {Bss(op[o].src) : o \in {p \in Ops : op[p].ph \in {"ref", "intent", "commit", "convert", "activate", "cstart", "ccommit"}
                                                    /\ OpRec(p) \in DOMAIN zk
                                                    /\ zk[OpRec(p)].d.st # "abandoned"}}
 InvNoDeleteReadable == DelNow \cap (PinnedBss \cup QueryBss \cup OpBss) = {}

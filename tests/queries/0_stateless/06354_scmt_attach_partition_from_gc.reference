@@ -1,0 +1,31 @@
+-- 1. the pin holds gc_horizon
+gc_horizon is at the tip
+scmt_op_after_pin: operations 1, gc_horizon moved by 0, objects removed 0
+scmt_op_after_ref_batch_k: operations 1, gc_horizon moved by 0, objects removed 0
+scmt_op_before_final_commit: operations 1, gc_horizon moved by 0, objects removed 0
+scmt_op_after_final_commit: operations 1, gc_horizon moved by 0, objects removed 0
+scmt_op_between_release_steps: operations 1, gc_horizon moved by 0, objects removed 0
+operations 0, gc_horizon is at the tip
+attached: 20 190 20
+-- 2. the source is gone
+objects of the copy: 1
+catalogs of the source: 0
+dst: 20 190 20, check 1
+copied: 20 190 20, check 1
+objects left: 0 0
+-- 3. the owner looks dead
+operations: 5
+operations after GC: 0
+scmt_op_after_pin: SCMT_OPERATION_ABANDONED, 0 0 0
+scmt_op_after_ref_batch_k: SCMT_OPERATION_ABANDONED, 0 0 0
+scmt_op_before_final_commit: SCMT_OPERATION_ABANDONED, 0 0 0
+scmt_op_after_final_commit: no error, 20 190 20
+scmt_op_between_release_steps: no error, 20 190 20
+copy operations: 1
+copy operations after GC: 0
+copy: SCMT_OPERATION_ABANDONED, 0 0 0
+the source: 20 190 20
+-- 4. the statement is killed
+QUERY_WAS_CANCELLED
+operations: 0, 0 0 0
+objects left: 0

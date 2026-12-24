@@ -173,6 +173,7 @@ namespace DB
     PAUSEABLE_ONCE(scmt_merge_after_claim) \
     ONCE(scmt_patch_after_blob_write) \
     ONCE(scmt_patch_after_manifest_write) \
+    REGULAR(scmt_attach_from_another_cluster) \
     ONCE(scmt_attach_copy_after_blob_write) \
     ONCE(scmt_attach_copy_after_manifest_write) \
     ONCE(scmt_restore_attach_after_blob_write) \
@@ -194,6 +195,8 @@ namespace DB
     PAUSEABLE_ONCE(scmt_alter_after_basis) \
     PAUSEABLE_ONCE(scmt_m_attach_copy_late) \
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
+    PAUSEABLE_ONCE(scmt_m_op_commit_attach_late) \
+    PAUSEABLE_ONCE(scmt_m_op_commit_replace_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
     PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
     PAUSEABLE_ONCE(scmt_patch_after_basis) \

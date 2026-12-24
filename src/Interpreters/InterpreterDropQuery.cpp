@@ -103,8 +103,7 @@ static DatabasePtr tryGetDatabase(const String & database_name, bool if_exists)
 /// owner-aware drop in `DatabaseReplicated` after collecting the table UUIDs from the Keeper stubs.
 static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatabase & database, const ContextPtr & context)
 {
-    /// A lazy on-disk table (`StorageTableProxy`) is loaded, without triggering external table functions wrapped in
-    /// `StorageTableFunctionProxy` during `DROP`.
+    /// Loads nothing: a `DROP` of another table must not call the table function in a `StorageTableFunctionProxy`.
     if (!isSharedCatalogTable(table))
         return;
 
@@ -122,11 +121,12 @@ static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatab
         entry = fs::path(txn->getTaskZooKeeperPath()).filename().string();
     }
 
-    if (const auto shared_catalog_table = castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Skip))
-        shared_catalog_table->markDroppedInCatalog(entry);
-    else
+    if (const auto * stub = dynamic_cast<const StorageSharedCatalogTableStub *>(table.get()); stub && !stub->getLoadedTable())
         /// The definition of the table is not known on this node: the drop does not need it.
-        dynamic_cast<const StorageSharedCatalogTableStub &>(*table).markDroppedInCatalog(entry);
+        stub->markDroppedInCatalog(entry);
+    else
+        /// `checkTableCanBeDropped` has already loaded a table of a database with `lazy_load_tables`.
+        castStorage<StorageSharedCatalogMergeTree>(table, DeferredTable::Load)->markDroppedInCatalog(entry);
 }
 
 

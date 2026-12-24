@@ -223,6 +223,10 @@ cfg("op_attach", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "ATTACH PARTITION FROM with a zombie owner: M-OP-PIN, M-OP-REF, M-OP-COMMIT-ATTACH, M-OP-RELEASE, "
     "M-OP-FINISH, M-GC-OP-ABANDON, M-GC-OP-CLEANUP, M-GC-RELEASED", on=["gc", "opZombie"],
     ops={"o1": OPR("attach", "q1")})
+cfg("op_attach_blobset", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "ATTACH PARTITION FROM against DROP PART of its source and GC, which also abandons the new blobset b' of the "
+    "operation while the owner goes on: COMMIT-BLOBSET of the final commit, and the references of a new part to b' "
+    "and to the blobsets of its source", on=["gc", "opZombie", "zombie"], ops={"o1": OPR("attach", "q1")})
 cfg("op_replace", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
     "REPLACE PARTITION FROM racing a merge of its sources: M-OP-COMMIT-REPLACE, the fence bump, copies of removed "
     "sources", lost=0, on=["gc"], ops={"o1": OPR("replace", "q1")})
@@ -232,6 +236,9 @@ cfg("op_drop", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
 cfg("op_layout", ["q1"], {"i1": INS("q1", "a"), "al1": ALTER("conv")},
     "ATTACH PARTITION FROM against an ALTER with conversion: the layout rule and LAYOUT-CHECK of the final commit",
     on=["gc"], ops={"o1": OPR("attach", "q1")})
+cfg("op_fence", ["q1"], {"i1": INS("q1", "a"), "d1": DROP("q1")},
+    "REPLACE PARTITION FROM against DROP PARTITION: FENCE-BUMP of the final commit fails and is retried on a new basis",
+    on=["gc"], ops={"o1": OPR("replace", "q1")})
 cfg("op_trunc", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "an operation pinned while GC publishes snapshots and truncates the log (the operation's pin in the bound)",
     on=["gc", "snap", "trunc"], ops={"o1": OPR("attach", "q1")})
@@ -329,6 +336,10 @@ mutant("mut_op_commit_any_version", "op_attach", "OP_COMMIT_ANY_VERSION", "InvOp
        "the final commit sets the operation record with any version: a zombie owner commits after GC abandoned it")
 mutant("mut_op_no_layout_check", "op_layout", "OP_NO_LAYOUT_CHECK", "InvLayout",
        "the final commit of ATTACH PARTITION FROM without LAYOUT-CHECK")
+mutant("mut_op_commit_no_source_refs", "op_attach_blobset", "OP_COMMIT_NO_SOURCE_REFS", "InvR1R2",
+       "the final commit references only b', not the blobsets of the source parts, to which the new manifests refer")
+mutant("mut_op_commit_no_blobset", "op_attach_blobset", "OP_COMMIT_NO_BLOBSET", "InvR1R2",
+       "the final commit without COMMIT-BLOBSET(b'): GC abandons and deletes the blobset that has the new manifests")
 mutant("mut_op_convert_no_check", "backup", "OP_CONVERT_NO_CHECK", "InvOps",
        "M-OP-BACKUP-CONVERT without the check of the operation record")
 mutant("mut_op_activate_any_version", "backup", "OP_ACTIVATE_ANY_VERSION", "InvOps",
@@ -361,7 +372,7 @@ witness("w_op_cleanup", "op_attach", "WitOpCleanup", "GC removes the references 
 witness("w_released", "op_attach", "WitReleased", "a released record is removed by M-GC-RELEASED")
 witness("w_op_source_gone", "op_replace", "WitOpSourceGone",
         "REPLACE PARTITION FROM commits copies of sources merged away after they were taken")
-witness("w_op_retried", "op_layout", "WitOpRetried", "a final commit fails LAYOUT-CHECK and is retried")
+witness("w_op_retried", "op_fence", "WitOpRetried", "a final commit fails FENCE-BUMP and is retried")
 witness("w_op_reload", "op_trunc", "WitOpReload", "an operation's applier finds its next entry deleted and reloads")
 witness("w_trunc_past_op", "op_trunc_free", "WitTruncPastOp", "truncation passes the pin of a running operation")
 witness("w_restored", "backup", "WitRestored", "a backup is restored")
@@ -439,6 +450,9 @@ cfg("op_copy", ["q1"], {"i1": INS("q1", "a")},
     "blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the "
     "operation, the copy record, or the copy's blobset while the owner goes on",
     on=["gc", "opZombie", "zombie"], ops={"o1": OPR("copy", "q1", "t1", "t2")}, tables=["t1", "t2"])
+cfg("op_copy_replace", ["q1"], {"i1": INS("q1", "a"), "i2": INST("t2", "q1", "b")},
+    "REPLACE PARTITION FROM across Keeper clusters: M-ATTACH-COPY with FENCE-BUMP and a DROP_RANGE group",
+    on=["gc", "opZombie", "copyRep"], ops={"o1": OPR("copy", "q1", "t1", "t2")}, tables=["t1", "t2"])
 cfg("lifecycle", ["q1"], {"cr1": CREATE("t2"), "cr2": CREATE("t2"), "i1": INST("t2", "q1", "a"),
                           "dr1": TDROP("t2", 1), "ud": TUNDROP("t2", 2, after="dr1"), "dr2": TDROP("t2", 1)},
     "the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry "
@@ -535,6 +549,8 @@ def mutant3(name, base, bug, invariant, about):
         ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
         invariants=inv, prop=b["prop"])
 
+mutant3("mut_op_copy_any_version", "op_copy", "OP_COPY_ANY_VERSION", "InvOps",
+        "M-ATTACH-COPY sets the copy record with any version: a zombie owner commits after GC abandoned the copy")
 mutant3("mut_gc_fence_by_owner", "gc_failover", "GC_FENCE_BY_OWNER", "InvLeaderTerms",
         "GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create "
         "(K11) restores its leadership, and it starts a round after the newer leader's")

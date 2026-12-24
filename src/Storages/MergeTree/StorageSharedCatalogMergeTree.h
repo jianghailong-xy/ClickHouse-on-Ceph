@@ -20,9 +20,12 @@
 namespace DB
 {
 
+class DataPartStorageFromManifest;
+
 namespace SharedCatalog
 {
 struct BucketMap;
+class Blobset;
 class BucketMapHolder;
 class CatalogLeaderElection;
 class CatalogNode;
@@ -133,6 +136,12 @@ public:
 
     void startup() override;
     void shutdown(bool is_drop) override;
+
+    /// Activates the table for a query that finds it not activated, unless an activation failed already; throws the
+    /// retryable `SCMT_TABLE_NOT_SERVED` if the table is not activated then.
+    void activateForQuery() const;
+    /// An activated table has registered its owner in the catalog and does not do it again.
+    bool isActivated() const { return activated.load(std::memory_order_acquire); }
 
     void read(
         QueryPlan & query_plan,
@@ -322,9 +331,6 @@ private:
     bool tryActivateUnlocked();
     bool tryActivate();
     void runActivationTask();
-    /// Activates the table for a query that finds it not activated, unless an activation failed already; throws the
-    /// retryable `SCMT_TABLE_NOT_SERVED` if the table is not activated then.
-    void activateForQuery() const;
     /// Starts the applier, builds the working set and registers the node as a reader of the table. Keeper may fail here:
     /// the applier, the working set task and the registry thread catch up later.
     void startServing();
@@ -477,7 +483,36 @@ private:
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
     PartitionCommandsResultInfo attachPartition(
         const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
+    /// Work item `P5.4`, in `StorageSharedCatalogMergeTreeAttach.cpp`: `ATTACH` / `REPLACE PARTITION FROM`.
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
+    /// Writes the manifest of `part_uuid` into `blobset`: the new part of this table with the data of `source_part`. With
+    /// `share_objects` it refers to the objects of the source part, otherwise the data is copied. `adopted_partition` is the
+    /// partition in this table if the partition keys are different.
+    MutableDataPartPtr writeAdoptedPart(
+        const DataPartPtr & source_part,
+        const MergeTreePartition * adopted_partition,
+        bool share_objects,
+        const SharedCatalog::Blobset & blobset,
+        const UUID & part_uuid,
+        const StorageMetadataPtr & metadata_snapshot,
+        UInt64 layout_version,
+        const ContextPtr & query_context,
+        SharedCatalog::CatalogPartRecord & record) const;
+    /// For a part whose files a multi-step operation wrote for this table (`P5.4`, `P5.5`): `M-INTENT` of its blobset; the part
+    /// loaded from the sealed manifest, as every node will load it; and the catalog record that the commit adds, in bucket 0.
+    SharedCatalog::Blobset createBlobsetOfOperation(const char * kind, const ContextPtr & query_context, size_t max_retries) const;
+    MutableDataPartPtr loadWrittenPart(
+        const MergeTreePartInfo & info,
+        const UUID & part_uuid,
+        const String & part_dir,
+        const String & manifest_key,
+        const StorageInMemoryMetadata & metadata) const;
+    SharedCatalog::CatalogPartRecord makeRecordOfWrittenPart(
+        const IMergeTreeDataPart & part,
+        const DataPartStorageFromManifest & part_storage,
+        const SharedCatalog::Blobset & blobset,
+        const StorageInMemoryMetadata & metadata,
+        UInt64 layout_version) const;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
     bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee) override;

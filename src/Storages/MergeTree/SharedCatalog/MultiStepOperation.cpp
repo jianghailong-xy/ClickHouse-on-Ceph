@@ -662,6 +662,27 @@ bool MultiStepOperation::resolveCommitGuard()
     throwAbandoned("the final commit", current);
 }
 
+std::optional<bool> MultiStepOperation::tryResolveCommitGuard()
+{
+    auto zk = get_zookeeper();
+    return commitGuardApplied(readRecord(*zk));
+}
+
+void MultiStepOperation::commitAppliedAndAbandoned()
+{
+    if (record_version < 0 || record.state != OperationState::Running)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The final commit of multi-step operation {} needs a running operation", op_id);
+    record.state = OperationState::Abandoned;
+}
+
+void MultiStepOperation::throwCommitAbandoned()
+{
+    /// Nothing to abandon in the destructor.
+    record.state = OperationState::Abandoned;
+    throw Exception(ErrorCodes::SCMT_OPERATION_ABANDONED,
+        "The multi-step operation {} of `{}` was abandoned before its final commit applied; nothing was committed", op_id, paths.root);
+}
+
 bool MultiStepOperation::resolveBackupActivation()
 {
     auto zk = get_zookeeper();
@@ -718,8 +739,10 @@ bool MultiStepOperation::resolveBatchGuard()
 
 void MultiStepOperation::finishBatches()
 {
-    if (isPinningOperationKind(record.kind) || record_version < 0 || is_finished || record.state != OperationState::Running)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "M-OP-FINISH of operation {} without batches needs a running operation that does not pin", op_id);
+    const bool copy_committed = record.kind == OperationKind::Copy && record.state == OperationState::Committed;
+    const bool restore_running = record.kind == OperationKind::Restore && record.state == OperationState::Running;
+    if (isPinningOperationKind(record.kind) || record_version < 0 || is_finished || !(copy_committed || restore_running))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "M-OP-FINISH of operation {} without batches needs a running restore or a committed copy", op_id);
     /// Every batch is committed: if GC abandoned the operation meanwhile, it removes the record, and nothing is lost.
     if (!finish())
         LOG_INFO(log, "GC abandoned the operation {} of `{}` after its last batch and took over its cleanup", op_id, paths.root);

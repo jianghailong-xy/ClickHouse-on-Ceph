@@ -48,19 +48,24 @@ AttachCommit::AttachCommit(
     , max_retries(max_retries_)
     , log(getLogger("SharedCatalogAttachCommit"))
 {
+    const auto kind = operation.currentRecord().kind;
+    if ((kind != OperationKind::Restore && kind != OperationKind::Copy) || operation.tablePaths().root != request.paths.root)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} is not a restore or a copy of `{}`", operation.id(), request.paths.root);
+    if (kind == OperationKind::Restore && request.replace)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A restore does not replace a partition");
+    if (request.replace == request.partitions.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "REPLACE PARTITION FROM names its target partitions, other commits do not");
     if (request.parts.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "A batch of a restore commits at least one part");
-    if (operation.currentRecord().kind != OperationKind::Restore || operation.tablePaths().root != request.paths.root)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} is not a restore of `{}`", operation.id(), request.paths.root);
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A batch of a restore or an attach copy commits at least one part");
     for (const auto & part : request.parts)
     {
         /// Patch parts are never attached (protocol section 5.1).
         if (part.kind != CatalogPartKind::Regular || part.has_explicit_range)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a restore is not a regular part without a block range", part.part_uuid);
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a restore or a copy is not a regular part without a block range", part.part_uuid);
         if (std::find(part.blobsets.begin(), part.blobsets.end(), request.blobset.id()) == part.blobsets.end())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a restore does not list its committing blobset {}", part.part_uuid, request.blobset.id());
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a restore or a copy does not list its committing blobset {}", part.part_uuid, request.blobset.id());
         if (!request.in_place_backup && part.blobsets.size() != 1)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a copying restore refers to {} blobsets", part.part_uuid, part.blobsets.size());
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a copying restore or a copy refers to {} blobsets", part.part_uuid, part.blobsets.size());
     }
 }
 
@@ -72,9 +77,12 @@ void AttachCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
         ops.emplace_back(std::move(op));
         op_kinds.push_back(kind);
     };
+    ops.clear();
+    op_kinds.clear();
+    new_fence_versions.clear();
 
     /// 1. The guard. 2. The backup is active.
-    add(operation.batchGuard(batch), OpKind::OperationGuard);
+    add(isCopy() ? operation.commitGuard() : operation.batchGuard(batch), OpKind::OperationGuard);
     if (request.in_place_backup)
         add(zkutil::makeCheckRequest(CatalogPaths::backupPath(request.root, request.in_place_backup->id), request.in_place_backup->version), OpKind::BackupCheck);
 
@@ -82,13 +90,33 @@ void AttachCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     add(zkutil::makeSetRequest(CatalogPaths::blobsetPath(request.root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0), OpKind::CommitBlobset);
     add(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(request.root, request.owner_node, blobset.id()), -1), OpKind::RemoveAttempt);
 
-    /// 4. `LAYOUT-CHECK`. 5. `FENCE-CHECK(Q)`.
+    /// 4. `LAYOUT-CHECK`. 5. `FENCE-CHECK(Q)` or `FENCE-BUMP(Q)`.
     add(zkutil::makeCheckRequest(request.paths.layoutVersion(), static_cast<int32_t>(request.basis.layout_version)), OpKind::LayoutCheck);
     SetWithMemoryTracking<String> partition_set;
-    for (const auto & part : request.parts)
-        partition_set.insert(part.partition_id);
-    appendFenceCheck(ops, zookeeper, request.paths, request.basis, {partition_set.begin(), partition_set.end()});
-    op_kinds.resize(ops.size(), OpKind::RangeFenceCheck);
+    if (request.replace)
+    {
+        for (const auto & partition_id : request.partitions)
+            partition_set.insert(partition_id);
+    }
+    else
+    {
+        for (const auto & part : request.parts)
+            partition_set.insert(part.partition_id);
+    }
+    Coordination::Requests fence_ops;
+    if (request.replace)
+    {
+        const VectorWithMemoryTracking<String> partitions(partition_set.begin(), partition_set.end());
+        appendFenceBump(fence_ops, request.paths, request.basis, partitions, new_fence_versions);
+        for (auto & op : fence_ops)
+            add(std::move(op), OpKind::RangeFenceBump);
+    }
+    else
+    {
+        appendFenceCheck(fence_ops, zookeeper, request.paths, request.basis, {partition_set.begin(), partition_set.end()});
+        for (auto & op : fence_ops)
+            add(std::move(op), OpKind::RangeFenceCheck);
+    }
 
     /// 6. `ADD-PART(u, blobsets)`.
     for (const auto & part : request.parts)
@@ -101,9 +129,8 @@ void AttachCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
                 OpKind::PartReference);
     }
 
-    /// 7. `GROUP(ATTACH {source}; u, ...)`.
+    /// 7. `GROUP(ATTACH {source}; u, ...)` or `GROUP(DROP_RANGE ...)`.
     CatalogLogHeader header;
-    header.type = CatalogLogGroupType::Attach;
     header.part_count = request.parts.size();
     header.commit_id = request.commit_id;
     header.issuer_node = request.owner_node;
@@ -111,15 +138,25 @@ void AttachCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     header.basis = request.basis.position;
     header.wall_time_sec = static_cast<UInt64>(::time(nullptr));
     header.committing_blobset = blobset.id();
-    if (request.in_place_backup)
+    if (request.replace)
     {
-        header.attach_source = CatalogAttachSource::Backup;
-        header.attach_backup = request.in_place_backup->id;
+        header.type = CatalogLogGroupType::DropRange;
+        /// Without the source: the header names only an operation of the same Keeper cluster.
+        header.fence_versions = new_fence_versions;
     }
     else
     {
-        header.attach_source = CatalogAttachSource::Copy;
-        header.attach_table = request.copied_table;
+        header.type = CatalogLogGroupType::Attach;
+        if (request.in_place_backup)
+        {
+            header.attach_source = CatalogAttachSource::Backup;
+            header.attach_backup = request.in_place_backup->id;
+        }
+        else
+        {
+            header.attach_source = CatalogAttachSource::Copy;
+            header.attach_table = request.copied_table;
+        }
     }
     add(zkutil::makeCreateRequest(request.paths.logEntryPrefix(), header.serialize(), zkutil::CreateMode::PersistentSequential), OpKind::LogHeader);
     for (const auto & part : request.parts)
@@ -149,10 +186,36 @@ AttachCommitResult AttachCommit::failDefinitively(int code, const String & messa
     if (InsertCommit::abandonOwn(get_zookeeper, request.root, request.blobset, message, max_retries, log))
         throw Exception(code, "{}", message);
 
-    LOG_INFO(log, "Blobset {} is `committed`: a lost copy of batch {} of the restore {} applied", request.blobset.id(), batch, operation.id());
-    if (!operation.resolveBatchGuard())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `committed`, but operation {} is not at batch {}", request.blobset.id(), operation.id(), batch);
-    return resultFromApplier();
+    LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the commit of operation {} applied", request.blobset.id(), operation.id());
+    if (auto result = resolveOutcome())
+        return *result;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `committed`, but operation {} did not record the commit", request.blobset.id(), operation.id());
+}
+
+bool AttachCommit::isCopy() const
+{
+    return operation.currentRecord().kind == OperationKind::Copy;
+}
+
+std::optional<AttachCommitResult> AttachCommit::resolveOutcome()
+{
+    if (!isCopy())
+        return operation.resolveBatchGuard() ? std::make_optional(resultFromApplier()) : std::nullopt;
+
+    const auto applied = operation.tryResolveCommitGuard();
+    if (applied)
+        return *applied ? std::make_optional(resultFromApplier()) : std::nullopt;
+
+    /// As in `OperationCommit::resolveOutcome`: no copy of the commit applies any more, so the log decides.
+    if (const auto status = tailer.syncAndApplyToTip(); status != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "GC abandoned operation {}, and the outcome of its commit is unknown: the catalog of the target table is not applied "
+            "(applier status {})", operation.id(), static_cast<int>(status));
+    const auto position = tailer.lookupRegisteredCommit(request.commit_id);
+    if (!position)
+        operation.throwCommitAbandoned();
+    operation.commitAppliedAndAbandoned();
+    return resultApplied(*position);
 }
 
 AttachCommitResult AttachCommit::run()
@@ -190,8 +253,8 @@ AttachCommitResult AttachCommit::commit()
             if (outcome_unknown)
             {
                 /// Throws `SCMT_OPERATION_ABANDONED` if GC abandoned the operation; the blobset is then abandoned by its owner.
-                if (operation.resolveBatchGuard())
-                    return resultFromApplier();
+                if (auto result = resolveOutcome())
+                    return *result;
                 outcome_unknown = false;
             }
 
@@ -231,7 +294,10 @@ AttachCommitResult AttachCommit::commit()
 
         if (code == Coordination::Error::ZOK)
         {
-            operation.batchApplied(dynamic_cast<const Coordination::SetResponse &>(*responses.front()).stat.version);
+            if (isCopy())
+                operation.commitApplied(dynamic_cast<const Coordination::SetResponse &>(*responses.front()).stat.version);
+            else
+                operation.batchApplied(dynamic_cast<const Coordination::SetResponse &>(*responses.front()).stat.version);
             /// The group ends at its last part node (`path_created` of the last operation).
             const auto & created = dynamic_cast<const Coordination::CreateResponse &>(*responses.back()).path_created;
             const String prefix = request.paths.log() + "/";
@@ -268,13 +334,29 @@ AttachCommitResult AttachCommit::commit()
             case OpKind::LayoutCheck:
                 if (code == Coordination::Error::ZBADVERSION)
                     return failDefinitively(ErrorCodes::ABORTED, fmt::format(
-                        "A layout-changing ALTER of the table was committed after position {}, during the restore", position));
+                        "A layout-changing ALTER of the table was committed after position {}, during the {}", position, isCopy() ? "copy" : "restore"));
                 break;
             case OpKind::RangeFenceCheck:
-                /// `ZNODEEXISTS` is the failure of a check of an absent fence: the first range drop created it.
+            case OpKind::RangeFenceBump:
+                /// `ZNODEEXISTS` is the failure on an absent fence: the first range drop created it.
                 if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNODEEXISTS)
-                    return failDefinitively(ErrorCodes::ABORTED, fmt::format(
-                        "A partition or the whole table was dropped or truncated after position {}, during the restore ({})", position, failed_path));
+                {
+                    if (!isCopy())
+                        return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                            "A partition or the whole table was dropped or truncated after position {}, during the restore ({})", position, failed_path));
+                    /// The parts of a copy do not depend on what was dropped: retry on a new basis (protocol section 9.4). Its
+                    /// `LAYOUT-CHECK` keeps the version the parts were written with.
+                    tailer.syncAndApplyToTip();
+                    const auto basis = tailer.commitBasis();
+                    if (!basis)
+                        return failDefinitively(ErrorCodes::ABORTED, "The catalog of the target table is not applied");
+                    if (basis->layout_version != request.basis.layout_version)
+                        return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                            "A layout-changing ALTER of the table was committed after position {}, during the copy", position));
+                    request.basis = *basis;
+                    ops.clear();
+                    continue;
+                }
                 break;
             case OpKind::PartRecord:
                 if (!is_missing)

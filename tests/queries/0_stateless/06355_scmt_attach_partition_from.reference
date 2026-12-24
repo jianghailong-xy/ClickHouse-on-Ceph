@@ -1,0 +1,63 @@
+-- the partition is attached, and the parts of the target stay
+0	a	10	45
+0	b	10	145
+0	old	5	5010
+0	a	10	45
+0	b	10	145
+1	c	10	1045
+0_4_4_0	0	5	['pr']
+0_8_8_1	1	20	['pr']
+a	45
+b	145
+old	5010
+10
+delete_ttl	4133980800
+block numbers of the target	1
+-- lightweight updates of the attached rows
+a	5	35
+b	10	145
+old	5	5010
+updated	5	10
+a	5	35
+b	10	145
+old	5	5010
+updated	5	10
+a	10	45
+b	10	145
+c	10	1045
+-- all partitions, and a table to itself
+0	45	5390
+1	10	1045
+0	20	190
+1	20	2090
+-- an empty partition: nothing is committed
+0
+-- updates that are not applied are refused, and the operation does not pin the source any more
+0	65	0
+1	30	10
+-- after a restart of the table
+0	a	25	125
+0	b	30	435
+0	old	5	5010
+0	updated	5	10
+1	c	20	2115
+1	patched	10	1020
+1
+-- the level is kept only if the parts were merged in the same way
+dst_other	all_4_4_0	0
+dst_same	all_4_4_1	1
+-- a more granular partition key
+202601	3	30	2026-01-01	2026-01-02
+202602	1	10	2026-02-01	2026-02-01
+20	290
+tuple()	3	30
+1
+1
+202601	30	335
+202602	10	245
+-- a source with another structure or engine
+-- the new parts in system.part_log
+202601_10_10_0	10	0
+202601_4_4_0	10	0
+202601_8_8_0	10	0
+202602_12_12_0	10	0

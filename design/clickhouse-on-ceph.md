@@ -899,11 +899,13 @@ does not affect a multi-hour operation.
    creation succeeds (this is R3 for operations). A `ZNONODE` without a failed operation-version check is a protocol
    violation: the operation aborts with an exception (fail-closed).
 3. **Final commit.**
-   - `ATTACH`/`REPLACE PARTITION FROM`: one `multi`: a versioned `set` of `ops/<op_id>` to state `committed` (the
-     operation-version check, which also records the commit), fence and `layout_version` checks of the target table,
+   - `ATTACH`/`REPLACE PARTITION FROM`: the owner first writes a manifest for every new part into a blobset of its own; on
+     the same disk the manifests refer to the source's objects, otherwise the data is copied into that blobset. Then one
+     `multi`: a versioned `set` of `ops/<op_id>` to state `committed` (the operation-version check, which also records the
+     commit), the commit of the own blobset, fence and `layout_version` checks of the target table,
      the target's `DROP_RANGE` (for `REPLACE`), records and part references of the new parts (R3: the
-     operation's own references keep those blobsets alive, including the blobsets holding the source manifests), and
-     the group. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
+     operation's own references keep the source's blobsets alive), and
+     the group. A changed layout fails the statement, because the new parts are written for the old one. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
      releases the pin).
    - `BACKUP`: in-place backups convert the `op-<op_id>` references to `backup-<id>` references (each batch checks
      the operation version and records its blobsets under `backups/<backup_id>/batches/<k>`, which a backup deletion
@@ -1136,8 +1138,9 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   race a last-user drop into purging a live catalog. An owner that cannot be matched to the database metadata fails
   closed and keeps the catalog live. A `RENAME TABLE` or `EXCHANGE TABLES` between databases transfers the owner in
   one `multi`, creating the destination before removing the source, so a concurrent last-user drop cannot use a moment
-  without an owner. Recovery of a lost replica instead drops a shared table locally, without moving it to the
-  broken-tables database; the replicated database's shared owner remains. Catalogs created before the attachment
+  without an owner. The table is loaded and activated first, because both register the database it is in. Recovery of a
+  lost replica instead drops a shared table locally, without moving it to the broken-tables database; the replicated
+  database's shared owner remains. Catalogs created before the attachment
   registry have no `T/attachments`: an automatic last-replica database drop leaves them live, because their complete
   set of owners is unknown.
 - **A table of a `Replicated` database whose replica was removed.** `SYSTEM DROP DATABASE REPLICA` can remove the last replica
@@ -1789,6 +1792,41 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P5.4` (`ATTACH` and `REPLACE PARTITION FROM`, 2026-12-24)
+
+- **Statements.** `ATTACH PARTITION ... FROM`, `ATTACH PARTITION ALL FROM`, `REPLACE PARTITION ... FROM`, and with them
+  `CREATE TABLE ... CLONE AS`, are multi-step operations in the source table (section 5.7). The source must be a table of the
+  same engine family. As in upstream, `ATTACH` accepts a source with a more granular partition key.
+- **Every new part has its own manifest.** The specification let a new part use the manifest of its source part. It cannot:
+  the new part has its own UUID, `metadata_version.txt`, list of invalidated columns, and maybe `partition.dat`. The owner
+  writes the manifests to a blobset of its own, and the final commit also commits that blobset (protocol section 9.4). This
+  adds a check to the commit, and removes none.
+- **Conflicts.** A fence conflict is retried on a new basis. A layout conflict fails the statement, where the specification
+  retried it: the parts are already written for the old layout, and no `ALTER` converts a part that is not in the catalog.
+- **Unknown outcome after an abandonment.** GC abandons committed operations of an owner that looks dead too, so the record of
+  an abandoned operation does not tell its owner whether the commit applied. The log of the target table does.
+- **Copies.** Tables on different disks or tenants copy the data. A server has one catalog cluster, so tables on different
+  Keeper clusters cannot meet in one statement yet; the copy between clusters (`M-ATTACH-COPY`) is implemented, reached from
+  SQL with the failpoint `scmt_attach_from_another_cluster`, and tested on two clusters by
+  `SharedCatalogOperationCommit.CopyAcrossKeeperClusters`.
+- **Pending lightweight updates.** The statement is refused while the source partition has patch parts that are not applied
+  (section 5.7), as upstream `assertNoPatchesForParts` does.
+- **Allow-list.** Of the 101 entries of `P5.4`, 49 pass and are removed. The others have the reason of their own failure: 27
+  wait for `P5.7` (26 of them need `MOVE PARTITION ... TO TABLE`), and 25 are non-goals.
+- **Not done.** `MOVE PARTITION ... TO TABLE` (the specification has no write that removes parts of one table and adds them to
+  another), and `ATTACH PARTITION ... FROM` a path.
+- **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
+- **Verification.** Stateless tests `06353` to `06356`; gtests `SharedCatalogOperationCommit.*`; the TLA+ model with the
+  configurations `op_attach_blobset`, `op_fence`, and `op_copy_replace` and a mutant for each new check.
+
+### Changes in the `P1.19` follow-up (moves of tables that are not loaded, 2026-12-24)
+
+- **No table is loaded under a database mutex to find out its engine.** The stand-in of `lazy_load_tables` keeps the engine
+  of its `CREATE` query. Before, `RENAME TABLE` and `EXCHANGE TABLES` of any lazy table with a subquery in its `TTL` hung.
+- **A table is loaded and activated before its owner moves to another database.** Both register the source database, and
+  did so after the move too: the catalog kept two owners and outlived the last `DROP TABLE`. A table that cannot be
+  activated is not moved: the query fails with the retryable `SCMT_TABLE_NOT_SERVED`, and the owner stays.
+
 ### Changes in `P5.3` (`DETACH` and `ATTACH`, 2026-12-24)
 
 - **Statements.** `DETACH PART | PARTITION | PARTITION ALL`, `ATTACH PART | PARTITION` from detached, and
@@ -1802,7 +1840,7 @@ Status and evidence of each: plan section 7, "Decision record".
   the header of the group, a retry of an insert that the command left active would insert its rows twice
   (protocol section 11.6; model configurations `detach_dedup` and `mut_detach_dedup_header`).
 - **Level.** An attached part keeps its level only in a table that collapses nothing (protocol section 5.1).
-- **Not done.** `ATTACH PARTITION ... FROM` a path or a table (`P5.4`), and `RESTORE` with `restore_broken_parts_as_detached`: the
+- **Not done.** `ATTACH PARTITION ... FROM` a path, and `RESTORE` with `restore_broken_parts_as_detached`: the
   protocol has no write that adds a part as detached, so it stays refused.
 - **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
 - **Verification.** Gtests `CatalogPartRecord.*`, `CatalogState.*`, `ScmtFaultInjection.*`; stateless tests `06341` to `06347`;
@@ -2860,10 +2898,10 @@ Status and evidence of each: plan section 7, "Decision record".
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
-  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); `M-PATCH` covered (`P2.8`: `SharedCatalogPatchCommit.*`, `06313`); `M-MERGE` of patch parts covered (`P2.9`: `06330`); `M-OP-REF` of `P5.4` deferred | `P5.4` |
-  | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-MUTATION`, `M-KILL-MUTATION`, `M-ALTER` covered (`P2.6`: `06308`; `P2.7`: `06316`; late copies, also of `M-PART-DROP`, `P2.9`: `06330`, `SharedCatalogMergeMutations.*`, `SharedCatalogAlterCommit.*`, `SharedCatalogMergeTtl.PartDropLateCopy`); remaining commits deferred | `P5.3`, `P5.4` |
+  | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); `M-PATCH` covered (`P2.8`: `SharedCatalogPatchCommit.*`, `06313`); `M-MERGE` of patch parts covered (`P2.9`: `06330`); `M-OP-REF` and `M-ATTACH-COPY` of `PARTITION FROM` covered (`P5.4`: `06353`, `06354`) | — |
+  | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-MUTATION`, `M-KILL-MUTATION`, `M-ALTER` covered (`P2.6`: `06308`; `P2.7`: `06316`; late copies, also of `M-PART-DROP`, `P2.9`: `06330`, `SharedCatalogMergeMutations.*`, `SharedCatalogAlterCommit.*`, `SharedCatalogMergeTtl.PartDropLateCopy`); the commits of `DETACH`/`ATTACH` covered (`P5.3`); `M-OP-COMMIT-*` covered (`P5.4`: `06353`) | — |
   | §3.3 Garbage collection (`M-HORIZON-ADVANCE` covered; `M-GC-*`, orphan scan/latch, GC leader fence, `M-LOG-DELETE`/`M-TRUNCATE` not yet implemented) | `M-HORIZON-ADVANCE` covered (`ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`); remaining GC failpoints registered | `P1.15`, `P1.16`, `P1.17` |
-  | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Covered for backups and restores (`P1.20`, `P5.5`: `MultiStepOperation.*`, `CatalogBackup.*`, `06322`, `06323`); `M-OP-COMMIT-*` not yet implemented | `P5.4` |
+  | §3.4 Multi-step operations (`scmt_op_*`, `M-OP-*`, `M-BACKUP-*`, `M-RESTORE-ATTACH`) | Covered for backups and restores (`P1.20`, `P5.5`: `MultiStepOperation.*`, `CatalogBackup.*`, `06322`, `06323`) and for `PARTITION FROM` (`P5.4`: `06353`, `06354`) | — |
   | §3.5 Supporting — implemented paths (`M-READER-*`, `M-NODE-*`, `scmt_node_zombie`, `M-BOOTSTRAP`, `M-TABLE-CREATE`, `M-BUCKET-MAP`, `M-BUCKET-MAP-SHARED-CREATE`) | Covered | `ScmtFaultInjection.NodeRegistryAndBootstrapFaultResolution`, `ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`, `BucketMap.*`, `05985`, `05987` |
   | §3.5 Supporting — merge queue (`M-ASSIGN`/`M-CLAIM`/`M-RELEASE`/`M-CANCEL`/`M-REASSIGN`) | Covered | `P2.9`: `06331_scmt_merge_queue_keeper_faults`, `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`, `SharedCatalogMergeScheduler.ClaimUnknownOutcome` |
   | §3.5 Supporting — not yet implemented in `P1.21` (`M-SNAPSHOT-PUBLISH`, `M-LEADER-CANDIDATE`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered | `P1.17`, `P1.15`, `P1.19` |
