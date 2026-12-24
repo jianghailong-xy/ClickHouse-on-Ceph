@@ -248,6 +248,7 @@ as well.
 | `kbackup`, `kA`, `kB`, `kIdle`, `kQuiet`, `kLatch` | a Keeper backup taken at any time and restored later (adversary 5): the restore point before the last `M-GC-GENERATION` (`kA`) or after it (`kB`); `kIdle` restores only while no GC round is in progress; `kQuiet` restricts `kB` to the points that the snapshot check detects; `kLatch` adds the runbook rule |
 | `purge` | `M-TABLE-PURGE` by GC |
 | `dclean` | `M-DEDUP-CLEANUP` by GC, for any hash at any time |
+| `copyRep` | an operation of kind `copy` is a `REPLACE`: `FENCE-BUMP` and a `DROP_RANGE` group in `M-ATTACH-COPY` |
 
 Scheduler processes take part in elections whenever `Scheds` is not empty. `Lim` also bounds the GC rounds per
 process (`gr`), the candidate creates (`cand`) and session losses (`lses`) per GC or scheduler process, the
@@ -645,6 +646,12 @@ database, six at once with 2 workers and a 1.5 GB heap each, on a shared machine
 expected result, and their rows below are from that run. `attachments`, `attach_move` and `move_no_drop_check` have more states
 than before, because a drop now also writes if its owner is absent.
 
+The 45 configurations with multi-step operations (`op_*`, `backup`, `purge_shared`, and their mutants and witnesses) were run
+again on 2026-12-24 with the model of commit `c1c26259c272` (`P5.4`): four at once with 2 workers and a 2 GB heap each, on a
+shared machine with 24 processors. All of them gave the expected result, and their rows below are from that run. They have more
+states than before, because the owner now creates the blobset of the new manifests, which GC can abandon. `op_attach_blobset`,
+`op_fence`, `op_copy_replace` and three mutants are new. `P5.4` changes no action or invariant of the other configurations.
+
 Protocol configurations of part 1, every invariant (of both parts) checked in every reachable state, no violation:
 
 | Configuration | Lost responses | Distinct states | Depth | Seconds |
@@ -679,13 +686,15 @@ no violation:
 | `reader` | `gc`, `rdUpdate`, `rdUnreg` | 0 | 5,568 | 26 | 5 |
 | `reader_loss` | `gc`, `rdLoss` | 0 | 14,258 | 24 | 7 |
 | `trunc` | `gc`, `snap`, `trunc`, `rdLoss` | 0 | 458,924 | 29 | 73 |
-| `op_attach` | `gc`, `opZombie` | 1 | 192,858 | 29 | 59 |
-| `op_replace` | `gc` | 0 | 21,850 | 35 | 15 |
-| `op_drop` | `gc` | 1 | 11,034 | 24 | 39 |
-| `op_layout` | `gc` | 1 | 17,776 | 24 | 41 |
-| `op_trunc` | `gc`, `snap`, `trunc` | 1 | 1,701,138 | 41 | 614 |
-| `op_trunc_free` | `gc`, `snap`, `trunc`, `truncFree` | 1 | 2,593,080 | 41 | 880 |
-| `backup` | `gc`, `restore`, `bkdel`, `opZombie` | 1 | 2,397,282 | 39 | 656 |
+| `op_attach` | `gc`, `opZombie` | 1 | 214,902 | 30 | 64 |
+| `op_attach_blobset` | `gc`, `opZombie`, `zombie` | 1 | 186,955 | 31 | 53 |
+| `op_replace` | `gc` | 0 | 28,456 | 38 | 12 |
+| `op_drop` | `gc` | 1 | 11,844 | 27 | 4 |
+| `op_layout` | `gc` | 1 | 21,031 | 25 | 4 |
+| `op_fence` | `gc` | 1 | 44,890 | 33 | 11 |
+| `op_trunc` | `gc`, `snap`, `trunc` | 1 | 1,733,532 | 42 | 391 |
+| `op_trunc_free` | `gc`, `snap`, `trunc`, `truncFree` | 1 | 2,656,632 | 42 | 680 |
+| `backup` | `gc`, `restore`, `bkdel`, `opZombie` | 1 | 2,397,282 | 39 | 466 |
 
 Regression scenarios, mutants, and witnesses: TLC reported the expected invariant as violated in each. The number of
 states is where TLC stopped; with several workers it varies slightly from run to run.
@@ -738,18 +747,20 @@ states is where TLC stopped; with several workers it varies slightly from run to
 | `mut_trunc_any_version` | `InvT1` | 8,067 |
 | `mut_trunc_ignores_snapshot` | `InvT1` | 87 |
 | `mut_reg_no_reload` | `InvT1` | 7,574 |
-| `mut_horizon_ignores_ops` | `InvH1` | 306 |
-| `mut_op_pin_no_horizon_set` | `InvH1` | 314 |
-| `mut_op_pin_no_snapshot_set` | `InvT1` | 666 |
-| `mut_op_pin_applied_only` | `InvH1` | 141 |
-| `mut_op_no_gate` | `InvNoDeleteReadable` | 4,605 |
-| `mut_op_ref_no_check` | `InvOps` | 3,066 |
-| `mut_op_commit_any_version` | `InvOps` | 3,168 |
-| `mut_op_no_layout_check` | `InvLayout` | 3,358 |
-| `mut_op_convert_no_check` | `InvOps` | 16,872 |
-| `mut_op_activate_any_version` | `InvOps` | 12,005 |
-| `mut_restore_any_version` | `InvOps` | 69,572 |
-| `mut_restore_no_backup_check` | `InvOps` | 541,376 |
+| `mut_horizon_ignores_ops` | `InvH1` | 242 |
+| `mut_op_pin_no_horizon_set` | `InvH1` | 204 |
+| `mut_op_pin_no_snapshot_set` | `InvT1` | 812 |
+| `mut_op_pin_applied_only` | `InvH1` | 93 |
+| `mut_op_no_gate` | `InvNoDeleteReadable` | 4,287 |
+| `mut_op_ref_no_check` | `InvOps` | 3,787 |
+| `mut_op_commit_any_version` | `InvOps` | 7,461 |
+| `mut_op_commit_no_source_refs` | `InvR1R2` | 2,182 |
+| `mut_op_commit_no_blobset` | `InvR1R2` | 1,880 |
+| `mut_op_no_layout_check` | `InvLayout` | 4,937 |
+| `mut_op_convert_no_check` | `InvOps` | 12,294 |
+| `mut_op_activate_any_version` | `InvOps` | 16,740 |
+| `mut_restore_any_version` | `InvOps` | 100,297 |
+| `mut_restore_no_backup_check` | `InvOps` | 541,074 |
 | `w_deleted` | `WitDeleted` | 971 |
 | `w_resolved_gone` | `WitResolvedGone` | 1,350 |
 | `w_gc_abandoned` | `WitGCAbandoned` | 11 |
@@ -765,17 +776,17 @@ states is where TLC stopped; with several workers it varies slightly from run to
 | `w_truncated` | `WitTruncated` | 577 |
 | `w_tr_race` | `WitTrRace` | 1,753 |
 | `w_reload` | `WitReload` | 7,698 |
-| `w_op_applied` | `WitOpApplied` | 1,359 |
-| `w_op_zombie` | `WitOpZombie` | 91 |
-| `w_op_cleanup` | `WitOpCleanup` | 3,760 |
-| `w_released` | `WitReleased` | 6,877 |
-| `w_op_source_gone` | `WitOpSourceGone` | 1,359 |
-| `w_op_retried` | `WitOpRetried` | 3,253 |
-| `w_op_reload` | `WitOpReload` | 14,184 |
-| `w_trunc_past_op` | `WitTruncPastOp` | 804 |
-| `w_restored` | `WitRestored` | 54,148 |
-| `w_restore_failed` | `WitRestoreFailed` | 98,100 |
-| `w_backup_released` | `WitBackupReleased` | 39,576 |
+| `w_op_applied` | `WitOpApplied` | 3,782 |
+| `w_op_zombie` | `WitOpZombie` | 64 |
+| `w_op_cleanup` | `WitOpCleanup` | 3,924 |
+| `w_released` | `WitReleased` | 6,887 |
+| `w_op_source_gone` | `WitOpSourceGone` | 1,846 |
+| `w_op_retried` | `WitOpRetried` | 5,987 |
+| `w_op_reload` | `WitOpReload` | 18,288 |
+| `w_trunc_past_op` | `WitTruncPastOp` | 842 |
+| `w_restored` | `WitRestored` | 67,501 |
+| `w_restore_failed` | `WitRestoreFailed` | 100,519 |
+| `w_backup_released` | `WitBackupReleased` | 38,645 |
 
 Protocol configurations of part 3, with their requests, the switches on, and the bounds that differ from the
 defaults (one table, one GC process, no scheduler process, no reader, no operation), every invariant checked in
@@ -792,15 +803,16 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 | `restore_quiet` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kQuiet` | `scan`=1, `gr`=2 | 0 | 26,463 | 18 | 56 |
 | `restore_latched` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kLatch` | `scan`=1, `gr`=2 | 0 | 53,955 | 19 | 91 |
 | `readers2` | insert, `DROP PART` | `gc`, `rdLoss` | 2 readers; `reg`=2, `ses`=1, `q`=1 | 0 | 18,105,365 | 34 | 2668 |
-| `op_cross` | 2 × insert, operation `attach` from `t1` to `t2` | `gc`, `opZombie` | 2 tables | 1 | 78,885 | 27 | 102 |
-| `op_copy` | insert, operation `copy` from `t1` to `t2` | `gc`, `opZombie`, `zombie` | 2 tables | 1 | 36,032 | 27 | 142 |
+| `op_cross` | 2 × insert, operation `attach` from `t1` to `t2` | `gc`, `opZombie` | 2 tables | 1 | 84,492 | 28 | 29 |
+| `op_copy` | insert, operation `copy` from `t1` to `t2` | `gc`, `opZombie`, `zombie` | 2 tables | 1 | 36,032 | 27 | 9 |
+| `op_copy_replace` | 2 × insert (one per table), operation `copy` that replaces | `gc`, `opZombie`, `copyRep` | 2 tables | 1 | 375,244 | 34 | 115 |
 | `lifecycle` | 2 × `M-TABLE-CREATE`, insert, 2 × `DROP TABLE`, `UNDROP TABLE` | `gc`, `purge` | 2 tables | 1 | 515,216 | 41 | 132 |
 | `attachments` | `M-TABLE-CREATE`, 2 × attachment registration, 2 × `DROP TABLE` | `gc`, `purge` | 2 tables | 1 | 10,317 | 35 | 4 |
 | `attach_move` | `M-TABLE-CREATE`, 2 × attachment registration, attachment move, 2 × `DROP TABLE` | `gc`, `purge` | 2 tables | 1 | 909,484 | 48 | 147 |
 | `move_no_drop_check` | as `attach_move` | `gc`, `purge` | 2 tables | 1 | 909,484 | 48 | 98 |
 | `attach_dbremove` | `M-TABLE-CREATE`, 2 × attachment registration, removal of a `Replicated` database, its cleanup, `DROP TABLE` | `gc`, `purge` | 2 tables | 1 | 58,880 | 39 | 11 |
 | `attach_dbremove_undrop` | `M-TABLE-CREATE`, `DROP TABLE`, `UNDROP TABLE`, attachment registration, removal of a `Replicated` database, its cleanup | `gc`, `purge` | 2 tables | 1 | 1,507 | 22 | 2 |
-| `purge_shared` | insert, `DROP TABLE`, operation `attach` from `t1` to `t2` | `gc`, `purge` | 2 tables | 1 | 181,504 | 34 | 38 |
+| `purge_shared` | insert, `DROP TABLE`, operation `attach` from `t1` to `t2` | `gc`, `purge` | 2 tables | 1 | 195,746 | 35 | 45 |
 | `dedup_cleanup` | 2 × insert | `gc`, `dclean` |  | 1 | 4,184 | 18 | 88 |
 | `bucket_map` | 2 × `M-BUCKET-MAP` |  |  | 2 | 680 | 13 | 74 |
 | `boot` | 2 × `M-BOOTSTRAP` |  |  | 2 | 386 | 13 | 52 |
@@ -834,7 +846,8 @@ as violated in each (for `mut_no_reexpire`, the liveness property):
 | `mut_undrop_absent_no_version` | `InvRemovedDatabase` | 215 |
 | `mut_attach_no_db_check` | `InvRemovedDatabase` | 1,058 |
 | `mut_attach_db_check_first` | `InvRemovedDatabase` | 1,192 |
-| `mut_op_pin_no_log_check` | `InvNoDeleteReadable` | 18,035 |
+| `mut_op_pin_no_log_check` | `InvNoDeleteReadable` | 17,136 |
+| `mut_op_copy_any_version` | `InvOps` | 1,221 |
 | `mut_boot_if_absent` | `InvBoot` | 40 |
 | `mut_bmap_any_version` | `InvBucketMap` | 36 |
 | `mut_no_reexpire` | `liveness` | 9,653 |
@@ -861,9 +874,9 @@ as violated in each (for `mut_no_reexpire`, the liveness property):
 | `w_two_readers` | `WitTwoReaders` | 183 |
 | `w_readers2_hz_race` | `WitHzRace` | 1,217 |
 | `w_readers2_stale` | `WitStaleNode` | 100 |
-| `w_cross_committed` | `WitCrossCommitted` | 1,150 |
-| `w_cross_zombie` | `WitOpZombie` | 75 |
-| `w_copy_done` | `WitCopyDone` | 3,304 |
+| `w_cross_committed` | `WitCrossCommitted` | 2,269 |
+| `w_cross_zombie` | `WitOpZombie` | 65 |
+| `w_copy_done` | `WitCopyDone` | 3,745 |
 | `w_purged` | `WitPurged` | 2,676 |
 | `w_undrop` | `WitUndrop` | 192 |
 | `w_lagging_drop` | `WitLaggingDrop` | 202 |
@@ -872,8 +885,8 @@ as violated in each (for `mut_no_reexpire`, the liveness property):
 | `w_move_refused` | `WitMoveRefused` | 1,273 |
 | `w_move_over` | `WitMoveOver` | 349 |
 | `w_attach_db_removed` | `WitAttachDbRemoved` | 3,703 |
-| `w_purge_shared` | `WitPurgeShared` | 47,012 |
-| `w_pin_purged` | `WitPinPurged` | 313 |
+| `w_purge_shared` | `WitPurgeShared` | 56,192 |
+| `w_pin_purged` | `WitPinPurged` | 388 |
 | `w_dedup_cleaned` | `WitDedupCleaned` | 112 |
 | `w_bmap_conflict` | `WitBmapConflict` | 38 |
 | `w_boot_race` | `WitBootRace` | 32 |

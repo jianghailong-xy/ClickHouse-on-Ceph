@@ -1815,7 +1815,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Not done.** `MOVE PARTITION ... TO TABLE` (the specification has no write that removes parts of one table and adds them to
   another), and `ATTACH PARTITION ... FROM` a path.
 - **No check was weakened.** The commit checks, fences, the `refs` rule (R1), and the GC horizon rule are as before.
-- **Verification.** Stateless tests `06351` to `06354`; gtests `SharedCatalogOperationCommit.*`; the TLA+ model with the
+- **Verification.** Stateless tests `06352` to `06355`; gtests `SharedCatalogOperationCommit.*`; the TLA+ model with the
   configurations `op_attach_blobset`, `op_fence`, and `op_copy_replace` and a mutant for each new check.
 
 ### Changes in `P5.3` (`DETACH` and `ATTACH`, 2026-12-24)

@@ -61,10 +61,11 @@ function gc()
 
 function wait_for()
 {
-    local result=""
-    for _ in $(seq 1 300); do
+    local result="" deadline=$((SECONDS + 60))
+    while true; do
         result=$(eval "$1")
         [ "$result" == "$2" ] && break
+        [ $SECONDS -ge $deadline ] && break
         gc
         sleep 0.1
     done
