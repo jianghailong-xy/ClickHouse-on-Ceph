@@ -124,7 +124,8 @@ public:
         const String & date_column_name,
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
-        String catalog_definition_);
+        String catalog_definition_,
+        bool is_initial_replicated_query);
 
     ~StorageSharedCatalogMergeTree() override;
 
@@ -336,6 +337,12 @@ private:
 
     /// Registers the logical database as a persistent attachment owner before the table serves.
     void registerAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node);
+
+    /// The same for a table that its database already has. In a `Replicated` database, the query that created or attached
+    /// the table registered the owner, and this only checks that it is still there (protocol section 11.4): a server
+    /// whose replica was removed, or that has not executed the `DROP TABLE` of another replica yet, must not register
+    /// it again. Throws `UNKNOWN_TABLE` if it is gone.
+    void ensureAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node);
 
     /// Makes the working set of parts equal to the active parts of the applied catalog state in the buckets this node
     /// serves (work items `P1.8`, `P4.5`): loads the parts that are active in the state, in a served bucket, and not in

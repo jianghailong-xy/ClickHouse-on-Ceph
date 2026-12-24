@@ -720,7 +720,7 @@ Term(h, r, k) == [h EXCEPT !.top[r] = Max({@, k}), !.ovl = @ \/ k < h.top[r]]
 (*   rs     part 3: the client's process was restarted during a request,   *)
 (*          which the user then retried (adversary 6)                      *)
 (***************************************************************************)
-Phases == {"init", "planned", "wait", "resolve", "decide", "retry", "dedup", "abandon", "clear", "claimed", "done"}
+Phases == {"init", "planned", "dbcheck", "wait", "resolve", "decide", "retry", "dedup", "abandon", "clear", "claimed", "done"}
 CInit == [ph |-> "init", rk |-> "none", rq |-> 0, att |-> 0, tries |-> 0,
           ops |-> <<>>, gi |-> 0, bs |-> <<>>, unk |-> FALSE, out |-> "none", nxt |-> "none",
           prm |-> [x |-> 0], fl |-> {}, li |-> FALSE, zw |-> FALSE, rs |-> FALSE]
@@ -1018,6 +1018,19 @@ WorkerRelease(c) ==
 \* race them.  DROP_NO_ATTACH_VERSION omits that guard; ATTACH_NO_DROP_CHECK
 \* omits the check of T/dropped.  DROP_IGNORES_ENTRY keeps the older lifecycle
 \* mutant and drops whatever entry was applied before.
+\*
+\* A Replicated database (field db of a request) is in a Keeper of its own, so
+\* no multi covers it and T.  The request W[c].db removes its last replica: the
+\* database exists until that request is done.  A registration for it reads
+\* T/attachments, then asks whether the database exists (phase "dbcheck"), then
+\* sends its multi.  The cleanup is a tdrop with field db, after the removal.
+\* Every drop changes the version of T/attachments, also if its own owner is
+\* absent, so a registration that asked before the removal and is still in
+\* flight fails and asks again.  DROP_ABSENT_NO_VERSION writes nothing for an
+\* absent owner of a catalog that stays live; ATTACH_NO_DB_CHECK does not ask;
+\* ATTACH_DB_CHECK_FIRST asks before it reads the version.
+DbRemoved(c) == cl[W[c].db].ph = "done"
+IsDbCleanup(c) == W[c].t = "tdrop" /\ "db" \in DOMAIN W[c]
 AttachmentContainer(T) == <<"attachments", T>>
 AttachmentNode(T, o) == <<"attachment", T, o>>
 AttachmentOwners(T) == {n[3] : n \in {m \in DOMAIN zk : m[1] = "attachment" /\ m[2] = T}}
@@ -1033,6 +1046,29 @@ DropRecordOps(T, e) ==
     IF <<"dropped", T>> \notin DOMAIN zk
     THEN <<Op("create", <<"dropped", T>>, 0, [st |-> "dropped", e |-> e], "drop")>>
     ELSE <<Op("set", <<"dropped", T>>, zk[<<"dropped", T>>].v, [st |-> "dropped", e |-> e], "drop")>>
+AttachOwnerOps(c) ==
+    LET T == TB(c)
+        C == AttachmentContainer(T)
+    IN <<Op("set", C, zk[C].v, "", "attachments"),
+         Op("create", AttachmentNode(T, Owner(c)), 0, "", "attachment")>> \o DropCheckOps(T)
+\* C is the client with its attempt counted.
+SendAttach(c, C) ==
+    IF "db" \notin DOMAIN W[c]
+    THEN SendNew(c, C, AttachOwnerOps(c), 1) /\ UNCHANGED <<log, st, zk, lost>>
+    ELSE IF "ATTACH_DB_CHECK_FIRST" \in Bugs /\ DbRemoved(c)
+    THEN SetC(c, Done(C, "refused"))
+    ELSE SetC(c, [C EXCEPT !.ph = "dbcheck", !.ops = AttachOwnerOps(c)])
+AttachDbCheck(c) ==
+    /\ cl[c].ph = "dbcheck"
+    /\ LET C == cl[c]
+           T == TB(c)
+           first == "ATTACH_DB_CHECK_FIRST" \in Bugs
+       IN IF ~first /\ "ATTACH_NO_DB_CHECK" \notin Bugs /\ DbRemoved(c)
+          THEN SetC(c, Done(C, "refused"))
+          ELSE IF first /\ DropSt(T) \in {"dropped", "purging"} THEN SetC(c, Done(C, "refused"))
+          ELSE IF first /\ AttachmentContainer(T) \notin DOMAIN zk THEN SetC(c, Done(C, "noop"))
+          ELSE /\ SendNew(c, C, IF first THEN AttachOwnerOps(c) ELSE C.ops, 1)
+               /\ UNCHANGED <<log, st, zk, lost>>
 TableAttach(c) ==
     LET T == TB(c)
         C == AttachmentContainer(T)
@@ -1043,9 +1079,7 @@ TableAttach(c) ==
             THEN SetC(c, Done(C0(c), "refused"))
             ELSE IF own \in DOMAIN zk
                  THEN SetC(c, Done(C0(c), "applied"))
-                 ELSE StartPlain(c,
-                          <<Op("set", C, zk[C].v, "", "attachments"),
-                            Op("create", own, 0, "", "attachment")>> \o DropCheckOps(T), 1, [x |-> 0])
+                 ELSE SendAttach(c, C0(c))
 \* The move of an attachment by RENAME TABLE or EXCHANGE TABLES from the
 \* database Owner(c) to W[c].to: one multi that creates the destination, if it
 \* is absent, before it removes the source.  MOVE_NO_ATTACH_VERSION omits the
@@ -1093,8 +1127,15 @@ TableDropOps(c) ==
        ELSE IF another_owner_exists
             THEN IF own_exists
                  THEN AttachmentVersionOps(T) \o <<Op("remove", own, -1, "", "attachment")>>
+                 ELSE IF "DROP_ABSENT_NO_VERSION" \in Bugs THEN <<>>
+                 ELSE AttachmentVersionOps(T)
+            ELSE IF skip
+            THEN IF IsDbCleanup(c) /\ zk[n].d.st = "live"
+                    /\ (own_exists \/ "DROP_ABSENT_NO_VERSION" \notin Bugs)
+                 THEN AttachmentVersionOps(T)
+                      \o (IF own_exists THEN <<Op("remove", own, -1, "", "attachment")>> ELSE <<>>)
+                      \o <<Op("check", n, zk[n].v, "", "dropped")>>
                  ELSE <<>>
-            ELSE IF skip THEN <<>>
             ELSE AttachmentVersionOps(T)
                  \o (IF own_exists THEN <<Op("remove", own, -1, "", "attachment")>> ELSE <<>>)
                  \o DropRecordOps(T, e)
@@ -1165,6 +1206,7 @@ Start(c) ==
          [] t = "tmove" -> TableMove(c)
          [] t = "tdrop" -> TableDrop(c)
          [] t = "tundrop" -> TableUndrop(c) /\ UNCHANGED <<log, st, net, lost>>
+         [] t = "dbremove" -> SetC(c, Done(C0(c), "applied"))    \* in the Keeper of the database
 
 \* Keeper processes a request; its response reaches the client only if the
 \* client still waits for it (otherwise the connection was lost).  A lost
@@ -1269,8 +1311,7 @@ Retry(c) ==
                  [] t = "tattach" ->
                       IF AttachmentContainer(T) \notin DOMAIN zk THEN SetC(c, Done(C0(c), "noop"))
                       ELSE IF DropSt(T) \in {"dropped", "purging"} /\ "ATTACH_NO_DROP_CHECK" \notin Bugs THEN SetC(c, Done(C0(c), "refused"))
-                      ELSE go(<<Op("set", AttachmentContainer(T), zk[AttachmentContainer(T)].v, "", "attachments"),
-                                 Op("create", AttachmentNode(T, Owner(c)), 0, "", "attachment")>> \o DropCheckOps(T), 1)
+                      ELSE SendAttach(c, C1)
                  [] t = "tmove" -> IF MoveOps(c) = <<>> THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"reread"}], MoveOut(c)))
                                    ELSE go(MoveOps(c), 1)
                  [] t = "tdrop" -> IF TableDropOps(c) = <<>> THEN SetC(c, Done(C0(c), "noop")) ELSE go(TableDropOps(c), 1)
@@ -3099,7 +3140,7 @@ Init ==
     /\ nd = ND0
 
 Next ==
-    \/ /\ \E c \in Clients : \/ Start(c) \/ MergeSend(c) \/ Resolve(c) \/ Retry(c) \/ Dedup(c)
+    \/ /\ \E c \in Clients : \/ Start(c) \/ MergeSend(c) \/ Resolve(c) \/ Retry(c) \/ Dedup(c) \/ AttachDbCheck(c)
                              \/ DedupClear(c) \/ ConnLoss(c) \/ WorkerCommit(c) \/ WorkerRelease(c)
        /\ UNCHANGED p2vars /\ UNCHANGED p3vars
     \/ \E c \in Clients : LostIntent(c) \/ SelfClean(c) \/ ZombieWrite(c)
@@ -3181,7 +3222,7 @@ HeadersOf(c) == HeadersOfT(TB(c), c)
 InvExactlyOnce ==
     \A c \in Clients :
         /\ W[c].t # "kill" => Cardinality(HeadersOf(c)) <= 1
-        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tmove", "tdrop", "tundrop", "boot", "rebalance"} => HeadersOf(c) # {}
+        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tmove", "tdrop", "tundrop", "dbremove", "boot", "rebalance"} => HeadersOf(c) # {}
         /\ cl[c].out \in {"notApplied", "dedup", "refused", "noop"} /\ ~cl[c].rs => HeadersOf(c) = {}
 
 \* No committer met a failure that the invariants exclude ("violation").
@@ -3467,6 +3508,12 @@ InvLastOwner ==
         /\ t \notin Fresh \/ \E c \in Clients : W[c].t = "tattach" /\ TB(c) = t /\ cl[c].out = "applied"
         => AttachmentOwners(t) # {}
 
+\* Once the cleanup of a removed Replicated database is done, the catalog has
+\* no owner of the database, and no registration in flight can add one: nobody
+\* would remove it (11.4).
+InvRemovedDatabase ==
+    \A c \in Clients : IsDbCleanup(c) /\ cl[c].ph = "done" => Owner(c) \notin AttachmentOwners(TB(c))
+
 \* M-BUCKET-MAP (11.7): the epoch counts the map changes, each from the map
 \* it read (no lost update); a rebalance reports applied exactly when its map
 \* was written.
@@ -3657,6 +3704,10 @@ WitUndrop == ~\E c \in Clients_("tundrop") : cl[c].out = "applied"
 WitLaggingDrop == ~\E c \in Clients_("tdrop") : "later" \in cl[c].fl
 \* A move committed; a drop by the source won against a move that had read the
 \* source; a move removed the source of a catalog that has its destination.
+\* A registration that had asked for its database failed on the version of
+\* T/attachments, and found the database removed when it asked again.
+WitAttachDbRemoved == ~\E c \in Clients_("tattach") : "db" \in DOMAIN W[c] /\ cl[c].out = "refused"
+                            /\ "attachments" \in cl[c].fl /\ DropSt(TB(c)) = "live"
 WitMoved == ~\E c \in Clients_("tmove") : cl[c].out = "applied"
 WitMoveRefused == ~\E c \in Clients_("tmove") : cl[c].out = "refused" /\ "reread" \in cl[c].fl
 WitMoveOver == ~\E c \in Clients_("tmove") : cl[c].out = "applied" /\ cl[c].ops # <<>>

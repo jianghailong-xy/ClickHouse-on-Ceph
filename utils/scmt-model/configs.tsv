@@ -130,6 +130,8 @@ op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of th
 lifecycle	pass	the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, M-TABLE-PURGE by GC racing the UNDROP and the insert
 attachments	pass	persistent attachments: two owners register, each drops, with registration racing the last-user drop and GC
 attach_move	pass	RENAME TABLE moves the attachment of one database to another, which may have registered already: the move races the drop by the source, the drop by the destination, the registration of the destination, and GC
+attach_dbremove	pass	the last replica of a Replicated database is removed, and its catalogs are cleaned up, while a node registers the database as an owner; another database keeps the catalog live, or drops it
+attach_dbremove_undrop	pass	the same with a catalog that has no other owner and is live by an UNDROP entry, which the cleanup does not undo
 purge_shared	pass	M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)
 dedup_cleanup	pass	M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its hash is gone, the removal of T/dedup/<q> failing on a new hash
 bucket_map	pass	two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version
@@ -159,6 +161,10 @@ mut_attach_no_drop_check	InvAttachments	mutant of configuration attachments: att
 mut_move_no_attach_version	InvLastOwner	mutant of configuration attach_move: the move without the version guard of T/attachments: the destination, read as registered, is dropped in between, and the removal of the source leaves a live catalog without an owner
 mut_move_source_first	InvLastOwner	mutant of configuration attach_move: the move removes the source in one multi and creates the destination in the next: in between the live catalog has no owner, and any drop marks it dropped
 move_no_drop_check	pass	attach_move without the check of T/dropped in the move: it is defence in depth, because every drop that marks the catalog also changes the version of T/attachments
+mut_drop_absent_no_version	InvRemovedDatabase	mutant of configuration attach_dbremove: a drop that finds its owner absent and another owner present writes nothing: a registration that found the database before its removal applies after the cleanup
+mut_undrop_absent_no_version	InvRemovedDatabase	mutant of configuration attach_dbremove_undrop: the same in the cleanup of a catalog that is live by an UNDROP entry
+mut_attach_no_db_check	InvRemovedDatabase	mutant of configuration attach_dbremove: a registration does not ask whether its database exists: a node that starts after the cleanup registers it
+mut_attach_db_check_first	InvRemovedDatabase	mutant of configuration attach_dbremove: a registration asks whether its database exists before it reads the version of T/attachments: the removal and the cleanup fit in between
 mut_table_create_if_absent	InvLifecycle	mutant of configuration lifecycle: M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again
 mut_op_pin_no_log_check	InvNoDeleteReadable	mutant of configuration purge_shared: M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of step 3, and the purge deletes the sources of a pinned operation
 mut_boot_if_absent	InvBoot	mutant of configuration boot: M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster
@@ -214,6 +220,7 @@ w_create_race	WitCreateRace	reachability in configuration lifecycle: the second 
 w_moved	WitMoved	reachability in configuration attach_move: the attachment moves
 w_move_refused	WitMoveRefused	reachability in configuration attach_move: the drop by the source wins against a move that read it
 w_move_over	WitMoveOver	reachability in configuration attach_move: the attachment moves to a database that is registered already
+w_attach_db_removed	WitAttachDbRemoved	reachability in configuration attach_dbremove: a registration fails on the version that the cleanup changed, and finds the database removed
 w_purge_shared	WitPurgeShared	reachability in configuration purge_shared: a blobset shared with another table survives the purge
 w_pin_purged	WitPinPurged	reachability in configuration purge_shared: M-OP-PIN fails on the log check of a table being purged
 w_dedup_cleaned	WitDedupCleaned	reachability in configuration dedup_cleanup: the same data is inserted again after its hash is gone

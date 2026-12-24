@@ -140,6 +140,10 @@ public:
     const String & getZooKeeperName() const { return zookeeper_name; }
     const String & getZooKeeperPath() const { return zookeeper_path; }
 
+    /// Whether this replica of the database exists in Keeper now, after `sync`. False if it was removed, also if a replica of
+    /// a new database is at the same path.
+    bool hasReplicaInKeeper() const;
+
     void getStatus(ReplicatedStatus& response, bool with_zk_fields) const;
 
     /// Returns cluster consisting of database replicas
@@ -289,6 +293,9 @@ private:
     bool isDDLWorkerCurrentlyActive() const;
 
     void restoreDatabaseNodesInKeeper(const ZooKeeperPtr & zookeeper);
+    /// Registers the database again as an owner of the catalogs of its `SharedCatalogMergeTree` tables: the cleanup after
+    /// its last replica removed it.
+    void restoreSharedCatalogAttachments(const ZooKeeperPtr & zookeeper) const;
     void reinitializeDDLWorker();
 
     static BlockIO getQueryStatus(

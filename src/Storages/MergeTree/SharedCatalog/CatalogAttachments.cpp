@@ -18,6 +18,7 @@
 namespace DB::ErrorCodes
 {
     extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_DATABASE;
     extern const int UNKNOWN_TABLE;
 }
 
@@ -110,6 +111,7 @@ void registerAttachment(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,
     const String & owner,
+    const std::function<bool()> & can_register,
     size_t max_retries,
     LoggerPtr log)
 {
@@ -138,6 +140,10 @@ void registerAttachment(
                     "Cannot attach table to catalog {}: its drop state is not live", paths.root);
             if (zk.exists(own_path))
                 return;
+            if (can_register && !can_register())
+                throw Exception(ErrorCodes::UNKNOWN_DATABASE,
+                    "Cannot attach table to catalog {}: the replica of its database was removed from Keeper, or the database is "
+                    "restored while another replica of it is active ({})", paths.root, owner);
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeSetRequest(container, container_data, container_stat.version));
@@ -159,6 +165,36 @@ void registerAttachment(
                 continue;
             throwMultiError(code, ops, responses, own_path);
         }
+    });
+}
+
+void checkAttachment(
+    const ZooKeeperGetter & get_zookeeper,
+    const CatalogTablePaths & paths,
+    const String & owner,
+    size_t max_retries,
+    LoggerPtr log)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogAttachments::checkAttachment");
+    checkOwner(owner);
+    const String container = containerPath(paths.root);
+
+    retryHardwareErrors(get_zookeeper, max_retries, log, "the check of an attachment", [&](ZooKeeperWithFaultInjection & zk)
+    {
+        zk.sync(container);
+        if (!zk.exists(container))
+        {
+            LOG_INFO(log, "The catalog {} predates the attachment registry: no owner is checked", paths.root);
+            return;
+        }
+        String dropped_data;
+        if (zk.tryGet(paths.dropped(), dropped_data) && CatalogDroppedRecord::parse(dropped_data).state != CatalogTableDropState::Live)
+            throw Exception(ErrorCodes::UNKNOWN_TABLE, "Cannot attach table to catalog {}: its drop state is not live", paths.root);
+        if (!zk.exists(ownerPath(paths.root, owner)))
+            throw Exception(ErrorCodes::UNKNOWN_TABLE,
+                "The database of the table is not attached to catalog {}: the table was dropped, or the last replica of the database was "
+                "removed, while this server did not run ({}). Another database may still use the catalog. If the database was removed by "
+                "mistake, restore it with SYSTEM RESTORE DATABASE REPLICA", paths.root, owner);
     });
 }
 
@@ -275,17 +311,18 @@ DropOutcome dropAttachment(
             const bool another_owner_exists = std::ranges::any_of(owners, [&](const String & name) { return name != own_name; });
             if (another_owner_exists)
             {
-                if (!own_exists)
-                    return;
-
+                /// The version changes also if there is nothing to remove: a registration of the same owner, by a node that
+                /// does not know of this drop yet, may have read it, and nobody would remove the owner after this drop.
                 Coordination::Requests ops;
                 ops.emplace_back(zkutil::makeSetRequest(container, "", container_stat.version));
-                ops.emplace_back(zkutil::makeRemoveRequest(own_path, -1));
+                if (own_exists)
+                    ops.emplace_back(zkutil::makeRemoveRequest(own_path, -1));
                 Coordination::Responses responses;
                 const auto code = catalogTryMulti(CatalogWriteId::MTableDrop, zk, ops, responses);
                 if (code == Coordination::Error::ZOK)
                 {
-                    LOG_INFO(log, "Removed attachment {} of catalog {}; another database still uses it, so it stays live", owner, paths.root);
+                    LOG_INFO(log, "{} attachment {} of catalog {}; another database still uses it, so it stays live",
+                        own_exists ? "Removed" : "There is no", owner, paths.root);
                     return;
                 }
                 if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
@@ -309,9 +346,9 @@ DropOutcome dropAttachment(
                 {
                     LOG_WARNING(log, "Not marking catalog {} dropped for DDL entry '{}': it is live by DDL entry '{}', "
                         "which is not older", paths.root, entry, current.entry);
-                    /// A dropped database must not leave its owner behind: a new database at its path would own the
-                    /// catalog without having registered.
-                    if (!is_still_dropped || !own_exists)
+                    /// A dropped database must not leave its owner behind, also not one whose registration is in flight:
+                    /// a new database at its path would own the catalog without having registered.
+                    if (!is_still_dropped)
                         return;
                     mark_dropped = false;
                 }

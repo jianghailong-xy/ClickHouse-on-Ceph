@@ -20,6 +20,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IStoragePolicy.h>
 #include <Disks/IVolume.h>
@@ -215,7 +216,8 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     const String & date_column_name,
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
-    String catalog_definition_)
+    String catalog_definition_,
+    bool is_initial_replicated_query)
     : MergeTreeData(
           table_id_,
           metadata_,
@@ -320,7 +322,12 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         if (!expectsExistingState(mode))
             createCatalogIfNotExists(metadata_, context_);
         loadBucketMap(context_);
-        registerAttachmentInCatalog(catalog_node);
+        /// In a `Replicated` database, the initial query registers the owner before it commits the table to the database.
+        /// The other replicas, the recovery of a lost replica and `ATTACH DATABASE` load a table that the database has:
+        /// its activation checks the owner.
+        const auto database = DatabaseCatalog::instance().getDatabase(table_id_.database_name);
+        if (!typeid_cast<const DatabaseReplicated *>(database.get()) || is_initial_replicated_query)
+            registerAttachmentInCatalog(catalog_node);
     }
 
     /// The definition of a table on the node is known from here on: a `Replicated` database composes the statement of the
@@ -572,7 +579,7 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     }
     if (!bucket_map)
         loadBucketMap(nullptr);
-    registerAttachmentInCatalog(catalog_node);
+    ensureAttachmentInCatalog(catalog_node);
 
     try
     {
@@ -1564,8 +1571,26 @@ void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(const std::share
 {
     node->checkNotZombie();
     const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    std::function<bool()> can_register;
+    if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
+        can_register = [replicated] { return replicated->hasReplicaInKeeper(); };
     SharedCatalog::CatalogAttachments::registerAttachment(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::registerAttachmentInCatalog"), *catalog_paths,
+        SharedCatalog::CatalogAttachments::databaseOwner(*database), can_register,
+        getContext()->getSettingsRef()[Setting::insert_keeper_max_retries], log.load());
+}
+
+void StorageSharedCatalogMergeTree::ensureAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node)
+{
+    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    if (!typeid_cast<const DatabaseReplicated *>(database.get()))
+    {
+        registerAttachmentInCatalog(node);
+        return;
+    }
+    node->checkNotZombie();
+    SharedCatalog::CatalogAttachments::checkAttachment(
+        makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::ensureAttachmentInCatalog"), *catalog_paths,
         SharedCatalog::CatalogAttachments::databaseOwner(*database), getContext()->getSettingsRef()[Setting::insert_keeper_max_retries],
         log.load());
 }

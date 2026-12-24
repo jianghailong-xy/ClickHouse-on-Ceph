@@ -4,6 +4,10 @@
 # - a new replica of the database, which creates the table from the stub with the definition read from the catalog;
 # - the last replica dropping a database: it marks and purges a catalog with no other attachment, while a non-last
 #   replica drop, or another attachment whose server is stopped, leaves the catalog live and readable;
+# - a stopped server whose replica, the last one of the database, is removed: when the server starts again, its table does
+#   not attach the catalog again, which another database keeps live (`06349_scmt_removed_database_replica` detaches the
+#   database instead);
+# - `SYSTEM RESTORE DATABASE REPLICA` of a removed database with two replicas, which attaches the catalog again;
 # - a lost replica that recovers: it matches the table by UUID, and its drop of a table that left the database is local
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
 # - a server that starts while Keeper is unreachable: the table loads from the stub and the node's metadata cache
@@ -273,6 +277,86 @@ def test_drop_last_database_replica_with_another_attachment(started_cluster):
     node2.start_clickhouse()
     assert node2.query("SELECT count(), sum(k) FROM another_attachment.t") == "11\t145\n"
     node2.query("DROP DATABASE another_attachment SYNC")
+
+
+def test_start_after_removal_of_database_replica(started_cluster):
+    create_database(node2, "removed", "r2")
+    node2.query(
+        "CREATE TABLE removed.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node2.query("INSERT INTO removed.t SELECT number FROM numbers(10)")
+    uuid = table_uuid(node2, "removed", "t")
+    node1.query("CREATE DATABASE keeps_live ENGINE = Atomic")
+    node1.query(f"CREATE TABLE keeps_live.t UUID '{uuid}' ENGINE = SharedCatalogMergeTree")
+    kept_owner = database_owner(node1, "keeps_live")
+    assert catalog_owners(uuid) == {replicated_owner("removed"), kept_owner}
+
+    # A start attaches nothing, and needs nothing to be attached again: the owner is still there.
+    node2.restart_clickhouse()
+    assert node2.query("SELECT count() FROM removed.t") == "10\n"
+
+    node2.stop_clickhouse()
+    node1.query(
+        "SYSTEM DROP DATABASE REPLICA 'r2' FROM SHARD 's1' FROM ZKPATH '/clickhouse/databases/removed'"
+    )
+    assert catalog_owners(uuid) == {kept_owner}
+
+    node2.start_clickhouse()
+    error = node2.query_and_get_error("SELECT count() FROM removed.t")
+    assert "SCMT_TABLE_NOT_SERVED" in error, error
+    assert catalog_owners(uuid) == {kept_owner}
+
+    node1.query("DROP DATABASE keeps_live SYNC")
+    assert drop_state(uuid) == "dropped"
+    node2.query("DROP DATABASE removed SYNC")
+    run_gc_round()
+    assert not catalog_exists(uuid)
+
+
+def test_restore_of_database_with_two_replicas(started_cluster):
+    zk = cluster.get_kazoo_client("zoo1")
+    create_database(node1, "restored", "r1")
+    create_database(node2, "restored", "r2")
+    node1.query(
+        "CREATE TABLE restored.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+    )
+    node1.query("INSERT INTO restored.t SELECT number FROM numbers(10)")
+    node2.query("SYSTEM SYNC DATABASE REPLICA restored")
+    uuid = table_uuid(node1, "restored", "t")
+    attachments = f"{CATALOG_ROOT}/tables/{uuid}/attachments"
+    owner = replicated_owner("restored")
+    # Stands for another database, which keeps the catalog live.
+    zk.create(f"{attachments}/another", b"")
+
+    for node in [node1, node2]:
+        node.query("DETACH DATABASE restored")
+    for replica in ["r1", "r2"]:
+        node1.query(
+            f"SYSTEM DROP DATABASE REPLICA '{replica}' FROM SHARD 's1' FROM ZKPATH '/clickhouse/databases/restored'"
+        )
+    assert catalog_owners(uuid) == {"another"}
+    for node in [node1, node2]:
+        node.query("ATTACH DATABASE restored")
+
+    node1.query("SYSTEM RESTORE DATABASE REPLICA restored")
+    assert catalog_owners(uuid) == {"another", owner}
+
+    # The state in which two replicas are restored at once, and the first one has not registered the owner yet: it has its
+    # replica in Keeper, and is not active. The second one registers the owner.
+    node1.query("DETACH DATABASE restored")
+    zk.delete(f"{attachments}/{owner}")
+    node2.query("SYSTEM RESTORE DATABASE REPLICA restored")
+    assert catalog_owners(uuid) == {"another", owner}
+
+    node1.query("ATTACH DATABASE restored")
+    for node in [node1, node2]:
+        assert_eq_with_retry(node, "SELECT count() FROM restored.t", "10\n", retry_count=60, sleep_time=0.5)
+
+    zk.delete(f"{attachments}/another")
+    node1.query("DROP DATABASE restored SYNC")
+    assert drop_state(uuid) is None
+    node2.query("DROP DATABASE restored SYNC")
+    assert drop_state(uuid) == "dropped"
 
 
 def test_attachment_rename_and_exchange_with_restart(started_cluster):

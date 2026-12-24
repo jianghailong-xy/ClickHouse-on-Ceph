@@ -1129,8 +1129,8 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   dictionaries are created by DDL in `Replicated` databases.
 - **Catalog attachments and drop ownership.** `T/attachments/<owner>` is a persistent record of each logical database
   that has the table attached. All replicas of one `Replicated` database share the owner derived from its Keeper name
-  and path; another database has a different owner. Creating or activating a table registers its owner, including while
-  its server is offline later. The ephemeral `T/readers` registry keeps its existing role in the GC horizon protocol;
+  and path; another database has a different owner. Creating a table registers its owner, which stays while its server is
+  offline; so does activating one, except in a `Replicated` database. The ephemeral `T/readers` registry keeps its existing role in the GC horizon protocol;
   it does not prove that no offline attachment exists. Registration, owner removal, and the decision that no owner
   remains serialize through the data version of `T/attachments` and the state of `T/dropped`, so an attachment cannot
   race a last-user drop into purging a live catalog. An owner that cannot be matched to the database metadata fails
@@ -1140,6 +1140,17 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   broken-tables database; the replicated database's shared owner remains. Catalogs created before the attachment
   registry have no `T/attachments`: an automatic last-replica database drop leaves them live, because their complete
   set of owners is unknown.
+- **A table of a `Replicated` database whose replica was removed.** `SYSTEM DROP DATABASE REPLICA` can remove the last replica
+  of a database while its server is stopped. When the server starts again, a table that the database has only checks that its
+  owner is still registered, and never registers it: nothing would remove the owner again, and the catalog would never be
+  dropped. If the owner is missing, the table is not activated. Queries fail with `SCMT_TABLE_NOT_SERVED` and the reason, and
+  the table checks again in the background, at most every 10 seconds. The same holds for a server that has not executed the
+  `DROP TABLE` of another replica yet. The ways out are `DROP DATABASE`, or `SYSTEM RESTORE DATABASE REPLICA`, which registers
+  the owners of the tables again if their catalogs are still live. A table that was active when its replica was removed (the
+  server had lost its Keeper session) goes on serving until its server restarts or the database is detached. It does not
+  register the owner either, and it does not keep the catalog from being dropped, so its data can be purged. Registration
+  checks the replica in the database's Keeper between its read and its write, and every drop changes the version that the
+  write checks (protocol section 11.4).
 - `DROP TABLE` removes the database's attachment and marks the table dropped in Keeper (`tables/<uuid>/dropped`) only
   when no other attachment remains. The state is tagged with the database log entry, so that a replica that executes an
   older `DROP` or `UNDROP` entry late does not undo a newer one. `InterpreterDropQuery` does this before the table is
@@ -1873,6 +1884,27 @@ Status and evidence of each: plan section 7, "Decision record".
   at the same path; it also leaves the tombstone of that database for a repeated cleanup, and pauses a `DROP DATABASE` before
   it removes its replica. The gtest `CatalogAttachments.DatabaseCleanupKeepsOwnerOfNewDatabase` puts the other cleanup
   between the check of the tombstone and the write.
+
+### Changes in the third `P1.19` follow-up (tables of a removed database replica, 2026-12-24)
+
+- **A server whose database replica was removed does not attach its tables again.** If the last replica of a `Replicated`
+  database was removed while its server was stopped, or the database was detached, the server registered the database as an
+  owner of the catalogs at the next start. If another database had kept a catalog live, nothing removed this owner, and the
+  catalog was never dropped. Now a table that a `Replicated` database already has only checks that the owner is registered, and
+  is not served if it is not (section 5.12).
+- **Registration checks the database.** The initial `CREATE TABLE` or `ATTACH TABLE` query registers the owner only if its
+  replica exists, asked after the read of `T/attachments`. An `M-TABLE-DROP` that finds its owner absent and leaves the catalog
+  live now writes the version of `T/attachments`, so that a registration cannot pass a cleanup (protocol section 11.4). No
+  other check, fence, the `refs` rule (R1), or the GC horizon protocol changed.
+- **`SYSTEM RESTORE DATABASE REPLICA` registers the owners again.** Before, a table that stayed active over the removal and
+  the restore had no owner, and a `DROP TABLE` in another database would have purged its catalog.
+- **`ATTACH DATABASE` with a catalog that was dropped** succeeds, and the table is not served, as after a server start. Before,
+  the statement failed.
+- **Model.** Configurations `attach_dbremove` and `attach_dbremove_undrop`, the invariant `InvRemovedDatabase`, and four mutants.
+- **Verification.** `06349_scmt_removed_database_replica` detaches the database, and also removes the replica of an active table;
+  `test_start_after_removal_of_database_replica` stops the server; `test_restore_of_database_with_two_replicas` restores two
+  replicas. The gtests `CatalogAttachments.DatabaseCleanupStopsRegistrationInFlight` and `DropStopsRegistrationInFlight` put the
+  drop between the check and the write; `CheckOfAttachmentDoesNotRegister` covers the check of a loaded table.
 
 ### Changes in `P2.11` (allow-list burn-down for mutations, `ALTER` and lightweight updates, 2026-12-22)
 

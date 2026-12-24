@@ -2651,7 +2651,8 @@ ASTPtr DatabaseReplicated::parseQueryFromMetadataOnDisk(const String & table_nam
     return parseQueryFromMetadata(getContext(), getDatabaseName(), table_name, query, description);
 }
 
-static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsOfLastReplica(
+/// The UUIDs of the `SharedCatalogMergeTree` tables that the database has in Keeper.
+static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsInKeeper(
     ContextPtr context,
     const String & database_name,
     const String & database_zookeeper_path,
@@ -2797,7 +2798,7 @@ static bool dropSharedCatalogTablesOfLastReplica(
 {
     /// Another cleanup may have finished before this read, and then these are the tables of a new database. The tombstone is
     /// gone in that case, and nothing is written.
-    const auto table_uuids = sharedCatalogTableUUIDsOfLastReplica(context, database_name, database_zookeeper_path, current_zookeeper);
+    const auto table_uuids = sharedCatalogTableUUIDsInKeeper(context, database_name, database_zookeeper_path, current_zookeeper);
     FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_tombstone_cleanup);
     if (table_uuids.empty())
         return true;
@@ -2946,6 +2947,62 @@ void DatabaseReplicated::dropReplica(
     }
 }
 
+bool DatabaseReplicated::hasReplicaInKeeper() const
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::hasReplicaInKeeper");
+    const auto current_zookeeper = getZooKeeper();
+    current_zookeeper->sync(replica_path);
+    String host_id;
+    return current_zookeeper->tryGet(replica_path, host_id) && host_id != DROPPED_MARK && host_id.ends_with(":" + toString(db_uuid));
+}
+
+void DatabaseReplicated::restoreSharedCatalogAttachments(const ZooKeeperPtr & zookeeper) const
+{
+    const auto table_uuids = sharedCatalogTableUUIDsInKeeper(getContext(), getDatabaseName(), zookeeper_path, zookeeper);
+    if (table_uuids.empty())
+        return;
+
+    const auto catalog_node = SharedCatalog::CatalogNode::get(getContext());
+    catalog_node->checkNotZombie();
+    auto get_zookeeper = SharedCatalog::makeCatalogZooKeeperGetter(
+        catalog_node, getContext(), "DatabaseReplicated::restoreSharedCatalogAttachments", log);
+    const auto owner = SharedCatalog::CatalogAttachments::replicatedDatabaseOwner(zookeeper_name, zookeeper_path);
+    const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
+    /// An owner that is missing while another replica is active may have been removed by a `DROP TABLE` that the replica
+    /// executes now, before it commits it to the database. A replica executes no queries before it creates its `active` node,
+    /// which it does at the end of its own restore, after this step: replicas that are restored at once all register.
+    auto can_register = [&]
+    {
+        if (!hasReplicaInKeeper())
+            return false;
+        const String replicas_path = zookeeper_path + "/replicas";
+        const String own_name = getFullReplicaName();
+        for (const auto & replica : zookeeper->getChildren(replicas_path))
+            if (replica != own_name && zookeeper->exists(replicas_path + "/" + replica + "/active"))
+                return false;
+        return true;
+    };
+    /// A catalog that was dropped meanwhile must not keep the other tables from being attached.
+    std::exception_ptr first_error;
+    for (const auto & table_uuid : table_uuids)
+    {
+        try
+        {
+            SharedCatalog::CatalogAttachments::registerAttachment(
+                get_zookeeper, SharedCatalog::CatalogTablePaths(SharedCatalog::CatalogPaths::tablePath(catalog_node->root(), table_uuid)),
+                owner, can_register, max_retries, log);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, fmt::format("Cannot attach table {} to its shared catalog again", table_uuid));
+            if (!first_error)
+                first_error = std::current_exception();
+        }
+    }
+    if (first_error)
+        std::rethrow_exception(first_error);
+}
+
 void DatabaseReplicated::restoreDatabaseInKeeper(ContextPtr)
 {
     auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::restoreDatabaseMetadataInKeeper");
@@ -3021,6 +3078,8 @@ void DatabaseReplicated::restoreDatabaseInKeeper(ContextPtr)
     }
 
     initDatabaseReplica(zookeeper, LoadingStrictnessLevel::CREATE);
+
+    restoreSharedCatalogAttachments(zookeeper);
 
     /// Force the database to recover to update the restored metadata
     auto current_zookeeper = getZooKeeper();

@@ -1748,13 +1748,15 @@ On failure: 1, `ZNODEEXISTS`: another node (or an earlier attempt) initialized t
 initialize it again.
 
 **Attachment owners.** `<owner>` is the escaped identity of a logical database: the Keeper name and path of a
-`Replicated` database, shared by all its replicas, or the UUID of another database. Creating a table and activating an
-attached table register the owner, which persists while its server is stopped. With `a` the data version of
-`T/attachments`, and `x` the version of `T/dropped` if it exists, the attach part of `M-TABLE-CREATE` is:
+`Replicated` database, shared by all its replicas, or the UUID of another database. The owner persists while its server is
+stopped. It is registered by the creation of a table, and, except in a `Replicated` database, by each activation of a table
+that its database has. With `a` the data version of `T/attachments`, and `x` the version of `T/dropped` if it exists, the
+attach part of `M-TABLE-CREATE` is:
 
 1. If the owner already exists: nothing. If `T/attachments` does not exist, the catalog predates this registry: nothing
    is written, and automatic last-replica database-drop cleanup is forbidden for this catalog.
-2. Read `T/attachments` and `T/dropped` after `sync`. A `dropped` or `purging` state refuses the attachment.
+2. Read `T/attachments` and `T/dropped` after `sync`. A `dropped` or `purging` state refuses the attachment. Then, for a
+   `Replicated` database, `sync` and check that this replica of the database exists; if not, refuse.
 3. `set T/attachments v<a> {unchanged}`; `create T/attachments/<owner> {catalog_format}`; and either
    `check T/dropped v<x>` when its state is `live`, or `check-not-exists T/dropped` when it is absent.
 
@@ -1762,6 +1764,24 @@ attached table register the owner, which persists while its server is stopped. W
 conflict is re-read and evaluated again. The same-value `set` serializes registration with the last-user drop below;
 the check of `T/dropped` prevents registration after the drop won that race. An unknown outcome is resolved by reading
 the owner and `T/dropped` after `sync`.
+
+**Owners of a `Replicated` database.** Any node can remove the last replica of such a database while a server that has its
+tables is stopped, and the cleanup below removes the owner. A server that registered it again would leave an owner that
+nothing removes, and the catalog would never be dropped. Therefore only two operations register the owner:
+
+- the initial `CREATE TABLE` or `ATTACH TABLE` query, before it commits the table to the database;
+- `SYSTEM RESTORE DATABASE REPLICA`, after it has created the database and this replica in Keeper, for each table that the
+  database has there. In step 2 it also refuses while another replica of the database has its `active` node: that replica can
+  execute a `DROP TABLE`, which removes the owner before it commits to the database. A replica creates this node after its
+  own restore, before it executes queries, so replicas that are restored at once all register.
+
+Every other load of a table of the database (a server start, `ATTACH DATABASE`, the execution of a DDL entry on another
+replica, the recovery of a lost replica) only reads `T/attachments/<owner>` and `T/dropped` after `sync`. If the owner is
+missing, or the state is not `live`, the table is not activated.
+
+The check in step 2 is not in the `multi`, because the database can be in another Keeper. It is made after the read of `a`,
+and every `M-TABLE-DROP` for the owner changes `a`, also if the owner is absent. If the replica is removed after the check,
+the cleanup runs later still: either it finds the owner, or it makes the `multi` of step 3 fail, and the next check refuses.
 
 An attachment moves between logical databases in one `multi`: `set T/attachments v<a> {unchanged}`, create the
 destination owner if it is absent, remove the source owner, and apply the same `T/dropped` check as registration.
@@ -1794,7 +1814,8 @@ one has finished, and `<z>` may belong to a new database, which has the same att
 the tombstone themselves. Those of step 3 cannot, because `<z>` may be in another Keeper than the catalog, and need not:
 a cleanup removes the tombstone only after no catalog of the database has its owner, so a new database that has the owner
 registered it after the tombstone was seen, and changed the version `a` of `T/attachments` that was read before. For the
-same reason step 3 also removes the owner from a catalog that stays `live` by the entry of an `UNDROP TABLE`.
+same reason step 3 also removes the owner from a catalog that stays `live` by the entry of an `UNDROP TABLE`, with
+`set T/attachments v<a> {unchanged}` and `check T/dropped v<x>`, and writes these two also if the owner is absent.
 
 The replica that is dropped can be overtaken in the same way before step 1. It removes `<z>/replicas/<replica>` only if the
 `czxid` is that of the node it marked `DROPPED`, with the version of that node, and starts step 1 only if the `czxid` of `<z>`
@@ -1806,7 +1827,7 @@ With `x` the version read:
 
 1. Read `T/attachments` after `sync`, with its data version `a` and children. If another owner remains after `o` is
    excluded: `set T/attachments v<a> {unchanged}` and `remove T/attachments/<o>` in one `multi`; do not write
-   `T/dropped`. If `<o>` is already absent, no write is needed.
+   `T/dropped`. If `<o>` is already absent, only the `set`: it makes a registration of `<o>` that read `a` fail.
 2. If `o` is the only owner: in the same `multi`, `set T/attachments v<a> {unchanged}`, `remove T/attachments/<o>`,
    and either `create T/dropped {state: dropped, entry: e}` if it does not exist, or `set T/dropped v<x>
    {state: dropped, entry: e}` if it exists with an `entry` below `e`. Otherwise (this entry or a later one was
