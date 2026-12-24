@@ -88,6 +88,7 @@ struct OpEnv
         auto meta = meta_store;
         gc = std::make_unique<GarbageCollector>(root, gc_registry.owner(), getter(),
             [storage, meta](const String &, const String &) { return BlobsetStorage{storage, meta}; },
+            [meta](const String &) { return meta; },
             settings, getLogger("MultiStepOperationTest"));
     }
 

@@ -169,7 +169,7 @@ InsertCommitResult InsertCommit::resultFromApplier()
     /// Section 3.6, step 4: after a `sync`, the applier applies the log to its tip, and it reports the header with the
     /// registered `commit_id` if the group was applied since the registration.
     const auto status = tailer.syncAndApplyToTip();
-    const auto applied_commit = tailer.findRegisteredCommit(request.commit_id);
+    const auto applied_commit = tailer.findRegisteredCommit(request.commit_id, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
     if (!applied_commit)
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
             "The commit {} of blobset {} applied, but the catalog log applier did not find its group (applier status {}): "
@@ -373,7 +373,8 @@ InsertCommitResult InsertCommit::run()
                             "Blobset {} was abandoned, the insert was not applied; retry the INSERT", request.blobset.id());
                     case GuardState::Missing:
                         /// Step 4: the blobset is gone; the log decides.
-                        if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running && !tailer.lookupRegisteredCommit(request.commit_id))
+                        if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running
+                            && !tailer.lookupRegisteredCommit(request.commit_id, ErrorCodes::UNKNOWN_STATUS_OF_INSERT))
                             throw Exception(ErrorCodes::ABORTED,
                                 "Blobset {} was abandoned and removed, the insert was not applied; retry the INSERT", request.blobset.id());
                         return resultFromApplier();

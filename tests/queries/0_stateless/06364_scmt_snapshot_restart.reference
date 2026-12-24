@@ -1,0 +1,62 @@
+== local_blob_storage
+0		0
+snapshot at the tip, truncated, lag, log entries: 1	1	0	1
+1
+1
+2
+4
+5
+patch
+root.bin
+the state after ATTACH is the same
+1	20	190	20	380
+2	20	190	70	380
+5	2	1	0	2
+(UPDATE v = v + 1 WHERE p != 4)	1	0
+(UPDATE v = 0 WHERE k = 1)	1	1
+(UPDATE v = v + 100 WHERE k = 2)	0	0
+-- the pending mutation goes on, and the detached parts are attached
+1	20	190	120	380
+2	20	190	170	380
+4	20	190	0	380
+5	2	1	0	2
+-- deduplication, before and after the partition was dropped
+3	2
+5	2
+-- the commits after the snapshot are applied from the log, then in the next snapshot
+1
+the state after ATTACH is the same
+snapshot at the tip, truncated, lag, log entries: 1	1	0	1
+the state after ATTACH is the same
+-- a snapshot that cannot be read
+SCMT_TABLE_NOT_SERVED
+SCMT_TABLE_NOT_SERVED
+1	20	190	120	380
+2	20	190	170	380
+3	2	1	0	2
+4	20	190	0	380
+5	2	1	0	2
+== s3_disk
+0		0
+snapshot at the tip, truncated, lag, log entries: 1	1	0	1
+1
+the state after ATTACH is the same
+1	20	190	20	380
+2	20	190	70	380
+5	2	1	0	2
+(UPDATE v = v + 1 WHERE p != 4)	1	0
+(UPDATE v = 0 WHERE k = 1)	1	1
+(UPDATE v = v + 100 WHERE k = 2)	0	0
+-- the pending mutation goes on, and the detached parts are attached
+1	20	190	120	380
+2	20	190	170	380
+4	20	190	0	380
+5	2	1	0	2
+-- deduplication, before and after the partition was dropped
+3	2
+5	2
+-- the commits after the snapshot are applied from the log, then in the next snapshot
+1
+the state after ATTACH is the same
+snapshot at the tip, truncated, lag, log entries: 1	1	0	1
+the state after ATTACH is the same

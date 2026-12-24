@@ -10,6 +10,8 @@
 #include <Core/Defines.h>
 #include <Databases/DatabasesCommon.h>
 #include <Disks/IDisk.h>
+#include <Disks/IVolume.h>
+#include <Disks/StoragePolicy.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
@@ -21,6 +23,7 @@
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/StorageID.h>
 #include <Parsers/parseQuery.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 
 #include <mutex>
 
@@ -30,6 +33,12 @@ namespace DB::ErrorCodes
     extern const int METADATA_MISMATCH;
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_TABLE;
+}
+
+namespace DB::MergeTreeSetting
+{
+    extern const MergeTreeSettingsString disk;
+    extern const MergeTreeSettingsString storage_policy;
 }
 
 namespace DB::SharedCatalog
@@ -153,6 +162,23 @@ ASTPtr TableDefinition::compose(const ASTCreateQuery & stub, const String & defi
     return full_ast;
 }
 
+DiskPtr TableDefinition::disk(const String & definition_text, const ContextPtr & context)
+{
+    ParserCreateQuery parser;
+    const ASTPtr definition_ast = parseQuery(
+        parser, definition_text, /*max_query_size=*/ 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
+    auto * definition = definition_ast->as<ASTCreateQuery>();
+    if (!definition || !isSharedCatalogTable(*definition))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The definition of a table in its catalog is not of a `SharedCatalog*MergeTree` table");
+
+    MergeTreeSettings settings = context->getMergeTreeSettings();
+    settings.loadFromQuery(*definition->storage, context, /*is_loading_from_existing_metadata=*/ true);
+    const auto policy = settings[MergeTreeSetting::disk].changed
+        ? context->getStoragePolicyFromDisk(settings[MergeTreeSetting::disk])
+        : context->getStoragePolicy(settings[MergeTreeSetting::storage_policy]);
+    return policy->getVolume(0)->getDisk();
+}
+
 String CatalogTableMetadataText::serialize() const
 {
     String res = table_metadata;
@@ -193,6 +219,18 @@ CatalogTableMetadataText CatalogTableMetadataText::parse(const String & text)
     res.columns = text.substr(columns_begin, definition_pos + 1 - columns_begin);
     res.definition = text.substr(definition_pos + 1 + DEFINITION_MARKER.size());
     return res;
+}
+
+CatalogTableMetadataText CatalogTableMetadataText::parseRecord(const String & data)
+{
+    ReadBufferFromString in(data);
+    char format = 0;
+    readChar(format, in);
+    if (static_cast<UInt8>(format) != CATALOG_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown format version {} of the table metadata of a catalog", static_cast<int>(format));
+    String text;
+    readStringBinary(text, in);
+    return parse(text);
 }
 
 String MetadataCache::path(const UUID & table_uuid)
@@ -247,15 +285,7 @@ String readDefinitionFromCatalog(const ContextPtr & context, const UUID & table_
             "The table with UUID {} has no catalog under {}: a definition without columns attaches the table to the catalog of "
             "an existing table", table_uuid, paths.root);
 
-    ReadBufferFromString in(data);
-    char format = 0;
-    readChar(format, in);
-    if (static_cast<UInt8>(format) != CATALOG_FORMAT_VERSION)
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown format version {} of {}", static_cast<int>(format), paths.metadata());
-    String text;
-    readStringBinary(text, in);
-
-    auto parsed = CatalogTableMetadataText::parse(text);
+    auto parsed = CatalogTableMetadataText::parseRecord(data);
     if (parsed.definition.empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The catalog {} of the table has no definition: it was created before work item P1.19, attach the table with its "

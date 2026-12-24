@@ -47,6 +47,10 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
         {"operation_refs_released", nullable_uint64(), "`op-<o>` references removed by operation cleanups."},
         {"released_records_processed", nullable_uint64(), "`R/gc/released/*` records processed."},
         {"backups_deleted", nullable_uint64(), "In-place backups deleted: incomplete backups of abandoned operations, and unfinished deletions."},
+        {"snapshots_published", nullable_uint64(), "Snapshots of the catalog of a table written, validated and published."},
+        {"snapshot_objects_deleted", nullable_uint64(), "Objects of snapshots older than the kept ones, of attempts that were not published, and of purged tables."},
+        {"logs_truncated", nullable_uint64(), "Tables whose `truncated_below` the last round raised."},
+        {"log_entries_deleted", nullable_uint64(), "Log entries deleted, of truncated logs and of purged tables."},
         {"tables_purged", nullable_uint64(), "Dropped tables purged from the catalog."},
         {"errors", nullable_uint64(), "Steps of the last round that failed and are retried by the next one."},
     };
@@ -92,6 +96,10 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
     res_columns[i++]->insert(stats.operation_refs_released);
     res_columns[i++]->insert(stats.released_records_processed);
     res_columns[i++]->insert(stats.backups_deleted);
+    res_columns[i++]->insert(stats.snapshots_published);
+    res_columns[i++]->insert(stats.snapshot_objects_deleted);
+    res_columns[i++]->insert(stats.logs_truncated);
+    res_columns[i++]->insert(stats.log_entries_deleted);
     res_columns[i++]->insert(stats.tables_purged);
     res_columns[i++]->insert(stats.errors);
 }

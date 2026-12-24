@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 
 #include <Core/ServerSettings.h>
 #include <Disks/IDisk.h>
@@ -197,11 +198,22 @@ CatalogNode::CatalogNode(
                     storage, object_storage->getObjectsNamespace(), objects_namespace);
             return {object_storage, createPlainCatalogMetaStore(meta_object_storage, "scmt/")};
         };
+        /// The same meta store as that of the table (`StorageSharedCatalogMergeTree`).
+        auto resolve_snapshot_store = [context = global_context](const String & table_metadata)
+        {
+            const auto definition = CatalogTableMetadataText::parseRecord(table_metadata).definition;
+            if (definition.empty())
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "The catalog of the table has no definition (it was created before work item P1.19): GC does not know the disk of its snapshots");
+            auto raw_storage = unwrapUnderlyingObjectStorage(TableDefinition::disk(definition, context)->getObjectStorage());
+            return createPlainCatalogMetaStore(std::make_shared<FaultInjectingObjectStorage>(raw_storage), "scmt/");
+        };
         garbage_collector = std::make_unique<GarbageCollector>(
             catalog_root,
             node_registry.owner(),
             [this]() { return getZooKeeperWithFaultInjection(nullptr, "GarbageCollector", log); },
             std::move(resolve_storage),
+            std::move(resolve_snapshot_store),
             gc_settings,
             getLogger("SharedCatalogGC"));
         gc_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTGarbageCollector", [this] { runBackgroundGarbageCollection(); });
@@ -289,6 +301,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     gc_settings.interval_ms = config.getUInt64("shared_catalog.gc.interval_ms", gc_settings.interval_ms);
     gc_settings.blobset_owner_timeout_ms = config.getInt64("shared_catalog.gc.blobset_owner_timeout_ms", gc_settings.blobset_owner_timeout_ms);
     gc_settings.old_parts_lifetime_ms = config.getInt64("shared_catalog.gc.old_parts_lifetime_ms", gc_settings.old_parts_lifetime_ms);
+    gc_settings.snapshot_min_log_entries = config.getUInt64("shared_catalog.gc.snapshot_min_log_entries", gc_settings.snapshot_min_log_entries);
+    gc_settings.snapshot_retention = config.getUInt64("shared_catalog.gc.snapshot_retention", gc_settings.snapshot_retention);
+    if (gc_settings.snapshot_min_log_entries == 0 || gc_settings.snapshot_retention == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`shared_catalog.gc.snapshot_min_log_entries` and `shared_catalog.gc.snapshot_retention` must be positive");
     gc_settings.drop_delay_ms = 1000 * config.getInt64("shared_catalog.gc.drop_delay_sec",
         static_cast<Int64>(global_context->getServerSettings()[ServerSetting::database_atomic_delay_before_drop_table_sec]));
     if (gc_settings.blobset_owner_timeout_ms <= static_cast<Int64>(HEARTBEAT_INTERVAL_MS))

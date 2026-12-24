@@ -173,7 +173,7 @@ PatchCommitResult PatchCommit::resultFromApplier()
 {
     /// Section 3.6, step 4: after a `sync`, the applier applies the log to its tip and reports the registered `commit_id`.
     const auto status = tailer.syncAndApplyToTip();
-    const auto position = tailer.lookupRegisteredCommit(request.commit_id);
+    const auto position = tailer.lookupRegisteredCommit(request.commit_id, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
     if (!position)
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
             "The commit {} of blobset {} applied, but the catalog log applier did not find its group (applier status {}): "
@@ -261,7 +261,8 @@ PatchCommitResult PatchCommit::commit()
                         throw Exception(ErrorCodes::ABORTED,
                             "Blobset {} was abandoned, the lightweight update was not applied; retry the UPDATE", request.blobset.id());
                     case GuardState::Missing:
-                        if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running && !tailer.lookupRegisteredCommit(request.commit_id))
+                        if (tailer.syncAndApplyToTip() == CatalogTailerStatus::Running
+                            && !tailer.lookupRegisteredCommit(request.commit_id, ErrorCodes::UNKNOWN_STATUS_OF_INSERT))
                             throw Exception(ErrorCodes::ABORTED,
                                 "Blobset {} was abandoned and removed, the lightweight update was not applied; retry the UPDATE", request.blobset.id());
                         return resultFromApplier();

@@ -18,6 +18,9 @@ public:
     /// Removes a keyed map with all its entries (GC removes the journal of a blobset, design section 5.6). Removing a
     /// map that does not exist is not an error. Returns the number of chunks or objects removed.
     virtual size_t mapRemove(const String & key) = 0;
+    /// The keys of all objects below `directory`, at any depth, in no particular order. An object that is created or removed
+    /// meanwhile may be missing. GC finds the snapshot objects of a table with it (design section 5.8).
+    virtual VectorWithMemoryTracking<String> listKeys(const String & directory) = 0;
     virtual void raiseMonotonic(const String & key, UInt64 value) = 0;
     virtual std::optional<UInt64> readMonotonic(const String & key) = 0;
 };

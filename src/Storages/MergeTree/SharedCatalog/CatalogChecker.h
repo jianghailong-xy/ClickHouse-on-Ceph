@@ -44,7 +44,7 @@ struct CatalogViolation
 ///
 /// Returns the violations, sorted; an empty result is a catalog on which every checked invariant holds. A violation is
 /// a row, never an exception. A catalog it cannot read throws: no catalog (`UNKNOWN_TABLE`), a table being purged
-/// (`UNKNOWN_TABLE`), a truncated log (`NOT_IMPLEMENTED` until snapshots are loaded, work item `P1.17`), a record of an
+/// (`UNKNOWN_TABLE`), a truncated log (`NOT_IMPLEMENTED`: the checker does not start from a snapshot yet), a record of an
 /// unsupported format version (`UNKNOWN_FORMAT_VERSION`) or that does not parse (`CORRUPTED_DATA`), a Keeper error,
 /// and a log that changed during each of the `max_attempts` reads (`ABORTED`).
 VectorWithMemoryTracking<CatalogViolation> checkCatalog(

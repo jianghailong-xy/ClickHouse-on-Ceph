@@ -17,6 +17,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int UNKNOWN_FORMAT_VERSION;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -444,6 +445,12 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
     std::lock_guard io_lock(io_mutex);
     {
         std::lock_guard lock(state_mutex);
+        if (new_state.nextExpectedSequence() > state.nextExpectedSequence())
+        {
+            for (const auto & [commit_id, applied] : registered_commits)
+                if (!applied)
+                    overtaken_commits.insert(commit_id);
+        }
         state = std::move(new_state);
         tailer_status = CatalogTailerStatus::Running;
         fatal_error_code = 0;
@@ -603,23 +610,27 @@ void CatalogLogTailer::unregisterCommitId(const UUID & commit_id)
 {
     std::lock_guard lock(state_mutex);
     registered_commits.erase(commit_id);
+    overtaken_commits.erase(commit_id);
 }
 
-std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & commit_id) const
+std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & commit_id, int unknown_outcome_error_code) const
 {
-    std::lock_guard lock(state_mutex);
-    auto it = registered_commits.find(commit_id);
-    if (it == registered_commits.end() || !it->second)
-        return std::nullopt;
-    return it->second->position;
+    const auto commit = findRegisteredCommit(commit_id, unknown_outcome_error_code);
+    return commit ? std::make_optional(commit->position) : std::nullopt;
 }
 
-std::optional<CatalogLogTailer::RegisteredCommit> CatalogLogTailer::findRegisteredCommit(const UUID & commit_id) const
+std::optional<CatalogLogTailer::RegisteredCommit> CatalogLogTailer::findRegisteredCommit(
+    const UUID & commit_id, int unknown_outcome_error_code) const
 {
     std::lock_guard lock(state_mutex);
     auto it = registered_commits.find(commit_id);
     if (it == registered_commits.end())
         return std::nullopt;
+    if (!it->second && overtaken_commits.contains(commit_id))
+        throw Exception(unknown_outcome_error_code ? unknown_outcome_error_code : ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The outcome of the commit {} on {} is unknown: this node loaded a snapshot of the catalog after it sent the commit, and "
+            "the group of the commit may be among the log entries that the snapshot replaced; it may have applied",
+            commit_id, paths.root);
     return it->second;
 }
 

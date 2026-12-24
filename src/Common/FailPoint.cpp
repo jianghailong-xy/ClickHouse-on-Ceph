@@ -199,6 +199,8 @@ namespace DB
     PAUSEABLE_ONCE(scmt_m_op_commit_attach_late) \
     PAUSEABLE_ONCE(scmt_m_op_commit_replace_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
+    PAUSEABLE_ONCE(scmt_m_truncate_late) \
+    PAUSEABLE_ONCE(scmt_m_log_delete_late) \
     PAUSEABLE_ONCE(scmt_m_merge_leader_lost) \
     PAUSEABLE_ONCE(scmt_patch_after_basis) \
     PAUSEABLE_ONCE(scmt_check_table_before_part) \
@@ -222,9 +224,12 @@ namespace DB
     PAUSEABLE_ONCE(scmt_op_after_final_commit) \
     PAUSEABLE_ONCE(scmt_op_between_release_steps) \
     ONCE(scmt_snapshot_between_write_and_publish) \
+    REGULAR(scmt_gc_snapshot_every_commit) \
     PAUSEABLE_ONCE(scmt_node_zombie) \
     PAUSEABLE_ONCE(scmt_leader_paused_after_win) \
     REGULAR(scmt_table_purge_between_steps) \
+    ONCE(scmt_table_purge_after_log_removed) \
+    ONCE(scmt_table_purge_before_snapshots_removed) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_multi_request) \
     PAUSEABLE_ONCE(keeper_dispatcher_pause_ephemeral_create) \
     ONCE(scmt_restore_load_part_network_error) \
@@ -865,6 +870,7 @@ namespace DB
     PAUSEABLE_ONCE(intersect_or_except_transform_counts_pause) \
     PAUSEABLE_ONCE(scmt_node_start_before_snapshot_read) \
     PAUSEABLE_ONCE(scmt_gc_after_listing_readers) \
+    PAUSEABLE_ONCE(scmt_gc_before_truncate) \
     PAUSEABLE(scmt_catalog_tailer_pause_background_apply) \
     REGULAR(host_resolvers_pool_drop_cache_during_resolve) \
     REGULAR(aggregate_function_state_transfer_throw) \

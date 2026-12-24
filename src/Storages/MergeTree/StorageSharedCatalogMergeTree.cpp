@@ -56,6 +56,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
@@ -626,10 +627,9 @@ void StorageSharedCatalogMergeTree::startServing()
     /// It uses the registration, which is created below.
     metadata_task->deactivate();
 
-    /// The applier starts from an empty state at entry 0 of the log. A table whose log is truncated
-    /// (`truncated_below > 0`) needs its snapshot (design section 5.8): the applier reports `Truncated`, the table
-    /// does not serve, and the start from a snapshot of work item `P1.17` loads it and calls `resetFromState`, which
-    /// rebuilds the working set like any other change of the applied state.
+    /// The applier starts from the latest snapshot (loaded below), or at entry 0 of the log if there is none. If GC truncates
+    /// the log past the applier later, it reports `Truncated`, the table stops serving, and the next registration loads the
+    /// latest snapshot (`resetFromState`), which rebuilds the working set like any other change of the applied state.
     const double prob = keeper_fault_injection_probability;
     const UInt64 seed = keeper_fault_injection_seed;
     tailer = std::make_unique<CatalogLogTailer>(
@@ -676,7 +676,7 @@ void StorageSharedCatalogMergeTree::startServing()
     }
 
     /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
-    /// registry thread, which also writes the positions; the start from a snapshot (`P1.17`) provides the loader.
+    /// registry thread, which also writes the positions, and which loads a snapshot if the log was truncated past the node.
     ReaderRegistrationSettings registration_settings;
     registration_settings.session_loss_query_grace_ms = (*getSettings())[MergeTreeSetting::session_loss_query_grace].totalMilliseconds();
     reader_registration = std::make_shared<ReaderRegistration>(
@@ -685,7 +685,7 @@ void StorageSharedCatalogMergeTree::startServing()
         catalog_node->registry().incarnation(),
         [node = catalog_node, logger = log.load()]() { return node->getZooKeeperWithFaultInjection(nullptr, "ReaderRegistration", logger); },
         *tailer,
-        ReaderRegistration::SnapshotLoader{},
+        [this](const CatalogSnapshotPointer & pointer) { return loadCatalogSnapshot(*meta_store, getStorageID().uuid, pointer); },
         registration_settings,
         [holder = bucket_map]() { return holder->oldestEpochInUse(); },
         [this]() { return appliedPositionLimit(); });
@@ -717,9 +717,12 @@ void StorageSharedCatalogMergeTree::startServing()
     /// built the working set, and a query that comes first builds it itself or fails (`syncWorkingSetForQuery`).
     try
     {
+        applyLatestSnapshot();
         const auto status = tailer->syncAndApplyToTip();
         if (status == CatalogTailerStatus::Running)
             syncWorkingSet();
+        else if (status == CatalogTailerStatus::Truncated)
+            LOG_INFO(log, "GC truncated the log after the snapshot was read: the registration loads a newer one");
         else
             LOG_ERROR(log, "The catalog of the table is not applied at startup (status {}), the table does not serve", static_cast<int>(status));
     }
@@ -744,6 +747,21 @@ void StorageSharedCatalogMergeTree::startServing()
         background_operations_assignee.start();
         background_operations_assignee.trigger();
     }
+}
+
+void StorageSharedCatalogMergeTree::applyLatestSnapshot()
+{
+    using namespace SharedCatalog;
+    auto zookeeper = catalog_node->getZooKeeperWithFaultInjection(nullptr, "StorageSharedCatalogMergeTree::applyLatestSnapshot", log.load());
+    zookeeper->sync(catalog_paths->snapshot());
+    String data;
+    if (!zookeeper->tryGet(catalog_paths->snapshot(), data))
+        return; /// The table is being purged, which the applier finds too.
+    const auto pointer = CatalogSnapshotPointer::parse(data);
+    if (pointer.root.empty())
+        return;
+    tailer->resetFromState(loadCatalogSnapshot(*meta_store, getStorageID().uuid, pointer));
+    LOG_INFO(log, "Loaded the snapshot of the catalog at position {} (`{}`)", pointer.position, pointer.root);
 }
 
 SharedCatalog::MergeExecutionRole StorageSharedCatalogMergeTree::mergeExecutionRole() const
@@ -1146,11 +1164,14 @@ void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()
         catalog_tailer.syncAndApplyToTip();
 
     const auto status = catalog_tailer.status();
+    if (status == CatalogTailerStatus::Truncated)
+        throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
+            "The log of the catalog of table {} was truncated past the position of this node, which loads the latest snapshot; retry the query",
+            getStorageID().getNameForLogs());
     if (status != CatalogTailerStatus::Running)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-            "The catalog of table {} is not applied (status {}{}): the table does not serve",
-            getStorageID().getNameForLogs(), static_cast<int>(status),
-            status == CatalogTailerStatus::Truncated ? ", the log is truncated and the start from a snapshot is work item P1.17" : "");
+            "The catalog of table {} is not applied (status {}): the table does not serve",
+            getStorageID().getNameForLogs(), static_cast<int>(status));
     syncWorkingSet();
 }
 
