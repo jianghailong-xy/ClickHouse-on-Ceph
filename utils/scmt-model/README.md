@@ -41,9 +41,8 @@ utils/scmt-model/run.sh drop f1    # some of them
 The script needs Java 11 or later. It downloads `tla2tools.jar` of TLA+ release v1.7.4 (TLC 2.19) once into
 `~/.cache/scmt-model` and checks its SHA-256, runs TLC on each configuration, compares the result with the expected
 one, and prints a table; it fails if any result differs. Logs go to `tmp/scmt-model/` in the repository.
-`SCMT_MODEL_WORKERS`, `SCMT_MODEL_HEAP`, and `SCMT_MODEL_TIMEOUT` tune the runs (see the script). The last full run
-took 141 minutes with five configurations at once on a virtual machine with 8 processors, most of it in the `updates`
-(133 minutes) and `readers2` (44 minutes) configurations.
+`SCMT_MODEL_WORKERS`, `SCMT_MODEL_HEAP`, and `SCMT_MODEL_TIMEOUT` tune the runs (see the script). A full run takes
+one and a half to two and a half hours with five configurations at once, most of it in the `updates` and `readers2` configurations.
 
 ## Files
 
@@ -162,9 +161,9 @@ orphan scans (`scan`).
 |-------|---------------|-------------|
 | `M-GC-COLLECT-PART` | 8.6 | a removed part with `r ≤ H` (and `r` at most GC's applied position): the record `v0` if it still exists (covered parts), the references that exist |
 | `M-GC-DELETE` | 8.7 | for any blobset of a collected part or a released record: `set v1 deleting`, plain `remove` of `refs`; `ZNOTEMPTY` changes nothing |
-| `M-GC-REMOVE-BLOBSET` | 8.7, 8.8 | after the objects are deleted: `remove v2` (deleting) or `v1` and the attempt entry (abandoned) |
+| `M-GC-REMOVE-BLOBSET` | 8.7, 8.8 | after the objects are deleted and the tombstone is in the meta store: `remove v2` (deleting) or `v1` and the attempt entry (abandoned) |
 | `M-GC-ABANDON` | 8.8 | for any blobset at any time: `set v0 abandoned`, `remove refs`; a failure of operation 1 is the owner's commit or abandonment in between, any other failure a violation |
-| `M-GC-ORPHAN-RECHECK` | 8.9 | list (blobset nodes and zombie objects), `sync`, record the candidates without a node; then `check-absent` per candidate and delete |
+| `M-GC-ORPHAN-RECHECK` | 8.9 | list (blobset nodes and zombie objects), `sync`, find the ones without a node: latch GC if one of them has no tombstone, record the candidates otherwise; then `check-absent` per candidate and delete |
 | `M-GC-RELEASED` | 8.7, 8.10 | once each listed blobset is still referenced or gone |
 | `M-HORIZON-ADVANCE` | 10.5 | two steps: read `gc_horizon` (`H`, `u`), list readers and pinning operations, `M` = the minimum of their pins and GC's applied position (`M < H` is a violation); later `set gc_horizon v<u> {M}` |
 | `M-SNAPSHOT-PUBLISH` | 10.1 | at the tip, `truncated_below` unchanged; the snapshot objects are always loadable |
@@ -245,7 +244,7 @@ as well.
 | `plan`, `opt` | `M-ASSIGN` planned in steps by the round of the scheduler, and by an `OPTIMIZE` as well; merges of patch parts |
 | `single`, `dropPatches`, `ttl`, `ttlEmpty` | what may be assigned or happen: a merge of one part that applies patch parts, `DROP_PATCHES`, whole-part TTL drops, a TTL merge without rows |
 | `maxAtt` | `M-CANCEL` of an unclaimed assignment after its first failed attempt (`max_merge_attempts`) |
-| `kbackup`, `kA`, `kB`, `kIdle`, `kQuiet`, `kLatch` | a Keeper backup taken at any time and restored later (adversary 5): the restore point before the last `M-GC-GENERATION` (`kA`) or after it (`kB`); `kIdle` restores only while no GC round is in progress; `kQuiet` restricts `kB` to the points that the snapshot check detects; `kLatch` adds the runbook rule |
+| `kbackup`, `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch` | a Keeper backup taken at any time and restored later (adversary 5): the restore point before the last `M-GC-GENERATION` (`kA`) or after it (`kB`); `kNoOpen` leaves out the restore points at which a blobset was `writing` that was committed later (the open item); `kIdle` restores only while no GC round is in progress; `kQuiet` restricts `kB` to the points that the snapshot check detects; `kLatch` adds the runbook rule |
 | `purge` | `M-TABLE-PURGE` by GC |
 | `dclean` | `M-DEDUP-CLEANUP` by GC, for any hash at any time |
 | `copyRep` | an operation of kind `copy` is a `REPLACE`: `FENCE-BUMP` and a `DROP_RANGE` group in `M-ATTACH-COPY` |
@@ -309,12 +308,12 @@ and horizon); the objects of the blobsets that only the lost history knows stay 
 (the data written after the restore point stays recoverable from the object storage). The restore point is either
 before the last `M-GC-GENERATION` (`restore_a`): then the round in progress fails `GC-FENCE` on the generation and
 the next round's regression check latches GC; or after it (`restore_b`): then nothing in Keeper tells a round in
-progress that Keeper was restored, `GC-FENCE` passes, and its orphan scan deletes the objects of blobsets committed
-after the restore point. A new round detects the restore only through the snapshot positions in the meta store, and
-only while no commit after the restore has carried the log past them (`restore_quiet` restricts the restore point to
-those cases and passes). Ending every round at the restore does not help (`restore_b_idle`, `kIdle`): the next round's
-checks pass, and its orphan scan deletes the same objects. This is the open item of specification section 14, answered
-below ("Open item: a Keeper restore after the last generation bump"). With the runbook rule (`kLatch`: the operator
+progress that Keeper was restored, and `GC-FENCE` passes. A new round detects the restore only through the snapshot positions
+in the meta store, and only while no commit after the restore has carried the log past them (`restore_quiet` restricts the
+restore point to those cases). What protects the data then is the orphan scan itself: it deletes the objects of a blobset
+without a node only if the meta store has the tombstone that GC writes before `M-GC-REMOVE-BLOBSET` (`ms.tomb`, `P1.16`), and
+latches GC otherwise. `restore_b` and `restore_b_idle` (`kIdle`: every round ended at the restore) pass for that reason; see
+"A Keeper restore after the last generation bump" below. With the runbook rule (`kLatch`: the operator
 creates the latch in the restored Keeper before GC starts again) every GC write fails `GC-FENCE`, and
 `restore_latched` passes, also with the restore point inside a round (`w_backup_in_round_latched`).
 
@@ -566,8 +565,8 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
 - **Liveness** (`live_stale`, `pass`): the temporal property `LStaleRemoved` (a reader node of a closed session is
   eventually removed) under weak fairness of the server's session expiry (`LSpec`); TLC checks it on the complete
   state graph.
-- **The open item of the Keeper restore** (`restore_b`, `restore_b_idle`; expected `InvRestoreSafe`): the
-  specification without the runbook rule; the violation documents the item answered below.
+- **The open item of the Keeper restore** (`restore_b_open`; expected `InvRestoreSafe`): a commit of a blobset that was
+  `writing` at the restore point; the violation documents the item below.
 - **Regression scenarios of review round 1** (`f1`, `f2`, `f3`; specification section 15): the pre-fix form of the
   write, as in draft 1 (commit `109ca71e43e`), must be rejected. F1: `M-MUTATION` with the metadata check before its
   guard, and draft 1's reading of a failed re-issue, commits a mutation twice (`InvExactlyOnce`). F2: a deduplicated
@@ -597,8 +596,10 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
   the protocol configuration it names: `GC-FENCE` finding the leader's candidate by its process (a zombie's late
   create of a closed session, K11, then restores its fence) or without the candidate check (`InvLeaderTerms` on
   `gc_failover`); `GC-FENCE` without the generation check, and the regression check without its generation or its
-  snapshot comparison (`InvRestoreSafe` on `restore_a` and `restore_quiet`); `GC-FENCE` ignoring the latch
-  (`InvRestoreSafe` on `restore_latched`); `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
+  snapshot comparison (`InvRestoreSafe` on `restore_a_zombie` and `restore_quiet_zombie`); `GC-FENCE` ignoring the latch
+  (`InvRestoreSafe` on `restore_latched_zombie`; without dead owners the tombstones alone keep the data, and these four mutants
+  pass); the orphan scan without the tombstone (`InvRestoreSafe` on `restore_b` and
+  `restore_b_idle`), and a tombstone written after the removal of the node (`InvLostOnlyAfterRestore` on `gc_zombie`); `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
   `M-MERGE` of a worker keeping its assignment (`InvAssign`); `M-NODE-REMOVE` removing the attempt entries with their
   container (`InvBlobsets`); `M-TABLE-PURGE`'s point of no return with any version, `M-TABLE-DROP` ignoring the entry
   that set the state, `M-TABLE-CREATE` with create-if-absent (`InvLifecycle`); the final-owner drop without the
@@ -645,31 +646,17 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
 
 ## Results
 
-Last full run: 2026-12-24, every configuration through `utils/scmt-model/run.sh` with the model of commit `03159d826fa5` and
-TLC 2.19 (TLA+ tools v1.7.4), up to five configurations at once with 2 workers and a 4.5 GB heap each, on a virtual machine
-with 8 processors: all 257 configurations gave the expected result, in 141 minutes in total. The times below are from this
-run and include the wait for the processor. `P5.3` changes the state space of the configurations with a `DETACH` (`detach`,
-`detached`, `layout`; `detach_dedup` is new). `lifecycle`, `attachments` and `purge_shared` differ from the full run of
-2026-12-22 because of the attachment owners of `P1.19`. Every other protocol configuration of parts 1 to 3 has the same
-number of distinct states as in that run (commit `d011d36792f1`).
+Last full run: 2026-12-25, every configuration through `utils/scmt-model/run.sh` with TLC 2.19 (TLA+ tools v1.7.4), five
+configurations at once with 3 workers and a 1.2 GB heap each, on a shared machine with 24 processors: all 296 configurations
+gave the expected result, in 92 minutes. The model is the one of `P1.16`: GC writes a tombstone before it deletes a blobset, and the orphan
+scan and the checks for a Keeper that went back are actions. Seven configurations (`restore_a_zombie`, `restore_quiet_zombie`,
+`restore_latched_zombie` and the four mutants based on them) were run right after the others with the same `SCMT.tla`.
 
-The configurations of the catalog model that create, attach, move, drop, undrop or purge a table (`lifecycle`, `attachments`,
-`attach_move`, `move_no_drop_check`, `attach_dbremove`, `attach_dbremove_undrop`, `purge_shared`, and their mutants and
-witnesses, 29 in total) were run again on 2026-12-24 with the model of commit `3a21c1e4acfb`, which adds the removal of a `Replicated`
-database, six at once with 2 workers and a 1.5 GB heap each, on a shared machine with 24 processors. All of them gave the
-expected result, and their rows below are from that run. `attachments`, `attach_move` and `move_no_drop_check` have more states
-than before, because a drop now also writes if its owner is absent.
-
-They were run once more on 2026-12-25 with the records of catalogs without a stub, together with `db_catalogs`, `db_given_up`
-and their mutants and witnesses, which are new (38 in total): five at once with 2 workers and a 1.5 GB heap each, on the same
-machine. All of them gave the expected result. The protocol configurations that existed before have the same number of distinct
-states and the same depth as in the previous run.
-
-The 45 configurations with multi-step operations (`op_*`, `backup`, `purge_shared`, and their mutants and witnesses) were run
-again on 2026-12-24 with the model of commit `c1c26259c272` (`P5.4`): four at once with 2 workers and a 2 GB heap each, on a
-shared machine with 24 processors. All of them gave the expected result, and their rows below are from that run. They have more
-states than before, because the owner now creates the blobset of the new manifests, which GC can abandon. `op_attach_blobset`,
-`op_fence`, `op_copy_replace` and three mutants are new. `P5.4` changes no action or invariant of the other configurations.
+Every configuration outside `restore_*` that explores the whole state space has the same number of distinct states as before
+`P1.16`, where the tables below have one: a tombstone is written together with the action that needs it, and without a restore the scan finds nothing to do. The
+tables below therefore keep the rows of the earlier runs for them (2026-12-24 and 2026-12-25, 2 workers, other machines and
+loads), and only the rows of `restore_*`, of the orphan scan and of their mutants and witnesses are from the last full run. The
+seconds include the wait for the processor, so they cannot be compared between the two.
 
 Protocol configurations of part 1, every invariant (of both parts) checked in every reachable state, no violation:
 
@@ -754,7 +741,8 @@ states is where TLC stopped; with several workers it varies slightly from run to
 | `mut_collect_ignores_horizon` | `InvNoDeleteReadable` | 324 |
 | `mut_gc_delete_try_remove` | `InvR1R2` | 5,167 |
 | `mut_abandon_any_version` | `InvGCSound` | 26 |
-| `mut_orphan_check_before_list` | `InvGCSound` | 109 |
+| `mut_orphan_check_before_list` | `InvLostOnlyAfterRestore` | 38 |
+| `mut_tombstone_after_remove` | `InvLostOnlyAfterRestore` | 430 |
 | `mut_horizon_ignores_readers` | `InvH1` | 89 |
 | `mut_horizon_any_version` | `InvH1` | 83 |
 | `mut_reg_no_horizon_set` | `InvH1` | 88 |
@@ -818,9 +806,15 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 | `sched_drop` | insert, 2 × `DROP PART` (scheduler) | `leadLoss` | 1 scheduler process; `cand`=2, `lses`=1 | 1 | 27,161 | 19 | 42 |
 | `assign` | 2 × insert, 2 × worker | `zombie`, `wkFail` | 1 scheduler process; `cand`=1, `asg`=2 | 1 | 3,243,548 | 36 | 1605 |
 | `node` | insert | `gc`, `zombie`, `node` | `hb`=2, `rst`=1 | 1 | 223,694 | 27 | 103 |
-| `restore_a` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kA` | `scan`=1, `gr`=2 | 0 | 59,291 | 19 | 70 |
-| `restore_quiet` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kQuiet` | `scan`=1, `gr`=2 | 0 | 26,463 | 18 | 56 |
-| `restore_latched` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kLatch` | `scan`=1, `gr`=2 | 0 | 53,955 | 19 | 91 |
+| `restore_a` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kA` | `scan`=1, `gr`=2 | 0 | 61,113 | 19 | 12 |
+| `restore_b` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB` | `scan`=1, `gr`=2 | 0 | 105,441 | 21 | 15 |
+| `restore_b_idle` | 2 × insert | as `restore_b`, `kIdle` | `scan`=1, `gr`=2 | 0 | 54,207 | 20 | 8 |
+| `restore_b_zombie` | 2 × insert | as `restore_b`, `zombie`, `kNoOpen` | `scan`=1, `gr`=2 | 0 | 6,968,616 | 29 | 618 |
+| `restore_quiet` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kQuiet` | `scan`=1, `gr`=2 | 0 | 26,463 | 18 | 4 |
+| `restore_latched` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `kLatch` | `scan`=1, `gr`=2 | 0 | 54,925 | 19 | 7 |
+| `restore_a_zombie` | 2 × insert | as `restore_a`, `zombie` | `scan`=1, `gr`=2 | 0 | 1,261,001 | 23 | 164 |
+| `restore_quiet_zombie` | 2 × insert | as `restore_quiet`, `zombie` | `scan`=1, `gr`=2 | 0 | 346,059 | 22 | 42 |
+| `restore_latched_zombie` | 2 × insert | as `restore_latched`, `zombie` | `scan`=1, `gr`=2 | 0 | 1,050,044 | 23 | 136 |
 | `readers2` | insert, `DROP PART` | `gc`, `rdLoss` | 2 readers; `reg`=2, `ses`=1, `q`=1 | 0 | 18,105,365 | 34 | 2668 |
 | `op_cross` | 2 × insert, operation `attach` from `t1` to `t2` | `gc`, `opZombie` | 2 tables | 1 | 84,492 | 28 | 29 |
 | `op_copy` | insert, operation `copy` from `t1` to `t2` | `gc`, `opZombie`, `zombie` | 2 tables | 1 | 36,032 | 27 | 9 |
@@ -844,14 +838,15 @@ as violated in each (for `mut_no_reexpire`, the liveness property):
 
 | Configuration | Violated invariant (expected and found) | States to the violation |
 |---------------|-----------------------------------------|-------------------------|
-| `restore_b` | `InvRestoreSafe` | 9,505 |
-| `restore_b_idle` | `InvRestoreSafe` | 6,479 |
+| `restore_b_open` | `InvRestoreSafe` | 887 |
+| `mut_orphan_no_tombstone` | `InvRestoreSafe` | 9,344 |
+| `mut_orphan_no_tombstone_idle` | `InvRestoreSafe` | 7,124 |
 | `mut_gc_fence_by_owner` | `InvLeaderTerms` | 363,763 |
 | `mut_gc_fence_no_candidate` | `InvLeaderTerms` | 23,017 |
-| `mut_gc_fence_no_generation` | `InvRestoreSafe` | 8,185 |
-| `mut_regression_no_gen_check` | `InvRestoreSafe` | 21,794 |
-| `mut_regression_no_snap_check` | `InvRestoreSafe` | 22,583 |
-| `mut_fence_ignores_latch` | `InvRestoreSafe` | 7,134 |
+| `mut_gc_fence_no_generation` | `InvRestoreSafe` | 3,801 |
+| `mut_regression_no_gen_check` | `InvRestoreSafe` | 33,987 |
+| `mut_regression_no_snap_check` | `InvRestoreSafe` | 84,434 |
+| `mut_fence_ignores_latch` | `InvRestoreSafe` | 4,638 |
 | `mut_sched_fence_by_owner` | `InvLeaderTerms` | 17,891 |
 | `mut_sched_fence_none` | `InvLeaderTerms` | 16,067 |
 | `mut_merge_keeps_assignment` | `InvAssign` | 2,450 |
@@ -892,6 +887,8 @@ as violated in each (for `mut_no_reexpire`, the liveness property):
 | `w_node_removed` | `WitNodeRemoved` | 13 |
 | `w_node_restarted` | `WitNodeRestarted` | 559 |
 | `w_restore_latched` | `WitRestoreLatched` | 438 |
+| `w_restore_lost_blobset` | `WitLostBlobset` | 1,421 |
+| `w_restore_orphan_deleted` | `WitOrphanAfterRestore` | 35,833 |
 | `w_restore_in_round` | `WitRestoreInRound` | 88 |
 | `w_backup_in_round` | `WitBackupInRound` | 552 |
 | `w_backup_in_round_latched` | `WitBackupInRound` | 101 |
@@ -977,7 +974,7 @@ The specification keeps the operations in the bound, which is safe as well (`op_
 with operation 5 of `M-OP-PIN` (the same-value `set` of `snapshot`, whose only purpose is to serialize the pin with
 truncation), is an allowed simplification that would stop long operations from holding the log back.
 
-## Open item: a Keeper restore after the last generation bump
+## A Keeper restore after the last generation bump
 
 Specification section 14 asks to model "Keeper restored from an older snapshot" with a restore point inside a GC
 round. The answer of the model, with the bounds of `restore_*` (two inserts, two GC rounds, one orphan scan, one
@@ -988,28 +985,32 @@ backup and one restore at any points):
   generation below the meta store's and latches GC (`w_restore_latched`). Both checks are needed: without the
   generation in `GC-FENCE` the round in progress deletes data written after the restore point
   (`mut_gc_fence_no_generation`), and without the comparison of generations the next round does
-  (`mut_regression_no_gen_check`).
-- A restore point after it (`restore_b`) is not. The counterexample has 9 states: a round bumps the generation; the
-  backup is taken inside that round; an insert commits; the orphan scan lists the objects and the blobset nodes;
-  Keeper is restored, so the insert's blobset node is gone while its objects stay; the orphan scan's re-check finds no
-  node; GC deletes the objects of a blobset committed after the restore point. Nothing in Keeper tells the round that
-  Keeper was restored: the generation and the absence of the latch are as GC left them. Ending every round at the
-  restore does not help (`restore_b_idle`, also 9 states: the backup, an insert, the restore, a new round whose
-  regression check passes, its orphan scan deletes). The snapshot-position check catches only restore points behind a
-  published snapshot, and only while no commit after the restore has carried the log past it: `restore_quiet`
-  restricts the restore to such points and passes, and `mut_regression_no_snap_check` shows that the check is what
-  saves it there.
+  (`mut_regression_no_gen_check`). Since the tombstones below, that data is a blobset that was `writing` at the restore point,
+  so these mutants need dead owners (`restore_a_zombie`).
+- A restore point after it (`restore_b`, `restore_b_idle`) passes `GC-FENCE` and the regression checks: Keeper and the meta
+  store agree there by construction. The snapshot-position check catches only restore points behind a published snapshot, and
+  only while no commit after the restore has carried the log past it (`restore_quiet`, `mut_regression_no_snap_check`). Until
+  `P1.16` the orphan scan then deleted the objects of the blobsets that Keeper forgot. `mut_orphan_no_tombstone` and
+  `mut_orphan_no_tombstone_idle` are that scan: the backup, an insert, the restore, the scan finds no node and deletes.
+- Since `P1.16` GC writes a tombstone of a blobset to the meta store before it removes the node (`TombWrite` in `GCDestroy`), and the
+  scan deletes only what has one. The restore does not undo the tombstone, and a blobset that GC never ended has none, so the
+  scan latches GC (`w_restore_lost_blobset`). It still deletes the objects of zombies, also after a restore
+  (`w_orphan_deleted`, `w_restore_orphan_deleted`). Without a restore it never latches for this reason
+  (`InvLostOnlyAfterRestore`, in every configuration), provided that the tombstone is written before the node is removed
+  (`mut_tombstone_after_remove`). A commit pays nothing for this. A tombstone that expired (`tombstone_lifetime`, not modelled) is the
+  same as one that was never written: the scan latches, and deletes nothing.
+- Open item (`restore_b_open`): a blobset that was `writing` at the restore point, and that the lost history committed, is `writing`
+  again. GC declares its owner dead, abandons it, and deletes its objects. `restore_b_zombie`, with dead owners and
+  zombie writers, passes with every other restore point (`kNoOpen`). Keeper and the meta store look the same as after an attempt that
+  failed, so only a record of the commit outside Keeper, written before the commit is acknowledged, would tell them apart.
+  The runbook rule closes it (`restore_latched_zombie`), and `mut_fence_ignores_latch` shows that this needs the latch.
 - With the runbook rule (`P6.3`: stop GC, create `R/gc/latch` in the restored Keeper before GC starts again;
   `restore_latched`), every GC write fails `GC-FENCE`, also when the restore point lies inside a round
   (`w_backup_in_round_latched`), and nothing written after the restore point is deleted. `mut_fence_ignores_latch`
   shows that the latch in `GC-FENCE` is what stops a round in progress.
 
-So under adversary 5 the protocol keeps the data written after the restore point recoverable only with the runbook
-rule, or with a defence of `P1.16` that detects the restore without it. No check that compares Keeper with the meta
-store can detect a restore point after the meta store's last write: the two agree there by construction. Only the
-object storage knows more (the journals of the lost blobsets), which is where the candidate defence of specification
-section 14 looks (a stricter threshold for journal objects without a blobset node, which normally only zombie
-writers produce). The model deletes an orphan at once; the protocol waits for `orphan_grace` (24 hours by default) and
+So under adversary 5 the protocol keeps the data written after the restore point recoverable without the runbook rule, except for
+the open item, which needs the rule. The model deletes an orphan at once; the protocol waits for `orphan_grace` (24 hours by default) and
 latches when the orphans exceed `orphan_max_fraction`, which narrows the window without closing it.
 
 ## The restore commit and in-place backups
@@ -1169,6 +1170,8 @@ Garbage collection, operations, and readers:
 | Write | Code | Model | Configurations |
 |-------|------|-------|----------------|
 | `M-GC-GENERATION`, `M-GC-CLOCK` | `GarbageCollector::bumpGeneration`, `readClock` | `GCRoundStart` | `gc_failover`, `restore_*` |
+| `M-GC-LATCH` | `GarbageCollector::latch`, from `checkRegression`, `useStorage`, `recordGeneration`, `recheckOrphans` and `OrphanScanner` | `GCRoundStart`, `GCOrphanCheck` (`LatchOps`) | `restore_*` |
+| `M-GC-ORPHAN-RECHECK` | `GarbageCollector::recheckOrphans` | `GCOrphanList`, `GCOrphanCheck`, `GCOrphanDelete` | `gc_zombie`, `restore_*` |
 | `M-GC-COLLECT-PART` | `GarbageCollector::collectPart` | `GCCollect` | `gc_*` |
 | `M-GC-DELETE` | `deleteUnreferencedBlobset` | `GCDelete` | `gc_*` |
 | `M-GC-REMOVE-BLOBSET` | `deleteBlobsetObjectsAndNode` | `GCDestroy` | `gc_*` |
@@ -1229,11 +1232,25 @@ position); the fence, then the removals. Four differences need no change of the 
   entry is left (`ZNOTEMPTY`); then it applies that entry and publishes again. An entry is deleted only after a snapshot at or after
   it was published, so a purge that stops in between leaves each part in the snapshot, in the log, or under `T/parts`.
 
-Three writes have a `CatalogWriteId` but no code yet. The model has them:
+The writes of the orphan scan and of the regression checks (`P1.16`) were compared with these actions on 2026-12-25. The operation lists
+are the same: the leader's candidate, then `create` of the latch; `GC-FENCE`, then `check-absent` of the node of each candidate. A round
+that fails a check, or finds a blobset without a node and without a tombstone, creates the latch and ends. The mutants are
+`mut_regression_*` for the regression checks, `mut_orphan_*` and `mut_tombstone_after_remove` for the scan. These differences need no
+change of the model:
+
+- `GCRoundStart` is one step. In the code the checks, `M-GC-GENERATION`, the write of the meta store's generation and `M-GC-CLOCK` follow
+  one another. A restore in between is a restore inside a round, which `GC-FENCE` or the tombstone stops.
+- `GCOrphanList` lists everything at once. The code lists pages, and calls `sync` after each page and before it reads the nodes of
+  that page, which is what `mut_orphan_check_before_list` breaks.
+- The code waits for `orphan_grace`, and latches GC when there are too many candidates. Both only make GC delete later or less.
+- A `check-absent` that fails latches GC in the code. The node of a blobset never comes back without a restore of Keeper.
+- Also in the code only: the snapshots of a purged table, with a tombstone of the table; objects that no journal of this catalog root
+  names are counted and kept; tombstones expire, after which the scan latches GC instead of deleting.
+
+One write has a `CatalogWriteId` but no code yet. The model has it:
 
 | Write | Model | Plan item |
 |-------|-------|-----------|
-| `M-GC-LATCH`, `M-GC-ORPHAN-RECHECK` | `GCRoundStart` (`LatchOps`); `GCOrphanList`, `GCOrphanCheck`, `GCOrphanDelete` | `P1.16` |
 | `M-DEDUP-CLEANUP` | `GCDedupCleanup` | `P1.10` |
 
 Three requests have no `CatalogWriteId`, because they are not part of a write of the specification: a leader removes its own
@@ -1269,7 +1286,7 @@ added). Each is modelled, in the configurations named:
 | 2 | stale Keeper reads on followers | reads of the log without `sync` are a lagging applied state; the reads that the specification makes after `sync` are exact (K9) | every configuration |
 | 3 | a zombie writer that continues after abandonment | `zombie` | `gc_zombie`, `gc_intent`, `node`, `op_copy`, `assign`, `assign_drop`, `assign_empty` |
 | 4 | a Keeper session loss during a `multi` whose outcome is unknown | `ConnLoss` and the late application of lost requests (K12); part 3 also loses candidate creates, heartbeats, and claims | every configuration with lost responses |
-| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kLatch` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_quiet`, `restore_latched` |
+| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_b_zombie`, `restore_b_open` (open item), `restore_quiet`, `restore_latched`, and `restore_a_zombie`, `restore_quiet_zombie`, `restore_latched_zombie` |
 | 6 | a node restart during an attempt | `node` (`Lim.rst`) | `node` |
 | 7 | a GC round that listed `readers/*` before a reader registered | `M-HORIZON-ADVANCE` and `M-TRUNCATE` list and write in different steps | `reader`, `reader_loss`, `trunc`, `readers2`, `live_stale` |
 | 8 | a zombie owner of a multi-step operation | `opZombie` | `op_attach`, `backup`, `op_cross`, `op_copy` |
@@ -1311,7 +1328,7 @@ are two configurations because one with both passed 2 million distinct states wi
 | Item | Where |
 |------|-------|
 | whether operation pins must hold back log truncation | answered by `P0.3`: no (see above) |
-| a Keeper restore inside a GC round | answered by `P0.4`: safe only with the runbook rule or a defence of `P1.16` (see above) |
+| a Keeper restore inside a GC round | answered by `P0.4`; safe without the runbook rule since `P1.16` (tombstones), except for a blobset that was `writing` at the restore point (see above) |
 | the data versions of merges that apply patch parts, the version check of `M-ASSIGN`, and planning at the tip after the listing | answered by `P2.9`: all of them are needed (see "Planning in steps") |
 | the `int32` `cversion` wrap | `P0.6`; the model does not read `cversion`, as the protocol does not (K-list of section 2) |
 | `TRY_REMOVE` behaviour | `P0.6` confirmed K8; `KeeperMulti.tla` implements it, and the mutant `mut_gc_delete_try_remove` shows why `M-GC-DELETE` must not use it |
