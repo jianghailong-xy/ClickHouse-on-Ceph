@@ -110,7 +110,8 @@ do
     q "SYSTEM ENABLE FAILPOINT scmt_gc_snapshot_every_commit"
     snapshot
     q "SELECT snapshot_root LIKE 'snapshots/${uuid}/%/root.bin' $catalog"
-    [ -d "$disk_path" ] && find "$disk_path" -type f -path "*snapshots/${uuid}*" -printf '%f\n' | sort | sed 's/^patch.*/patch/'
+    # The dropped partition 3 has an object only while its parts are not collected.
+    [ -d "$disk_path" ] && find "$disk_path" -type f -path "*snapshots/${uuid}*" -printf '%f\n' | sort | sed 's/^patch.*/patch/' | grep -vx 3
     attach_again
     q "SELECT p, count(), sum(k), sum(v), sum(w) FROM scmt_snap GROUP BY p ORDER BY p"
     q "SELECT command, is_done, is_killed FROM system.mutations WHERE database = currentDatabase() AND table = 'scmt_snap' ORDER BY mutation_id"
