@@ -1816,7 +1816,7 @@ Status and evidence of each: plan section 7, "Decision record".
   do instead (section 5.14). No protocol, model, or catalog write changed.
 - **Transient failures.** A retryable failure to load a restored part (network, timeout, memory) was reported as a broken
   part when the setting was on. It now keeps its own error. Failpoint `scmt_restore_load_part_network_error`.
-- **Verification.** `06357_scmt_restore_broken_part`.
+- **Verification.** `06360_scmt_restore_broken_part`.
 
 ### Decision: one Keeper cluster per server (2026-12-24, follow-up of `P5.4`)
 
