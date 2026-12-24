@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest, no-replicated-database
+# Tags: no-fasttest, no-parallel, no-replicated-database
 # no-fasttest: needs Keeper.
+# no-parallel: the style check requires it for every `SYSTEM DROP`; this one removes a replica of the test's own database.
 # no-replicated-database: creates `Replicated` databases by itself.
 #
 # P1.19: the last replica of a `Replicated` database is removed while the database is detached, and the database is
