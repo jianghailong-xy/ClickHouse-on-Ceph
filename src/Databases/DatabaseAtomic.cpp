@@ -14,6 +14,7 @@
 #include <Interpreters/ExternalDictionariesLoader.h>
 #include <Interpreters/Context.h>
 #include <Storages/StorageMaterializedView.h>
+#include <Storages/StorageTableProxy.h>
 #include <Storages/StorageTimeSeries.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
@@ -348,19 +349,65 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     if (inside_database && table_name == to_table_name)
         return;
 
+    /// Keeps the node alive until the mutexes are released: its start and its destruction do more than one Keeper request.
+    std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
+
+    /// A table of a database with `lazy_load_tables` that is not loaded yet. Not the stand-in for a table whose definition
+    /// is not known on the node: that one is created with the name that it has by then, and does not have to be loaded.
+    auto is_deferred_shared_catalog_table = [](const StoragePtr & table_)
+    {
+        const auto * stand_in = dynamic_cast<const StorageTableProxy *>(table_.get());
+        return stand_in && !stand_in->getLoadedTable() && isSharedCatalogTable(table_)
+            && !dynamic_cast<const StorageSharedCatalogTableStub *>(stand_in);
+    };
+
+    /// A `SharedCatalogMergeTree` table that moves to another database is loaded before its owner in the catalog moves
+    /// (see `move_attachment`): a table registers its owner when it is loaded, from the database in its definition. Loaded
+    /// after the move, it would register the source database again, and its catalog would outlive the last `DROP TABLE`.
+    /// Loading a table can resolve other tables of the database, which needs its mutex, so it is done here. Other tables
+    /// are not loaded.
+    auto load_shared_catalog_table = [&](DatabaseAtomic & db, const String & table_name_)
+    {
+        const auto table_ = db.tryGetTable(table_name_, local_context);
+        if (!isSharedCatalogTable(table_))
+            return;
+        catalog_node = SharedCatalog::CatalogNode::get(local_context);
+        if (is_deferred_shared_catalog_table(table_))
+            resolveStorageProxyLoading(table_);
+    };
+    auto has_deferred_shared_catalog_table = [&](const DatabaseAtomic & db, const String & table_name_) TSA_REQUIRES(db.mutex)
+    {
+        const auto it = db.tables.find(table_name_);
+        return it != db.tables.end() && is_deferred_shared_catalog_table(it->second);
+    };
+
     std::unique_lock<std::mutex> db_lock;
     std::unique_lock<std::mutex> other_db_lock;
     if (inside_database)
         db_lock = std::unique_lock{mutex};
-    else if (this < &other_db)
+    while (!inside_database)
     {
-        db_lock = std::unique_lock{mutex};
-        other_db_lock = std::unique_lock{other_db.mutex};
-    }
-    else
-    {
-        other_db_lock = std::unique_lock{other_db.mutex};
-        db_lock = std::unique_lock{mutex};
+        load_shared_catalog_table(*this, table_name);
+        if (exchange)
+            load_shared_catalog_table(other_db, to_table_name);
+
+        if (this < &other_db)
+        {
+            db_lock = std::unique_lock{mutex};
+            other_db_lock = std::unique_lock{other_db.mutex};
+        }
+        else
+        {
+            other_db_lock = std::unique_lock{other_db.mutex};
+            db_lock = std::unique_lock{mutex};
+        }
+
+        /// The names can refer to other tables than the loaded ones only if the caller does not hold the DDL guards of them.
+        if (!has_deferred_shared_catalog_table(*this, table_name)
+            && !(exchange && has_deferred_shared_catalog_table(other_db, to_table_name)))
+            break;
+        db_lock.unlock();
+        other_db_lock.unlock();
     }
 
     if (!exchange)
@@ -404,7 +451,6 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     SCOPE_EXIT_SAFE({
         if (completed || rollbacks.empty())
             return;
-        const auto catalog_node = SharedCatalog::CatalogNode::get(local_context);
         auto get_zookeeper = SharedCatalog::makeCatalogZooKeeperGetter(catalog_node, local_context, "DatabaseAtomic::renameTable rollback", log);
         const size_t max_retries = local_context->getSettingsRef()[Setting::insert_keeper_max_retries];
         for (const auto & rollback : rollbacks)
@@ -417,10 +463,11 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
 
     auto move_attachment = [&](const StoragePtr & moved_table, IDatabase & from_database, IDatabase & destination_database)
     {
-        if (!isSharedCatalogTable(moved_table))
+        /// The owner is the database: it stays the same inside of it.
+        if (inside_database || !isSharedCatalogTable(moved_table))
             return;
         const auto table_uuid = moved_table->getStorageID().uuid;
-        const auto catalog_node = SharedCatalog::CatalogNode::get(local_context);
+        catalog_node = SharedCatalog::CatalogNode::get(local_context);
         catalog_node->checkNotZombie();
         const auto from_owner = SharedCatalog::CatalogAttachments::databaseOwner(from_database);
         const auto to_owner = SharedCatalog::CatalogAttachments::databaseOwner(destination_database);
@@ -432,6 +479,14 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     };
 
     /// Move the persistent attachments before the metadata, so a failed move does not commit a table under the wrong owner.
+    ///
+    /// These are Keeper requests under the mutexes of the databases, as the commit of the metadata transaction of a
+    /// `Replicated` database below. They stay here, because the owner may move only after every check that can refuse the
+    /// rename, and the checks hold only under the mutexes: moved before that, the owner of a table that stays where it is
+    /// would be wrong until the rollback, or for good if the server stops. They cannot wait for the mutexes: nothing that a
+    /// request needs resolves a table, and the tables are loaded above. If Keeper is not available, other queries of the
+    /// databases wait until the retries (`insert_keeper_max_retries`) end. Only a `SharedCatalogMergeTree` table that moves
+    /// to another database pays for that.
     move_attachment(table, *this, other_db);
     if (exchange)
         move_attachment(other_table, other_db, *this);
@@ -449,6 +504,9 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
         db_disk->renameExchange(old_metadata_path, new_metadata_path);
     else
         db_disk->moveFile(old_metadata_path, new_metadata_path);
+
+    /// The tables are in their new databases from here on, so the owners must not be moved back, whatever fails below.
+    completed = true;
 
     /// After metadata was successfully moved, the following methods should not throw (if they do, it's a logical error)
     table_data_path = detach(*this, table_name, table->storesDataOnDisk());
@@ -478,7 +536,6 @@ void DatabaseAtomic::renameTable(ContextPtr local_context, const String & table_
     create_symlink(other_db, table_data_path, table);
     if (exchange)
         create_symlink(*this, other_table_data_path, other_table);
-    completed = true;
 }
 
 void DatabaseAtomic::commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
@@ -729,13 +786,15 @@ void DatabaseAtomic::tryCreateSymlink(const StoragePtr & table, bool if_data_pat
     if (!db_disk->isSymlinkSupported())
         return;
 
-    if (table->getDataPaths().empty())
-        return;
-
-    const auto table_data_path = pathFromString(table->getDataPaths().front()).lexically_normal();
-
     try
     {
+        /// Loads a table that is not loaded yet (`lazy_load_tables`), which can fail. A symlink is not worth an error: the
+        /// caller has already committed the table, and a query that needs the table reports why it cannot be loaded.
+        const auto data_paths = table->getDataPaths();
+        if (data_paths.empty())
+            return;
+
+        const auto table_data_path = pathFromString(data_paths.front()).lexically_normal();
         String table_name = table->getStorageID().getTableName();
 
         if (!table->storesDataOnDisk())
