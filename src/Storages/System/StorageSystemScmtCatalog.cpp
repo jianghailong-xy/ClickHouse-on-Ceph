@@ -32,13 +32,13 @@ namespace
 std::optional<UInt64> logEntriesFrom(
     zkutil::ZooKeeper & zookeeper,
     const SharedCatalog::CatalogTablePaths & paths,
-    UInt64 next,
-    const std::optional<SharedCatalog::CatalogSnapshotPointer> & snapshot)
+    UInt64 next)
 {
-    if (!zookeeper.exists(paths.log()))
+    String snapshot;
+    if (!zookeeper.exists(paths.log()) || !zookeeper.tryGet(paths.snapshot(), snapshot))
         return std::nullopt;
-    /// The position itself is the end of a group that the snapshot has: the entries of a truncated applier start after it.
-    const UInt64 start = snapshot ? std::max(next, snapshot->truncated_below) : next;
+    /// The pointer in Keeper, not that of the applier, which does not know of a truncation while it lags.
+    const UInt64 start = std::max(next, SharedCatalog::CatalogSnapshotPointer::parse(snapshot).truncated_below);
     const auto has = [&](UInt64 count) { return count == 0 || zookeeper.exists(paths.logEntry(start + count - 1)); };
     UInt64 present = 0;
     UInt64 absent = 1;
@@ -130,7 +130,7 @@ void StorageSystemScmtCatalog::fillData(MutableColumns & res_columns, ContextPtr
             /// The lag is the only field that needs Keeper.
             if (!zookeeper)
                 zookeeper = context->getZooKeeper();
-            const auto lag = logEntriesFrom(*zookeeper, paths, tailer->nextExpectedSequence(), tailer->latestSnapshot());
+            const auto lag = logEntriesFrom(*zookeeper, paths, tailer->nextExpectedSequence());
 
             const auto status = tailer->status();
             const auto snapshot = tailer->latestSnapshot();

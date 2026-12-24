@@ -10,6 +10,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
     extern const int CORRUPTED_DATA;
     extern const int FILE_ALREADY_EXISTS;
     extern const int FILE_DOESNT_EXIST;
@@ -597,6 +598,48 @@ TEST(CatalogSnapshotGc, CopiesThatApplyMuchLaterChangeNothing)
         Coordination::Responses responses;
         EXPECT_EQ(env.zk->tryMulti(copy, responses), Coordination::Error::ZBADVERSION);
         EXPECT_EQ(env.pointer(), pointer);
+    }
+}
+
+/// A leader that loses its candidate right before a write (protocol section 8.2): `GC-FENCE` leads each of the three writes.
+TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
+{
+    for (size_t lost_before = 0; lost_before < 3; ++lost_before)
+    {
+        SCOPED_TRACE(lost_before);
+        SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
+        for (const auto * seed : {"p1", "p2"})
+            env.add(seed);
+
+        auto [observer, control] = env.harness.newSession();
+        const String candidates = env.root + "/leaders/gc";
+        size_t writes = 0;
+        env.harness.writer_control->on_multi = [&, session = observer](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+        {
+            const bool of_snapshot = std::ranges::any_of(requests, [&](const auto & request)
+            {
+                const auto path = request->getPath();
+                return path == env.paths.snapshot() || path.starts_with(env.paths.log() + "/");
+            });
+            if (of_snapshot && writes++ == lost_before)
+                for (const auto & candidate : session->getChildren(candidates))
+                    session->remove(candidates + "/" + candidate);
+            return std::nullopt;
+        };
+        EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+        env.harness.writer_control->on_multi = {};
+        ASSERT_EQ(writes, lost_before + 1);
+
+        /// The writes before the loss are there, and nothing after it.
+        EXPECT_EQ(env.pointer().position, lost_before > 0 ? 4u : 0u);
+        EXPECT_EQ(env.pointer().truncated_below, lost_before > 1 ? 4u : 0u);
+        EXPECT_EQ(env.entries(), (Sequences{0, 1, 2, 3, 4}));
+
+        const auto stats = env.other_gc->runRound();
+        EXPECT_TRUE(stats.leader);
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(env.entries(), (Sequences{4}));
+        EXPECT_EQ(env.published().toSnapshotData(), env.reference.toSnapshotData());
     }
 }
 
