@@ -18,8 +18,11 @@ namespace DB
 class StorageTableProxy : public StorageProxy
 {
 public:
-    StorageTableProxy(const StorageID & table_id_, std::function<StoragePtr()> get_nested_, ColumnsDescription cached_columns)
+    /// `engine_name_` is the engine in the `CREATE TABLE` query, see `getEngineName`.
+    StorageTableProxy(
+        const StorageID & table_id_, String engine_name_, std::function<StoragePtr()> get_nested_, ColumnsDescription cached_columns)
         : StorageProxy(table_id_)
+        , engine_name(std::move(engine_name_))
         , get_nested(std::move(get_nested_))
         , log(getLogger("StorageTableProxy (" + table_id_.getFullTableName() + ")"))
     {
@@ -35,6 +38,10 @@ public:
             return nested->getName();
         return "TableProxy";
     }
+
+    /// The engine of the table, also if the table is not loaded. Never loads it and takes no lock, so it can be asked
+    /// under the mutex of a database. `getName` tells users whether the table is loaded.
+    const String & getEngineName() const { return engine_name; }
 
     /// Same forwarding as `getInMemoryMetadataPtr` below, for the same reason: the proxy's own
     /// metadata is seeded from the `CREATE TABLE` query and never carries a unique key.
@@ -282,8 +289,9 @@ public:
 
 protected:
     /// For a stand-in that does not know the columns of the table yet, and creates the real storage itself.
-    explicit StorageTableProxy(const StorageID & table_id_)
+    StorageTableProxy(const StorageID & table_id_, String engine_name_)
         : StorageProxy(table_id_)
+        , engine_name(std::move(engine_name_))
         , log(getLogger("StorageTableProxy (" + table_id_.getFullTableName() + ")"))
     {
     }
@@ -301,6 +309,7 @@ protected:
     }
 
 private:
+    const String engine_name;
     mutable std::recursive_mutex nested_mutex; /// Guards both `get_nested` and `nested`.
     mutable std::function<StoragePtr()> get_nested; /// Factory that creates the real storage. Cleared after first use.
     mutable StoragePtr nested; /// The materialized real storage, set on first access.
