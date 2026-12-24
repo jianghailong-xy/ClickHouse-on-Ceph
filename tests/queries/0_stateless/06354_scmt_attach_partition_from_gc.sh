@@ -49,6 +49,12 @@ function q()
     $CLICKHOUSE_CLIENT $SETTINGS -q "$1"
 }
 
+# A statement that failed before the failpoint never pauses at it.
+function wait_pause()
+{
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $1 PAUSE" || echo "$1 is not reached"
+}
+
 function gc()
 {
     # A server that restarted moments ago is not the GC leader until the session of its previous process expires.
@@ -127,7 +133,7 @@ for failpoint in $pauses; do
 done
 q "ALTER TABLE dst ATTACH PARTITION 0 FROM src" &
 for failpoint in $pauses; do
-    q "SYSTEM WAIT FAILPOINT ${failpoint} PAUSE"
+    wait_pause "${failpoint}"
     if [ "$failpoint" == scmt_op_after_pin ]; then
         q "INSERT INTO src VALUES (0, 1, '')"
     else
@@ -177,7 +183,7 @@ for failpoint in $pauses; do
     q "CREATE TABLE dst_$i AS dst"
     q "SYSTEM ENABLE FAILPOINT ${failpoint}"
     q "ALTER TABLE dst_$i ATTACH PARTITION 0 FROM src" >"${output}_$i" 2>&1 &
-    q "SYSTEM WAIT FAILPOINT ${failpoint} PAUSE"
+    wait_pause "${failpoint}"
 done
 echo "operations: $(operations "$src_root")"
 q "SYSTEM ENABLE FAILPOINT scmt_node_heartbeat_skip"
@@ -200,7 +206,7 @@ q "CREATE TABLE dst_6 AS dst"
 q "SYSTEM ENABLE FAILPOINT scmt_attach_from_another_cluster"
 q "SYSTEM ENABLE FAILPOINT scmt_op_before_final_commit"
 q "ALTER TABLE dst_6 ATTACH PARTITION 0 FROM src" >"${output}_6" 2>&1 &
-q "SYSTEM WAIT FAILPOINT scmt_op_before_final_commit PAUSE"
+wait_pause scmt_op_before_final_commit
 echo "copy operations: $(operations "$(root_of dst_6)")"
 echo "copy operations after GC: $(wait_for "operations '$(root_of dst_6)'" 0)"
 q "SYSTEM DISABLE FAILPOINT scmt_op_before_final_commit"
@@ -223,7 +229,7 @@ echo "-- 4. the statement is killed"
 query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_killed"
 q "SYSTEM ENABLE FAILPOINT scmt_op_after_ref_batch_k"
 $CLICKHOUSE_CLIENT $SETTINGS --query_id "$query_id" -q "ALTER TABLE dst_6 ATTACH PARTITION 0 FROM src" 2>&1 | grep -o -m1 "QUERY_WAS_CANCELLED" &
-q "SYSTEM WAIT FAILPOINT scmt_op_after_ref_batch_k PAUSE"
+wait_pause scmt_op_after_ref_batch_k
 q "KILL QUERY WHERE query_id = '${query_id}' ASYNC FORMAT Null"
 q "SYSTEM DISABLE FAILPOINT scmt_op_after_ref_batch_k"
 wait

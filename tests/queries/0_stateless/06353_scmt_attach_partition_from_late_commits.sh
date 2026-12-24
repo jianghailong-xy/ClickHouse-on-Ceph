@@ -39,6 +39,12 @@ function q()
     $CLICKHOUSE_CLIENT $SETTINGS -q "$1"
 }
 
+# A statement that failed before the failpoint never pauses at it.
+function wait_pause()
+{
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $1 PAUSE" || echo "$1 is not reached"
+}
+
 function triggered()
 {
     q "SELECT enabled = 0 FROM system.fail_points WHERE name = '$1'"
@@ -103,7 +109,7 @@ function with_conflict()
 {
     q "SYSTEM ENABLE FAILPOINT scmt_op_before_final_commit"
     q "$1" 2>&1 | grep -o -m1 "ABORTED" &
-    q "SYSTEM WAIT FAILPOINT scmt_op_before_final_commit PAUSE"
+    wait_pause scmt_op_before_final_commit
     q "$2"
     q "SYSTEM DISABLE FAILPOINT scmt_op_before_final_commit"
     wait
