@@ -144,6 +144,23 @@ public:
     /// a new database is at the same path.
     bool hasReplicaInKeeper() const;
 
+    /// The catalogs of `SharedCatalogMergeTree` tables that the database may own although it has no stub of the table in
+    /// `metadata`: `{zookeeper_path}/catalogs_without_stub/{table UUID}` (design section 5.12, protocol section 11.4). The
+    /// cleanup after the last replica finds the catalogs of the database in the stubs and in these records, so one of the two
+    /// exists as long as the catalog can have the owner: the record is created before the owner is registered, and the
+    /// metadata transaction that creates or removes the stub removes or creates it. The value says why there is no stub.
+    ///
+    /// Creates the record for the initial query with the transaction `txn`, which creates or attaches the table. Throws
+    /// without a write if the query cannot commit any more.
+    void recordCatalogOfInitialQuery(const UUID & table_uuid, const ZooKeeperMetadataTransaction & txn) const;
+
+    /// Whether the initial query with the transaction `txn` can still commit, asked after `sync`: this replica exists, and no
+    /// other replica has given up waiting for the query, after which later queries could use the same table.
+    bool canCommitInitialQuery(const ZooKeeperMetadataTransaction & txn) const;
+
+    /// Removes the record of a catalog from which the owner has been removed.
+    void removeRecordOfCatalog(const UUID & table_uuid, const ZooKeeperMetadataTransaction & txn) const;
+
     void getStatus(ReplicatedStatus& response, bool with_zk_fields) const;
 
     /// Returns cluster consisting of database replicas
@@ -296,6 +313,12 @@ private:
     /// Registers the database again as an owner of the catalogs of its `SharedCatalogMergeTree` tables: the cleanup after
     /// its last replica removed it.
     void restoreSharedCatalogAttachments(const ZooKeeperPtr & zookeeper) const;
+
+    String getCatalogRecordPath(const UUID & table_uuid) const;
+    /// The UUID of the table that `statement` of the metadata creates if it is a `SharedCatalog*MergeTree` table, or `Nil`.
+    UUID getSharedCatalogTableUUID(const String & table_name, const String & statement) const;
+    /// Adds to `txn`, which removes the stub of the table, the operation that records its catalog.
+    void addOpToRecordCatalog(ZooKeeperMetadataTransaction & txn, const UUID & table_uuid, const String & reason) const;
     void reinitializeDDLWorker();
 
     static BlockIO getQueryStatus(

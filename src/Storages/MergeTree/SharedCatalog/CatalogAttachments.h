@@ -24,10 +24,11 @@ String databaseOwner(const IDatabase & database);
 /// database use the same owner. Registration is a no-op for a legacy catalog without the attachment container.
 ///
 /// `can_register` is given for a `Replicated` database, whose cleanup after its last replica can run on another node, and
-/// tells whether this replica of the database still exists. It is asked between the read of the attachment container and
-/// the write that checks its version, because the database can be in another Keeper than the catalog: if the database is
-/// removed after the answer, its cleanup changes the version of the container, whether or not it finds the owner. Throws
-/// `UNKNOWN_DATABASE`, without a write, if the answer is no.
+/// tells whether this replica of the database still exists and the query that creates the table can still commit. It is asked
+/// between the read of the attachment container and the write that checks its version, because the database can be in another
+/// Keeper than the catalog: if the database is removed after the answer, or a later query drops the table, that changes the
+/// version of the container, whether or not it finds the owner. The caller has recorded the catalog in the database before, so
+/// the cleanup knows of it. Throws `UNKNOWN_DATABASE`, without a write, if the answer is no.
 void registerAttachment(
     const ZooKeeperGetter & get_zookeeper,
     const CatalogTablePaths & paths,

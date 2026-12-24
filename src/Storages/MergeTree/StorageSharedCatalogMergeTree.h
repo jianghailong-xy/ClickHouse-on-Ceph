@@ -21,6 +21,8 @@ namespace DB
 {
 
 class DataPartStorageFromManifest;
+class ZooKeeperMetadataTransaction;
+using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
 
 namespace SharedCatalog
 {
@@ -118,6 +120,8 @@ public:
     static constexpr UInt64 ACTIVATION_RETRY_MIN_MS = 500;
     static constexpr UInt64 ACTIVATION_RETRY_MAX_MS = 10'000;
 
+    /// `initial_replicated_txn` is the metadata transaction if the initial query of a `Replicated` database creates or attaches
+    /// the table.
     StorageSharedCatalogMergeTree(
         const StorageID & table_id_,
         const String & relative_data_path_,
@@ -128,7 +132,7 @@ public:
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
         String catalog_definition_,
-        bool is_initial_replicated_query);
+        const ZooKeeperMetadataTransactionPtr & initial_replicated_txn);
 
     ~StorageSharedCatalogMergeTree() override;
 
@@ -341,8 +345,10 @@ private:
     /// if needed, which needs Keeper.
     std::shared_ptr<SharedCatalog::CatalogNode> getCatalogNodeForDdl() const;
 
-    /// Registers the logical database as a persistent attachment owner before the table serves.
-    void registerAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node);
+    /// Registers the logical database as a persistent attachment owner before the table serves. A `Replicated` database
+    /// needs the transaction of the initial query, which must be able to commit.
+    void registerAttachmentInCatalog(
+        const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ZooKeeperMetadataTransactionPtr & initial_replicated_txn = nullptr);
 
     /// The same for a table that its database already has. In a `Replicated` database, the query that created or attached
     /// the table registered the owner, and this only checks that it is still there (protocol section 11.4): a server

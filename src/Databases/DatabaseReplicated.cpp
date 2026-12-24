@@ -168,6 +168,14 @@ namespace FailPoints
 static constexpr const char * REPLICATED_DATABASE_MARK = "DatabaseReplicated";
 static constexpr const char * DROPPED_MARK = "DROPPED";
 static constexpr const char * TOMBSTONE_PREFIX = "tombstone-";
+/// See `DatabaseReplicated::recordCatalogOfInitialQuery`. The values of the records:
+static constexpr const char * CATALOGS_WITHOUT_STUB = "catalogs_without_stub";
+/// a query creates or attaches the table and has not committed it yet, or has failed;
+static constexpr const char * CATALOG_OF_UNCOMMITTED_TABLE = "uncommitted";
+/// the table is detached `PERMANENTLY` and can be attached again;
+static constexpr const char * CATALOG_OF_DETACHED_TABLE = "detached";
+/// `CREATE OR REPLACE` has replaced the table and has not dropped it yet, or has failed to.
+static constexpr const char * CATALOG_OF_REPLACED_TABLE = "replaced";
 static constexpr const char * FIRST_REPLICA_DATABASE_NAME = "first_replica_database_name";
 
 ZooKeeperPtr DatabaseReplicated::getZooKeeper() const
@@ -1351,6 +1359,21 @@ void DatabaseReplicated::restoreDatabaseNodesInKeeper(const ZooKeeperPtr & zooke
 
         tables_metadata_digest = digest;
     }
+
+    /// `metadata` has no stubs of the tables that are detached `PERMANENTLY`.
+    bool has_catalog_records = false;
+    for (auto detached_it = getDetachedTablesIterator(local_context, {}, /*skip_not_loaded=*/false); detached_it->isValid(); detached_it->next())
+    {
+        if (!detached_it->isPermanently())
+            continue;
+        const UUID table_uuid = getSharedCatalogTableUUID(detached_it->table(), readMetadataFile(detached_it->table()));
+        if (table_uuid == UUIDHelpers::Nil)
+            continue;
+        if (!std::exchange(has_catalog_records, true))
+            add_ops({zkutil::makeCreateRequest(zookeeper_path + "/" + CATALOGS_WITHOUT_STUB, "", zkutil::CreateMode::Persistent)});
+        add_ops({zkutil::makeCreateRequest(getCatalogRecordPath(table_uuid), CATALOG_OF_DETACHED_TABLE, zkutil::CreateMode::Persistent)});
+    }
+
     Coordination::Responses responses;
     auto code = zookeeper->tryMulti(ops, responses);
 
@@ -2651,7 +2674,7 @@ ASTPtr DatabaseReplicated::parseQueryFromMetadataOnDisk(const String & table_nam
     return parseQueryFromMetadata(getContext(), getDatabaseName(), table_name, query, description);
 }
 
-/// The UUIDs of the `SharedCatalogMergeTree` tables that the database has in Keeper.
+/// The UUIDs of the `SharedCatalogMergeTree` tables that the database has in Keeper: those with a stub.
 static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsInKeeper(
     ContextPtr context,
     const String & database_name,
@@ -2673,6 +2696,23 @@ static VectorWithMemoryTracking<UUID> sharedCatalogTableUUIDsInKeeper(
         const auto & create = query->as<const ASTCreateQuery &>();
         if (SharedCatalog::TableDefinition::isSharedCatalogTable(create))
             table_uuids.push_back(create.uuid);
+    }
+    return table_uuids;
+}
+
+/// The UUIDs of the tables whose catalogs are recorded in `catalogs_without_stub`: all, or those with the value `reason`.
+static VectorWithMemoryTracking<UUID> catalogsWithoutStubInKeeper(
+    const String & database_zookeeper_path, const ZooKeeperPtr & current_zookeeper, std::optional<std::string_view> reason = {})
+{
+    VectorWithMemoryTracking<UUID> table_uuids;
+    const String records_path = database_zookeeper_path + "/" + CATALOGS_WITHOUT_STUB;
+    Strings names;
+    current_zookeeper->tryGetChildren(records_path, names);
+    for (const auto & name : names)
+    {
+        String value;
+        if (!reason || (current_zookeeper->tryGet(records_path + "/" + name, value) && value == *reason))
+            table_uuids.push_back(parseFromString<UUID>(name));
     }
     return table_uuids;
 }
@@ -2798,7 +2838,13 @@ static bool dropSharedCatalogTablesOfLastReplica(
 {
     /// Another cleanup may have finished before this read, and then these are the tables of a new database. The tombstone is
     /// gone in that case, and nothing is written.
-    const auto table_uuids = sharedCatalogTableUUIDsInKeeper(context, database_name, database_zookeeper_path, current_zookeeper);
+    ///
+    /// The stubs and the records do not change between the two reads: both are written only together with a check of a
+    /// replica of the database, and the last one is gone.
+    auto table_uuids = sharedCatalogTableUUIDsInKeeper(context, database_name, database_zookeeper_path, current_zookeeper);
+    for (const auto & table_uuid : catalogsWithoutStubInKeeper(database_zookeeper_path, current_zookeeper))
+        if (std::ranges::find(table_uuids, table_uuid) == table_uuids.end())
+            table_uuids.push_back(table_uuid);
     FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_tombstone_cleanup);
     if (table_uuids.empty())
         return true;
@@ -2956,9 +3002,89 @@ bool DatabaseReplicated::hasReplicaInKeeper() const
     return current_zookeeper->tryGet(replica_path, host_id) && host_id != DROPPED_MARK && host_id.ends_with(":" + toString(db_uuid));
 }
 
+String DatabaseReplicated::getCatalogRecordPath(const UUID & table_uuid) const
+{
+    return zookeeper_path + "/" + CATALOGS_WITHOUT_STUB + "/" + toString(table_uuid);
+}
+
+UUID DatabaseReplicated::getSharedCatalogTableUUID(const String & table_name, const String & statement) const
+{
+    /// Most tables are of other engines: do not parse them.
+    if (!statement.contains("SharedCatalog"))
+        return UUIDHelpers::Nil;
+    const auto query = parseQueryFromMetadata(getContext(), getDatabaseName(), table_name, statement, "in metadata of " + table_name);
+    const auto & create = query->as<const ASTCreateQuery &>();
+    return SharedCatalog::TableDefinition::isSharedCatalogTable(create) ? create.uuid : UUIDHelpers::Nil;
+}
+
+bool DatabaseReplicated::canCommitInitialQuery(const ZooKeeperMetadataTransaction & txn) const
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::canCommitInitialQuery");
+    const auto current_zookeeper = txn.getZooKeeper();
+    const String try_path = txn.getTaskZooKeeperPath() + "/try";
+    current_zookeeper->sync(try_path);
+    return current_zookeeper->exists(try_path) && hasReplicaInKeeper();
+}
+
+void DatabaseReplicated::recordCatalogOfInitialQuery(const UUID & table_uuid, const ZooKeeperMetadataTransaction & txn) const
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::recordCatalogOfInitialQuery");
+    const auto current_zookeeper = txn.getZooKeeper();
+    const String record_path = getCatalogRecordPath(table_uuid);
+    for (;;)
+    {
+        /// Read before the check, so that the `multi` fails if the replica is removed or marked `DROPPED` after it.
+        current_zookeeper->sync(replica_path);
+        Coordination::Stat replica_stat;
+        const bool replica_exists = current_zookeeper->exists(replica_path, &replica_stat);
+        if (!replica_exists || !canCommitInitialQuery(txn))
+            throw Exception(ErrorCodes::UNKNOWN_DATABASE,
+                "Cannot create or attach table {}: the replica {} of its database was removed from Keeper, or another replica has "
+                "cancelled the query", table_uuid, replica_path);
+        /// The table is detached, or an earlier query with the same UUID failed.
+        if (current_zookeeper->exists(record_path))
+            return;
+
+        current_zookeeper->createIfNotExists(zookeeper_path + "/" + CATALOGS_WITHOUT_STUB, "");
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeCheckRequest(replica_path, replica_stat.version));
+        ops.emplace_back(zkutil::makeCheckRequest(txn.getTaskZooKeeperPath() + "/try", -1));
+        ops.emplace_back(zkutil::makeCreateRequest(record_path, CATALOG_OF_UNCOMMITTED_TABLE, zkutil::CreateMode::Persistent));
+        Coordination::Responses responses;
+        const auto code = current_zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
+            return;
+        if (!isConcurrentChange(code))
+            throw zkutil::KeeperException::fromPath(code, record_path);
+    }
+}
+
+void DatabaseReplicated::addOpToRecordCatalog(ZooKeeperMetadataTransaction & txn, const UUID & table_uuid, const String & reason) const
+{
+    const auto current_zookeeper = txn.getZooKeeper();
+    const String record_path = getCatalogRecordPath(table_uuid);
+    /// The initial queries of a database run one after another, so nobody else creates or removes the record meanwhile.
+    if (current_zookeeper->exists(record_path))
+    {
+        txn.addOp(zkutil::makeSetRequest(record_path, reason, -1));
+        return;
+    }
+    current_zookeeper->createIfNotExists(zookeeper_path + "/" + CATALOGS_WITHOUT_STUB, "");
+    txn.addOp(zkutil::makeCreateRequest(record_path, reason, zkutil::CreateMode::Persistent));
+}
+
+void DatabaseReplicated::removeRecordOfCatalog(const UUID & table_uuid, const ZooKeeperMetadataTransaction & txn) const
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::removeRecordOfCatalog");
+    txn.getZooKeeper()->tryRemove(getCatalogRecordPath(table_uuid));
+}
+
 void DatabaseReplicated::restoreSharedCatalogAttachments(const ZooKeeperPtr & zookeeper) const
 {
-    const auto table_uuids = sharedCatalogTableUUIDsInKeeper(getContext(), getDatabaseName(), zookeeper_path, zookeeper);
+    auto table_uuids = sharedCatalogTableUUIDsInKeeper(getContext(), getDatabaseName(), zookeeper_path, zookeeper);
+    /// A table that is detached `PERMANENTLY` can be attached again, so its catalog must stay live too.
+    for (const auto & table_uuid : catalogsWithoutStubInKeeper(zookeeper_path, zookeeper, CATALOG_OF_DETACHED_TABLE))
+        table_uuids.push_back(table_uuid);
     if (table_uuids.empty())
         return;
 
@@ -3293,7 +3419,15 @@ void DatabaseReplicated::renameTable(ContextPtr local_context, const String & ta
 
         /// In case of CREATE OR REPLACE there is no statement for the temporary table in ZK, so we use the local definition
         if (txn->isCreateOrReplaceQuery())
+        {
             txn->addOp(zkutil::makeCreateRequest(metadata_zk_path_to, statement, zkutil::CreateMode::Persistent));
+            if (const UUID table_uuid = getSharedCatalogTableUUID(table_name, statement); table_uuid != UUIDHelpers::Nil)
+                txn->addOp(zkutil::makeRemoveRequest(getCatalogRecordPath(table_uuid), -1));
+            /// The replaced table loses its stub here, and the owner of its catalog only when it is dropped after this.
+            if (exchange)
+                if (const UUID table_uuid = getSharedCatalogTableUUID(to_table_name, statement_to); table_uuid != UUIDHelpers::Nil)
+                    addOpToRecordCatalog(*txn, table_uuid, CATALOG_OF_REPLACED_TABLE);
+        }
         else
             txn->addOp(zkutil::makeCreateRequest(metadata_zk_path_to, zk_statement, zkutil::CreateMode::Persistent));
     }
@@ -3346,6 +3480,8 @@ void DatabaseReplicated::commitCreateTable(const ASTCreateQuery & query, const S
         String metadata_zk_path = zookeeper_path + "/metadata/" + escapeForFileName(query.getTable());
         /// zk::multi(...) will throw if `metadata_zk_path` exists
         txn->addOp(zkutil::makeCreateRequest(metadata_zk_path, statement, zkutil::CreateMode::Persistent));
+        if (SharedCatalog::TableDefinition::isSharedCatalogTable(query))
+            txn->addOp(zkutil::makeRemoveRequest(getCatalogRecordPath(query.uuid), -1));
     }
 
     std::lock_guard lock{metadata_mutex};
@@ -3413,6 +3549,9 @@ void DatabaseReplicated::detachTablePermanently(ContextPtr local_context, const 
         /// from attached tables when recovering replica.
         String metadata_zk_path = zookeeper_path + "/metadata/" + escapeForFileName(table_name);
         txn->addOp(zkutil::makeRemoveRequest(metadata_zk_path, -1));
+        /// The table can be attached again, so the database stays an owner of its catalog.
+        if (const UUID table_uuid = getSharedCatalogTableUUID(table_name, readMetadataFile(table_name)); table_uuid != UUIDHelpers::Nil)
+            addOpToRecordCatalog(*txn, table_uuid, CATALOG_OF_DETACHED_TABLE);
     }
 
     std::lock_guard lock{metadata_mutex};
@@ -3441,6 +3580,8 @@ void DatabaseReplicated::removeDetachedPermanentlyFlag(ContextPtr local_context,
         String metadata_zk_path = zookeeper_path + "/metadata/" + escapeForFileName(table_name);
         String statement = readMetadataFile(table_name);
         txn->addOp(zkutil::makeCreateRequest(metadata_zk_path, statement, zkutil::CreateMode::Persistent));
+        if (const UUID table_uuid = getSharedCatalogTableUUID(table_name, statement); table_uuid != UUIDHelpers::Nil)
+            txn->addOp(zkutil::makeRemoveRequest(getCatalogRecordPath(table_uuid), -1));
     }
 
     std::lock_guard lock{metadata_mutex};

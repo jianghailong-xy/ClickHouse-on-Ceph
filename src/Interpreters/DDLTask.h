@@ -253,6 +253,9 @@ public:
 
     bool isExecuted() const { return state != CREATED; }
 
+    /// The commit failed. It may have been applied nevertheless: the answer can be lost.
+    bool isFailed() const { return state == FAILED; }
+
     String getDatabaseZooKeeperPath() const { return zookeeper_path; }
 
     String getTaskZooKeeperPath() const { return task_path; }

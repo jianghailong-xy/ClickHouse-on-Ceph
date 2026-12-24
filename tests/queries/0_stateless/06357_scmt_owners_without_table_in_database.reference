@@ -1,0 +1,35 @@
+-- a table is detached permanently, and the database is dropped
+tables	1	records	[]
+tables	0	records	['detached']
+detached	['replicated']	live
+5
+tables	1	records	[]
+database dropped	[]	dropped
+-- the same, and the last replica is removed while the database is detached
+replica removed	[]	dropped
+-- CREATE TABLE registers the owner, and fails before it commits the table to the database
+Injecting a failure before the commit of a metadata transaction
+tables	0	records	['uncommitted']
+CREATE failed	['replicated']	live
+database dropped	[]	dropped
+-- ATTACH TABLE of a table that is detached permanently fails
+Injecting a failure before the commit of a metadata transaction
+tables	0	records	['detached']
+database dropped	[]	dropped
+-- CREATE OR REPLACE leaves no record of the table that it replaced and dropped
+tables	1	records	[]
+replaced	[]	dropped
+new	['replicated']	live
+-- CREATE OR REPLACE fails before the commit: the database keeps the old table
+Injecting a failure before the commit of a metadata transaction
+tables	1	records	['uncommitted']
+7
+failed	['replicated']	live
+-- the answer to the commit of CREATE OR REPLACE is lost: the database has the new table, and its catalog stays live
+Injecting the loss of the answer to the commit of a metadata transaction
+tables	1	records	['replaced','uncommitted']
+replaced	['replicated']	live
+new	['replicated']	live
+database dropped	[]	dropped
+database dropped	[]	dropped
+database dropped	[]	dropped

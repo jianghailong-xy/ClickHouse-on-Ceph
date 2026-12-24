@@ -27,8 +27,10 @@
 #include <base/sort.h>
 #include <Poco/Net/NetException.h>
 #include <Common/DNSResolver.h>
+#include <Common/FailPoint.h>
 #include <Common/OpenTelemetryTraceContext.h>
 #include <Common/config_version.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/isLocalAddress.h>
 #include <Common/logger_useful.h>
@@ -40,6 +42,12 @@
 
 namespace DB
 {
+
+namespace FailPoints
+{
+    extern const char database_replicated_fail_before_metadata_commit[];
+    extern const char database_replicated_lose_answer_of_metadata_commit[];
+}
 
 namespace Setting
 {
@@ -903,7 +911,17 @@ void ZooKeeperMetadataTransaction::commit()
     if (state != CREATED)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Incorrect state ({}), it's a bug", state);
     state = FAILED;
+    if (is_initial_query)
+        fiu_do_on(FailPoints::database_replicated_fail_before_metadata_commit,
+        {
+            throw zkutil::KeeperException(Coordination::Error::ZCONNECTIONLOSS, "Injecting a failure before the commit of a metadata transaction");
+        });
     current_zookeeper->multi(ops, /* check_session_valid */ true);
+    if (is_initial_query)
+        fiu_do_on(FailPoints::database_replicated_lose_answer_of_metadata_commit,
+        {
+            throw zkutil::KeeperException(Coordination::Error::ZCONNECTIONLOSS, "Injecting the loss of the answer to the commit of a metadata transaction");
+        });
     state = COMMITTED;
 
     if (finalizer)
