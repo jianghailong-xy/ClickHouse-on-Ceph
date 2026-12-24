@@ -44,13 +44,19 @@ BOOT = '[t |-> "boot"]'
 CREATE = lambda tb: '[t |-> "create", tb |-> "%s"]' % tb
 REBAL = '[t |-> "rebalance"]'
 # db: the request that removes the last replica of the Replicated database "owner".
-def TATTACH(tb, owner, after=None, db=None):
-    return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s%s]' % (
-        tb, owner, ', after |-> "%s"' % after if after else "", ', db |-> "%s"' % db if db else "")
+def TATTACH(tb, owner, after=None, db=None, **fields):
+    return '[t |-> "tattach", tb |-> "%s", owner |-> "%s"%s%s%s]' % (
+        tb, owner, ', after |-> "%s"' % after if after else "", ', db |-> "%s"' % db if db else "",
+        "".join(', %s |-> "%s"' % f for f in fields.items()))
 DBREMOVE = lambda tb: '[t |-> "dbremove", tb |-> "%s"]' % tb
 # The cleanup of the catalog after request db removed the database; it has no DDL entry, which is older than any.
-def DBCLEAN(tb, db, owner="db"):
-    return '[t |-> "tdrop", tb |-> "%s", e |-> 0, owner |-> "%s", after |-> "%s", db |-> "%s"]' % (tb, owner, db, db)
+def DBCLEAN(tb, db, owner="db", listed=False):
+    return '[t |-> "tdrop", tb |-> "%s", e |-> 0, owner |-> "%s", after |-> "%s", db |-> "%s"%s]' % (
+        tb, owner, db, db, ", list |-> TRUE" if listed else "")
+# A step in the Keeper of the database that request db removes: "rec", "commit", "detach", "drop", "giveup" (see DbStep).
+def DB(step, tb, db, **fields):
+    return '[t |-> "db%s", tb |-> "%s", db |-> "%s"%s]' % (
+        step, tb, db, "".join(', %s |-> "%s"' % f for f in fields.items()))
 # Moves the attachment of database "owner" to database "to".
 def TMOVE(tb, owner, to, after=None):
     return '[t |-> "tmove", tb |-> "%s", owner |-> "%s", to |-> "%s"%s]' % (
@@ -486,6 +492,27 @@ cfg("attach_dbremove_undrop", ["q1"], {"cr": CREATE("t2"), "dr": AFTER("cr", TDR
                                        "rm": AFTER("ud", DBREMOVE("t2")), "c1": DBCLEAN("t2", "rm")},
     "the same with a catalog that has no other owner and is live by an UNDROP entry, which the cleanup does not undo",
     on=["gc", "purge"], tables=["t1", "t2"], invariants=ALL + ["InvRemovedDatabase"])
+cfg("db_catalogs", ["q1"], {"cr": CREATE("t2"), "r1": AFTER("cr", DB("rec", "t2", "rm")),
+                            "a1": AFTER("r1", TATTACH("t2", "db", db="rm", rec="r1")),
+                            "co": AFTER("a1", DB("commit", "t2", "rm", q="a1")),
+                            "de": AFTER("co", DB("detach", "t2", "rm")),
+                            "at": AFTER("de", DB("commit", "t2", "rm", q="a1")),
+                            "rm": AFTER("cr", DBREMOVE("t2")), "c1": DBCLEAN("t2", "rm", listed=True)},
+    "the cleanup of a removed Replicated database finds its catalogs in the Keeper of the database: a query records the "
+    "catalog, registers the owner, and commits the table or fails; DETACH TABLE PERMANENTLY; ATTACH TABLE; the last replica "
+    "is removed at any moment", on=["gc", "purge"], tables=["t1", "t2"],
+    invariants=ALL + ["InvLastOwner", "InvRemovedDatabase"])
+cfg("db_given_up", ["q1"], {"cr": CREATE("t2"), "a2": AFTER("cr", TATTACH("t2", "other")),
+                            "r1": AFTER("a2", DB("rec", "t2", "rm", **{"try": "gu"})),
+                            "a1": AFTER("r1", TATTACH("t2", "db", db="rm", rec="r1", **{"try": "gu"})),
+                            "gu": AFTER("a2", DB("giveup", "t2", "rm")),
+                            "co": AFTER("gu", DB("commit", "t2", "rm")),
+                            "d1": AFTER("co", TDROP("t2", 1, owner="db")),
+                            "ds": AFTER("d1", DB("drop", "t2", "rm")),
+                            "rm": AFTER("ds", DBREMOVE("t2")), "c1": DBCLEAN("t2", "rm", listed=True)},
+    "a query of a Replicated database goes on after another replica gave up waiting for it, while later queries commit the "
+    "same table and drop it, and the database is removed; another database keeps the catalog live", on=["gc", "purge"],
+    tables=["t1", "t2"], invariants=ALL + ["InvLastOwner", "InvRemovedDatabase"])
 cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
     "M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned "
     "and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)",
@@ -607,6 +634,15 @@ mutant3("mut_attach_no_db_check", "attach_dbremove", "ATTACH_NO_DB_CHECK", "InvR
 mutant3("mut_attach_db_check_first", "attach_dbremove", "ATTACH_DB_CHECK_FIRST", "InvRemovedDatabase",
         "a registration asks whether its database exists before it reads the version of T/attachments: the removal and "
         "the cleanup fit in between")
+mutant3("mut_register_no_record", "db_catalogs", "REGISTER_NO_RECORD", "InvRemovedDatabase",
+        "a query registers the owner without a record of the catalog: if it fails, the cleanup does not find the catalog")
+mutant3("mut_detach_no_record", "db_catalogs", "DETACH_NO_RECORD", "InvRemovedDatabase",
+        "DETACH TABLE PERMANENTLY removes the stub without a record: the cleanup does not find the catalog")
+mutant3("mut_cleanup_stubs_only", "db_catalogs", "CLEANUP_STUBS_ONLY", "InvRemovedDatabase",
+        "the cleanup reads only the stubs, not the records")
+mutant3("mut_attach_no_try_check", "db_given_up", "ATTACH_NO_TRY_CHECK", "InvRemovedDatabase",
+        "a registration does not ask whether another replica gave up waiting for its query: it registers the owner after a "
+        "later query dropped the table and its stub")
 mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "InvLifecycle",
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
@@ -691,6 +727,10 @@ witness("w_move_refused", "attach_move", "WitMoveRefused", "the drop by the sour
 witness("w_move_over", "attach_move", "WitMoveOver", "the attachment moves to a database that is registered already")
 witness("w_attach_db_removed", "attach_dbremove", "WitAttachDbRemoved",
         "a registration fails on the version that the cleanup changed, and finds the database removed")
+witness("w_clean_uncommitted", "db_catalogs", "WitCleanUncommitted", "the cleanup drops the catalog of a failed query")
+witness("w_clean_detached", "db_catalogs", "WitCleanDetached", "the cleanup drops the catalog of a detached table")
+witness("w_attach_given_up", "db_given_up", "WitAttachGivenUp",
+        "a registration fails on the version that a later drop changed, and finds that its query was given up")
 witness("w_purge_shared", "purge_shared", "WitPurgeShared", "a blobset shared with another table survives the purge")
 witness("w_pin_purged", "purge_shared", "WitPinPurged", "M-OP-PIN fails on the log check of a table being purged")
 witness("w_dedup_cleaned", "dedup_cleanup", "WitDedupCleaned", "the same data is inserted again after its hash is gone")

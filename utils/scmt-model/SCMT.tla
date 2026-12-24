@@ -1029,8 +1029,44 @@ WorkerRelease(c) ==
 \* flight fails and asks again.  DROP_ABSENT_NO_VERSION writes nothing for an
 \* absent owner of a catalog that stays live; ATTACH_NO_DB_CHECK does not ask;
 \* ATTACH_DB_CHECK_FIRST asks before it reads the version.
+\*
+\* The cleanup finds the catalogs of the database in the Keeper of the database:
+\* in the stubs of its tables, <<"stub", T>>, and in the records of catalogs
+\* without a stub, <<"rec", T>> (a cleanup with field list; one without knows the
+\* catalog anyway).  Each step on them is one multi there, which also checks the
+\* last replica: "dbrec" records the catalog before a query registers the owner
+\* (field rec of the registration names it), "dbcommit" commits the query (field
+\* q: its registration), or it fails for any reason, "dbdetach" is DETACH TABLE
+\* PERMANENTLY, "dbdrop" the commit of a DROP TABLE, after its tdrop.  Field try
+\* of a request of a query names the moment in which another replica gives up
+\* waiting for the query; later queries run after it.  REGISTER_NO_RECORD,
+\* DETACH_NO_RECORD: no record; CLEANUP_STUBS_ONLY: the cleanup reads only the
+\* stubs; ATTACH_NO_TRY_CHECK: a registration does not ask whether the query
+\* was given up.
 DbRemoved(c) == cl[W[c].db].ph = "done"
+GivenUp(c) == "try" \in DOMAIN W[c] /\ cl[W[c].try].ph = "done"
 IsDbCleanup(c) == W[c].t = "tdrop" /\ "db" \in DOMAIN W[c]
+CatalogListed(T) == <<"stub", T>> \in DOMAIN zk \/ (<<"rec", T>> \in DOMAIN zk /\ "CLEANUP_STUBS_ONLY" \notin Bugs)
+DbStep(c) ==
+    LET T == TB(c)
+        t == W[c].t
+        stub == <<"stub", T>>
+        rec == <<"rec", T>>
+        to(new) == zk' = [n \in (DOMAIN zk \ {stub, rec}) \cup new |->
+                              IF n \in DOMAIN zk THEN zk[n] ELSE [v |-> 0, d |-> "", cz |-> 0]]
+        possible == /\ ~DbRemoved(c) /\ ~GivenUp(c)
+                    /\ t = "dbcommit" /\ "q" \in DOMAIN W[c] => cl[W[c].q].out = "applied"
+                    /\ t \in {"dbdetach", "dbdrop"} => stub \in DOMAIN zk
+        finish(out) == cl' = [cl EXCEPT ![c] = Done(C0(c), out)]
+    IN /\ UNCHANGED <<log, st, net, lost>>
+       /\ \/ ~possible /\ finish("refused") /\ UNCHANGED zk
+          \/ t = "dbcommit" /\ possible /\ finish("failed") /\ UNCHANGED zk
+          \/ /\ possible
+             /\ finish("applied")
+             /\ CASE t = "dbrec" -> to(({stub} \cap DOMAIN zk) \cup (IF "REGISTER_NO_RECORD" \in Bugs THEN {} ELSE {rec}))
+                  [] t = "dbcommit" -> to({stub})
+                  [] t = "dbdetach" -> to(IF "DETACH_NO_RECORD" \in Bugs THEN {} ELSE {rec})
+                  [] t = "dbdrop" -> to({rec} \cap DOMAIN zk)
 AttachmentContainer(T) == <<"attachments", T>>
 AttachmentNode(T, o) == <<"attachment", T, o>>
 AttachmentOwners(T) == {n[3] : n \in {m \in DOMAIN zk : m[1] = "attachment" /\ m[2] = T}}
@@ -1063,7 +1099,9 @@ AttachDbCheck(c) ==
     /\ LET C == cl[c]
            T == TB(c)
            first == "ATTACH_DB_CHECK_FIRST" \in Bugs
-       IN IF ~first /\ "ATTACH_NO_DB_CHECK" \notin Bugs /\ DbRemoved(c)
+           gone == \/ "ATTACH_NO_DB_CHECK" \notin Bugs /\ DbRemoved(c)
+                   \/ "ATTACH_NO_TRY_CHECK" \notin Bugs /\ GivenUp(c)
+       IN IF ~first /\ gone
           THEN SetC(c, Done(C, "refused"))
           ELSE IF first /\ DropSt(T) \in {"dropped", "purging"} THEN SetC(c, Done(C, "refused"))
           ELSE IF first /\ AttachmentContainer(T) \notin DOMAIN zk THEN SetC(c, Done(C, "noop"))
@@ -1075,6 +1113,8 @@ TableAttach(c) ==
         own == AttachmentNode(T, Owner(c))
     IN IF C \notin DOMAIN zk
        THEN SetC(c, Done(C0(c), "noop"))
+       ELSE IF "rec" \in DOMAIN W[c] /\ cl[W[c].rec].out # "applied"
+            THEN SetC(c, Done(C0(c), "refused"))    \* the query failed before
        ELSE IF DropSt(T) \in {"dropped", "purging"}
             THEN SetC(c, Done(C0(c), "refused"))
             ELSE IF own \in DOMAIN zk
@@ -1141,7 +1181,8 @@ TableDropOps(c) ==
                  \o DropRecordOps(T, e)
 TableDrop(c) ==
     LET ops == TableDropOps(c)
-    IN IF ops = <<>> THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"later"}], "noop"))
+    IN IF "list" \in DOMAIN W[c] /\ ~CatalogListed(TB(c)) THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"unlisted"}], "noop"))
+       ELSE IF ops = <<>> THEN SetC(c, Done([C0(c) EXCEPT !.fl = {"later"}], "noop"))
        ELSE StartPlain(c, ops, 1, [x |-> 0])
 TableUndrop(c) ==
     LET T == TB(c)
@@ -1207,6 +1248,8 @@ Start(c) ==
          [] t = "tdrop" -> TableDrop(c)
          [] t = "tundrop" -> TableUndrop(c) /\ UNCHANGED <<log, st, net, lost>>
          [] t = "dbremove" -> SetC(c, Done(C0(c), "applied"))    \* in the Keeper of the database
+         [] t \in {"dbrec", "dbcommit", "dbdetach", "dbdrop"} -> DbStep(c)
+         [] t = "dbgiveup" -> SetC(c, Done(C0(c), "applied"))
 
 \* Keeper processes a request; its response reaches the client only if the
 \* client still waits for it (otherwise the connection was lost).  A lost
@@ -3252,7 +3295,8 @@ HeadersOf(c) == HeadersOfT(TB(c), c)
 InvExactlyOnce ==
     \A c \in Clients :
         /\ W[c].t # "kill" => Cardinality(HeadersOf(c)) <= 1
-        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tmove", "tdrop", "tundrop", "dbremove", "boot", "rebalance"} => HeadersOf(c) # {}
+        /\ cl[c].out = "applied" /\ W[c].t \notin {"tattach", "tmove", "tdrop", "tundrop", "dbremove", "dbrec", "dbcommit", "dbdetach",
+                                                 "dbdrop", "dbgiveup", "boot", "rebalance"} => HeadersOf(c) # {}
         /\ cl[c].out \in {"notApplied", "dedup", "refused", "noop"} /\ ~cl[c].rs => HeadersOf(c) = {}
 
 \* No committer met a failure that the invariants exclude ("violation").
@@ -3738,6 +3782,14 @@ WitLaggingDrop == ~\E c \in Clients_("tdrop") : "later" \in cl[c].fl
 \* T/attachments, and found the database removed when it asked again.
 WitAttachDbRemoved == ~\E c \in Clients_("tattach") : "db" \in DOMAIN W[c] /\ cl[c].out = "refused"
                             /\ "attachments" \in cl[c].fl /\ DropSt(TB(c)) = "live"
+\* The cleanup finds the catalog of a failed query, and that of a table that is
+\* detached; a query fails after another replica gave up waiting for it.
+WitCleanUncommitted == ~\E c \in Clients_("tdrop"), r \in Clients_("dbcommit") :
+                            "list" \in DOMAIN W[c] /\ cl[c].out = "applied" /\ cl[r].out = "failed"
+WitCleanDetached == ~\E c \in Clients_("tdrop"), r \in Clients_("dbdetach") :
+                            "list" \in DOMAIN W[c] /\ cl[c].out = "applied" /\ cl[r].out = "applied" /\ <<"rec", TB(c)>> \in DOMAIN zk
+WitAttachGivenUp == ~\E c \in Clients_("tattach") : GivenUp(c) /\ cl[c].out = "refused" /\ "attachments" \in cl[c].fl
+                            /\ ~DbRemoved(c) /\ DropSt(TB(c)) = "live"
 WitMoved == ~\E c \in Clients_("tmove") : cl[c].out = "applied"
 WitMoveRefused == ~\E c \in Clients_("tmove") : cl[c].out = "refused" /\ "reread" \in cl[c].fl
 WitMoveOver == ~\E c \in Clients_("tmove") : cl[c].out = "applied" /\ cl[c].ops # <<>>
