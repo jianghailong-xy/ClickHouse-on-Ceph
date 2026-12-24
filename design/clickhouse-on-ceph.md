@@ -820,7 +820,8 @@ even a round in progress.
    belongs to its blobset and goes with it in step 2.
 2. **Unreferenced blobsets.** A `committed` blobset with no references: one `multi` with a versioned `set` to
    `deleting` and `remove refs` (R1; fails if a reference appeared in the meantime), then delete the objects listed in
-   the journal (blobs and manifests), the journal, then the node. GC finds candidates through the parts it collects
+   the journal (blobs and manifests), the journal, then the node. Before it removes the node, here and in step 3, it writes a
+   **tombstone** of the blobset to the meta store, which step 4 needs. GC finds candidates through the parts it collects
    and through `gc/released/*`: an owner that removes references of an operation or a backup records the released
    blobsets there in the same `multi`, and GC removes the record after trying each of them.
 3. **Abandoned attempts.** GC lists the attempts of every node. A `writing` blobset whose owner is dead: one `multi`
@@ -830,13 +831,19 @@ even a round in progress.
    after their attempt was abandoned (including a zombie's omap write that recreates a deleted journal object), and
    journal writes lost in crashes. Every blob, manifest, and journal key names its blobset, the blobset node is
    created before the first object, and UUIDs are never reused; so an object whose blobset node is gone can never
-   become referenced. Rules, because the scan deletes based on the *absence* of Keeper state:
+   become referenced. Rules, because the scan starts from the *absence* of Keeper state:
+   - **Proof of the deletion.** A Keeper restored from a backup has forgotten blobsets that are committed. So an object is
+     an orphan only if the tombstone of its blobset exists. If neither the node nor the tombstone exists, and the journal of
+     the blobset names this catalog root, then Keeper has forgotten the blobset, and the scan sets the latch. Any other object
+     is counted (`orphan_objects_unattributed` in `system.scmt_gc`) and never deleted. Tombstones expire after
+     `tombstone_lifetime` (default 7 days); a zombie that writes even later sets the latch, although nothing is lost.
    - **Linearizable checks.** The scanner calls `sync` on its Keeper session after listing each batch and before
      the existence checks, so a blobset created just before the blob was listed is visible.
-   - **Two-phase deletion.** Candidates are recorded (omap of `orphans/<scan_id>` in the meta pool), re-checked
+   - **Two-phase deletion.** Candidates are recorded (`orphans/<root>/<scan_id>` in the meta store), re-checked
      after `orphan_grace` (default 24 hours), and only then deleted.
-   - **Fail-closed latch.** If candidates exceed `orphan_max_fraction` of the scanned objects (default 1%) or
-     `orphan_max_count`, the scan deletes nothing, sets a latch in Keeper and alerts; an operator clears it.
+   - **Fail-closed latch.** If candidates exceed `orphan_max_fraction` of the scanned objects (default 1%, applied above
+     `orphan_fraction_min_count` = 1000 candidates, because one zombie exceeds any fraction of a small storage) or
+     `orphan_max_count` (default 1 million), the scan deletes nothing, sets a latch in Keeper and alerts; an operator clears it.
    - **Keeper regression detection.** `cluster_id` and `gc_generation` exist in both Keeper and the meta pool
      (`gc_state` object, one per catalog root, named by configuration rather than by `cluster_id`, so that a replaced
      Keeper finds the old state). The GC leader increments `gc_generation` in Keeper, then writes it to the meta pool
@@ -845,14 +852,16 @@ even a round in progress.
      equals the meta pool's; Keeper's `gc_generation` is not lower than the meta pool's; and, for every table that is
      not being purged, the position of the latest snapshot object in the meta pool is not above Keeper's log tail (this
      catches a restore point taken after the last GC round, when the generations are equal, until new commits overtake
-     that position; see the open items in section 13). If any check fails, Keeper was restored from an older state or
+     that position; after that the missing tombstones show it). If any check fails, Keeper was restored from an older state or
      replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore point
-     is then recoverable from the object storage.
+     is then recoverable from the object storage. One case is left: a blobset that was `writing` at the restore point and
+     was committed after it. If the restore point is also later than the last round, GC takes it for a failed attempt and
+     deletes it in step 3 (open item in section 13).
 
 **Safety argument, in one place.**
 
 - A blob is deleted only (a) via a `deleting` or `abandoned` blobset, which by R1 has no references and can never
-  get one, or (b) by the orphan scan, whose blobset is gone forever.
+  get one, or (b) by the orphan scan, whose blobset is gone forever: its tombstone says that GC ended it by (a).
 - A part's references are removed only by GC (step 1), and only for parts removed from the catalog below
   `gc_horizon`. The GC horizon protocol (section 5.9) guarantees that no registered reader — query node or
   multi-step operation — is pinned below `gc_horizon`, and that a reader serves nothing until it has applied the log
@@ -1213,8 +1222,8 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   `TRUNCATE` by the node that ran the query, also those of buckets it does not serve. A node that only forgets a part it
   has in memory, and GC, which deletes the blobs later, write nothing; `DROP TABLE` writes nothing either.
 - New: `system.scmt_catalog` (applied position, snapshot, lag, skipped groups), `system.scmt_blobsets`,
-  `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state, last round; the orphan
-  candidates come with the orphan scan, `P1.16`).
+  `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state and reason, last round,
+  orphan scan with the candidates that wait for `orphan_grace`).
 - `CHECK TABLE [db.]table [PARTITION ... | PART ...]` (`P5.8`) checks the data of the parts, and `SYSTEM CHECK SCMT CATALOG` below
   the catalog. It only reads: it never detaches, removes or rewrites a part, and commits nothing.
   - **What is checked.** The active parts, with projections and patch parts, of one state of the catalog: the log is applied to
@@ -1330,11 +1339,11 @@ and `local_blob_storage`).
 
 | Operation | Used for | RADOS (meta pool) | S3 / MinIO | `local_blob_storage` |
 |-----------|----------|-------------------|------------|----------------------|
-| `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
+| `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists, tombstones | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
 | `get`, `getRange`, `remove` | all; `remove` by GC only | read / remove | `GetObject` / `DeleteObject` | file read / unlink |
-| `listKeys(directory)` | snapshot objects of one table, by GC only | object listing in the tenant namespace, filtered by prefix (`P1R.14`) | `ListObjectsV2` with the prefix | list the directory recursively |
+| `listKeys(directory)`, `listPage` (ordered pages with the time of the last change) | snapshot objects of one table, candidate lists, tombstones; by GC only | object listing in the tenant namespace, filtered by prefix (`P1R.14`) | `ListObjectsV2` with the prefix | list the directory recursively |
 | `mapCreate(key, entries, payload)` | omap manifests | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
-| `mapAppend(key, entries)` | blobset journals | `omap_set2` (no read-modify-write) | write-once chunk `key/<uuid>` | file per chunk in a directory |
+| `mapAppend(key, entries)` | blobset journals; the value of an entry is the catalog root, so that the orphan scan knows whose blobset it is | `omap_set2` (no read-modify-write) | write-once chunk `key/<uuid>` | file per chunk in a directory |
 | `mapRead(key, keys or all)` | journals, omap manifests | `omap_get_vals2` (paginated) / `omap_get_vals_by_keys2` | list `key/` + get chunks | list directory |
 | `raiseMonotonic(key, value)` | `gc_state` (`cluster_id`, `gc_generation`; one key per catalog root, named by configuration) | `omap_cmp` + `omap_set2` in one operation | write-once object `key/<zero-padded value>` with `If-None-Match: *`; current value = largest key, so a lower value can never win | `O_EXCL` file per value |
 
@@ -1827,6 +1836,30 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P1.16` (orphan scan and Keeper regression detection, 2026-12-25)
+
+- **Step 4 of section 5.6 exists.** The GC leader scans the blobs, manifests, journals and snapshots of its disks in pages over
+  several rounds, records the orphans, checks them again after `orphan_grace` with `M-GC-ORPHAN-RECHECK`, and deletes them.
+  Settings: `shared_catalog.gc.orphan_*` and `tombstone_lifetime_ms`.
+- **Regression checks before every round.** `cluster_id`, `gc_generation` and the positions of the published snapshots. A failed
+  check creates `R/gc/latch` with the reason (`M-GC-LATCH`), and all deletion stops until an operator removes it.
+- **New: tombstones.** The design deleted what Keeper does not know. A Keeper restored to a point after the last GC round passes
+  every regression check and does not know the blobsets committed since, so the scan would have deleted live data unless the
+  operator set the latch first. GC now writes a tombstone before it removes the node of a blobset or of a purged table, and the
+  scan deletes only what has one. A forgotten blobset sets the latch. The cost is one small object per ended blobset; a commit
+  pays nothing. Model: `restore_b` and `restore_b_idle` pass without the runbook rule.
+- **Open, for the owner.** A blobset that was `writing` at such a restore point and was committed after it (`restore_b_open`). Keeper and
+  the meta store look as after a failed attempt. A defence is a durable object per commit, written before the commit
+  is acknowledged. The runbook (`P6.3`) must set the latch before a restored Keeper serves requests.
+- **`orphan_fraction_min_count`.** The fraction latch applies only above this number of candidates.
+- **Journals name their catalog root.** Two catalogs can share a bucket. Objects whose journal is missing, names another root, or
+  was written before this change are counted, not deleted, and do not set the latch.
+- **`system.scmt_gc`** has `latch_data` and the counters of the scan.
+- **Limits.** The scan covers the disks that have a table, and those that this GC process used since it started. So on a disk whose
+  last table was dropped, `gc_state` and the last tombstones stay. Azure and RADOS have no meta store yet (`P1R.14`).
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol changed.**
+- **Verification.** `06367_scmt_orphan_scan`, `06368_scmt_gc_keeper_regression`, `test_shared_catalog_keeper_restore`.
 
 ### Changes in the fifth `P1.19` follow-up (detached tables of an `Atomic` database, 2026-12-25)
 
@@ -3588,9 +3621,9 @@ Gaps found while writing the project plan:
 - Closed by `P0.5`: no path the engine reuses assumes consecutive numbers or that every number is an inserted
   block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
-  (`P0.6`); a Keeper restored to a point inside the last GC round is detected only by the snapshot-position check
-  (modelled by `P0.4`: the orphan scan then deletes data written after the restore point unless the runbook latch is
-  set; `P1.16`, runbook); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
+  (`P0.6`); a Keeper restored to a point inside the last GC round (closed by `P1.16` with tombstones, except for a blobset
+  that was `writing` at the restore point and was committed after it: that needs one more durable object per commit, a
+  decision for the owner; until then the runbook latch of `P6.3`); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
   rule stays as written until a decision to simplify it); the size of the final commit of a large
   `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`: they stay refused).
 
