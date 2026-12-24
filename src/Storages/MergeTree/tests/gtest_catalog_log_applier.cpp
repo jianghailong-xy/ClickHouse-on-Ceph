@@ -1175,6 +1175,74 @@ TEST(CatalogState, ConversionWithoutParts)
 
 #endif
 
+TEST(CatalogLogTailer, RegisteredCommitCapturesAddedPartsBeforeLaterRemoval)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    auto [zk, _] = harness.newSession();
+    CatalogLogTailer tailer(harness.table_paths, [zk_ = zk]() { return zk_; });
+
+    const UUID add_for_merge_id = makeUUID("commit-add-for-merge");
+    const UUID add_for_detach_id = makeUUID("commit-add-for-detach");
+    tailer.registerCommitId(add_for_merge_id);
+    tailer.registerCommitId(add_for_detach_id);
+
+    /// Header at seq 1, `p1` at seq 2 (block 4), `p2` at seq 3 (block 6).
+    const auto p1 = makePart("rc_p1", "1");
+    const auto p2 = makePart("rc_p2", "1");
+    auto add_for_merge = makeHeader(CatalogLogGroupType::AddParts, "unused");
+    add_for_merge.commit_id = add_for_merge_id;
+    auto [merge_add_hdr_seq, merge_add_end_seq] = harness.commitGroup(add_for_merge, VectorWithMemoryTracking<CatalogPartRecord>{p1, p2});
+    ASSERT_EQ(merge_add_hdr_seq, 1ULL);
+    ASSERT_EQ(merge_add_end_seq, 3ULL);
+
+    /// Merge replaces `p1` and `p2` (header at seq 4, result at seq 5).
+    auto merged = makePart("rc_merged", "1");
+    merged.has_explicit_range = true;
+    merged.min_block = 4;
+    merged.max_block = 6;
+    merged.level = 1;
+    merged.data_version = 6;
+    auto merge_hdr = makeHeader(CatalogLogGroupType::ReplaceParts, "commit-merge-rc");
+    merge_hdr.replace_kind = CatalogReplaceKind::Merge;
+    merge_hdr.source_parts = {p1.part_uuid, p2.part_uuid};
+    harness.commitGroup(merge_hdr, VectorWithMemoryTracking<CatalogPartRecord>{merged});
+
+    /// Header at seq 6, `p3` at seq 7 (block 14).
+    const auto p3 = makePart("rc_p3", "2");
+    auto add_for_detach = makeHeader(CatalogLogGroupType::AddParts, "unused");
+    add_for_detach.commit_id = add_for_detach_id;
+    auto [detach_add_hdr_seq, detach_add_end_seq] = harness.commitGroup(add_for_detach, VectorWithMemoryTracking<CatalogPartRecord>{p3});
+    ASSERT_EQ(detach_add_hdr_seq, 6ULL);
+    ASSERT_EQ(detach_add_end_seq, 7ULL);
+
+    /// `DETACH` removes `p3` from active parts (header at seq 8).
+    auto detach_hdr = makeHeader(CatalogLogGroupType::Detach, "commit-detach-rc");
+    detach_hdr.part_uuids = {p3.part_uuid};
+    detach_hdr.fence_versions = {{"2", 1}};
+    harness.commitGroup(detach_hdr);
+
+    /// All four groups apply in one catch-up pass.
+    ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+    const auto state = tailer.stateSnapshot();
+    EXPECT_EQ(state.findActivePart(p1.part_uuid), nullptr);
+    EXPECT_EQ(state.findActivePart(p2.part_uuid), nullptr);
+    EXPECT_EQ(state.findActivePart(p3.part_uuid), nullptr);
+    EXPECT_NE(state.findActivePart(merged.part_uuid), nullptr);
+    EXPECT_NE(state.findDetachedPart(p3.part_uuid), nullptr);
+
+    const auto merge_commit = tailer.findRegisteredCommit(add_for_merge_id);
+    ASSERT_TRUE(merge_commit.has_value());
+    EXPECT_EQ(merge_commit->position, 3ULL);
+    EXPECT_EQ(merge_commit->added_parts, (MapWithMemoryTracking<UUID, UInt64>{{p1.part_uuid, 4ULL}, {p2.part_uuid, 6ULL}}));
+
+    const auto detach_commit = tailer.findRegisteredCommit(add_for_detach_id);
+    ASSERT_TRUE(detach_commit.has_value());
+    EXPECT_EQ(detach_commit->position, 7ULL);
+    EXPECT_EQ(detach_commit->added_parts, (MapWithMemoryTracking<UUID, UInt64>{{p3.part_uuid, 14ULL}}));
+}
+
 TEST(CatalogLogTailer, FaultInjectionUnderKeeperErrorsAndMidGroupDisconnects)
 {
     SharedKeeperHarness harness;

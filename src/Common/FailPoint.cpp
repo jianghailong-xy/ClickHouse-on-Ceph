@@ -161,6 +161,7 @@ namespace DB
     ONCE(scmt_insert_after_manifest_write) \
     ONCE(scmt_insert_commit_before_multi) \
     ONCE(scmt_insert_commit_lose_response) \
+    PAUSEABLE_ONCE(scmt_insert_commit_before_resolve) \
     PAUSEABLE_ONCE(scmt_insert_before_ack) \
     REGULAR(scmt_insert_dedup_conflict) \
     ONCE(scmt_merge_after_blob_write) \

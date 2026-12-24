@@ -1,0 +1,11 @@
+merge_while_paused	1	1
+merge_dedup_insert: ok
+merge_dedup_rows	2	3	[1,2]
+merge_nodedup_while_paused	1	1
+merge_nodedup_insert: ok
+merge_nodedup_rows	3	6	[1,2,3]
+detach_while_paused	0	1
+detach_insert: ok
+detach_before_attach	0	1
+detach_after_attach	1	10	[10]
+part_log_new_parts	4	0

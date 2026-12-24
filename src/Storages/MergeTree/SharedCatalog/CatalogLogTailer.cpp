@@ -327,19 +327,23 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
             const UInt64 end_seq = next_seq + header.part_count;
             {
                 std::lock_guard lock(state_mutex);
+                const auto removals_it = recorded_removals.find(header.commit_id);
+                VectorWithMemoryTracking<CatalogPartRecord> removed_parts;
+                if (removals_it != recorded_removals.end())
+                    removed_parts = state.activePartsRemovedBy(next_seq, header);
+                const auto reg_it = registered_commits.find(header.commit_id);
+                MapWithMemoryTracking<UUID, UInt64> added_parts;
+                if (reg_it != registered_commits.end() && !reg_it->second)
+                {
+                    for (const auto & part : part_records)
+                        added_parts.emplace(part.part_uuid, 0);
+                }
+
+                bool applied_group = false;
                 try
                 {
-                    const auto removals_it = recorded_removals.find(header.commit_id);
-                    VectorWithMemoryTracking<CatalogPartRecord> removed_parts;
-                    if (removals_it != recorded_removals.end())
-                        removed_parts = state.activePartsRemovedBy(next_seq, header);
                     state.applyGroup(next_seq, header, part_records);
-                    /// Not reached for a skipped group (below), which removes nothing.
-                    if (removals_it != recorded_removals.end())
-                        removals_it->second = std::move(removed_parts);
-                    auto reg_it = registered_commits.find(header.commit_id);
-                    if (reg_it != registered_commits.end())
-                        reg_it->second = end_seq;
+                    applied_group = true;
                 }
                 catch (const Exception & e)
                 {
@@ -349,6 +353,26 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
                     /// identically (`position() == end_seq`) and recorded `CatalogSkippedGroup`; log the
                     /// `LOGICAL_ERROR` exception and continue tailing.
                     tryLogCurrentException(log, "Catalog defense-in-depth violation while applying log group");
+                }
+
+                if (applied_group)
+                {
+                    if (removals_it != recorded_removals.end())
+                        removals_it->second = std::move(removed_parts);
+                    if (reg_it != registered_commits.end() && !reg_it->second)
+                    {
+                        for (auto & [part_uuid, min_block] : added_parts)
+                        {
+                            const auto * applied = state.findActivePart(part_uuid);
+                            if (!applied)
+                                throw Exception(
+                                    ErrorCodes::LOGICAL_ERROR,
+                                    "Part {} added by catalog log group at sequence {} is missing from active parts right after applying it",
+                                    part_uuid, next_seq);
+                            min_block = applied->min_block;
+                        }
+                        reg_it->second = RegisteredCommit{.position = end_seq, .added_parts = std::move(added_parts)};
+                    }
                 }
             }
             state_cv.notify_all();
@@ -582,6 +606,15 @@ void CatalogLogTailer::unregisterCommitId(const UUID & commit_id)
 }
 
 std::optional<UInt64> CatalogLogTailer::lookupRegisteredCommit(const UUID & commit_id) const
+{
+    std::lock_guard lock(state_mutex);
+    auto it = registered_commits.find(commit_id);
+    if (it == registered_commits.end() || !it->second)
+        return std::nullopt;
+    return it->second->position;
+}
+
+std::optional<CatalogLogTailer::RegisteredCommit> CatalogLogTailer::findRegisteredCommit(const UUID & commit_id) const
 {
     std::lock_guard lock(state_mutex);
     auto it = registered_commits.find(commit_id);

@@ -18,9 +18,11 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/DetachCommit.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
+#include <Storages/MergeTree/SharedCatalog/MergeCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
@@ -196,6 +198,7 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
         {"scmt_insert_after_manifest_write", FailPointInjection::FailPointType::Once},
         {"scmt_insert_before_ack", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_insert_dedup_conflict", FailPointInjection::FailPointType::Regular},
+        {"scmt_insert_commit_before_resolve", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_m_insert_late", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_m_part_drop_late", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_m_detach_late", FailPointInjection::FailPointType::PauseableOnce},
@@ -553,6 +556,267 @@ TEST(ScmtFaultInjection, InsertCommitFaultClassesAndResolutionOracle)
         FailPointInjection::enableFailPoint("scmt_m_insert_after");
         InsertCommit commit(make_request(bs, "part-unresolvable", "h-unresolvable"), truncating_getter, tailer, /*max_retries=*/ 5);
         EXPECT_EQ(scmt_test::errorCodeOf([&] { commit.run(); }), ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
+    }
+}
+
+TEST(ScmtFaultInjection, InsertCommitResolvedAfterMergeOrDetach)
+{
+    scmt_test::SharedKeeperHarness harness;
+    auto make_raw = [&]() -> zkutil::ZooKeeperPtr
+    {
+        return harness.newSession().first;
+    };
+
+    const String & root = harness.catalog_root;
+    const UUID & table_uuid = harness.table_uuid;
+    const CatalogTablePaths & table_paths = harness.table_paths;
+
+    auto raw_getter = [&]() { return std::make_shared<ZooKeeperWithFaultInjection>(make_raw()); };
+    CatalogNode::bootstrap(raw_getter, root);
+    NodeRegistry registry(root, "node-1", "proc-1", "host", "query");
+    registry.start(raw_getter);
+    harness.bootstrapTable();
+
+    CatalogLogTailer writer_tailer(table_paths, [&]() { return make_raw(); });
+    CatalogLogTailer other_tailer(table_paths, [&]() { return make_raw(); });
+    ASSERT_EQ(writer_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+    ASSERT_EQ(other_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+    SCOPE_EXIT({
+        FailPointInjection::disableAllFailPoints();
+    });
+
+    auto make_part = [&](const Blobset & bs, const String & part_seed, const String & partition_id, const String & dedup_hash)
+    {
+        InsertCommitPart part;
+        part.record.part_uuid = scmt_test::makeUUID(part_seed);
+        part.record.partition_id = partition_id;
+        part.record.kind = CatalogPartKind::Regular;
+        part.record.storage_type = CatalogPartStorageType::PlainObject;
+        part.record.manifest_blobset = bs.id();
+        part.record.blobsets.push_back(bs.id());
+        part.record.rows = 10;
+        part.record.bytes = 100;
+        if (!dedup_hash.empty())
+            part.dedup_hashes.push_back(dedup_hash);
+        return part;
+    };
+
+    auto make_request = [&](const Blobset & bs, CatalogLogTailer & tailer, VectorWithMemoryTracking<InsertCommitPart> parts)
+    {
+        auto basis = tailer.commitBasis();
+        return InsertCommitRequest{
+            .root = root,
+            .paths = table_paths,
+            .blobset = bs,
+            .owner_node = registry.nodeId(),
+            .owner_incarnation = registry.incarnation(),
+            .basis_position = basis ? basis->position : 0,
+            .layout_version = basis ? basis->layout_version : 0,
+            .commit_id = UUIDHelpers::generateV4(),
+            .parts = std::move(parts),
+        };
+    };
+
+    /// Case 1: a merge consumes the committed part before `InsertCommit` resolves its lost response.
+    {
+        auto bs0 = Blobset::create(*raw_getter(), root, registry, table_uuid, "insert", "local", "");
+        const UUID p0_uuid = scmt_test::makeUUID("part-m0");
+        InsertCommit initial(make_request(bs0, writer_tailer, {make_part(bs0, "part-m0", "0", "h-m0")}), raw_getter, writer_tailer, /*max_retries=*/ 5);
+        ASSERT_TRUE(initial.run().position.has_value());
+        ASSERT_EQ(writer_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+        ASSERT_EQ(other_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+        auto bs1 = Blobset::create(*raw_getter(), root, registry, table_uuid, "insert", "local", "");
+        const UUID p1_uuid = scmt_test::makeUUID("part-m1");
+        const UUID merged_uuid = scmt_test::makeUUID("part-m01");
+        bool merged = false;
+        UInt64 expected_p1_block = 0;
+
+        InsertCommit::ZooKeeperGetter merging_getter = [&]()
+        {
+            if (!merged && other_tailer.syncAndApplyToTip() == CatalogTailerStatus::Running)
+            {
+                const auto other_state = other_tailer.stateSnapshot();
+                const auto * p0 = other_state.findActivePart(p0_uuid);
+                const auto * p1 = other_state.findActivePart(p1_uuid);
+                if (p0 && p1)
+                {
+                    merged = true;
+                    expected_p1_block = p1->min_block;
+                    auto bs_merge = Blobset::create(*raw_getter(), root, registry, table_uuid, "merge", "local", "");
+                    CatalogPartRecord result_part;
+                    result_part.part_uuid = merged_uuid;
+                    result_part.partition_id = "0";
+                    result_part.kind = CatalogPartKind::Regular;
+                    result_part.has_explicit_range = true;
+                    result_part.min_block = p0->min_block;
+                    result_part.max_block = p1->max_block;
+                    result_part.level = 1;
+                    result_part.data_version = p1->data_version;
+                    result_part.layout_version = other_state.layoutVersion();
+                    result_part.rows = p0->rows + p1->rows;
+                    result_part.bytes = p0->bytes + p1->bytes;
+                    result_part.storage_type = CatalogPartStorageType::PlainObject;
+                    result_part.manifest_blobset = bs_merge.id();
+                    result_part.blobsets = {bs_merge.id(), bs0.id(), bs1.id()};
+
+                    MergeCommitRequest merge_req{
+                        .root = root,
+                        .paths = table_paths,
+                        .blobset = bs_merge,
+                        .owner_node = registry.nodeId(),
+                        .owner_incarnation = registry.incarnation(),
+                        .basis = other_state.commitBasis(),
+                        .commit_id = UUIDHelpers::generateV4(),
+                        .source_parts = {p0_uuid, p1_uuid},
+                        .applied_patches = {},
+                        .base_partition_id = "0",
+                        .result_part = std::move(result_part),
+                        .replace_kind = CatalogReplaceKind::Merge,
+                        .scheduler_candidate_path = std::nullopt,
+                        .assignment_name = std::nullopt,
+                    };
+                    MergeCommit merge_commit(std::move(merge_req), raw_getter, other_tailer, /*max_retries=*/ 5);
+                    EXPECT_GT(merge_commit.run().position, 0u);
+                }
+            }
+            return raw_getter();
+        };
+
+        FailPointInjection::enableFailPoint("scmt_insert_commit_lose_response");
+        InsertCommit commit(make_request(bs1, writer_tailer, {make_part(bs1, "part-m1", "0", "h-m1")}), merging_getter, writer_tailer, /*max_retries=*/ 5);
+        const auto res = commit.run();
+        FailPointInjection::disableFailPoint("scmt_insert_commit_lose_response");
+
+        EXPECT_TRUE(merged);
+        ASSERT_TRUE(res.position.has_value());
+        EXPECT_EQ(res.unknown_outcomes, 1u);
+        ASSERT_EQ(res.parts.size(), 1u);
+        EXPECT_EQ(res.parts[0].outcome, InsertCommitPartOutcome::Committed);
+        EXPECT_EQ(res.parts[0].block_number, expected_p1_block);
+        const auto writer_state = writer_tailer.stateSnapshot();
+        EXPECT_EQ(writer_state.findActivePart(p1_uuid), nullptr);
+        EXPECT_NE(writer_state.findActivePart(merged_uuid), nullptr);
+    }
+
+    /// Case 2: `DETACH` removes the committed part (without deduplication) before outcome resolution.
+    {
+        ASSERT_EQ(writer_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+        auto bs2 = Blobset::create(*raw_getter(), root, registry, table_uuid, "insert", "local", "");
+        const UUID p2_uuid = scmt_test::makeUUID("part-d1");
+        bool detached = false;
+        UInt64 expected_p2_block = 0;
+
+        InsertCommit::ZooKeeperGetter detaching_getter = [&]()
+        {
+            if (!detached && other_tailer.syncAndApplyToTip() == CatalogTailerStatus::Running)
+            {
+                const auto other_state = other_tailer.stateSnapshot();
+                if (const auto * p2 = other_state.findActivePart(p2_uuid))
+                {
+                    detached = true;
+                    expected_p2_block = p2->min_block;
+                    DetachCommitRequest detach_req;
+                    detach_req.kind = DetachCommitRequest::Kind::Detach;
+                    detach_req.root = root;
+                    detach_req.table_root = table_paths.root;
+                    detach_req.issuer_node = registry.nodeId();
+                    detach_req.issuer_incarnation = registry.incarnation();
+                    detach_req.commit_id = UUIDHelpers::generateV4();
+                    detach_req.select = [p2_uuid](const CatalogState &) { return VectorWithMemoryTracking<UUID>{p2_uuid}; };
+                    detach_req.max_parts = 10;
+                    detach_req.command = "DETACH PART";
+                    DetachCommit detach_commit(std::move(detach_req), raw_getter, other_tailer, /*max_retries=*/ 5);
+                    EXPECT_TRUE(detach_commit.run().position.has_value());
+                }
+            }
+            return raw_getter();
+        };
+
+        FailPointInjection::enableFailPoint("scmt_insert_commit_lose_response");
+        InsertCommit commit(make_request(bs2, writer_tailer, {make_part(bs2, "part-d1", "1", "")}), detaching_getter, writer_tailer, /*max_retries=*/ 5);
+        const auto res = commit.run();
+        FailPointInjection::disableFailPoint("scmt_insert_commit_lose_response");
+
+        EXPECT_TRUE(detached);
+        ASSERT_TRUE(res.position.has_value());
+        EXPECT_EQ(res.unknown_outcomes, 1u);
+        ASSERT_EQ(res.parts.size(), 1u);
+        EXPECT_EQ(res.parts[0].outcome, InsertCommitPartOutcome::Committed);
+        EXPECT_EQ(res.parts[0].block_number, expected_p2_block);
+        const auto writer_state = writer_tailer.stateSnapshot();
+        EXPECT_EQ(writer_state.findActivePart(p2_uuid), nullptr);
+        EXPECT_NE(writer_state.findDetachedPart(p2_uuid), nullptr);
+    }
+
+    /// Case 3: a multi-part commit drops one duplicate on attempt 1, loses the response of attempt 2,
+    /// and the committed part is detached before resolution.
+    {
+        auto bs_dup = Blobset::create(*raw_getter(), root, registry, table_uuid, "insert", "local", "");
+        InsertCommit seed(make_request(bs_dup, writer_tailer, {make_part(bs_dup, "part-dup-seed", "2", "h-dup")}), raw_getter, writer_tailer, /*max_retries=*/ 5);
+        ASSERT_TRUE(seed.run().position.has_value());
+        ASSERT_EQ(writer_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+        ASSERT_EQ(other_tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+        auto bs3 = Blobset::create(*raw_getter(), root, registry, table_uuid, "insert", "local", "");
+        const UUID fresh_uuid = scmt_test::makeUUID("part-multi-fresh");
+        bool detached = false;
+        size_t calls = 0;
+        UInt64 expected_fresh_block = 0;
+
+        InsertCommit::ZooKeeperGetter detaching_getter = [&]()
+        {
+            ++calls;
+            /// Attempt 1 hits `ZNODEEXISTS` on `h-dup` (call 1), `dropDuplicates` drops part 0 (call 2),
+            /// and attempt 2 sends only part 1 (call 3). Arm the `ONCE` failpoint for attempt 2 so attempt 1
+            /// does not consume it before `code == ZOK`.
+            if (calls == 3)
+                FailPointInjection::enableFailPoint("scmt_insert_commit_lose_response");
+
+            if (!detached && other_tailer.syncAndApplyToTip() == CatalogTailerStatus::Running)
+            {
+                const auto other_state = other_tailer.stateSnapshot();
+                if (const auto * fresh = other_state.findActivePart(fresh_uuid))
+                {
+                    detached = true;
+                    expected_fresh_block = fresh->min_block;
+                    DetachCommitRequest detach_req;
+                    detach_req.kind = DetachCommitRequest::Kind::Detach;
+                    detach_req.root = root;
+                    detach_req.table_root = table_paths.root;
+                    detach_req.issuer_node = registry.nodeId();
+                    detach_req.issuer_incarnation = registry.incarnation();
+                    detach_req.commit_id = UUIDHelpers::generateV4();
+                    detach_req.select = [fresh_uuid](const CatalogState &) { return VectorWithMemoryTracking<UUID>{fresh_uuid}; };
+                    detach_req.max_parts = 10;
+                    detach_req.command = "DETACH PART";
+                    DetachCommit detach_commit(std::move(detach_req), raw_getter, other_tailer, /*max_retries=*/ 5);
+                    EXPECT_TRUE(detach_commit.run().position.has_value());
+                }
+            }
+            return raw_getter();
+        };
+
+        VectorWithMemoryTracking<InsertCommitPart> parts{
+            make_part(bs3, "part-multi-dup", "2", "h-dup"),
+            make_part(bs3, "part-multi-fresh", "3", "h-fresh"),
+        };
+        InsertCommit commit(make_request(bs3, writer_tailer, std::move(parts)), detaching_getter, writer_tailer, /*max_retries=*/ 5);
+        const auto res = commit.run();
+        FailPointInjection::disableFailPoint("scmt_insert_commit_lose_response");
+
+        EXPECT_TRUE(detached);
+        ASSERT_TRUE(res.position.has_value());
+        EXPECT_EQ(res.unknown_outcomes, 1u);
+        ASSERT_EQ(res.parts.size(), 2u);
+        EXPECT_EQ(res.parts[0].outcome, InsertCommitPartOutcome::Deduplicated);
+        EXPECT_EQ(res.parts[0].block_number, 0u);
+        EXPECT_EQ(res.parts[1].outcome, InsertCommitPartOutcome::Committed);
+        EXPECT_EQ(res.parts[1].block_number, expected_fresh_block);
+        const auto writer_state = writer_tailer.stateSnapshot();
+        EXPECT_EQ(writer_state.findActivePart(fresh_uuid), nullptr);
+        EXPECT_NE(writer_state.findDetachedPart(fresh_uuid), nullptr);
     }
 }
 

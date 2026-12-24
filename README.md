@@ -468,6 +468,50 @@ BACKUP TABLE demo.events TO Disk('backups', 'events_in_place') SETTINGS shared_c
 SYSTEM DROP SCMT BACKUP 'before-migration';
 ```
 
+### Copying data to another installation
+
+A server serves the `SharedCatalogMergeTree` tables of one Keeper cluster. Beyond that, run a separate installation with
+its own servers, Keeper cluster, and data location. Installations share no tables and no parts, so data moves between them
+as a copy. Stop writing to the source, or copy partitions that no longer change.
+
+**Over the network.** On a server of the target installation, create the table, and read from a server of the source
+installation with `remote` (or `remoteSecure`):
+
+```sql
+CREATE TABLE demo.events (event_date Date, user_id UInt64, message String)
+ENGINE = SharedCatalogMergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (user_id, event_date)
+SETTINGS disk = 'shared_s3';
+
+INSERT INTO demo.events
+SELECT * FROM remote('source-server:9000', demo.events, 'user', 'password')
+WHERE toYYYYMM(event_date) = 202611
+SETTINGS async_insert = 0;
+```
+
+Leave out the `WHERE` to copy the whole table at once. An `INSERT` that fails can leave a part of its rows behind: drop the
+partition in the target, and copy it again:
+
+```sql
+ALTER TABLE demo.events DROP PARTITION 202611;
+```
+
+**Through a backup.** Both installations need access to the destination of the backup, here a disk named `backups`, and the
+target needs a disk with the name in the table's definition (`shared_s3`). Do not create the table first, `RESTORE` does:
+
+```sql
+BACKUP TABLE demo.events TO Disk('backups', 'events');     -- in the source installation
+RESTORE TABLE demo.events FROM Disk('backups', 'events');  -- in the target installation
+```
+
+An in-place backup (`shared_catalog_in_place = 1`) does not work for this: it holds no data, and `RESTORE` in another
+installation fails with `BACKUP_NOT_FOUND`.
+
+**Compare the copies.** Run this in both installations. The results must be equal:
+
+```sql
+SELECT count(), sum(cityHash64(*)), groupBitXor(cityHash64(*)) FROM demo.events;
+```
+
 The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
 
 ## Known limits
@@ -477,7 +521,7 @@ The [previous section](#server-setting-and-system-statements) describes these st
 * `ALTER`, `DELETE` and `UPDATE` of a `SharedCatalogMergeTree` table act on the shared table of all servers. Run them once, on any server: `ON CLUSTER` is refused.
 * `BACKUP` of a `SharedCatalogMergeTree` table fails while a partition has lightweight updates that are not applied (run `ALTER TABLE ... APPLY PATCHES` first), and while an `ALTER` still converts the parts.
 * An in-place backup is not a copy: it is lost with the storage or with Keeper, and it can be restored only to the same disk.
-* The catalog is always in the server's main Keeper cluster, so only servers on that cluster can share a table. Tables cannot share parts with each other yet; the design allows it only within one tenant and one Keeper cluster.
+* A server serves the `SharedCatalogMergeTree` tables of one Keeper cluster, its main one (`<zookeeper>`), and only servers on that cluster can share a table. The engine takes no Keeper path: `'<name>:<path>'` of an auxiliary ZooKeeper in its arguments is refused. To grow beyond one Keeper cluster, run a separate installation, and [copy the data](#copying-data-to-another-installation).
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
 
