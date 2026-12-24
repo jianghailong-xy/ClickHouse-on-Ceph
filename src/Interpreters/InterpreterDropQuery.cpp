@@ -34,6 +34,7 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
+#include <Databases/DatabaseAtomic.h>
 #include <Databases/DatabaseReplicated.h>
 
 #include "config.h"
@@ -101,7 +102,8 @@ static DatabasePtr tryGetDatabase(const String & database_name, bool if_exists)
 /// with that entry; a drop in a database without a DDL log is untagged. A drop in a `Replicated` database outside its
 /// DDL log is local to the replica (`DROP DATABASE` drops one replica of the database) and leaves the catalog alone,
 /// as does the recovery of a lost replica, which does not come here. The last removed database replica does the same
-/// owner-aware drop in `DatabaseReplicated` after collecting the table UUIDs from the Keeper stubs.
+/// owner-aware drop in `DatabaseReplicated` after collecting the table UUIDs from the Keeper stubs. `DROP DATABASE` of a
+/// database without a DDL log does it for its detached tables in `DatabaseAtomic::dropSharedCatalogsWithoutLoadedTable`.
 static void markSharedCatalogTableDropped(const StoragePtr & table, const IDatabase & database, const ContextPtr & context)
 {
     /// Loads nothing: a `DROP` of another table must not call the table function in a `StorageTableFunctionProxy`.
@@ -1055,6 +1057,11 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
     // only if operation is DETACH
     if (!drop && !truncate)
         database->assertCanBeDetached(true);
+
+    /// If a table appeared meanwhile, `detachDatabase` refuses the drop, and the detached tables must keep their catalogs.
+    if (drop && !db_replicated && database->empty())
+        if (auto * db_atomic = dynamic_cast<DatabaseAtomic *>(database.get()))
+            db_atomic->dropSharedCatalogsWithoutLoadedTable(getContext());
 
     /// DETACH or DROP database itself. If TRUNCATE skip dropping/erasing the database.
     if (!truncate)

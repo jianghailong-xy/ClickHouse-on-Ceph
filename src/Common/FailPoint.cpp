@@ -637,6 +637,7 @@ namespace DB
     ONCE(database_replicated_drop_after_removing_keeper_failed) \
     ONCE(database_replicated_drop_after_replicas_tombstone) \
     ONCE(database_replicated_restore_table_created_by_other_replica) \
+    ONCE(database_atomic_fail_before_table_commit) \
     ONCE(database_replicated_fail_before_metadata_commit) \
     ONCE(database_replicated_lose_answer_of_metadata_commit) \
     PAUSEABLE_ONCE(mt_mutate_task_pause_in_prepare) \
