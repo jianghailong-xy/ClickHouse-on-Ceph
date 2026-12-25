@@ -55,6 +55,10 @@ CATALOG_ROOT = "/clickhouse/scmt"
 
 LONG_MERGE_SECONDS = 600
 
+# One GC round deletes everything that it finds, one blobset after another, and GC may have fallen behind the inserts. How fast
+# it is depends on the machine; what must hold is that it gets there.
+GC_TIMEOUT = 900
+
 
 @pytest.fixture(scope="module")
 def started_cluster():
@@ -110,6 +114,15 @@ class Table:
         self.uuid = node1.query(
             f"SELECT uuid FROM system.tables WHERE database = '{database}' AND name = 't'"
         ).strip()
+        # GC purges the table of the previous test first, and does nothing for this one meanwhile. This cannot wait in `drop`:
+        # GC does not run on a server without a table.
+        zk = cluster.get_kazoo_client("zoo1")
+        tables = f"{CATALOG_ROOT}/tables"
+        wait_until(
+            "GC purges the dropped tables",
+            lambda: not any(zk.exists(f"{tables}/{uuid}/dropped") for uuid in zk.get_children(tables)),
+            timeout=GC_TIMEOUT,
+        )
 
     def drop(self):
         node1.query(f"DROP DATABASE {self.database} ON CLUSTER all_nodes SYNC")
@@ -182,6 +195,7 @@ class Table:
             "all merges end and all abandoned blobsets are deleted",
             lambda: not self.assignments()
             and not self.blobsets("state != 'committed'"),
+            timeout=GC_TIMEOUT,
         )
         assert node1.query(f"SYSTEM CHECK SCMT CATALOG {self.name}") == ""
         # Reads all data.
@@ -629,7 +643,11 @@ def test_kill_query_nodes(started_cluster):
             selects.wait_for_more(survivors)
             wait_until("the survivors merge", lambda: table.active_parts(survivors[0]) <= 30)
             if wait_for_cleanup:
-                wait_until("GC cleans up after the victim", lambda: not table.blobsets(unfinished, survivors[0]))
+                wait_until(
+                    "GC cleans up after the victim",
+                    lambda: not table.blobsets(unfinished, survivors[0]),
+                    timeout=GC_TIMEOUT,
+                )
             victim.start_clickhouse()
             selects.wait_for_more(QUERY_NODES)
     assert inserts.retries > 0
@@ -664,7 +682,11 @@ def test_keeper_session_loss(started_cluster):
             inserts.wait_for_more(20)
             selects.wait_for_more(survivors)
             wait_until("the survivors merge", lambda: table.active_parts(survivors[0]) <= 30)
-            wait_until("GC passes the position of the node", lambda: table.horizon(survivors[0]) > old_position)
+            wait_until(
+                "GC passes the position of the node",
+                lambda: table.horizon(survivors[0]) > old_position,
+                timeout=GC_TIMEOUT,
+            )
         selects.wait_for_more([victim])
 
         # The sessions are closed while they are used.
