@@ -55,6 +55,8 @@ struct OrphanScanner::Object
     static std::optional<Object> tryParse(Place place, const String & key)
     {
         std::string_view rest = key;
+        /// The omap of a journal, and the index of the snapshots of a table, are one object of the RADOS layout.
+        bool may_be_whole_map = false;
         Object object{.place = place, .key = key, .kind = GcMetaState::Kind::Blobset, .id = UUIDHelpers::Nil};
         if (place == Place::Meta)
         {
@@ -66,12 +68,14 @@ struct OrphanScanner::Object
                 object.kind = GcMetaState::Kind::Table;
             else if (directory != "manifests" && directory != "journals")
                 return {};
+            may_be_whole_map = directory != "manifests";
             rest.remove_prefix(directory_end + 1);
         }
 
-        /// `<uuid>/<name>` with the text form in which the catalog writes a UUID.
+        /// `<uuid>/<name>`, or `<uuid>` for a map, with the text form in which the catalog writes a UUID.
         constexpr size_t uuid_length = 36;
-        if (rest.size() < uuid_length + 2 || rest[uuid_length] != '/')
+        const bool is_whole_map = may_be_whole_map && rest.size() == uuid_length;
+        if (!is_whole_map && (rest.size() < uuid_length + 2 || rest[uuid_length] != '/'))
             return {};
         const auto name = rest.substr(0, uuid_length);
         if (!DB::tryParse(object.id, name) || toString(object.id) != name)
@@ -88,9 +92,9 @@ struct OrphanScanner::Object
 struct OrphanScanner::Scan
 {
     Int64 started_ms = 0;
-    /// The position of the listing: the index in `LISTINGS`, and the last key.
+    /// The position of the listing: the index in `LISTINGS`, and the cursor of its next page (for blobs, the last key).
     size_t listing = 0;
-    String start_after;
+    String cursor;
     UInt64 objects_scanned = 0;
     VectorWithMemoryTracking<Object> candidates;
 };
@@ -323,14 +327,22 @@ void OrphanScanner::scan(
 
         const bool blobs = current.listing == 0;
         const size_t limit = std::min<UInt64>(PAGE, settings.objects_per_round - listed);
-        const auto page = blobs ? listObjectsAfter(object_storage, blob_prefix, current.start_after, limit)
-                                : state.metaStore().listPage(LISTINGS[current.listing], current.start_after, limit);
-        listed += page.size();
+        ListedPage page;
+        if (blobs)
+        {
+            page.objects = listObjectsAfter(object_storage, blob_prefix, current.cursor, limit);
+            if (page.objects.size() >= limit)
+                page.next = page.objects.back().key;
+            page.walked = page.objects.size();
+        }
+        else
+            page = state.metaStore().listPage(LISTINGS[current.listing], current.cursor, limit, /*with_time=*/ false);
+        listed += page.walked;
 
         FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_orphan_scan_between_list_and_recheck);
 
         VectorWithMemoryTracking<Object> objects;
-        for (const auto & entry : page)
+        for (const auto & entry : page.objects)
         {
             if (blobs && !entry.key.starts_with(blob_prefix))
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of `{}` has the object `{}`", blob_prefix, entry.key);
@@ -340,13 +352,9 @@ void OrphanScanner::scan(
         }
         classify(current, state, std::move(objects), round, stats);
 
-        if (page.size() < limit)
-        {
+        if (page.next.empty())
             ++current.listing;
-            current.start_after.clear();
-        }
-        else
-            current.start_after = page.back().key;
+        current.cursor = std::move(page.next);
     }
     finish(disk, state, round, stats);
 }

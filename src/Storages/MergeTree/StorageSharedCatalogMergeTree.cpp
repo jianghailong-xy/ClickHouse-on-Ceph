@@ -301,7 +301,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     auto meta_object_storage = raw_storage == disk_storage
         ? object_storage
         : std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(raw_storage);
-    meta_store = SharedCatalog::createPlainCatalogMetaStore(meta_object_storage, "scmt/");
+    meta_store = SharedCatalog::createCatalogMetaStore(meta_object_storage, "scmt/");
     manifest_store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta_store);
 
     if (context_)

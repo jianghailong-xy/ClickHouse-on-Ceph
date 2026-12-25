@@ -157,6 +157,155 @@ void writeObject(ICatalogMetaStore & store, const String & key, const String & b
         throw Exception(ErrorCodes::FILE_ALREADY_EXISTS, "The snapshot object `{}` exists with another content", key);
 }
 
+/// A partition in a store with maps: an entry per part and per pending removal instead of one large object, so its size is not
+/// bounded by that of a write request (protocol, appendix A). The entry `h` is the header.
+constexpr auto MAP_HEADER = "h";
+constexpr std::string_view MAP_ACTIVE = "a/";
+constexpr std::string_view MAP_DETACHED = "d/";
+constexpr std::string_view MAP_REMOVAL = "r/";
+
+/// A larger map is created with its header only, and the other entries are added after that.
+constexpr size_t MAX_CREATED_ENTRIES = 1000;
+constexpr size_t MAX_CREATED_BYTES = 4 * 1024 * 1024;
+
+void writeRemoval(const CatalogRemovedPart & removed, WriteBuffer & out)
+{
+    writeCatalogUUID(removed.part_uuid, out);
+    writeVarUInt(removed.removal_position, out);
+    writeChar(removed.covered_by_range_drop ? 1 : 0, out);
+    writeVarUInt(removed.blobsets.size(), out);
+    for (const auto & blobset : removed.blobsets)
+        writeCatalogUUID(blobset, out);
+}
+
+CatalogRemovedPart readRemoval(const String & partition_id, ReadBuffer & in)
+{
+    CatalogRemovedPart removed;
+    removed.part_uuid = readCatalogUUID(in);
+    removed.partition_id = partition_id;
+    removed.removal_position = readUInt(in);
+    removed.covered_by_range_drop = readFlag(in);
+    for (UInt64 blobsets = readUInt(in); blobsets > 0; --blobsets)
+        removed.blobsets.push_back(readCatalogUUID(in));
+    return removed;
+}
+
+CatalogMap partitionToMap(const CatalogSnapshotPartition & partition, const UUID & table_uuid)
+{
+    CatalogMap entries;
+    WriteBufferFromOwnString header;
+    writeHeader(PARTITION_KIND, table_uuid, header);
+    writeStringBinary(partition.partition_id, header);
+    entries.emplace(MAP_HEADER, header.str());
+    for (const auto & part : partition.active_parts)
+        entries.emplace(String(MAP_ACTIVE) + toString(part.part_uuid), part.serialize());
+    for (const auto & part : partition.detached_parts)
+        entries.emplace(String(MAP_DETACHED) + toString(part.part_uuid), part.serialize());
+    for (const auto & removed : partition.pending_removals)
+    {
+        WriteBufferFromOwnString out;
+        writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
+        writeRemoval(removed, out);
+        entries.emplace(String(MAP_REMOVAL) + toString(removed.part_uuid), out.str());
+    }
+    return entries;
+}
+
+CatalogSnapshotPartition partitionFromMap(const CatalogMap & entries, const UUID & table_uuid, const String & key)
+{
+    CatalogSnapshotPartition result;
+    const auto header = entries.find(MAP_HEADER);
+    if (header == entries.end())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot object `{}` has no header", key);
+    result.partition_id = parseCatalogRecord(header->second, "header of the snapshot of a partition", [&](ReadBuffer & in)
+    {
+        readHeader(PARTITION_KIND, table_uuid, in);
+        return readText(in);
+    });
+
+    const auto add = [&](auto & to, const String & name, std::string_view prefix, auto record)
+    {
+        if (record.partition_id != result.partition_id || name != String(prefix) + toString(record.part_uuid))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The entry `{}` of the snapshot object `{}` is of part {} of partition {}",
+                name, key, record.part_uuid, record.partition_id);
+        to.push_back(std::move(record));
+    };
+    for (const auto & [name, value] : entries)
+    {
+        if (name == MAP_HEADER)
+            continue;
+        if (name.starts_with(MAP_ACTIVE))
+            add(result.active_parts, name, MAP_ACTIVE, CatalogPartRecord::parse(value));
+        else if (name.starts_with(MAP_DETACHED))
+            add(result.detached_parts, name, MAP_DETACHED, CatalogPartRecord::parse(value));
+        else if (name.starts_with(MAP_REMOVAL))
+            add(result.pending_removals, name, MAP_REMOVAL, parseCatalogRecord(value, "pending removal of a snapshot",
+                [&](ReadBuffer & in) { return readRemoval(result.partition_id, in); }));
+        else
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected entry `{}` of the snapshot object `{}`", name, key);
+    }
+    /// The order of the state, which is not that of the text form.
+    const auto by_uuid = [](const auto & left, const auto & right) { return left.part_uuid < right.part_uuid; };
+    std::sort(result.active_parts.begin(), result.active_parts.end(), by_uuid);
+    std::sort(result.detached_parts.begin(), result.detached_parts.end(), by_uuid);
+    std::sort(result.pending_removals.begin(), result.pending_removals.end(), by_uuid);
+    return result;
+}
+
+/// `bytes` is the serialized `partition`. As for `writeObject`, an object that exists is of this attempt; it may be incomplete.
+void writePartition(ICatalogMetaStore & store, const String & key, const CatalogSnapshotPartition & partition, const UUID & table_uuid, const String & bytes)
+{
+    if (!store.hasNativeMaps())
+    {
+        writeObject(store, key, bytes);
+        return;
+    }
+    CatalogMap entries = partitionToMap(partition, table_uuid);
+    size_t size = 0;
+    for (const auto & [name, value] : entries)
+        size += name.size() + value.size();
+    const bool is_small = entries.size() <= MAX_CREATED_ENTRIES && size <= MAX_CREATED_BYTES;
+    if (store.mapCreate(key, is_small ? entries : CatalogMap{*entries.find(MAP_HEADER)}, ""))
+    {
+        if (!is_small)
+            store.mapAppend(key, entries);
+        return;
+    }
+    for (const auto & [name, value] : store.mapRead(key, std::nullopt))
+    {
+        const auto it = entries.find(name);
+        if (it == entries.end() || it->second != value)
+            throw Exception(ErrorCodes::FILE_ALREADY_EXISTS, "The snapshot object `{}` exists with another content", key);
+        entries.erase(it);
+    }
+    if (!entries.empty())
+        store.mapAppend(key, entries);
+}
+
+/// `checksum` is that of the serialized partition in both layouts, so it covers every entry of a map: a missing one, or one too
+/// many, is found.
+CatalogSnapshotPartition loadPartition(
+    ICatalogMetaStore & store, const String & key, const UUID & table_uuid, const UInt128 & checksum, const String & root_key)
+{
+    const auto check = [&](std::string_view bytes)
+    {
+        if (checksumOf(bytes) != checksum)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The checksum of the snapshot object `{}` is not that in the root `{}`", key, root_key);
+    };
+    if (!store.hasNativeMaps())
+    {
+        const String bytes = readObject(store, key);
+        check(bytes);
+        return CatalogSnapshotPartition::parse(bytes, table_uuid);
+    }
+    const auto entries = store.mapRead(key, std::nullopt);
+    if (entries.empty())
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "The snapshot object `{}` does not exist", key);
+    auto partition = partitionFromMap(entries, table_uuid, key);
+    check(partition.serialize(table_uuid));
+    return partition;
+}
+
 CatalogSnapshotRoot loadRoot(ICatalogMetaStore & store, const UUID & table_uuid, const String & key)
 {
     return CatalogSnapshotRoot::parse(readObject(store, key), table_uuid);
@@ -215,14 +364,7 @@ String CatalogSnapshotPartition::serialize(const UUID & table_uuid) const
     writeParts(detached_parts, out);
     writeVarUInt(pending_removals.size(), out);
     for (const auto & removed : pending_removals)
-    {
-        writeCatalogUUID(removed.part_uuid, out);
-        writeVarUInt(removed.removal_position, out);
-        writeChar(removed.covered_by_range_drop ? 1 : 0, out);
-        writeVarUInt(removed.blobsets.size(), out);
-        for (const auto & blobset : removed.blobsets)
-            writeCatalogUUID(blobset, out);
-    }
+        writeRemoval(removed, out);
     return out.str();
 }
 
@@ -236,16 +378,7 @@ CatalogSnapshotPartition CatalogSnapshotPartition::parse(std::string_view data, 
         result.active_parts = readParts(result.partition_id, in);
         result.detached_parts = readParts(result.partition_id, in);
         for (UInt64 count = readUInt(in); count > 0; --count)
-        {
-            CatalogRemovedPart removed;
-            removed.part_uuid = readCatalogUUID(in);
-            removed.partition_id = result.partition_id;
-            removed.removal_position = readUInt(in);
-            removed.covered_by_range_drop = readFlag(in);
-            for (UInt64 blobsets = readUInt(in); blobsets > 0; --blobsets)
-                removed.blobsets.push_back(readCatalogUUID(in));
-            result.pending_removals.push_back(std::move(removed));
-        }
+            result.pending_removals.push_back(readRemoval(result.partition_id, in));
         return result;
     });
 }
@@ -372,10 +505,7 @@ CatalogState loadCatalogSnapshotState(ICatalogMetaStore & store, const UUID & ta
     for (const auto & [partition_id, partition] : root.partitions)
     {
         const String key = CatalogSnapshotKeys::partition(table_uuid, partition.directory, partition_id);
-        const String bytes = readObject(store, key);
-        if (checksumOf(bytes) != partition.checksum)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The checksum of the snapshot object `{}` is not that in the root `{}`", key, root_key);
-        auto content = CatalogSnapshotPartition::parse(bytes, table_uuid);
+        auto content = loadPartition(store, key, table_uuid, partition.checksum, root_key);
         if (content.partition_id != partition_id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot object `{}` is of partition {}", key, content.partition_id);
         for (auto & part : content.active_parts)
@@ -464,7 +594,7 @@ WrittenCatalogSnapshot writeCatalogSnapshot(
                 continue;
             }
         }
-        writeObject(store, CatalogSnapshotKeys::partition(table_uuid, directory, partition_id), bytes);
+        writePartition(store, CatalogSnapshotKeys::partition(table_uuid, directory, partition_id), partition, table_uuid, bytes);
         root.partitions.emplace(partition_id, std::move(entry));
         ++result.partitions_written;
     }
@@ -518,13 +648,7 @@ size_t removeOldCatalogSnapshots(ICatalogMetaStore & store, const UUID & table_u
 
 size_t removeAllCatalogSnapshots(ICatalogMetaStore & store, const UUID & table_uuid)
 {
-    size_t removed = 0;
-    for (const auto & key : store.listKeys(CatalogSnapshotKeys::table(table_uuid)))
-    {
-        store.remove(key);
-        ++removed;
-    }
-    return removed;
+    return store.removeDirectory(CatalogSnapshotKeys::table(table_uuid));
 }
 
 }

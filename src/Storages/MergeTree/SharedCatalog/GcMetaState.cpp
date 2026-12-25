@@ -75,21 +75,20 @@ bool GcMetaState::hasTombstone(Kind kind, const UUID & id)
 size_t GcMetaState::expireTombstones(Int64 before_ms, const std::function<void()> & check_stop)
 {
     size_t expired = 0;
-    String start_after;
-    while (true)
+    String cursor;
+    do
     {
         check_stop();
-        const auto page = store->listPage(tombstones_directory, start_after, LIST_PAGE);
+        auto page = store->listPage(tombstones_directory, cursor, LIST_PAGE, /*with_time=*/ true);
         VectorWithMemoryTracking<String> keys;
-        for (const auto & object : page)
-            if (object.last_modified_ms < before_ms)
+        for (const auto & object : page.objects)
+            if (object.last_modified_ms.value() < before_ms)
                 keys.push_back(object.key);
         store->removeKeys(keys);
         expired += keys.size();
-        if (page.size() < LIST_PAGE)
-            return expired;
-        start_after = page.back().key;
-    }
+        cursor = std::move(page.next);
+    } while (!cursor.empty());
+    return expired;
 }
 
 bool GcMetaState::ownsJournal(const UUID & blobset)

@@ -4,14 +4,16 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 #include <base/types.h>
 
+#include <optional>
+
 namespace DB::SharedCatalog
 {
 
 struct ListedObject
 {
     String key;
-    /// The clock of the object storage.
-    Int64 last_modified_ms = 0;
+    /// The clock of the object storage; on RADOS, of the client that wrote the object. Unset if it was not asked for.
+    std::optional<Int64> last_modified_ms;
 };
 
 /// The objects whose key starts with `prefix` and is above `start_after`, in the order of their keys, at most `limit` of

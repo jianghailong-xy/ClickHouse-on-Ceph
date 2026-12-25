@@ -956,7 +956,7 @@ validated snapshot plus the log after it.
   directory, and the leftovers of an attempt that failed, or that a former leader still writes, never collide with it. A
   partition object is rewritten only if the partition changed since the previous
   snapshot; unchanged partitions are referenced from the new root. On RADOS, partition objects use omap, one key per
-  part. A snapshot of a table with 1 million parts therefore rewrites only changed partitions.
+  part and per pending removal; the checksum in the root is that of the same canonical bytes as on S3, so it covers all of them. A snapshot of a table with 1 million parts therefore rewrites only changed partitions.
 - **Validation.** The snapshotter (on the GC leader) builds snapshot `S2` from snapshot `S1` plus the log. Before
   publishing, it loads `S2` back and compares its state checksum with the state it computed by replay, and also the lists that
   the state checksum does not cover (pending removals, finished mutations). Only then is
@@ -1344,23 +1344,40 @@ cluster and Keeper cluster) keeps `backup-<id>` references until the backup is d
 
 Journals, manifests, GC state, orphan candidates, and snapshots need operations that `IObjectStorage` does not
 offer: exclusive creation, keyed maps, and monotonic compare-and-write. They go through a separate interface,
-`ICatalogMetaStore` (in `src/Storages/MergeTree/SharedCatalog/`), obtained from the table's disk through a new
-`IDisk::getCatalogMetaStore` (default: throws `NOT_IMPLEMENTED`; implemented by `DiskObjectStorage` for `rados`, `s3`,
-and `local_blob_storage`).
+`ICatalogMetaStore` (in `src/Storages/MergeTree/SharedCatalog/`). `createCatalogMetaStore` makes it from the object storage of the
+table's disk: the RADOS layout for `rados` (`P1R.14`), otherwise the plain one, which needs `s3` or `local_blob_storage`.
 
 | Operation | Used for | RADOS (meta pool) | S3 / MinIO | `local_blob_storage` |
 |-----------|----------|-------------------|------------|----------------------|
 | `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists, tombstones | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
 | `get`, `getRange`, `remove` | all; `remove` by GC only | read / remove | `GetObject` / `DeleteObject` | file read / unlink |
-| `listKeys(directory)`, `listPage` (ordered pages with the time of the last change) | snapshot objects of one table, candidate lists, tombstones; by GC only | object listing in the tenant namespace, filtered by prefix (`P1R.14`) | `ListObjectsV2` with the prefix | list the directory recursively |
-| `mapCreate(key, entries, payload)` | omap manifests | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
+| `listKeys(directory)`, `listPage` (resumable pages, optionally with the time of the last change), `removeDirectory` | snapshot objects of one table, candidate lists, tombstones, the orphan scan; by GC only | an index per table for its snapshots, otherwise PG slices of the pool filtered by prefix (below) | `ListObjectsV2` with the prefix | list the directory recursively |
+| `mapCreate(key, entries, payload)` | omap manifests, snapshot partitions | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
 | `mapAppend(key, entries)` | blobset journals; the value of an entry is the catalog root, so that the orphan scan knows whose blobset it is | `omap_set2` (no read-modify-write) | write-once chunk `key/<uuid>` | file per chunk in a directory |
-| `mapRead(key, keys or all)` | journals, omap manifests | `omap_get_vals2` (paginated) / `omap_get_vals_by_keys2` | list `key/` + get chunks | list directory |
-| `raiseMonotonic(key, value)` | `gc_state` (`cluster_id`, `gc_generation`; one key per catalog root, named by configuration) | `omap_cmp` + `omap_set2` in one operation | write-once object `key/<zero-padded value>` with `If-None-Match: *`; current value = largest key, so a lower value can never win | `O_EXCL` file per value |
+| `mapRead(key, keys or all)` | journals, omap manifests, snapshot partitions | `omap_get_vals2` (paginated) / `omap_get_vals_by_keys2` | list `key/` + get chunks | list directory |
+| `raiseMonotonic(key, value)` | `gc_state` (`cluster_id`, `gc_generation`; one key per catalog root, named by configuration) | `omap_cmp` (less than) + `omap_set2` of a 20-digit value in one operation | write-once object `key/<zero-padded value>` with `If-None-Match: *`; current value = largest key, so a lower value can never win | `O_EXCL` file per value |
 
 Keys live under `<root>/meta/` in the same bucket for S3 and `local_blob_storage`, and in the meta pool (tenant
 namespace) for RADOS. Whether the MinIO version used in CI honours `If-None-Match` on `PutObject` is verified in P1;
 the S3 meta store refuses to start if a probe write shows it is ignored.
+
+**RADOS layout** (`P1R.14`). A key is the name of one RADOS object, without a prefix; the bytes are its payload, the entries of a map its
+omap. Creation is one atomic operation (exclusive create, payload, omap, xattr `ch.id`). Three points differ from the plain layout:
+
+- **Lost replies.** A write that times out is issued again, at most three times in total. If the retry of a creation finds an object,
+  its `ch.id` tells whether the earlier attempt made it, so `putIfAbsent` answers "created" to exactly one caller. Appending to a
+  map and raising a value can be repeated and can be applied late without harm. A late *removal* is harmless because keys are not
+  used again: they contain a random UUID or a GC generation.
+- **Listing.** RADOS lists only whole pools (section 4.6). `listPage` therefore walks one slice of the hash space per page; the cursor is
+  `<slice>/<number of slices>`, which any process can continue, also after the number of PGs changed. The size of a page is kept
+  on average only. One listing of a directory costs one walk over the meta pool, whatever its size, and the times of the
+  last change cost one `stat` per object, so they are read only for the expiry of tombstones, once per orphan scan.
+- **Index of snapshots.** GC lists the snapshot objects of a table after each of its snapshots, which must not walk the pool. The omap of
+  the object `snapshots/<table_uuid>` has an entry for every object below it, written before the object and removed after it. An entry
+  without an object is possible and harmless; an object without an entry is what a former GC leader can leave behind after the
+  purge of the table, and the orphan scan, which does not use the index, finds it.
+
+`clickhouse disks --query "catalog-meta-store <action> <key>"` reads and changes the meta store of a disk, for the runbook (`P6.3`).
 
 ### 5.16 Leader elections
 
@@ -1859,6 +1876,25 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P1R.14` (meta pool primitives on RADOS, 2026-12-26)
+
+- **The meta store has a RADOS layout** (section 5.15): blobset journals, `gc_state`, tombstones, orphan candidates and snapshots are in the
+  meta pool. `RadosMetaObjects` has the primitives (atomic creation with an omap, paginated omap reads, atomic "raise"), and
+  `CatalogMetaStoreRados` the layout.
+- **`IDisk::getCatalogMetaStore` is dropped.** The meta store is made from the object storage by `createCatalogMetaStore`, as the engine
+  already did, so `IDisk` does not have to know the catalog.
+- **`listPage` has an opaque cursor** instead of the last key, because RADOS has no order of keys. A page also says how many objects
+  the store walked, and the orphan scan counts these against its budget per round: a round over a meta pool with few matching objects
+  is bounded too.
+- **Snapshot partitions are omaps on RADOS** (section 5.8; protocol, appendix A), so their size is not bounded by `osd_max_write_size`.
+  The checksum in the root did not change.
+- **The orphan scan knows objects without a sub-key**: `journals/<blobset_uuid>` and the index `snapshots/<table_uuid>`. Without that, a journal
+  that a zombie recreates on RADOS would never be collected.
+- **New command `catalog-meta-store` of `clickhouse disks`**, with which one conformance suite runs on `local_blob_storage`, `s3` and `rados`.
+- **Not reachable from a table yet.** The engine still refuses a `rados` disk until manifests have their omap layout (`P1R.13`) and the
+  engine is enabled there (`P3.1`). The orphan scan lists the blobs of a `rados` disk from `P3.2` on.
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
+
 ### Changes in GC after the last table is dropped (2026-12-26)
 
 - **`CatalogNode` lifetime on GC-leader-eligible servers** (section 5.6): `CatalogNode` was previously held only by a
@@ -1952,7 +1988,7 @@ Status and evidence of each: plan section 7, "Decision record".
   was written before this change are counted, not deleted, and do not set the latch.
 - **`system.scmt_gc`** has `latch_data` and the counters of the scan.
 - **Limits.** The scan covers the disks that have a table, and those that this GC process used since it started. So on a disk whose
-  last table was dropped, `gc_state` and the last tombstones stay. Azure and RADOS have no meta store yet (`P1R.14`).
+  last table was dropped, `gc_state` and the last tombstones stay. Azure and RADOS have no meta store yet (RADOS: since `P1R.14`).
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol changed.**
 - **Verification.** `06367_scmt_orphan_scan`, `06368_scmt_gc_keeper_regression`, `test_shared_catalog_keeper_restore`.
 

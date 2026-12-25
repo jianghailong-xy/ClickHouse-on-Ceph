@@ -196,7 +196,7 @@ CatalogNode::CatalogNode(
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The disk `{}` has the namespace `{}`, a blobset names `{}`: its objects are not deleted",
                     storage, object_storage->getObjectsNamespace(), objects_namespace);
-            return {object_storage, createPlainCatalogMetaStore(meta_object_storage, "scmt/")};
+            return {object_storage, createCatalogMetaStore(meta_object_storage, "scmt/")};
         };
         /// The same storages as those of the table (`StorageSharedCatalogMergeTree`).
         auto resolve_table_storage = [context = global_context](const String & table_metadata) -> BlobsetStorage
@@ -209,7 +209,7 @@ CatalogNode::CatalogNode(
             auto raw_storage = unwrapUnderlyingObjectStorage(disk_storage);
             return {
                 std::make_shared<FaultInjectingObjectStorage>(disk_storage),
-                createPlainCatalogMetaStore(std::make_shared<FaultInjectingObjectStorage>(raw_storage), "scmt/")};
+                createCatalogMetaStore(std::make_shared<FaultInjectingObjectStorage>(raw_storage), "scmt/")};
         };
         garbage_collector = std::make_unique<GarbageCollector>(
             catalog_root,
