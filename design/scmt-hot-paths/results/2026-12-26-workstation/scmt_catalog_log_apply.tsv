@@ -1,0 +1,39 @@
+stage	start	0.001	0.001
+stage	parse	0.000	0.001
+stage	before-connect	0.001	0.001
+server	0	127.0.0.1	19001	default	no-SSL
+stage	connect	0.000	0.001
+drop	0	0.0018992424011230469	DROP TABLE IF EXISTS scmt_log_apply SYNC
+stage	drop-1	0.002	0.003
+stage	settings	0.002	0.006
+create	0	0.10391783714294434	\n        CREATE TABLE scmt_log_apply (p UInt16, k UInt64)\n        ENGINE = SharedCatalogMergeTree\n        PARTITION BY p\n        ORDER BY k\n        SETTINGS\n            disk = 'scmt_local_disk',\n            merges_executor = 'local',\n            max_bytes_to_merge_at_max_space_in_pool = 1\n    
+create	0	10.236571311950684	\n        INSERT INTO scmt_log_apply\n        SELECT number % 450, number\n        FROM numbers(450)\n        SETTINGS max_block_size = 450\n    
+create	0	10.310167789459229	\n        INSERT INTO scmt_log_apply\n        SELECT number % 450, 1000 + number\n        FROM numbers(450)\n        SETTINGS max_block_size = 450\n    
+create	0	0.002656221389770508	SELECT throwIf(count() != 900) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active
+stage	create	20.654	20.660
+purging jemalloc arenas	0	0.005702972412109375	after-fill
+stage	sync	0.108	20.767
+display-name	0	DETACH TABLE scmt_log_apply SYNC;\nATTACH TABLE scmt_log_apply
+purging jemalloc arenas	0	0.0007381439208984375	before-query-0
+prewarm	0	scmt_catalog_log_apply.query0.prewarm0	0	0.23286128044128418
+purging jemalloc arenas	0	0.0017004013061523438	before-scmt_catalog_log_apply.query0.run0
+purging jemalloc arenas	0	0.0013785362243652344	before-scmt_catalog_log_apply.query0.run1
+purging jemalloc arenas	0	0.001361846923828125	before-scmt_catalog_log_apply.query0.run2
+purging jemalloc arenas	0	0.00177001953125	before-scmt_catalog_log_apply.query0.run3
+purging jemalloc arenas	0	0.0012273788452148438	before-scmt_catalog_log_apply.query0.run4
+purging jemalloc arenas	0	0.0038766860961914062	before-scmt_catalog_log_apply.query0.run5
+purging jemalloc arenas	0	0.0013391971588134766	before-scmt_catalog_log_apply.query0.run6
+query	0	scmt_catalog_log_apply.query0.run0	0	0.1782853603363037
+query	0	scmt_catalog_log_apply.query0.run1	0	0.18376588821411133
+query	0	scmt_catalog_log_apply.query0.run2	0	0.18347883224487305
+query	0	scmt_catalog_log_apply.query0.run3	0	0.18266558647155762
+query	0	scmt_catalog_log_apply.query0.run4	0	0.17908716201782227
+query	0	scmt_catalog_log_apply.query0.run5	0	0.17516684532165527
+query	0	scmt_catalog_log_apply.query0.run6	0	0.17828083038330078
+client-time	0	1.2744776890031062	1.260730504989624
+median	0	0.17908716201782227
+profile-total	0
+stage	run	1.508	22.276
+drop	0	0.025846481323242188	DROP TABLE IF EXISTS scmt_log_apply SYNC
+stage	drop-2	0.026	22.302
+teardown-complete

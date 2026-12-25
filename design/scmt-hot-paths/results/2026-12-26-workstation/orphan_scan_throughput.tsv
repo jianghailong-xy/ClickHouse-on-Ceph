@@ -1,0 +1,7 @@
+orphan_objects	rep	scan_ms	delete_ms	scanned_objects	candidates	deleted_objects	scan_objs_per_sec	delete_objs_per_sec
+1505	1	142	150	3512	0	0	24732.4	0.0
+1505	2	145	147	3512	0	0	24220.7	0.0
+1505	3	133	158	3512	0	0	26406.0	0.0
+3005	1	169	177	7012	0	0	41491.1	0.0
+3005	2	179	210	7012	0	0	39173.2	0.0
+3005	3	187	181	7012	0	0	37497.3	0.0

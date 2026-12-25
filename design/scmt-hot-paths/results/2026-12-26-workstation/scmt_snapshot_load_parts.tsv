@@ -1,0 +1,40 @@
+stage	start	0.001	0.001
+stage	parse	0.000	0.001
+stage	before-connect	0.001	0.002
+server	0	127.0.0.1	19001	default	no-SSL
+stage	connect	0.000	0.002
+drop	0	0.0018532276153564453	DROP TABLE IF EXISTS scmt_snapshot_load SYNC
+stage	drop-1	0.002	0.004
+stage	settings	0.002	0.006
+create	0	0.07100963592529297	\n        CREATE TABLE scmt_snapshot_load (p UInt16, k UInt64)\n        ENGINE = SharedCatalogMergeTree\n        PARTITION BY p\n        ORDER BY k\n        SETTINGS\n            disk = 'scmt_local_disk',\n            merges_executor = 'local',\n            max_bytes_to_merge_at_max_space_in_pool = 1\n    
+create	0	36.39836525917053	\n        INSERT INTO scmt_snapshot_load\n        SELECT number % 1100, number\n        FROM numbers(1100)\n        SETTINGS max_block_size = 1100\n    
+create	0	0.7644689083099365	SYSTEM SCMT GC
+create	0	0.003054380416870117	SELECT throwIf(snapshot_position = 0) FROM system.scmt_catalog WHERE database = currentDatabase() AND table = 'scmt_snapshot_load'
+create	0	0.002063274383544922	SELECT throwIf(count() != 1100) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_snapshot_load' AND active
+stage	create	37.239	37.245
+purging jemalloc arenas	0	0.008786678314208984	after-fill
+stage	sync	0.122	37.367
+display-name	0	DETACH TABLE scmt_snapshot_load SYNC;\nATTACH TABLE scmt_snapshot_load
+purging jemalloc arenas	0	0.0008883476257324219	before-query-0
+prewarm	0	scmt_snapshot_load_parts.query0.prewarm0	0	0.2553553581237793
+purging jemalloc arenas	0	0.001699209213256836	before-scmt_snapshot_load_parts.query0.run0
+purging jemalloc arenas	0	0.0015442371368408203	before-scmt_snapshot_load_parts.query0.run1
+purging jemalloc arenas	0	0.0020334720611572266	before-scmt_snapshot_load_parts.query0.run2
+purging jemalloc arenas	0	0.0015115737915039062	before-scmt_snapshot_load_parts.query0.run3
+purging jemalloc arenas	0	0.0012979507446289062	before-scmt_snapshot_load_parts.query0.run4
+purging jemalloc arenas	0	0.0008823871612548828	before-scmt_snapshot_load_parts.query0.run5
+purging jemalloc arenas	0	0.003007650375366211	before-scmt_snapshot_load_parts.query0.run6
+query	0	scmt_snapshot_load_parts.query0.run0	0	0.2278900146484375
+query	0	scmt_snapshot_load_parts.query0.run1	0	0.22698259353637695
+query	0	scmt_snapshot_load_parts.query0.run2	0	0.22405076026916504
+query	0	scmt_snapshot_load_parts.query0.run3	0	0.23877859115600586
+query	0	scmt_snapshot_load_parts.query0.run4	0	0.22721552848815918
+query	0	scmt_snapshot_load_parts.query0.run5	0	0.24064397811889648
+query	0	scmt_snapshot_load_parts.query0.run6	0	0.23005390167236328
+client-time	0	1.6286808220320381	1.6156153678894043
+median	0	0.2278900146484375
+profile-total	0
+stage	run	1.885	39.252
+drop	0	0.027753829956054688	DROP TABLE IF EXISTS scmt_snapshot_load SYNC
+stage	drop-2	0.028	39.280
+teardown-complete
