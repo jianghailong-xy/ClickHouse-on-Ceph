@@ -8,8 +8,7 @@ Recorded in [`results/2026-12-26-workstation/env.txt`](results/2026-12-26-workst
 
 - Host: `workstation`, Linux `7.2.12+deb13-amd64`, 24-core Intel(R) Core(TM) Ultra 7 270K Plus, 79.8 GiB RAM.
   A resident `VLLM::Worker_TP` service ran on the host during measurements (`loadavg_1m` is recorded per repetition in every TSV: 10.58–22.58 across runs).
-- Commit: `0cfa7c3cc9ecb1fb23e31bf754fd4b1ccb8e7992` (plus `P1.27` test/harness commits).
-- Binary: in-tree Release build (`build/programs/clickhouse`, version `27.1.1.1`, `clang-23`, `USE_MUSL=ON`, `ENABLE_THINLTO=0`, `ENABLE_RUST=OFF`).
+- Binary: in-tree Release build (`build/programs/clickhouse`, version `27.1.1.1`, `clang-23`, `USE_MUSL=ON`, `ENABLE_THINLTO=0`, `ENABLE_RUST=OFF`), built at commit `0cfa7c3cc9ecb1fb23e31bf754fd4b1ccb8e7992`. Later commits on the branch add tests, scripts, and this report without changing product code of the binary.
 - Storage: `local_blob_storage` (`scmt_local_disk`, `scmt_shared_disk`, `scmt_gc_disk`, `scmt_orph_disk`) and embedded ClickHouse Keeper on loopback.
 
 ## Single-server `tests/performance/*.xml` suites {#perf-xml}
@@ -57,11 +56,12 @@ Measured with `clickhouse benchmark` (`--async_insert 0`, 200–400 distinct sin
 | 3 | `SharedCatalogMergeTree` | 16 | 99.2 (30.2–142.3) | 112.0 (72.0–341.0) | 394.0 (275.0–2094.0) | 8.0 | 53.05 |
 | 3 | `SharedCatalogMergeTree` | 32 | 136.8 (135.9–140.5) | 79.0 (76.0–89.0) | 602.0 (580.0–627.0) | 8.0 | 43.09 |
 
-Where the time goes:
+Where the time goes (200 single-client `SharedCatalogMergeTree` inserts with 1 ms `Real` `system.trace_log`, job `bgj_10e3038ad5a0`; raw outputs in [`insert_profile_summary.txt`](results/2026-12-26-workstation/insert_profile_summary.txt) and [`insert_profile_stacks.txt`](results/2026-12-26-workstation/insert_profile_stacks.txt)):
 
-- Both engines perform 2 Keeper `multi` transactions per unbatched insert (`ZooKeeperTransactions = 2`, `ZooKeeperMulti = 2`).
-- On `local_blob_storage`, `SharedCatalogMergeTree` performs **8 `FileSync` (`fsync`) calls per 1-part insert** (6 part files + 1 manifest + 1 blobset journal in `CatalogMetaStorePlain`), taking **27–53 ms** at the median (`FileSyncElapsedMicroseconds`) and saturating the filesystem journal around ~100–140 inserts/s. The remaining ~20–25 ms at 1 client is the 2 Keeper `multi` commits plus waiting for `CatalogLogTailer` to apply the committed log entry.
-- `ReplicatedMergeTree` on local disk performs **0 `FileSync` calls** (`fsync_after_insert = 0`), giving 10–13 ms p50 and ~1,260 inserts/s at 32 clients.
+- **Keeper requests**: `400` `ZooKeeperTransactions` (`400` `ZooKeeperMulti` / `ZooKeeperMultiWrite`, `0` `ZooKeeperSync`, `0` `ZooKeeperGet`, `0` `ZooKeeperExists`, `0` `ZooKeeperCreate`) — exactly 2 `multi` writes per insert (`M-INTENT` and `M-INSERT`).
+- **`fsync` (`local_blob_storage` and `CatalogMetaStorePlain`)**: `1,600` `FileSync` calls (`8` per insert: 6 part files, 1 manifest, 1 blobset journal) took `45,766.79 ms` out of `73,655 ms` total query duration (**62.1%**).
+- **Remaining ~37.9% (`27,888 ms`)**: 2 Keeper `multi` commits, `open`/`mkdir`/`link` in `WriteBufferToConditionallyPublishedFile` / `LocalObjectStorage`, `CatalogLogTailer` apply (`syncWorkingSet`, 51 samples in the top-25 stacks), and 1 ms profiler overhead (`p50` rose from 52 ms unprofiled to 245 ms under 1 ms `Real` sampling across all threads).
+- **Scope of comparison**: the 8 `fsync`s belong to `local_blob_storage` and `CatalogMetaStorePlain`, so this comparison with `ReplicatedMergeTree` (0 `fsync`s on local disk) does not predict S3 or Ceph/RADOS.
 
 ## GC and orphan-scan throughput {#gc-orphan}
 
@@ -77,7 +77,7 @@ Each repetition drained GC before starting, timed from the first collecting roun
 | 1000 | 3 | 2 | 19914 (17185–26964) | 50.2 (37.1–58.2) | 351.5 (259.6–407.3) | 2 | 7000 |
 | 2000 | 3 | 2 | 32050 (30577–47175) | 62.4 (42.4–65.4) | 436.8 (296.8–457.9) | 4 | 14000 |
 
-Comparison with `P1.25`: `P1.25` measured ~170 removed parts/s for Keeper-only GC (without object storage deletion). Including `local_blob_storage` object deletion (7 objects per part) and log truncation, single-thread `SYSTEM SCMT GC` achieves 26.7–62.4 parts/s (187.2–436.8 objects/s).
+Comparison with `P1.25` and bottleneck: `P1.25` measured ~170 removed parts/s for Keeper-only GC. On the full engine (`26.7–62.4` parts/s here), the bottleneck is **sequential Keeper round trips**, not object deletion (the orphan benchmark deletes 8,427–13,100 objects/s on the same disk). In the coordinator's repeat of this `gc` phase (500 and 1,000 parts, `query_profiler_real_time_period_ns = 10 ms`, 21.9–69.9 parts/s), one round over 1,000 parts issued `8,108` Keeper requests (`3,023` `multi` of which `2,018` write, `2,021` `sync`, `1,018` `exists`, `1,030` `get`, `1,016` `list`, ~8 per part) and `4` `FileSync` calls (`15 ms` total); of ~11,300 wall-clock samples, at least `5,400` (48%) were in `ZooKeeperWithFaultInjection::sync` and `3,900` (35%) in `tryMulti` called from `collectPart` and `deleteUnreferencedBlobset`, with no object-deletion stack among the most frequent. The 2–3× duration variance at the same part count (e.g. `8,045` vs `19,406 ms` for 500 parts) is not explained from the available data.
 
 ### Orphan-scan throughput (`orphan_scan_interval_ms = 1`, job `bgj_0e0909e130bd`)
 

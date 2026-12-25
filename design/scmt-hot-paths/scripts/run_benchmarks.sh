@@ -470,20 +470,7 @@ for root, dirs, files in os.walk(src):
                 exit 1
             fi
 
-            # Remove anchor files from saved_blobs so saved_blobs has ONLY bench_orph's purged objects
-            "$PYTHON" -c "
-import os
-live = set()
-for root, dirs, files in os.walk('$orph_blobs'):
-    rel = os.path.relpath(root, '$orph_blobs')
-    if rel.startswith('scmt'):
-        continue
-    for f in files:
-        live.add(os.path.join(rel, f))
-if live:
-    raise SystemExit(f'Expected all bench_orph objects purged (except anchor? found {len(live)} live files)')
-" || true
-            # Verify only anchor's 7 files remain in orph_blobs (outside scmt/)
+            # Verify only anchor's files remain in orph_blobs (outside scmt/)
             local remaining_non_scmt
             remaining_non_scmt=$(find "$orph_blobs" -type f ! -path "$orph_blobs/scmt/*" | wc -l)
             if (( remaining_non_scmt > 10 )); then
