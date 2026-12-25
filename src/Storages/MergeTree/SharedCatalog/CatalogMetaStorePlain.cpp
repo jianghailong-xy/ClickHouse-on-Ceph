@@ -213,6 +213,9 @@ public:
         /// Every value has its own object, and the largest one counts, so a late writer with a lower value changes nothing.
         putIfAbsent(fmt::format("{}/{:020}", key, value), "");
         const auto largest = readMonotonic(key);
+        /// A listing of `Local` is not atomic: while others write larger values and remove lower ones, it can miss all of them.
+        if (!largest)
+            return;
         VectorWithMemoryTracking<String> lower;
         for (const auto & object_key : listKeys(key))
             if (object_key < fmt::format("{}/{:020}", key, *largest))
