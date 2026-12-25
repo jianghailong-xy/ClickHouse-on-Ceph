@@ -796,7 +796,13 @@ void LocalObjectStorage::removeObject(const StoredObject & object) const
     /// never compares equal to the canonicalized `root`, so the loop below would remove the root directory
     /// of the object storage itself.
     fs::path root = fs::weakly_canonical(pathFromString(settings.key_prefix));
-    fs::path dir = fs::weakly_canonical(resolved.parent_path());
+    std::error_code ec;
+    fs::path dir = fs::weakly_canonical(resolved.parent_path(), ec);
+    /// Another process is removing the directory, and the empty ones above it.
+    if (ec == std::errc::no_such_file_or_directory)
+        return;
+    if (ec)
+        throw fs::filesystem_error("Cannot resolve a path", resolved.parent_path(), ec);
     while (dir.has_parent_path() && dir.has_relative_path() && dir != root && pathStartsWith(dir, root))
     {
         LOG_TEST(log, "Removing empty directory {}, has_parent_path: {}, has_relative_path: {}, root: {}, starts with root: {}",
