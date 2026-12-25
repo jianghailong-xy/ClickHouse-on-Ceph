@@ -1856,6 +1856,20 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in the Debug and sanitizer follow-up (2026-12-25)
+
+- **The snapshot data is exactly `MergeTreeData::SnapshotData` again.** `SharedCatalogSnapshotData` derived from it, and every
+  `assert_cast<const MergeTreeData::SnapshotData &>` in shared read and trivial-`count()` code therefore raised `LOGICAL_ERROR`
+  in Debug and sanitizer builds. The base snapshot now has an engine-specific `keepalive`; the engine stores its reader pin and
+  bucket-map lease there, with the same lifetime as before. The trivial `count()` optimization stays enabled and is checked by
+  `05988_scmt_load_parts_from_catalog`.
+- **Catalog-loaded parts initialize their version metadata.** `loadPartFromCatalog` did not call `loadAndUpdateMetadata`, leaving
+  `creation_tid = EmptyTID`. That made an ordinary catalog part look involved in a transaction in Release too. Debug destruction
+  then tried to validate the in-memory state against `txn_version.txt`, which a sealed manifest does not contain, and logged
+  `CANNOT_OPEN_FILE` during `UNDROP TABLE`. Loading now initializes the non-transactional state, without writing to the manifest.
+- **Expected `LOGICAL_ERROR` exceptions in gtests are checked in Release.** Their assertions are guarded by
+  `DEBUG_OR_SANITIZER_BUILD`, as in the other repository tests; the surrounding positive checks still run in every build.
+
 ### Changes in the `P1.17` follow-up (`SYSTEM CHECK SCMT CATALOG` on a truncated log, 2026-12-25)
 
 - **The checker starts from the snapshot.** On a truncated log it was `NOT_IMPLEMENTED`. It loads the published snapshot and applies
