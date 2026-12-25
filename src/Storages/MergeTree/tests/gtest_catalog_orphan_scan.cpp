@@ -206,6 +206,37 @@ TYPED_TEST(CatalogOrphanScan, OverSeveralRounds)
     EXPECT_TRUE(env.journalExists(used));
 }
 
+class CatalogOrphanScanOnRados : public MetaStoreTest<RadosMetaStore>
+{
+};
+
+/// The listing of a directory on RADOS walks the objects of all directories. They count for `objects_per_round`: otherwise one
+/// round of a scan would walk the whole pool as many times as there are directories.
+TEST_F(CatalogOrphanScanOnRados, ObjectsOfOtherDirectoriesCountForTheRound)
+{
+    OrphanEnv env;
+    const UUID zombie = env.zombieBlobset();
+    constexpr size_t others = 60;
+    for (size_t i = 0; i < others; ++i)
+        env.meta_store->putIfAbsent("other/" + toString(i), "");
+
+    OrphanScannerSettings settings;
+    settings.grace_ms = HOUR;
+    settings.objects_per_round = 10;
+    auto scanner = env.scanner(settings);
+    size_t rounds = 0;
+    OrphanScannerStats stats;
+    while (stats.scans_finished == 0)
+    {
+        ASSERT_LT(++rounds, 200u);
+        stats = env.run(scanner, 1000);
+    }
+    /// At least the listing of `journals` takes several rounds on its own.
+    EXPECT_GE(rounds, 4u);
+    EXPECT_EQ(stats.candidates, 2u);
+    EXPECT_TRUE(env.blobExists(zombie));
+}
+
 TYPED_TEST(CatalogOrphanScan, UnfinishedRecordIsNotUsed)
 {
     OrphanEnv env;
