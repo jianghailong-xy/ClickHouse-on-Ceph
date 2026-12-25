@@ -328,6 +328,7 @@ void DisksApp::registerCommands()
     command_descriptions.emplace("list-disks", makeCommandListDisks());
     command_descriptions.emplace("list-objects", makeCommandListObjects());
     command_descriptions.emplace("list-unreferenced-objects", makeCommandListUnreferencedObjects());
+    command_descriptions.emplace("catalog-meta-store", makeCommandCatalogMetaStore());
     command_descriptions.emplace("copy", makeCommandCopy());
     command_descriptions.emplace("list", makeCommandList());
     command_descriptions.emplace("cd", makeCommandChangeDirectory());

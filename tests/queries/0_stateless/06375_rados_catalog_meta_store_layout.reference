@@ -1,0 +1,47 @@
+a journal is one object, whatever number of writers it has
+journals/b
+blob1
+value (4 bytes) :
+00000000  72 6f 6f 74                                       |root|
+00000004
+blob2
+value (4 bytes) :
+00000000  72 6f 6f 74                                       |root|
+00000004
+more entries than one request returns
+written: 5000
+read: same
+a map with entries is created once
+1
+0
+a/1	part
+h	header
+the index of the snapshots of a table
+1
+10-1/all
+10-1/root.bin
+of the table: snapshots/t/10-1/all
+snapshots/t
+snapshots/t/10-1/all
+snapshots/t/10-1/root.bin
+by pages: snapshots/t snapshots/t/10-1/all snapshots/t/10-1/root.bin 
+a generation
+value
+value (20 bytes) :
+00000000  30 30 30 30 30 30 30 30  30 30 30 30 30 30 30 30  |0000000000000000|
+00000010  30 30 39 39                                       |0099|
+00000014
+100
+1080
+a damaged value: exit code 246
+a disk without a meta pool
+has no `meta_pool`
+a disk with readonly
+TABLE_IS_READ_ONLY
+journals: 2, manifests: 0
+a disk with read_only
+TABLE_IS_READ_ONLY
+journals: 2, manifests: 0
+2
+3
+left: 0
