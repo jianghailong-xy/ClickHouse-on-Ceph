@@ -210,6 +210,7 @@ namespace DB
     ONCE(scmt_m_op_commit_attach_after_n_batches) \
     ONCE(scmt_m_op_commit_replace_after_n_batches) \
     REGULAR(scmt_catalog_tailer_drop_watch) \
+    REGULAR(scmt_merge_queue_drop_watch) \
     ONCE(scmt_catalog_tailer_expire_mid_group) \
     ONCE(scmt_catalog_tailer_fail_mid_group) \
     ONCE(scmt_reader_node_vanished) \

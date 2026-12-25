@@ -117,7 +117,8 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
     UInt64 max_merge_attempts,
     const Selector & mutation_selector,
     size_t max_mutations_in_queue,
-    const StateAtTip & state_at_tip)
+    const StateAtTip & state_at_tip,
+    const std::optional<EmptyMergeQueue> & known_empty_queue)
 {
     std::lock_guard lock(round_mutex);
     MergeSchedulerRoundResult result;
@@ -130,12 +131,27 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
 
     /// 1. The queue, ordered by sequence number.
     int32_t queue_version = 0;
-    QueuedMergeAssignments queue = listMergeQueue(zk, paths, &queue_version);
-
-    /// After the listing: an assignment that is not in the queue any more committed before the tip, or never will.
+    QueuedMergeAssignments queue;
+    bool applied_to_tip = false;
     std::optional<CatalogState> refreshed_state;
-    if (state_at_tip && needsStateAtTip(initial_state))
-        refreshed_state.emplace(state_at_tip());
+    const bool needs_state_at_tip = state_at_tip && needsStateAtTip(initial_state);
+    if (known_empty_queue && (known_empty_queue->applied_to_tip || !needs_state_at_tip))
+    {
+        queue_version = known_empty_queue->version;
+        applied_to_tip = known_empty_queue->applied_to_tip;
+    }
+    else
+    {
+        queue = listMergeQueue(zk, paths, &queue_version);
+
+        /// After the listing: an assignment that is not in the queue any more committed before the tip, or never will.
+        if (needs_state_at_tip)
+        {
+            refreshed_state.emplace(state_at_tip());
+            applied_to_tip = true;
+        }
+    }
+    const bool found_empty = queue.empty();
     const CatalogState & state = refreshed_state ? *refreshed_state : initial_state;
     const UInt64 position = *state.position();
     refreshPoisonedPartitions(state);
@@ -309,6 +325,9 @@ MergeSchedulerRoundResult MergeScheduler::runRound(
         }
     }
 
+    /// Not after an `M-ASSIGN`, whether it assigned or found that the queue had changed.
+    if (found_empty && new_assignments.empty())
+        result.empty_queue = EmptyMergeQueue{.version = queue_version, .applied_to_tip = applied_to_tip};
     result.queued = kept.size();
     result.queue = std::move(kept);
     if (result.assigned || result.cancelled || result.reassigned)

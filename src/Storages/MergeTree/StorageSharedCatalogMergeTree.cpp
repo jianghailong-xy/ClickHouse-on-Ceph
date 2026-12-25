@@ -658,7 +658,8 @@ void StorageSharedCatalogMergeTree::startServing()
         {
             if (reader_registration)
                 reader_registration->onTailerStatus(status);
-        });
+        },
+        catalog_node->watchFallbackIntervalMs());
     tailer->setAppliedCallback([this]
     {
         working_set_task->schedule();
@@ -672,17 +673,22 @@ void StorageSharedCatalogMergeTree::startServing()
         scheduler_election = std::make_unique<CatalogLeaderElection>(
             catalog_paths->root + "/leaders/scheduler",
             NodeOwner{catalog_node->registry().nodeId(), catalog_node->registry().incarnation(), "scheduler"},
-            log.load());
+            log.load(),
+            catalog_node->watchFallbackIntervalMs());
         scheduler_election->setWakeCallback([this] { background_operations_assignee.trigger(); });
         if (!merge_scheduler)
             merge_scheduler = std::make_unique<MergeScheduler>(catalog_node->root(), *catalog_paths, log.load());
     }
     /// A worker of the merge service learns of the assignments of the scheduler, which may run on another node, from a
-    /// watch on the queue (work item `P2.3`).
-    if (role.executes && !role.executes_as_leader)
+    /// watch on the queue (work item `P2.3`). The local executor fills the queue itself and needs no wake-up: its watch only
+    /// tells that the queue is still empty.
+    if (role.any())
     {
+        std::function<void()> wake;
+        if (!role.executes_as_leader)
+            wake = [this] { background_operations_assignee.trigger(); };
         std::lock_guard election_lock(scheduler_election_mutex);
-        merge_queue_watch = std::make_unique<MergeQueueWatch>([this] { background_operations_assignee.trigger(); });
+        merge_queue_watch = std::make_unique<MergeQueueWatch>(std::move(wake), catalog_node->watchFallbackIntervalMs());
     }
 
     /// The node registers as a reader of the table (design section 5.9). The registration is renewed by the node's
@@ -1925,7 +1931,7 @@ void StorageSharedCatalogMergeTree::onActionLockRemove(StorageActionBlockType ac
         background_operations_assignee.trigger();
 }
 
-std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(const ContextPtr & query_context)
+std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(const ContextPtr & query_context, bool only_if_changed)
 {
     if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire)
         || !catalog_node || !mergeExecutionRole().schedules)
@@ -1936,7 +1942,9 @@ std::optional<String> StorageSharedCatalogMergeTree::ensureSchedulerLeadership(c
         return std::nullopt;
 
     auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, query_context, "StorageSharedCatalogMergeTree::schedulerElection")();
-    if (!scheduler_election->refresh(*zookeeper))
+    if (recheck_scheduler_election.exchange(false))
+        scheduler_election->invalidate();
+    if (!(only_if_changed ? scheduler_election->refreshIfChanged(*zookeeper) : scheduler_election->refresh(*zookeeper)))
         return std::nullopt;
 
     return scheduler_election->candidatePath();
@@ -2187,7 +2195,10 @@ StorageSharedCatalogMergeTree::MergeQueueLimits StorageSharedCatalogMergeTree::g
 }
 
 SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSchedulerRound(
-    const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
+    const String & candidate_path,
+    const StorageMetadataPtr & metadata_snapshot,
+    const ContextPtr & query_context,
+    const std::optional<SharedCatalog::EmptyMergeQueue> & known_empty_queue)
 {
     using namespace SharedCatalog;
 
@@ -2231,7 +2242,7 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
     auto round = merge_scheduler->runRound(
         *zookeeper, state, scheduler_fence, selector, limits.max_assignments, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
         (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, limits.max_mutations,
-        [this] { return catalogStateAtTip(); });
+        [this] { return catalogStateAtTip(); }, known_empty_queue);
     updateMergeQueueDepth(round.queued);
     return round;
 }
@@ -2520,7 +2531,7 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     {
         try
         {
-            candidate = ensureSchedulerLeadership(nullptr);
+            candidate = ensureSchedulerLeadership(nullptr, /*only_if_changed=*/ true);
         }
         catch (...)
         {
@@ -2539,22 +2550,42 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     /// The scheduler (work item `P2.2`, design section 8.2): assignments in `T/merges/queue`.
     QueuedMergeAssignments queue;
     bool queue_listed = false;
+    /// Set if the queue is empty since an earlier round listed it. Such a round sends nothing to Keeper.
+    std::optional<EmptyMergeQueue> known_empty_queue;
     try
     {
         std::lock_guard election_lock(scheduler_election_mutex);
         if (merge_queue_watch)
-            merge_queue_watch->arm(*makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeQueueWatch")(), *catalog_paths);
+        {
+            auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeQueueWatch")();
+            known_empty_queue = merge_queue_watch->knownEmpty(*zookeeper, *catalog_paths);
+            if (!known_empty_queue)
+                merge_queue_watch->arm(*zookeeper, *catalog_paths);
+        }
     }
     catch (...)
     {
-        /// Only a wake-up: the idle backoff of the background task still lists the queue.
+        /// The round lists the queue, and the next one tries to watch it again.
         tryLogCurrentException(log, "Cannot watch the merge queue");
     }
+    const auto remember_empty_queue = [&](const std::optional<EmptyMergeQueue> & empty_queue)
+    {
+        std::lock_guard election_lock(scheduler_election_mutex);
+        if (!merge_queue_watch)
+            return;
+        if (empty_queue)
+            merge_queue_watch->listedEmpty(*empty_queue);
+        else
+            merge_queue_watch->invalidate();
+    };
     if (candidate)
     {
         try
         {
-            MergeSchedulerRoundResult round = runSchedulerRound(*candidate, metadata_snapshot, nullptr);
+            MergeSchedulerRoundResult round = runSchedulerRound(*candidate, metadata_snapshot, nullptr, known_empty_queue);
+            /// After an `M-ASSIGN` the queue is not empty any more.
+            known_empty_queue = round.empty_queue;
+            remember_empty_queue(known_empty_queue);
             /// A lagging leader catches up with the log first. A worker claims only assignments whose basis it applied.
             if (round.lagging && role.executes_as_leader)
                 return false;
@@ -2566,6 +2597,10 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
         catch (...)
         {
             tryLogCurrentException(log, "Merge scheduler round failed");
+            /// The fence may have failed, or an assignment may have been made.
+            recheck_scheduler_election.store(true);
+            known_empty_queue.reset();
+            remember_empty_queue({});
             if (role.executes_as_leader)
                 return false;
         }
@@ -2585,11 +2620,14 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     SharedCatalogMergeEntryPtr merge_entry;
     try
     {
-        if (!queue_listed)
+        if (!queue_listed && !known_empty_queue)
         {
             auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeWorker")();
-            queue = listMergeQueue(*zookeeper, *catalog_paths);
+            int32_t queue_version = 0;
+            queue = listMergeQueue(*zookeeper, *catalog_paths, &queue_version);
             updateMergeQueueDepth(queue.size());
+            if (queue.empty())
+                remember_empty_queue(EmptyMergeQueue{.version = queue_version, .applied_to_tip = false});
         }
         merge_entry = claimNextMergeAssignment(
             queue, metadata_snapshot, role.executes_as_leader ? *candidate : String{}, nullptr, /*partition_id=*/ {}, /*with_mutations=*/ true);
