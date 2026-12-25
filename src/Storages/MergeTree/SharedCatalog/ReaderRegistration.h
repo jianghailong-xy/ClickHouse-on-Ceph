@@ -538,6 +538,8 @@ struct LogTruncationResult
     Status status = Status::Unchanged;
     /// `truncated_below` as the pointer is known to have it.
     UInt64 truncated_below = 0;
+    /// The position of the latest snapshot, up to which the log may be truncated.
+    UInt64 snapshot_position = 0;
 };
 
 /// Returns a position at most `bound` that the truncation may reach: what GC needs of the log for itself.

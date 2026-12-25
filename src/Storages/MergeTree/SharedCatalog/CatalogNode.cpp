@@ -424,7 +424,7 @@ void CatalogNode::runBackgroundGarbageCollection()
     try
     {
         if (!zombie.load())
-            recordGcRound(garbage_collector->runRound());
+            recordGcRound(garbage_collector->runRound(/*skip_unchanged_tables=*/ true));
     }
     catch (...)
     {
