@@ -1891,6 +1891,9 @@ Status and evidence of each: plan section 7, "Decision record".
 - **The orphan scan knows objects without a sub-key**: `journals/<blobset_uuid>` and the index `snapshots/<table_uuid>`. Without that, a journal
   that a zombie recreates on RADOS would never be collected.
 - **New command `catalog-meta-store` of `clickhouse disks`**, with which one conformance suite runs on `local_blob_storage`, `s3` and `rados`.
+- **Several processes on one local meta store.** The suite runs concurrent writers in several processes, which found three errors of the plain
+  layout on `local_blob_storage`: a removal, or the resolution of a path, failed when another process had just removed the file,
+  and `raiseMonotonic` failed when its listing saw no value. An object that is already gone is not an error now, as on S3 and RADOS.
 - **Not reachable from a table yet.** The engine still refuses a `rados` disk until manifests have their omap layout (`P1R.13`) and the
   engine is enabled there (`P3.1`). The orphan scan lists the blobs of a `rados` disk from `P3.2` on.
 - **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
