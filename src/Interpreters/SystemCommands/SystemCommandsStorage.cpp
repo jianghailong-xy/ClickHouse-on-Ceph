@@ -24,7 +24,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
-#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/ObjectStorageQueue/StorageObjectStorageQueue.h>
 #include <Storages/StorageDistributed.h>
 #include <Storages/StorageProxy.h>
@@ -346,7 +346,8 @@ BlockIO checkScmtCatalog(SystemCommandContext & context)
     query_context->checkAccess(AccessType::SHOW_TABLES, table_id);
     /// A table that is not loaded yet is behind a proxy, which does not have the name of the engine.
     const StoragePtr table = resolveStorageProxyLoading(DatabaseCatalog::instance().getTable(table_id, query_context));
-    if (!SharedCatalog::TableDefinition::isSharedCatalogEngine(table->getName()))
+    const auto * shared_table = dynamic_cast<const StorageSharedCatalogMergeTree *>(table.get());
+    if (!shared_table)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM CHECK SCMT CATALOG needs a table of the SharedCatalog*MergeTree family, "
             "the engine of {} is {}", table_id.getNameForLogs(), table->getName());
     const UUID table_uuid = table->getStorageID().uuid;
@@ -355,7 +356,7 @@ BlockIO checkScmtCatalog(SystemCommandContext & context)
 
     auto component_guard = Coordination::setCurrentComponent("InterpreterSystemQuery::checkScmtCatalog");
     const auto violations = SharedCatalog::checkCatalog(
-        *query_context->getZooKeeper(), SharedCatalog::CatalogNode::rootFromConfig(query_context), table_uuid);
+        *query_context->getZooKeeper(), shared_table->catalogMetaStore(), SharedCatalog::CatalogNode::rootFromConfig(query_context), table_uuid);
 
     Block sample_block;
     for (const auto * name : {"invariant", "path", "found"})

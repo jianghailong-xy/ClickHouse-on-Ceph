@@ -106,6 +106,11 @@ WrittenCatalogSnapshot writeCatalogSnapshot(
 /// object or the checksum of the loaded state is not what the root and the pointer say (fail closed).
 CatalogState loadCatalogSnapshot(ICatalogMetaStore & store, const UUID & table_uuid, const CatalogSnapshotPointer & pointer);
 
+/// The state in the snapshot whose root object is `root_key`, validated against the checksums of its own objects only, not
+/// against a pointer: for `SYSTEM CHECK SCMT CATALOG`, which reports a pointer that disagrees with its snapshot. Everything
+/// else uses `loadCatalogSnapshot`. Throws as it does.
+CatalogState loadCatalogSnapshotState(ICatalogMetaStore & store, const UUID & table_uuid, const String & root_key);
+
 /// Deletes the objects at or below the position of the published snapshot `pointer` that neither it nor the `retention - 1`
 /// snapshots before it use: older snapshots, and attempts that were not published. Objects above that position are not
 /// touched, so a GC leader that lost its leadership deletes nothing of the snapshots its successor published: they refer

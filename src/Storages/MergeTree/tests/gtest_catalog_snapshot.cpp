@@ -1,10 +1,13 @@
+#include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
 
+#include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <future>
 
 /// Snapshots of the catalog and log truncation (work item `P1.17`; design section 5.8; protocol sections 5.4, 10.1, 10.2,
@@ -18,6 +21,7 @@ namespace DB::ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int UNKNOWN_STATUS_OF_INSERT;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+    extern const int UNKNOWN_TABLE;
 }
 
 using namespace scmt_test;
@@ -921,4 +925,290 @@ TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
     tailer.registerCommitId(before);
     tailer.resetFromState(tailer.stateSnapshot());
     EXPECT_EQ(tailer.lookupRegisteredCommit(before), std::nullopt);
+}
+
+/// `checkCatalog` (design section 5.13) on a log that a snapshot replaces in part or in whole.
+namespace
+{
+
+/// Runs `before_get` before every read of an object.
+class HookedMetaStore final : public ICatalogMetaStore
+{
+public:
+    HookedMetaStore(std::shared_ptr<ICatalogMetaStore> store_, std::function<void()> before_get_)
+        : store(std::move(store_)), before_get(std::move(before_get_))
+    {
+    }
+
+    std::optional<String> get(const String & key) override
+    {
+        before_get();
+        return store->get(key);
+    }
+
+    bool putIfAbsent(const String & key, const String & bytes) override { return store->putIfAbsent(key, bytes); }
+    String getRange(const String & key, UInt64 offset, UInt64 length) override { return store->getRange(key, offset, length); }
+    std::optional<UInt64> size(const String & key) override { return store->size(key); }
+    bool remove(const String & key) override { return store->remove(key); }
+    bool mapCreate(const String & key, const CatalogMap & map, const String & payload) override { return store->mapCreate(key, map, payload); }
+    void mapAppend(const String & key, const CatalogMap & map) override { store->mapAppend(key, map); }
+    CatalogMap mapRead(const String & key, const std::optional<VectorWithMemoryTracking<String>> & keys) override { return store->mapRead(key, keys); }
+    size_t mapRemove(const String & key) override { return store->mapRemove(key); }
+    VectorWithMemoryTracking<String> listKeys(const String & directory) override { return store->listKeys(directory); }
+    VectorWithMemoryTracking<ListedObject> listPage(const String & directory, const String & start_after, size_t limit) override
+    {
+        return store->listPage(directory, start_after, limit);
+    }
+    void removeKeys(const VectorWithMemoryTracking<String> & keys) override { store->removeKeys(keys); }
+    String identity() const override { return store->identity(); }
+    void raiseMonotonic(const String & key, UInt64 value) override { store->raiseMonotonic(key, value); }
+    std::optional<UInt64> readMonotonic(const String & key) override { return store->readMonotonic(key); }
+
+private:
+    std::shared_ptr<ICatalogMetaStore> store;
+    std::function<void()> before_get;
+};
+
+struct CheckEnv : SnapshotEnv
+{
+    explicit CheckEnv(UInt64 snapshot_min_log_entries = 1) : SnapshotEnv(snapshot_min_log_entries)
+    {
+        /// The harness writes the bare text; `M-TABLE-CREATE` writes the format version and a length-prefixed string.
+        const String text = zk->get(paths.metadata());
+        WriteBufferFromOwnString record;
+        writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), record);
+        writeStringBinary(text, record);
+        zk->remove(paths.metadata());
+        zk->create(paths.metadata(), record.str(), zkutil::CreateMode::Persistent);
+    }
+
+    /// The rows as `<invariant> <path below the table> <found>`.
+    Strings check(ICatalogMetaStore & store) const
+    {
+        const auto session = harness.newSession().first;
+        Strings rows;
+        for (const auto & violation : checkCatalog(*session, store, root, harness.table_uuid))
+        {
+            const bool of_table = violation.path.starts_with(paths.root + "/");
+            rows.push_back(violation.invariant + " " + (of_table ? violation.path.substr(paths.root.size() + 1) : violation.path) + " " + violation.found);
+        }
+        return rows;
+    }
+    Strings check() const { return check(*meta_store); }
+
+    void setPointer(const CatalogSnapshotPointer & pointer) const { zk->set(paths.snapshot(), pointer.serialize()); }
+
+    /// `DROP PARTITION`: the records of the parts stay until GC collects them.
+    UInt64 dropPartition(const String & partition_id)
+    {
+        auto header = makeHeader(CatalogLogGroupType::DropRange, "drop-" + partition_id);
+        header.fence_versions = {{partition_id, 1}};
+        Coordination::Requests fence;
+        fence.emplace_back(zkutil::makeCreateRequest(paths.fence(partition_id), "", zkutil::CreateMode::Persistent));
+        fence.emplace_back(zkutil::makeSetRequest(paths.fence(partition_id), "", 0));
+        return commit(header, {}, fence);
+    }
+
+    String partRef(const CatalogPartRecord & part) const
+    {
+        return CatalogPaths::blobsetRefPath(root, part.manifest_blobset, toString(part.part_uuid));
+    }
+};
+
+}
+
+/// The comparisons with the applied state that need its history (the removed parts, the fences, the records that a range drop
+/// leaves) hold for a state that starts at a snapshot, and find the same violations.
+TEST(CatalogSnapshotCheck, StateStartsAtTheSnapshot)
+{
+    CheckEnv env;
+    const auto replaced = env.add("p1");
+    const auto covered = env.add("p2", "202611");
+    const auto active = env.add("p3");
+    EXPECT_EQ(env.check(), Strings{});
+    const UInt64 drop = env.dropPart(replaced);
+    /// `M-PART-DROP` removes the record of the part.
+    env.zk->remove(env.paths.part(replaced.part_uuid));
+    const UInt64 range_drop = env.dropPartition("202611");
+    EXPECT_EQ(env.check(), Strings{});
+
+    /// The query pins a position before the drops, so GC collects nothing; the log is truncated behind the snapshot at its tip.
+    env.setReader(/*applied=*/ range_drop, /*pinned=*/ 2);
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    ASSERT_EQ(env.pointer().truncated_below, range_drop);
+    ASSERT_EQ(env.entries(), (Sequences{range_drop}));
+    ASSERT_EQ(env.horizon().first, 2u);
+    EXPECT_EQ(env.check(), Strings{});
+    env.add("p4", "202611");
+    EXPECT_EQ(env.check(), Strings{});
+
+    /// Each break concerns only what the truncated part of the log says.
+    const auto broken = [&](const String & path, const Strings & expected)
+    {
+        const String data = env.zk->get(path);
+        env.zk->remove(path);
+        EXPECT_EQ(env.check(), expected) << path;
+        env.zk->create(path, data, zkutil::CreateMode::Persistent);
+        EXPECT_EQ(env.check(), Strings{}) << path;
+    };
+    const auto collected = [&](const CatalogPartRecord & part, UInt64 position)
+    {
+        return fmt::format("I-H2 {} the reference is collected, the part was removed at position {} above the GC horizon 2", env.partRef(part), position);
+    };
+    broken(env.partRef(replaced), {collected(replaced, drop)});
+    broken(env.partRef(covered), {collected(covered, range_drop),
+        fmt::format("R2 {} missing, the record {} lists the blobset", env.partRef(covered), env.paths.part(covered.part_uuid))});
+    broken(env.paths.part(covered.part_uuid), {fmt::format(
+        "I-H2 parts/{} the record of a part covered by a range drop is collected, the part was removed at position {} above the GC horizon 2",
+        covered.part_uuid, range_drop)});
+    env.zk->set(env.paths.fence("202611"), "");
+    EXPECT_EQ(env.check(), Strings{"I-FENCE fences/202611 data version 2, the applied version is 1"});
+    env.zk->remove(env.paths.part(active.part_uuid));
+    EXPECT_EQ(env.check().size(), 2u);
+}
+
+/// GC collects what the snapshot still lists as removed.
+TEST(CatalogSnapshotCheck, PartsCollectedAfterTheSnapshot)
+{
+    CheckEnv env(/*snapshot_min_log_entries=*/ 4);
+    const auto part = env.add("p1", "202611");
+    const UInt64 range_drop = env.dropPartition("202611");
+    env.add("p2");
+    env.setReader(/*applied=*/ 5, /*pinned=*/ 2);
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    ASSERT_EQ(env.pointer().truncated_below, 5u);
+    ASSERT_EQ(env.published().pendingRemovals().at(part.part_uuid).removal_position, range_drop);
+
+    env.setReader(/*applied=*/ 5, /*pinned=*/ 5);
+    const auto stats = env.gcRound();
+    ASSERT_EQ(stats.errors, 0u);
+    ASSERT_EQ(stats.parts_collected, 1u);
+    ASSERT_EQ(env.pointer().position, 5u);
+    ASSERT_FALSE(env.exists(env.paths.part(part.part_uuid)));
+    EXPECT_EQ(env.check(), Strings{});
+}
+
+/// `M-TRUNCATE` announces the truncation, `M-LOG-DELETE` deletes the entries in batches, and a later leader may do it.
+TEST(CatalogSnapshotCheck, AnnouncedTruncationInProgress)
+{
+    CheckEnv env;
+    for (const auto * seed : {"p1", "p2", "p3"})
+        env.add(seed);
+    env.setReader(/*applied=*/ 0, /*pinned=*/ 0);
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    auto pointer = env.pointer();
+    ASSERT_EQ(pointer.position, 6u);
+    ASSERT_EQ(pointer.truncated_below, 0u);
+    ASSERT_EQ(env.entries().size(), 7u);
+    /// A snapshot and the whole log.
+    EXPECT_EQ(env.check(), Strings{});
+
+    env.setReader(/*applied=*/ 6, /*pinned=*/ 6);
+    pointer.truncated_below = 4;
+    env.setPointer(pointer);
+    EXPECT_EQ(env.check(), Strings{});
+    for (const UInt64 sequence : {2, 0, 1, 3})
+    {
+        env.zk->remove(env.paths.logEntry(sequence));
+        EXPECT_EQ(env.check(), Strings{}) << sequence;
+    }
+
+    /// The entries from `truncated_below` to the snapshot are the log of the nodes that did not apply them yet.
+    const auto remove_entry = [&](UInt64 sequence) { env.zk->remove(env.paths.logEntry(sequence)); };
+    remove_entry(6);
+    EXPECT_EQ(env.check(), Strings{"I-LOG log/entry-0000000006 missing: the group at 5 has 1 part nodes, a group is created by one `multi`"});
+    remove_entry(5);
+    EXPECT_EQ(env.check(), Strings{"I-LOG log/entry-0000000005 missing: the log ends before the snapshot position 6 and is truncated below 4"});
+    remove_entry(4);
+    EXPECT_EQ(env.check(), Strings{"I-LOG log/entry-0000000004 missing: the log ends before the snapshot position 6 and is truncated below 4"});
+}
+
+/// A pointer changed through Keeper is a row, not an exception, with the whole log and with a truncated one.
+TEST(CatalogSnapshotCheck, BrokenPointer)
+{
+    for (const bool truncated : {false, true})
+    {
+        SCOPED_TRACE(truncated ? "truncated" : "whole log");
+        CheckEnv env;
+        env.add("p1");
+        env.add("p2");
+        if (!truncated)
+            env.setReader(/*applied=*/ 0, /*pinned=*/ 0);
+        ASSERT_EQ(env.gcRound().errors, 0u);
+        env.add("p3");
+        const auto healthy = env.pointer();
+        ASSERT_EQ(healthy.position, 4u);
+        ASSERT_EQ(healthy.truncated_below, truncated ? 4u : 0u);
+        const String below = toString(healthy.truncated_below);
+
+        const auto check_with = [&](auto && change)
+        {
+            auto pointer = healthy;
+            change(pointer);
+            env.setPointer(pointer);
+            auto rows = env.check();
+            env.setPointer(healthy);
+            EXPECT_EQ(env.check(), Strings{});
+            return rows;
+        };
+        const String root = healthy.root;
+
+        EXPECT_EQ(check_with([](auto & pointer) { pointer.position = 5; }), Strings{truncated
+            ? "I-T1 snapshot position 5, the snapshot `" + root + "` is at position 4"
+            : "I-T1 snapshot no group of the log ends at the position 5"});
+        EXPECT_EQ(check_with([](auto & pointer) { *pointer.checksum += UInt128(1); }), Strings{truncated
+            ? "I-T1 snapshot the state in the snapshot `" + root + "` does not have the checksum of the pointer"
+            : "I-T1 snapshot the checksum is not that of the state of the log at the position 4"});
+        EXPECT_EQ(check_with([](auto & pointer) { pointer.root.clear(); }),
+            Strings{"I-T1 snapshot position 4 and truncated_below " + below + " without the root of a snapshot"});
+        EXPECT_EQ(check_with([](auto & pointer) { pointer.checksum.reset(); }),
+            Strings{"I-T1 snapshot position 4 and truncated_below " + below + " without the checksum of a snapshot"});
+        /// The entries up to 6 exist, so only the pointer is wrong.
+        const auto above = check_with([](auto & pointer) { pointer.truncated_below = 6; });
+        EXPECT_EQ(std::count(above.begin(), above.end(), "I-T1 snapshot truncated_below 6 is above the snapshot position 4"), 1);
+        EXPECT_EQ(above.size(), truncated ? 1u : 2u) << fmt::format("{}", fmt::join(above, "\n"));
+    }
+}
+
+/// GC publishes a snapshot and deletes the one that the check is loading. The check starts again, and throws only if the
+/// published snapshot itself cannot be read.
+TEST(CatalogSnapshotCheck, SnapshotReplacedWhileItIsLoaded)
+{
+    CheckEnv env;
+    env.add("p1");
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    const auto first = env.pointer();
+    ASSERT_EQ(first.truncated_below, 2u);
+
+    size_t reads = 0;
+    HookedMetaStore replaced(env.meta_store, [&]
+    {
+        if (reads++ != 0)
+            return;
+        /// The default `snapshot_retention` is 3.
+        for (const auto * seed : {"p2", "p3", "p4"})
+        {
+            env.add(seed);
+            ASSERT_EQ(env.gcRound().errors, 0u);
+        }
+        ASSERT_FALSE(env.meta_store->get(first.root));
+    });
+    EXPECT_EQ(env.check(replaced), Strings{});
+    EXPECT_GT(reads, 1u);
+
+    /// The published snapshot is gone.
+    const auto published = env.pointer();
+    const String bytes = *env.meta_store->get(published.root);
+    ASSERT_TRUE(env.meta_store->remove(published.root));
+    EXPECT_EQ(errorCodeOf([&] { env.check(); }), ErrorCodes::FILE_DOESNT_EXIST);
+    ASSERT_TRUE(env.meta_store->putIfAbsent(published.root, bytes.substr(0, bytes.size() / 2)));
+    EXPECT_EQ(errorCodeOf([&] { env.check(); }), ErrorCodes::CORRUPTED_DATA);
+
+    /// The purge of the table deletes it.
+    HookedMetaStore purged(env.meta_store, [&, dropped = false]() mutable
+    {
+        if (!std::exchange(dropped, true))
+            env.drop();
+    });
+    EXPECT_EQ(errorCodeOf([&] { env.check(purged); }), ErrorCodes::UNKNOWN_TABLE);
 }

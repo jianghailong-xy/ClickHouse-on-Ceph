@@ -25,6 +25,7 @@
 #include <Storages/MergeTree/SharedCatalog/OwnerSelfCleanup.h>
 #include <Storages/MergeTree/SharedCatalog/PatchCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
+#include <Storages/MergeTree/tests/scmt_test_operations.h>
 #include <Storages/StorageInMemoryMetadata.h>
 
 #include <Common/Exception.h>
@@ -240,8 +241,12 @@ struct SchedulerEnv
 
     void assertCleanCatalog() const
     {
+        /// Nothing publishes a snapshot here, so the store stays empty.
+        const scmt_test::TempDirGuard dir("scmt_check");
+        const auto meta_store = createPlainCatalogMetaStore(
+            std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", dir.path.string(), false)), "scmt/");
         auto session = harness.newSession().first;
-        const auto violations = checkCatalog(*session, root, harness.table_uuid);
+        const auto violations = checkCatalog(*session, *meta_store, root, harness.table_uuid);
         EXPECT_TRUE(violations.empty()) << (violations.empty() ? "" : violations.front().invariant + " " + violations.front().path + " " + violations.front().found);
     }
 

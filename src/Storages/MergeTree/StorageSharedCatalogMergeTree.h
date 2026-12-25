@@ -147,6 +147,9 @@ public:
     /// An activated table has registered its owner in the catalog and does not do it again.
     bool isActivated() const { return activated.load(std::memory_order_acquire); }
 
+    /// The meta store of the table's disk, which holds the snapshots of its catalog.
+    SharedCatalog::ICatalogMetaStore & catalogMetaStore() const { return *meta_store; }
+
     void read(
         QueryPlan & query_plan,
         const Names & column_names,

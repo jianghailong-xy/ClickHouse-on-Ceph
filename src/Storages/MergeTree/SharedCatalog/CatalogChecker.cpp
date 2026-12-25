@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
@@ -26,7 +27,6 @@ namespace DB::ErrorCodes
     extern const int ABORTED;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
-    extern const int NOT_IMPLEMENTED;
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_TABLE;
 }
@@ -118,12 +118,17 @@ String uuidListText(const VectorWithMemoryTracking<UUID> & uuids)
     return out;
 }
 
-/// One read of the catalog. Returns nullopt if the log changed while the state-against-tree comparisons ran.
+/// One read of the catalog. Returns nullopt if the log changed while the state-against-tree comparisons ran, or if the
+/// published snapshot was replaced while it was loaded.
 class CatalogCheck
 {
 public:
-    CatalogCheck(zkutil::ZooKeeper & zookeeper_, const String & root_, const UUID & table_uuid_)
-        : zk(zookeeper_), root(root_), table_uuid(table_uuid_), paths(CatalogPaths::tablePath(root, table_uuid))
+    CatalogCheck(zkutil::ZooKeeper & zookeeper_, ICatalogMetaStore & meta_store_, const String & root_, const UUID & table_uuid_)
+        : zk(zookeeper_)
+        , meta_store(meta_store_)
+        , root(root_)
+        , table_uuid(table_uuid_)
+        , paths(CatalogPaths::tablePath(root, table_uuid))
     {
     }
 
@@ -135,9 +140,18 @@ private:
         violations.push_back({std::move(invariant), std::move(path), std::move(found)});
     }
 
-    /// Reads and applies the whole log. Returns false if the log is broken structurally (a gap, a stray node, a group
-    /// without all its part nodes): the applied state then stops before the break, and comparing the tree with it
-    /// would report consequences of that one violation.
+    /// `T/dropped` in the state `purging`: the purge removes the nodes and the snapshots of the table.
+    void throwIfPurging();
+    /// What `T/snapshot` alone shows. Returns false if the log is truncated and the pointer names no snapshot, so that there
+    /// is no state to compare the tree with.
+    bool checkSnapshotPointer();
+    /// Loads the state of the published snapshot. Returns false if GC published another one meanwhile: it deletes the
+    /// objects of old snapshots.
+    bool loadSnapshot();
+    /// Reads the log and applies the groups after `state`: the whole log, or what follows the snapshot of a truncated one.
+    /// Returns false if the log is broken structurally (a gap, a stray node, a group without all its part nodes): the
+    /// applied state then stops before the break, and comparing the tree with it would report consequences of that one
+    /// violation.
     bool readLog();
     void checkTableChildren();
     void checkVersionedNodes();
@@ -150,6 +164,7 @@ private:
     void checkReadersAndOperations();
 
     zkutil::ZooKeeper & zk;
+    ICatalogMetaStore & meta_store;
     const String root;
     const UUID table_uuid;
     const CatalogTablePaths paths;
@@ -173,33 +188,23 @@ std::optional<Violations> CatalogCheck::run()
     if (!zk.exists(paths.log(), &log_stat))
     {
         /// `T/log` is removed only by the purge of a dropped table, after its point of no return (rule 2 of section 4.3).
-        String dropped_data;
-        if (zk.tryGet(paths.dropped(), dropped_data) && CatalogDroppedRecord::parse(dropped_data).state == CatalogTableDropState::Purging)
-            throw Exception(ErrorCodes::UNKNOWN_TABLE, "The catalog {} is being purged", paths.root);
+        throwIfPurging();
         add("I-LOG", paths.log(), "missing, and the table is not being purged");
         return violations;
     }
 
-    String dropped_data;
-    if (zk.tryGet(paths.dropped(), dropped_data))
-    {
-        const auto dropped = CatalogDroppedRecord::parse(dropped_data);
-        if (dropped.state == CatalogTableDropState::Purging)
-            throw Exception(ErrorCodes::UNKNOWN_TABLE, "The catalog {} is being purged", paths.root);
-    }
+    throwIfPurging();
 
+    /// After `log_stat`: the entries below a `truncated_below` that is raised later are deleted later, which changes the
+    /// child version of `T/log` as a commit does.
     snapshot = CatalogSnapshotPointer::parse(zk.get(paths.snapshot()));
-    /// I-T1, the part a single node shows: the log is truncated at most up to the latest validated snapshot.
-    if (snapshot.truncated_below > snapshot.position)
-        add("I-T1", paths.snapshot(), fmt::format("truncated_below {} is above the snapshot position {}", snapshot.truncated_below, snapshot.position));
-    if (snapshot.truncated_below > 0)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "The log of the catalog {} is truncated below {}: the checker applies the log from entry 0 and does not start "
-            "from a snapshot yet", paths.root, snapshot.truncated_below);
+    const bool has_start = checkSnapshotPointer();
+    if (has_start && snapshot.truncated_below > 0 && !loadSnapshot())
+        return std::nullopt;
 
     checkTableChildren();
 
-    const bool log_complete = readLog();
+    const bool log_complete = has_start && readLog();
     if (log_complete)
     {
         checkVersionedNodes();
@@ -208,7 +213,7 @@ std::optional<Violations> CatalogCheck::run()
     }
 
     /// The comparisons above read nodes that only a commit, which creates a group, changes (and records of collected
-    /// parts, which the checks tolerate): unchanged children of `T/log` mean they saw one state.
+    /// parts, which the checks tolerate), and entries that truncation deletes: unchanged children of `T/log` mean they saw one state.
     Coordination::Stat log_stat_after;
     if (!zk.exists(paths.log(), &log_stat_after))
         throw Exception(ErrorCodes::UNKNOWN_TABLE, "The catalog {} was purged during the check", paths.root);
@@ -223,6 +228,53 @@ std::optional<Violations> CatalogCheck::run()
         checkRemovedPartReferences();
     checkReadersAndOperations();
     return violations;
+}
+
+void CatalogCheck::throwIfPurging()
+{
+    String dropped_data;
+    if (zk.tryGet(paths.dropped(), dropped_data) && CatalogDroppedRecord::parse(dropped_data).state == CatalogTableDropState::Purging)
+        throw Exception(ErrorCodes::UNKNOWN_TABLE, "The catalog {} is being purged", paths.root);
+}
+
+bool CatalogCheck::checkSnapshotPointer()
+{
+    /// I-T1, the part a single node shows: the log is truncated at most up to the latest validated snapshot. The GC horizon
+    /// is no bound of `truncated_below`: a long query holds the horizon, not the log (protocol section 10.2).
+    if (snapshot.truncated_below > snapshot.position)
+        add("I-T1", paths.snapshot(), fmt::format("truncated_below {} is above the snapshot position {}", snapshot.truncated_below, snapshot.position));
+
+    if (!snapshot.root.empty() && snapshot.checksum)
+        return true;
+    /// `M-TABLE-CREATE` writes a pointer without a snapshot, and only `M-SNAPSHOT-PUBLISH` changes its position.
+    if (!snapshot.root.empty() || snapshot.checksum || snapshot.position != 0 || snapshot.truncated_below != 0)
+        add("I-T1", paths.snapshot(), fmt::format("position {} and truncated_below {} without the {} of a snapshot",
+            snapshot.position, snapshot.truncated_below, snapshot.root.empty() ? "root" : "checksum"));
+    return snapshot.truncated_below == 0;
+}
+
+bool CatalogCheck::loadSnapshot()
+{
+    try
+    {
+        state = loadCatalogSnapshotState(meta_store, table_uuid, snapshot.root);
+    }
+    catch (const Exception &)
+    {
+        /// GC deletes the objects of a snapshot only after it published a later one, and the purge of the table deletes all of
+        /// them. Otherwise the published snapshot cannot be read.
+        throwIfPurging();
+        if (CatalogSnapshotPointer::parse(zk.get(paths.snapshot())).root != snapshot.root)
+            return false;
+        throw;
+    }
+
+    /// The objects agree with each other. That they are what GC published is what the pointer says.
+    if (state.position() != snapshot.position)
+        add("I-T1", paths.snapshot(), fmt::format("position {}, the snapshot `{}` is at position {}", snapshot.position, snapshot.root, *state.position()));
+    else if (state.checksum() != *snapshot.checksum)
+        add("I-T1", paths.snapshot(), fmt::format("the state in the snapshot `{}` does not have the checksum of the pointer", snapshot.root));
+    return true;
 }
 
 void CatalogCheck::checkTableChildren()
@@ -260,7 +312,7 @@ bool CatalogCheck::readLog()
     MapWithMemoryTracking<UInt64, String> entries;
     for (size_t i = 0; i < sequences.size(); ++i)
     {
-        /// Entries are removed only by truncation and purge, both excluded above; the bracket of `run` re-reads.
+        /// Entries are removed only by truncation and purge, which the bracket of `run` sees.
         if (responses[i].error == Coordination::Error::ZNONODE)
             continue;
         if (responses[i].error != Coordination::Error::ZOK)
@@ -268,9 +320,25 @@ bool CatalogCheck::readLog()
         entries.emplace(sequences[i], std::move(responses[i].data));
     }
 
-    MapWithMemoryTracking<UUID, UInt64> commit_ids;
+    /// The state of the snapshot ends here; the groups up to it are read, but not applied again.
+    const std::optional<UInt64> loaded_position = state.position();
     UInt64 next = 0;
-    auto it = entries.begin();
+    if (loaded_position)
+        next = std::min(snapshot.truncated_below, *loaded_position + 1);
+    /// Entries below `truncated_below` are no violation: `M-TRUNCATE` announces the value before `M-LOG-DELETE` deletes them, and
+    /// a later leader may do it (protocol section 10.2). They can be deleted at any time, so nothing is checked in them.
+    auto it = entries.lower_bound(next);
+    /// `truncated_below` is the end of a group: the first entry left can be the last part node of a truncated group.
+    if (loaded_position && next <= *loaded_position && it != entries.end() && it->first == next
+        && catalogLogEntryKind(it->second) == CatalogLogEntryKind::PartNode)
+    {
+        ++it;
+        ++next;
+    }
+
+    /// With the whole log, a published snapshot is compared with the state the log gives at its position.
+    bool snapshot_unseen = !loaded_position && snapshot.checksum;
+    MapWithMemoryTracking<UUID, UInt64> commit_ids;
     while (it != entries.end())
     {
         const UInt64 sequence = it->first;
@@ -319,6 +387,16 @@ bool CatalogCheck::readLog()
                 toString(header.commit_id), existing->second));
 
         const UInt64 end = sequence + header.part_count;
+        if (loaded_position && sequence <= *loaded_position)
+        {
+            if (end > *loaded_position)
+            {
+                add("I-T1", entry_path, fmt::format("the snapshot position {} is inside the group, which ends at {}", *loaded_position, end));
+                return false;
+            }
+            next = end + 1;
+            continue;
+        }
         try
         {
             state.applyGroup(sequence, header, part_nodes);
@@ -332,8 +410,23 @@ bool CatalogCheck::readLog()
             add(invariantOfSkippedGroup(reason), entry_path, fmt::format("the group is skipped by every node: {}", reason));
         }
         next = end + 1;
+
+        if (snapshot_unseen && end == snapshot.position)
+        {
+            snapshot_unseen = false;
+            if (state.checksum() != *snapshot.checksum)
+                add("I-T1", paths.snapshot(), fmt::format("the checksum is not that of the state of the log at the position {}", end));
+        }
     }
 
+    if (loaded_position && next <= *loaded_position)
+    {
+        add("I-LOG", paths.logEntry(next), fmt::format("missing: the log ends before the snapshot position {} and is truncated below {}",
+            *loaded_position, snapshot.truncated_below));
+        return false;
+    }
+    if (snapshot_unseen)
+        add("I-T1", paths.snapshot(), fmt::format("no group of the log ends at the position {}", snapshot.position));
     if (!state.hasPosition())
     {
         add("I-LOG", paths.log(), "no `CREATE_TABLE` group at entry 0");
@@ -437,7 +530,7 @@ void CatalogCheck::checkPartRecords()
                 if (removal == removals.end())
                     add("I-PART", path, state.findDetachedPart(uuid)
                         ? String("active (version 0), the part is detached in the applied state")
-                        : String("active (version 0), the log never added the part"));
+                        : String("active (version 0), the applied state does not have the part"));
                 else if (!removal->second.covered_by_range_drop)
                     add("I-PART", path, fmt::format("active (version 0), the part was consumed at position {}", removal->second.removal_position));
                 /// A part covered by a range drop keeps its record until GC collects it.
@@ -733,7 +826,8 @@ String invariantOfSkippedGroup(const String & reason)
     return "I-LOG";
 }
 
-VectorWithMemoryTracking<CatalogViolation> checkCatalog(zkutil::ZooKeeper & zookeeper, const String & root, const UUID & table_uuid, size_t max_attempts)
+VectorWithMemoryTracking<CatalogViolation> checkCatalog(
+    zkutil::ZooKeeper & zookeeper, ICatalogMetaStore & meta_store, const String & root, const UUID & table_uuid, size_t max_attempts)
 {
     const String table_root = CatalogPaths::tablePath(root, table_uuid);
     /// Every read of the check sees at least what was committed before it started.
@@ -743,14 +837,14 @@ VectorWithMemoryTracking<CatalogViolation> checkCatalog(zkutil::ZooKeeper & zook
 
     for (size_t attempt = 0; attempt < max_attempts; ++attempt)
     {
-        CatalogCheck check(zookeeper, root, table_uuid);
+        CatalogCheck check(zookeeper, meta_store, root, table_uuid);
         if (auto violations = check.run())
         {
             std::sort(violations->begin(), violations->end());
             return std::move(*violations);
         }
     }
-    throw Exception(ErrorCodes::ABORTED, "The log of the catalog {} changed during each of {} reads", table_root, max_attempts);
+    throw Exception(ErrorCodes::ABORTED, "The log or the snapshot of the catalog {} changed during each of {} reads", table_root, max_attempts);
 }
 
 }

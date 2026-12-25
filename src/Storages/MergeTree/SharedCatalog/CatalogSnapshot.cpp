@@ -360,29 +360,21 @@ CatalogSnapshotRoot CatalogSnapshotRoot::parse(std::string_view bytes, const UUI
     });
 }
 
-CatalogState loadCatalogSnapshot(ICatalogMetaStore & store, const UUID & table_uuid, const CatalogSnapshotPointer & pointer)
+CatalogState loadCatalogSnapshotState(ICatalogMetaStore & store, const UUID & table_uuid, const String & root_key)
 {
-    if (pointer.root.empty() || !pointer.checksum)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot pointer of table {} at position {} has no {}",
-            table_uuid, pointer.position, pointer.root.empty() ? "root" : "checksum");
-
-    auto root = loadRoot(store, table_uuid, pointer.root);
-    if (root.data.position != pointer.position)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot `{}` is at position {}, its pointer says {}",
-            pointer.root, root.data.position, pointer.position);
-
+    auto root = loadRoot(store, table_uuid, root_key);
     CatalogSnapshotData data = std::move(root.data);
     const auto add_part = [&](auto & parts, const UUID & part_uuid, auto part)
     {
         if (!parts.emplace(part_uuid, std::move(part)).second)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot `{}` has part {} twice", pointer.root, part_uuid);
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot `{}` has part {} twice", root_key, part_uuid);
     };
     for (const auto & [partition_id, partition] : root.partitions)
     {
         const String key = CatalogSnapshotKeys::partition(table_uuid, partition.directory, partition_id);
         const String bytes = readObject(store, key);
         if (checksumOf(bytes) != partition.checksum)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The checksum of the snapshot object `{}` is not that in the root `{}`", key, pointer.root);
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The checksum of the snapshot object `{}` is not that in the root `{}`", key, root_key);
         auto content = CatalogSnapshotPartition::parse(bytes, table_uuid);
         if (content.partition_id != partition_id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot object `{}` is of partition {}", key, content.partition_id);
@@ -394,7 +386,19 @@ CatalogState loadCatalogSnapshot(ICatalogMetaStore & store, const UUID & table_u
             add_part(data.pending_removals, removed.part_uuid, std::move(removed));
     }
 
-    auto state = CatalogState::fromSnapshot(std::move(data));
+    return CatalogState::fromSnapshot(std::move(data));
+}
+
+CatalogState loadCatalogSnapshot(ICatalogMetaStore & store, const UUID & table_uuid, const CatalogSnapshotPointer & pointer)
+{
+    if (pointer.root.empty() || !pointer.checksum)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot pointer of table {} at position {} has no {}",
+            table_uuid, pointer.position, pointer.root.empty() ? "root" : "checksum");
+
+    auto state = loadCatalogSnapshotState(store, table_uuid, pointer.root);
+    if (state.position() != pointer.position)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The snapshot `{}` is at position {}, its pointer says {}",
+            pointer.root, *state.position(), pointer.position);
     if (state.checksum() != *pointer.checksum)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The state in the snapshot `{}` does not have the checksum of its pointer", pointer.root);
     return state;
