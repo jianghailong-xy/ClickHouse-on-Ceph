@@ -1,0 +1,35 @@
+<test>
+    <!-- P1.27: Catalog log apply rate on `SharedCatalogMergeTree` when replaying a log with
+         many removed parts so log replay dominates over active part loading. -->
+    <settings>
+        <max_threads>4</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_partitions_per_insert_block>500</max_partitions_per_insert_block>
+        <optimize_on_insert>0</optimize_on_insert>
+        <async_insert>0</async_insert>
+    </settings>
+
+    <create_query>
+        CREATE TABLE scmt_log_apply (p UInt16, k UInt64)
+        ENGINE = SharedCatalogMergeTree
+        PARTITION BY p
+        ORDER BY k
+        SETTINGS
+            disk = 'scmt_local_disk',
+            merges_executor = 'local',
+            max_bytes_to_merge_at_max_space_in_pool = 1
+    </create_query>
+
+    <!-- 4 x 500 parts + TRUNCATE + 10 active parts = ~2016 log entries, only 10 active parts to load on ATTACH. -->
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 1000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 2000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 3000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>TRUNCATE TABLE scmt_log_apply</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 10, 4000 + number FROM numbers(10) SETTINGS max_block_size = 10</fill_query>
+    <fill_query>SELECT throwIf(count() != 10) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active</fill_query>
+
+    <query file="scmt_catalog_log_apply.sql"/>
+
+    <drop_query>DROP TABLE IF EXISTS scmt_log_apply SYNC</drop_query>
+</test>

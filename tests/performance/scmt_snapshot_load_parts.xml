@@ -1,0 +1,36 @@
+<test>
+    <!-- P1.27: Part loading at startup (`ATTACH TABLE`) from a published catalog snapshot. -->
+    <settings>
+        <max_threads>4</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_partitions_per_insert_block>1100</max_partitions_per_insert_block>
+        <optimize_on_insert>0</optimize_on_insert>
+        <async_insert>0</async_insert>
+    </settings>
+
+    <create_query>
+        CREATE TABLE scmt_snapshot_load (p UInt16, k UInt64)
+        ENGINE = SharedCatalogMergeTree
+        PARTITION BY p
+        ORDER BY k
+        SETTINGS
+            disk = 'scmt_local_disk',
+            merges_executor = 'local',
+            max_bytes_to_merge_at_max_space_in_pool = 1
+    </create_query>
+
+    <!-- 1100 parts exceeds the default snapshot_min_log_entries = 1000 so `SYSTEM SCMT GC` publishes a snapshot. -->
+    <fill_query>
+        INSERT INTO scmt_snapshot_load
+        SELECT number % 1100, number
+        FROM numbers(1100)
+        SETTINGS max_block_size = 1100
+    </fill_query>
+    <fill_query>SYSTEM SCMT GC</fill_query>
+    <fill_query>SELECT throwIf(snapshot_position = 0) FROM system.scmt_catalog WHERE database = currentDatabase() AND table = 'scmt_snapshot_load'</fill_query>
+    <fill_query>SELECT throwIf(count() != 1100) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_snapshot_load' AND active</fill_query>
+
+    <query file="scmt_snapshot_load_parts.sql"/>
+
+    <drop_query>DROP TABLE IF EXISTS scmt_snapshot_load SYNC</drop_query>
+</test>

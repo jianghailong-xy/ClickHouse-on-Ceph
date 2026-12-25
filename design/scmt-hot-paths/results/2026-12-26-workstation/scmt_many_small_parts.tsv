@@ -1,0 +1,148 @@
+stage	start	0.001	0.001
+stage	parse	0.000	0.001
+stage	before-connect	0.001	0.001
+server	0	127.0.0.1	19001	default	no-SSL
+stage	connect	0.000	0.001
+drop	0	0.0018477439880371094	DROP TABLE IF EXISTS mt_many_small_parts SYNC
+drop	0	0.0002689361572265625	DROP TABLE IF EXISTS scmt_many_small_parts SYNC
+stage	drop-1	0.002	0.004
+stage	settings	0.002	0.005
+create	0	0.008542537689208984	\n        CREATE TABLE mt_many_small_parts (p UInt16, k UInt64, v UInt64, s String)\n        ENGINE = MergeTree\n        PARTITION BY p\n        ORDER BY k\n        SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0\n    
+create	0	0.07194924354553223	\n        CREATE TABLE scmt_many_small_parts (p UInt16, k UInt64, v UInt64, s String)\n        ENGINE = SharedCatalogMergeTree\n        PARTITION BY p\n        ORDER BY k\n        SETTINGS\n            disk = 'scmt_local_disk',\n            merges_executor = 'local',\n            min_rows_for_wide_part = 0,\n            min_bytes_for_wide_part = 0\n    
+create	0	0.4506044387817383	\n        INSERT INTO mt_many_small_parts\n        SELECT number % 512, number, cityHash64(number), toString(number % 1000)\n        FROM numbers(2097152)\n        SETTINGS max_block_size = 2097152\n    
+create	0	51.36001443862915	\n        INSERT INTO scmt_many_small_parts\n        SELECT number % 512, number, cityHash64(number), toString(number % 1000)\n        FROM numbers(2097152)\n        SETTINGS max_block_size = 2097152\n    
+create	0	0.004515886306762695	DETACH TABLE mt_many_small_parts SYNC
+create	0	0.016998767852783203	ATTACH TABLE mt_many_small_parts
+create	0	0.02541208267211914	DETACH TABLE scmt_many_small_parts SYNC
+create	0	0.13094806671142578	ATTACH TABLE scmt_many_small_parts
+create	0	0.002695322036743164	SELECT throwIf(count() != 512 OR sum(rows) != 2097152) FROM system.parts WHERE database = currentDatabase() AND table = 'mt_many_small_parts' AND active
+create	0	0.0018684864044189453	SELECT throwIf(count() != 512 OR sum(rows) != 2097152) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_many_small_parts' AND active
+stage	create	52.074	52.079
+purging jemalloc arenas	0	0.016935348510742188	after-fill
+stage	sync	0.164	52.244
+display-name	0	SELECT sum(v), count() FROM mt_many_small_parts WHERE p < 64 FORMAT Null
+read-only	0
+purging jemalloc arenas	0	0.0007710456848144531	before-query-0
+prewarm	0	scmt_many_small_parts.query0.prewarm0	0	0.06677579879760742
+purging jemalloc arenas	0	0.0010459423065185547	before-scmt_many_small_parts.query0.run0
+purging jemalloc arenas	0	0.0005297660827636719	before-scmt_many_small_parts.query0.run1
+purging jemalloc arenas	0	0.0003848075866699219	before-scmt_many_small_parts.query0.run2
+purging jemalloc arenas	0	0.0006422996520996094	before-scmt_many_small_parts.query0.run3
+purging jemalloc arenas	0	0.0003917217254638672	before-scmt_many_small_parts.query0.run4
+purging jemalloc arenas	0	0.0004532337188720703	before-scmt_many_small_parts.query0.run5
+purging jemalloc arenas	0	0.00042748451232910156	before-scmt_many_small_parts.query0.run6
+query	0	scmt_many_small_parts.query0.run0	0	0.004340648651123047
+query	0	scmt_many_small_parts.query0.run1	0	0.0038208961486816406
+query	0	scmt_many_small_parts.query0.run2	0	0.024216413497924805
+query	0	scmt_many_small_parts.query0.run3	0	0.004489421844482422
+query	0	scmt_many_small_parts.query0.run4	0	0.004018068313598633
+query	0	scmt_many_small_parts.query0.run5	0	0.003464221954345703
+query	0	scmt_many_small_parts.query0.run6	0	0.0035729408264160156
+client-time	0	0.05252424598438665	0.047922611236572266
+median	0	0.004018068313598633
+display-name	1	SELECT sum(v), count() FROM scmt_many_small_parts WHERE p < 64 FORMAT Null
+read-only	1
+purging jemalloc arenas	0	0.0003952980041503906	before-query-1
+prewarm	1	scmt_many_small_parts.query1.prewarm0	0	0.008420944213867188
+purging jemalloc arenas	0	0.0005776882171630859	before-scmt_many_small_parts.query1.run0
+purging jemalloc arenas	0	0.000820159912109375	before-scmt_many_small_parts.query1.run1
+purging jemalloc arenas	0	0.0005164146423339844	before-scmt_many_small_parts.query1.run2
+purging jemalloc arenas	0	0.00036716461181640625	before-scmt_many_small_parts.query1.run3
+purging jemalloc arenas	0	0.0003974437713623047	before-scmt_many_small_parts.query1.run4
+purging jemalloc arenas	0	0.00037550926208496094	before-scmt_many_small_parts.query1.run5
+purging jemalloc arenas	0	0.00044918060302734375	before-scmt_many_small_parts.query1.run6
+query	1	scmt_many_small_parts.query1.run0	0	0.004736423492431641
+query	1	scmt_many_small_parts.query1.run1	0	0.004848957061767578
+query	1	scmt_many_small_parts.query1.run2	0	0.004067897796630859
+query	1	scmt_many_small_parts.query1.run3	0	0.0037336349487304688
+query	1	scmt_many_small_parts.query1.run4	0	0.0037941932678222656
+query	1	scmt_many_small_parts.query1.run5	0	0.003631114959716797
+query	1	scmt_many_small_parts.query1.run6	0	0.0037088394165039062
+client-time	1	0.03300595097243786	0.028521060943603516
+median	1	0.0037941932678222656
+display-name	2	SELECT sum(v), sum(length(s)) FROM mt_many_small_parts FORMAT Null
+read-only	2
+purging jemalloc arenas	0	0.0007519721984863281	before-query-2
+prewarm	2	scmt_many_small_parts.query2.prewarm0	0	0.033388614654541016
+purging jemalloc arenas	0	0.0010478496551513672	before-scmt_many_small_parts.query2.run0
+purging jemalloc arenas	0	0.0007627010345458984	before-scmt_many_small_parts.query2.run1
+purging jemalloc arenas	0	0.0005886554718017578	before-scmt_many_small_parts.query2.run2
+purging jemalloc arenas	0	0.0008089542388916016	before-scmt_many_small_parts.query2.run3
+purging jemalloc arenas	0	0.0014781951904296875	before-scmt_many_small_parts.query2.run4
+purging jemalloc arenas	0	0.0005979537963867188	before-scmt_many_small_parts.query2.run5
+purging jemalloc arenas	0	0.0007150173187255859	before-scmt_many_small_parts.query2.run6
+query	2	scmt_many_small_parts.query2.run0	0	0.011213541030883789
+query	2	scmt_many_small_parts.query2.run1	0	0.010437965393066406
+query	2	scmt_many_small_parts.query2.run2	0	0.02956986427307129
+query	2	scmt_many_small_parts.query2.run3	0	0.01246333122253418
+query	2	scmt_many_small_parts.query2.run4	0	0.011433601379394531
+query	2	scmt_many_small_parts.query2.run5	0	0.010843753814697266
+query	2	scmt_many_small_parts.query2.run6	0	0.011699914932250977
+client-time	2	0.10468460503034294	0.09766197204589844
+median	2	0.011433601379394531
+display-name	3	SELECT sum(v), sum(length(s)) FROM scmt_many_small_parts FORMAT Null
+read-only	3
+purging jemalloc arenas	0	0.0006432533264160156	before-query-3
+prewarm	3	scmt_many_small_parts.query3.prewarm0	0	0.04382967948913574
+purging jemalloc arenas	0	0.0010602474212646484	before-scmt_many_small_parts.query3.run0
+purging jemalloc arenas	0	0.0009350776672363281	before-scmt_many_small_parts.query3.run1
+purging jemalloc arenas	0	0.0010378360748291016	before-scmt_many_small_parts.query3.run2
+purging jemalloc arenas	0	0.0008220672607421875	before-scmt_many_small_parts.query3.run3
+purging jemalloc arenas	0	0.0007801055908203125	before-scmt_many_small_parts.query3.run4
+purging jemalloc arenas	0	0.0008606910705566406	before-scmt_many_small_parts.query3.run5
+purging jemalloc arenas	0	0.0009028911590576172	before-scmt_many_small_parts.query3.run6
+query	3	scmt_many_small_parts.query3.run0	0	0.016109943389892578
+query	3	scmt_many_small_parts.query3.run1	0	0.016625165939331055
+query	3	scmt_many_small_parts.query3.run2	0	0.016568422317504883
+query	3	scmt_many_small_parts.query3.run3	0	0.014986276626586914
+query	3	scmt_many_small_parts.query3.run4	0	0.015404701232910156
+query	3	scmt_many_small_parts.query3.run5	0	0.015772581100463867
+query	3	scmt_many_small_parts.query3.run6	0	0.014630556106567383
+client-time	3	0.11761683400254697	0.11009764671325684
+median	3	0.015772581100463867
+display-name	4	SELECT sum(v), count() FROM mt_many_small_parts WHERE k % 17 = 0 FORMAT Null
+read-only	4
+purging jemalloc arenas	0	0.0007724761962890625	before-query-4
+prewarm	4	scmt_many_small_parts.query4.prewarm0	0	0.0313267707824707
+purging jemalloc arenas	0	0.0010042190551757812	before-scmt_many_small_parts.query4.run0
+purging jemalloc arenas	0	0.0009305477142333984	before-scmt_many_small_parts.query4.run1
+purging jemalloc arenas	0	0.0007336139678955078	before-scmt_many_small_parts.query4.run2
+purging jemalloc arenas	0	0.0005748271942138672	before-scmt_many_small_parts.query4.run3
+purging jemalloc arenas	0	0.0005459785461425781	before-scmt_many_small_parts.query4.run4
+purging jemalloc arenas	0	0.0008265972137451172	before-scmt_many_small_parts.query4.run5
+purging jemalloc arenas	0	0.0009312629699707031	before-scmt_many_small_parts.query4.run6
+query	4	scmt_many_small_parts.query4.run0	0	0.01873326301574707
+query	4	scmt_many_small_parts.query4.run1	0	0.017984390258789062
+query	4	scmt_many_small_parts.query4.run2	0	0.016811609268188477
+query	4	scmt_many_small_parts.query4.run3	0	0.016246557235717773
+query	4	scmt_many_small_parts.query4.run4	0	0.016119956970214844
+query	4	scmt_many_small_parts.query4.run5	0	0.017390012741088867
+query	4	scmt_many_small_parts.query4.run6	0	0.016602039337158203
+client-time	4	0.12668658699840307	0.1198878288269043
+median	4	0.016811609268188477
+display-name	5	SELECT sum(v), count() FROM scmt_many_small_parts WHERE k % 17 = 0 FORMAT Null
+read-only	5
+purging jemalloc arenas	0	0.0012226104736328125	before-query-5
+prewarm	5	scmt_many_small_parts.query5.prewarm0	0	0.03907322883605957
+purging jemalloc arenas	0	0.0009937286376953125	before-scmt_many_small_parts.query5.run0
+purging jemalloc arenas	0	0.0010912418365478516	before-scmt_many_small_parts.query5.run1
+purging jemalloc arenas	0	0.0006699562072753906	before-scmt_many_small_parts.query5.run2
+purging jemalloc arenas	0	0.0007851123809814453	before-scmt_many_small_parts.query5.run3
+purging jemalloc arenas	0	0.0006773471832275391	before-scmt_many_small_parts.query5.run4
+purging jemalloc arenas	0	0.0011663436889648438	before-scmt_many_small_parts.query5.run5
+purging jemalloc arenas	0	0.0018453598022460938	before-scmt_many_small_parts.query5.run6
+query	5	scmt_many_small_parts.query5.run0	0	0.021624326705932617
+query	5	scmt_many_small_parts.query5.run1	0	0.020151615142822266
+query	5	scmt_many_small_parts.query5.run2	0	0.02012777328491211
+query	5	scmt_many_small_parts.query5.run3	0	0.02021050453186035
+query	5	scmt_many_small_parts.query5.run4	0	0.020404577255249023
+query	5	scmt_many_small_parts.query5.run5	0	0.02090287208557129
+query	5	scmt_many_small_parts.query5.run6	0	0.020230770111083984
+client-time	5	0.1523525289958343	0.14365243911743164
+median	5	0.020230770111083984
+profile-total	0
+stage	run	0.816	53.059
+drop	0	0.04560089111328125	DROP TABLE IF EXISTS mt_many_small_parts SYNC
+drop	0	0.03517007827758789	DROP TABLE IF EXISTS scmt_many_small_parts SYNC
+stage	drop-2	0.081	53.140
+teardown-complete

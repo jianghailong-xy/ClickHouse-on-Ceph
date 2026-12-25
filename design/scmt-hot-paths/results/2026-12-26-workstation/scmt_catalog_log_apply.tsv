@@ -1,0 +1,43 @@
+stage	start	0.002	0.002
+stage	parse	0.000	0.002
+stage	before-connect	0.005	0.007
+server	0	127.0.0.1	19001	default	no-SSL
+stage	connect	0.000	0.007
+drop	0	0.001720428466796875	DROP TABLE IF EXISTS scmt_log_apply SYNC
+stage	drop-1	0.002	0.009
+stage	settings	0.002	0.011
+create	0	0.6573116779327393	\n        CREATE TABLE scmt_log_apply (p UInt16, k UInt64)\n        ENGINE = SharedCatalogMergeTree\n        PARTITION BY p\n        ORDER BY k\n        SETTINGS\n            disk = 'scmt_local_disk',\n            merges_executor = 'local',\n            max_bytes_to_merge_at_max_space_in_pool = 1\n    
+create	0	22.83509111404419	INSERT INTO scmt_log_apply SELECT number % 500, number FROM numbers(500) SETTINGS max_block_size = 500
+create	0	17.389612436294556	INSERT INTO scmt_log_apply SELECT number % 500, 1000 + number FROM numbers(500) SETTINGS max_block_size = 500
+create	0	27.4606454372406	INSERT INTO scmt_log_apply SELECT number % 500, 2000 + number FROM numbers(500) SETTINGS max_block_size = 500
+create	0	16.428131341934204	INSERT INTO scmt_log_apply SELECT number % 500, 3000 + number FROM numbers(500) SETTINGS max_block_size = 500
+create	0	0.027348995208740234	TRUNCATE TABLE scmt_log_apply
+create	0	0.46054792404174805	INSERT INTO scmt_log_apply SELECT number % 10, 4000 + number FROM numbers(10) SETTINGS max_block_size = 10
+create	0	0.0036132335662841797	SELECT throwIf(count() != 10) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active
+stage	create	85.263	85.274
+purging jemalloc arenas	0	0.01495051383972168	after-fill
+stage	sync	0.196	85.470
+display-name	0	DETACH TABLE scmt_log_apply SYNC;\nATTACH TABLE scmt_log_apply
+purging jemalloc arenas	0	0.0007734298706054688	before-query-0
+prewarm	0	scmt_catalog_log_apply.query0.prewarm0	0	0.0931856632232666
+purging jemalloc arenas	0	0.0012354850769042969	before-scmt_catalog_log_apply.query0.run0
+purging jemalloc arenas	0	0.0010335445404052734	before-scmt_catalog_log_apply.query0.run1
+purging jemalloc arenas	0	0.0008149147033691406	before-scmt_catalog_log_apply.query0.run2
+purging jemalloc arenas	0	0.0007991790771484375	before-scmt_catalog_log_apply.query0.run3
+purging jemalloc arenas	0	0.0010783672332763672	before-scmt_catalog_log_apply.query0.run4
+purging jemalloc arenas	0	0.0008361339569091797	before-scmt_catalog_log_apply.query0.run5
+purging jemalloc arenas	0	0.0008869171142578125	before-scmt_catalog_log_apply.query0.run6
+query	0	scmt_catalog_log_apply.query0.run0	0	0.05409121513366699
+query	0	scmt_catalog_log_apply.query0.run1	0	0.060732364654541016
+query	0	scmt_catalog_log_apply.query0.run2	0	0.07034492492675781
+query	0	scmt_catalog_log_apply.query0.run3	0	0.0702979564666748
+query	0	scmt_catalog_log_apply.query0.run4	0	0.05708622932434082
+query	0	scmt_catalog_log_apply.query0.run5	0	0.05644965171813965
+query	0	scmt_catalog_log_apply.query0.run6	0	0.06162548065185547
+client-time	0	0.43867214903002605	0.43062782287597656
+median	0	0.060732364654541016
+profile-total	0
+stage	run	0.533	86.003
+drop	0	0.025502920150756836	DROP TABLE IF EXISTS scmt_log_apply SYNC
+stage	drop-2	0.026	86.029
+teardown-complete

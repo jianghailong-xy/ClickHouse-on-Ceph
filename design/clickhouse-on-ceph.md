@@ -1859,6 +1859,17 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in `P1.27` (hot-path performance tests and benchmarks, 2026-12-26)
+
+- **Added three `tests/performance` suites** using `scmt_local_disk` (`tests/performance/scripts/config/config.d/scmt_disk.xml`):
+  `tests/performance/scmt_many_small_parts.xml` (512 wide parts, `MergeTree` vs `SharedCatalogMergeTree`),
+  `tests/performance/scmt_catalog_log_apply.xml` (~2,016 log entries, 10 active parts on `ATTACH`), and
+  `tests/performance/scmt_snapshot_load_parts.xml` (1,100 parts loaded from a published snapshot on `ATTACH`).
+- **Published hot-path benchmark report** in `design/scmt-hot-paths/README.md` (`run_benchmarks.sh`, `summarize.py`, raw TSVs
+  in `design/scmt-hot-paths/results/2026-12-26-workstation/`): 1-node and 3-node insert commit latency under concurrency
+  (`async_insert = 0`, `FileSync` breakdown), `SYSTEM SCMT GC` throughput, and orphan-scan throughput (including a
+  100,012-object scan) on `local_blob_storage`.
+
 ### Changes in GC after the last table is dropped (2026-12-26)
 
 - **`CatalogNode` lifetime on GC-leader-eligible servers** (section 5.6): `CatalogNode` was previously held only by a
