@@ -78,9 +78,11 @@ Exit:
       `*scmt*` tests x3 with and without `zookeeper_auth.xml`, and SharedCatalog/module gtests (exact counts and job
       IDs recorded in the `P1.23` completion evidence). `rados` and ASan execution are tracked in `P3.3`; allow-list
       burn-down continues in `P1.10`, `P2.11`, `P5.7`.
-- [ ] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
-      checksums exact (no lost or duplicated rows).
-- [ ] A query longer than `old_parts_lifetime` completes while GC collects around it.
+- [x] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
+      checksums exact (no lost or duplicated rows). `P1.24`: `test_shared_catalog::test_kill_query_nodes` and
+      `test_keeper_session_loss`.
+- [x] A query longer than `old_parts_lifetime` completes while GC collects around it (`P1.24`:
+      `test_shared_catalog::test_long_query_under_gc`).
 - [ ] GC: removed parts, unreferenced blobsets, abandoned attempts, orphan scan (two-phase, latch), Keeper
       regression detection all exercised by tests; no object remains after `DROP TABLE` plus GC.
 - [x] Snapshot validation and log truncation exercised; a node restarted from a snapshot converges (`P1.17`:

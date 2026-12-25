@@ -1,6 +1,12 @@
-# `SharedCatalogMergeTree` on several servers: two query nodes and two merge workers over one shared catalog and one object
-# storage. One module-scoped cluster for the multi-node tests of the engine (work items `P1.24` and `P2.10` of
-# `design/clickhouse-on-ceph-plan.md`).
+# `SharedCatalogMergeTree` on several servers: three query nodes and two merge workers over one shared catalog, in a Keeper
+# ensemble of three, and one object storage. One module-scoped cluster for the multi-node tests of the engine (work items
+# `P1.24` and `P2.10` of `design/clickhouse-on-ceph-plan.md`).
+#
+# P1.24, the correctness of the engine on the three query nodes, which also merge (design sections 5.5, 5.6, 5.9 and 5.10).
+# Every node inserts, and reads what it can check exactly, all the time:
+# - `kill -9` of a node in the middle of an insert, of a merge, and of a GC round, with the retries of the clients;
+# - the loss of the Keeper session of a node, and of a Keeper server, its leader too;
+# - a query that is longer than `old_parts_lifetime`, while GC collects the parts around it.
 #
 # P2.10, the merge service (design sections 5.5, 8 and 9.2):
 # - `kill -9` of the scheduler leader, of the other worker, and of both, while they hold claims and inserts go on;
@@ -11,10 +17,14 @@
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
 from helpers.cluster import ClickHouseCluster
+from helpers.keeper_utils import send_4lw_cmd
+from helpers.network import PartitionManager
 
 cluster = ClickHouseCluster(__file__)
 
@@ -34,14 +44,20 @@ def add_node(name, extra_configs):
 
 node1 = add_node("node1", [])
 node2 = add_node("node2", [])
+node3 = add_node("node3", [])
 worker1 = add_node("worker1", ["configs/merge_worker.xml"])
 worker2 = add_node("worker2", ["configs/merge_worker.xml"])
-QUERY_NODES = [node1, node2]
+QUERY_NODES = [node1, node2, node3]
 WORKERS = [worker1, worker2]
+KEEPERS = ["zoo1", "zoo2", "zoo3"]
 
 CATALOG_ROOT = "/clickhouse/scmt"
 
 LONG_MERGE_SECONDS = 600
+
+# One GC round deletes everything that it finds, one blobset after another, and GC may have fallen behind the inserts. How fast
+# it is depends on the machine; what must hold is that it gets there.
+GC_TIMEOUT = 900
 
 
 @pytest.fixture(scope="module")
@@ -64,10 +80,24 @@ def wait_until(what, check, timeout=120):
         time.sleep(0.2)
 
 
-class Table:
-    """A table of the merge service in a `Replicated` database of its own, on all nodes."""
+def read_varints(data, position):
+    """The varints of a catalog record (protocol specification, appendix A) from `position` on."""
+    values = []
+    value = shift = 0
+    for byte in data[position:]:
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            values.append(value)
+            value = shift = 0
+    return values
 
-    def __init__(self, database, columns, settings=""):
+
+class Table:
+    """A table in a `Replicated` database of its own, on all nodes. By default its merges run in the merge service."""
+
+    def __init__(self, database, columns, settings="", merges_executor="service", partition_by="tuple()"):
+        self.merges_executor = merges_executor
         self.database = database
         self.name = f"{database}.t"
         self.filter = f"database = '{database}' AND table = 't'"
@@ -76,27 +106,63 @@ class Table:
             f"ENGINE = Replicated('/clickhouse/databases/{database}', 's1', '{{replica}}')"
         )
         node1.query(
-            f"CREATE TABLE {self.name} ({columns}) ENGINE = SharedCatalogMergeTree ORDER BY k "
-            f"SETTINGS disk = 'shared', merges_executor = 'service', min_bytes_for_wide_part = 0 {settings}"
+            f"CREATE TABLE {self.name} ({columns}) ENGINE = SharedCatalogMergeTree PARTITION BY {partition_by} ORDER BY k "
+            f"SETTINGS disk = 'shared', merges_executor = '{merges_executor}', min_bytes_for_wide_part = 0 {settings}"
         )
-        for node in [node2] + WORKERS:
+        for node in QUERY_NODES[1:] + WORKERS:
             node.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
         self.uuid = node1.query(
             f"SELECT uuid FROM system.tables WHERE database = '{database}' AND name = 't'"
         ).strip()
+        # GC purges the table of the previous test first, and does nothing for this one meanwhile. This cannot wait in `drop`:
+        # GC does not run on a server without a table.
+        zk = cluster.get_kazoo_client("zoo1")
+        tables = f"{CATALOG_ROOT}/tables"
+        wait_until(
+            "GC purges the dropped tables",
+            lambda: not any(zk.exists(f"{tables}/{uuid}/dropped") for uuid in zk.get_children(tables)),
+            timeout=GC_TIMEOUT,
+        )
 
     def drop(self):
         node1.query(f"DROP DATABASE {self.database} ON CLUSTER all_nodes SYNC")
 
     def scheduler(self):
-        """The worker that leads the scheduler election of the table, None without candidates."""
+        """The node that leads the scheduler election of the table, None without candidates."""
         zk = cluster.get_kazoo_client("zoo1")
         path = f"{CATALOG_ROOT}/tables/{self.uuid}/leaders/scheduler"
         candidates = sorted(zk.get_children(path), key=lambda name: int(name.rsplit("-", 1)[1]))
         if not candidates or zk.exists(f"{path}/{candidates[0]}") is None:
             return None
         record = zk.get(f"{path}/{candidates[0]}")[0].decode()
-        return next(worker for worker in WORKERS if worker.name in record)
+        return next(node for node in QUERY_NODES + WORKERS if node.name in record)
+
+    def catalog_children(self, path, node):
+        """Name -> content of the children of a path below the root of the table in the catalog."""
+        rows = node.query(
+            f"SELECT name, hex(value) FROM system.zookeeper WHERE path = '{CATALOG_ROOT}/tables/{self.uuid}{path}'"
+        )
+        return {row.split("\t")[0]: bytes.fromhex(row.split("\t")[1]) for row in rows.splitlines()}
+
+    def horizon(self, node):
+        """The position below which GC collects."""
+        return read_varints(self.catalog_children("", node)["gc_horizon"], 1)[0]
+
+    def readers(self, node):
+        """Node name -> [(reader ID, pinned position, applied position)], as `node` finds them in the catalog."""
+        result = {}
+        for reader_id, data in self.catalog_children("/readers", node).items():
+            # The format version, the node ID with its length, then the incarnation and the positions.
+            name = data[2 : 2 + data[1]].decode()
+            _, pinned, applied, _ = read_varints(data, 2 + data[1])
+            [instance] = [n.name for n in QUERY_NODES + WORKERS if n.name in name]
+            result.setdefault(instance, []).append((reader_id, pinned, applied))
+        return result
+
+    def blobsets(self, condition="1", node=node1):
+        return set(
+            node.query(f"SELECT blobset FROM system.scmt_blobsets WHERE table = '{self.uuid}' AND ({condition})").split()
+        )
 
     def assignments(self, condition="1"):
         """Assignment name -> (result part, owner node, attempts)."""
@@ -109,8 +175,8 @@ class Table:
     def owned_by(self, worker):
         return self.assignments(f"owner_node LIKE '%{worker.name}%'")
 
-    def active_parts(self):
-        return int(node1.query(f"SELECT count() FROM system.parts WHERE {self.filter} AND active"))
+    def active_parts(self, node=node1):
+        return int(node.query(f"SELECT count() FROM system.parts WHERE {self.filter} AND active"))
 
     def executions(self, worker, part):
         """The finished executions of the merge into `part` on `worker`: [(error code, duration)]."""
@@ -122,21 +188,27 @@ class Table:
         return [tuple(map(int, row.split("\t"))) for row in rows.splitlines()]
 
     def check(self):
-        """The catalog has no violated invariant, no node skipped a log entry, and only the workers merged."""
+        """The catalog has no violated invariant, every blob of its parts is there, no node skipped a log entry, and only
+        the nodes that execute the merges of the table merged."""
         # No attempt of a dead or failed owner is left: GC abandoned and deleted its blobset.
         wait_until(
             "all merges end and all abandoned blobsets are deleted",
             lambda: not self.assignments()
-            and node1.query(f"SELECT count() FROM system.scmt_blobsets WHERE table = '{self.uuid}' AND state != 'committed'")
-            == "0\n",
+            and not self.blobsets("state != 'committed'"),
+            timeout=GC_TIMEOUT,
         )
         assert node1.query(f"SYSTEM CHECK SCMT CATALOG {self.name}") == ""
+        # Reads all data.
+        assert node1.query(f"CHECK TABLE {self.name}", settings={"check_query_single_value_result": 1}) == "1\n"
         for node in QUERY_NODES + WORKERS:
             assert (
                 node.query(f"SELECT status, skipped_groups FROM system.scmt_catalog WHERE {self.filter}")
                 == "running\t0\n"
             ), node.name
-        for node in QUERY_NODES:
+            # Neither a broken invariant, nor a blob that GC deleted too early.
+            for error in ["LOGICAL_ERROR", "SCMT_BLOB_MISSING"]:
+                assert not node.contains_in_log(error), node.name
+        for node in QUERY_NODES if self.merges_executor == "service" else WORKERS:
             node.query("SYSTEM FLUSH LOGS part_log")
             assert (
                 node.query(
@@ -147,17 +219,21 @@ class Table:
 
 
 class Inserts:
-    """Continuous inserts from both query nodes. Every row has its own `k`, and the last column is made from it."""
+    """Continuous inserts from all query nodes. Every row has its own `k`, and the last column is made from it."""
 
     ROWS = 100
 
-    def __init__(self, table, retry_on=None):
+    def __init__(self, table, retry_on=None, exactly_once=False):
         self.table = table
+        # As a client that must not lose or repeat a block: after any error, also with an unknown outcome, it sends the same
+        # block to the next node, until one acknowledges it. The deduplication token makes this exactly-once.
+        self.exactly_once = exactly_once
         # An error after which the insert is known not to be committed. Any other error fails the test.
         self.retry_on = retry_on
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.blocks = 0
+        self.acknowledged_by = {node.name: 0 for node in QUERY_NODES}
         self.retries = 0
         self.errors = []
         self.threads = [
@@ -166,23 +242,34 @@ class Inserts:
 
     def run(self, index, node):
         block = index
-        while not self.stop.wait(0.2):
+        attempt = 0
+        # A block that was sent once is finished also after the stop.
+        while not self.stop.wait(0.2) or attempt:
+            target = QUERY_NODES[(index + attempt) % len(QUERY_NODES)]
             query = (
                 f"INSERT INTO {self.table.name} (k, a) "
                 f"SELECT number AS k, k FROM numbers({block * self.ROWS}, {self.ROWS})"
             )
+            settings = {"insert_deduplication_token": str(block), "deduplicate_insert_select": "force_enable"}
             try:
-                error = node.query_and_get_answer_with_error(query)[1]
+                error = target.query_and_get_answer_with_error(
+                    query, settings=settings if self.exactly_once else None, timeout=90 if self.exactly_once else None
+                )[1]
             except Exception as e:
                 error = repr(e)
             with self.lock:
                 if not error:
                     self.blocks += 1
+                    self.acknowledged_by[target.name] += 1
                     block += len(self.threads)
+                    attempt = 0
+                elif self.exactly_once and "LOGICAL_ERROR" not in error and attempt < 100:
+                    self.retries += 1
+                    attempt += 1
                 elif self.retry_on and self.retry_on in error:
                     self.retries += 1
                 else:
-                    self.errors.append(f"{node.name}: {error}")
+                    self.errors.append(f"{target.name}: {error}")
                     return
 
     def __enter__(self):
@@ -212,6 +299,84 @@ class Inserts:
                 lambda: int(node.query(f"SELECT count() FROM {self.table.name}")) >= rows,
             )
             assert node.query(query) == f"{rows}\t{rows}\t0\n", node.name
+
+
+class Selects:
+    """Continuous reads on every query node. Every one of them is exact: whole blocks, no row twice, no wrong value, and
+    everything that the node has acknowledged or returned before."""
+
+    # Refused or interrupted because of the fault, not a result.
+    RETRYABLE = ["SCMT_TABLE_NOT_SERVED", "NETWORK_ERROR", "ATTEMPT_TO_READ_AFTER_EOF", "KEEPER_EXCEPTION"]
+
+    def __init__(self, inserts):
+        self.inserts = inserts
+        self.query = (
+            f"SELECT count(), uniqExact(k), uniqExact(intDiv(k, {inserts.ROWS})), countIf(toString(a) != toString(k)) "
+            f"FROM {inserts.table.name}"
+        )
+        self.stop = threading.Event()
+        self.done = {node.name: 0 for node in QUERY_NODES}
+        self.errors = []
+        self.threads = [threading.Thread(target=self.run, args=(node,)) for node in QUERY_NODES]
+
+    def run(self, node):
+        seen = 0
+        while not self.stop.wait(0.1):
+            seen = max(seen, self.inserts.acknowledged_by[node.name] * self.inserts.ROWS)
+            try:
+                answer, error = node.query_and_get_answer_with_error(self.query, timeout=90)
+            except Exception as e:
+                answer, error = "", repr(e)
+            if error:
+                if not any(retryable in error for retryable in self.RETRYABLE):
+                    self.errors.append(f"{node.name}: {error}")
+                    return
+                continue
+            rows, keys, blocks, wrong = map(int, answer.split("\t"))
+            if rows != keys or rows != blocks * self.inserts.ROWS or wrong or rows < seen:
+                self.errors.append(f"{node.name}: {rows} rows, {keys} keys, {blocks} blocks, {wrong} wrong; before: {seen}")
+                return
+            seen = rows
+            self.done[node.name] += 1
+
+    def __enter__(self):
+        for thread in self.threads:
+            thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join()
+
+    def wait_for_more(self, nodes, count=5):
+        target = {node.name: self.done[node.name] + count for node in nodes}
+        wait_until(
+            f"{count} more reads on {list(target)}",
+            lambda: self.errors or all(self.done[name] >= value for name, value in target.items()),
+        )
+        assert not self.errors, self.errors
+
+
+@contextmanager
+def exact_load(table):
+    """Inserts and reads on all query nodes, and the check of the final result."""
+    with Inserts(table, exactly_once=True) as inserts, Selects(inserts) as selects:
+        yield inserts, selects
+        inserts.wait_for_more(10)
+        selects.wait_for_more(QUERY_NODES)
+    assert not selects.errors, selects.errors
+    inserts.check_result()
+    table.check()
+
+
+def gc_leader():
+    leaders = [node for node in QUERY_NODES if node.query("SELECT is_leader FROM system.scmt_gc") == "1\n"]
+    return leaders[0] if len(leaders) == 1 else None
+
+
+def keeper_leader(keepers=KEEPERS):
+    return next((keeper for keeper in keepers if "Mode: leader" in send_4lw_cmd(cluster, keeper, "stat", 2181)), None)
 
 
 def pause_after_claim(worker):
@@ -432,3 +597,197 @@ def test_long_merge_under_inserts(started_cluster):
         worker1.exec_in_container(["rm", "-f", bandwidth_config])
         worker1.restart_clickhouse()
         worker2.query("SYSTEM DISABLE FAILPOINT scmt_merge_executor_idle")
+
+
+def test_kill_query_nodes(started_cluster):
+    table = Table("node_kills", "k UInt64, a UInt64", merges_executor="local")
+    with exact_load(table) as (inserts, selects):
+        # Where the node dies, which node, and whether it stays down until the others have cleaned up after it. A node that is
+        # back at once does this itself.
+        for failpoint, find_victim, wait_for_cleanup in [
+            # The insert has registered its blobset, and committed nothing.
+            ("scmt_insert_after_intent", lambda: node1, True),
+            # The insert is committed, but its client does not get to know it.
+            ("scmt_insert_before_ack", lambda: node2, False),
+            ("scmt_merge_after_claim", table.scheduler, False),
+            # GC has decided to delete the objects of a blobset.
+            ("scmt_gc_between_deleting_and_object_delete", gc_leader, True),
+        ]:
+            victim = wait_until("the victim is known", find_victim)
+            survivors = [node for node in QUERY_NODES if node is not victim]
+            victim.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+            victim.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=120)
+            victim.stop_clickhouse(kill=True)
+
+            unfinished = f"owner_node LIKE '%{victim.name}%' AND state != 'committed'"
+            if failpoint == "scmt_insert_after_intent":
+                assert table.blobsets(f"{unfinished} AND kind = 'insert'", survivors[0])
+            if failpoint == "scmt_insert_before_ack":
+                # The client repeats the block on the next node, where it is a duplicate.
+                def duplicates():
+                    for node in survivors:
+                        node.query("SYSTEM FLUSH LOGS part_log")
+                    return any(
+                        node.query(
+                            f"SELECT count() FROM system.part_log WHERE {table.filter} "
+                            "AND errorCodeToName(error) = 'INSERT_WAS_DEDUPLICATED'"
+                        )
+                        != "0\n"
+                        for node in survivors
+                    )
+
+                wait_until("the repeated insert is deduplicated", duplicates)
+
+            # The other nodes insert, read, merge and collect garbage without it.
+            inserts.wait_for_more(20)
+            selects.wait_for_more(survivors)
+            wait_until("the survivors merge", lambda: table.active_parts(survivors[0]) <= 30)
+            if wait_for_cleanup:
+                wait_until(
+                    "GC cleans up after the victim",
+                    lambda: not table.blobsets(unfinished, survivors[0]),
+                    timeout=GC_TIMEOUT,
+                )
+            victim.start_clickhouse()
+            selects.wait_for_more(QUERY_NODES)
+    assert inserts.retries > 0
+    table.drop()
+
+
+def test_keeper_session_loss(started_cluster):
+    table = Table("sessions", "k UInt64, a UInt64", ", session_loss_query_grace = 3", merges_executor="local")
+    with exact_load(table) as (inserts, selects), ThreadPoolExecutor() as executor:
+        inserts.wait_for_more(10)
+
+        # The node that merges loses the connection to Keeper, but not to its clients.
+        victim = wait_until("a scheduler is elected", table.scheduler)
+        survivors = [node for node in QUERY_NODES if node is not victim]
+        [(old_reader, _, old_position)] = table.readers(survivors[0])[victim.name]
+        long_query = executor.submit(
+            victim.query_and_get_error,
+            f"SELECT sleepEachRow(1) FROM {table.name} FORMAT Null",
+            settings={"max_threads": 1, "max_block_size": 1, "function_sleep_max_microseconds_per_block": 60_000_000},
+        )
+        wait_until(
+            "the long query runs",
+            lambda: victim.query("SELECT count() FROM system.processes WHERE query LIKE 'SELECT sleepEachRow%'") == "1\n",
+        )
+        with PartitionManager() as partition:
+            partition.drop_instance_zk_connections(victim)
+            wait_until("the session expires", lambda: victim.name not in table.readers(survivors[0]))
+            # GC does not wait for this node any more, so the node must not go on reading.
+            assert "SCMT_TABLE_NOT_SERVED" in long_query.result(timeout=60)
+            assert "SCMT_TABLE_NOT_SERVED" in victim.query_and_get_error(selects.query)
+            wait_until("another node schedules the merges", lambda: table.scheduler() in survivors)
+            inserts.wait_for_more(20)
+            selects.wait_for_more(survivors)
+            wait_until("the survivors merge", lambda: table.active_parts(survivors[0]) <= 30)
+            wait_until(
+                "GC passes the position of the node",
+                lambda: table.horizon(survivors[0]) > old_position,
+                timeout=GC_TIMEOUT,
+            )
+        selects.wait_for_more([victim])
+
+        # The sessions are closed while they are used.
+        for node in QUERY_NODES:
+            node.query("SYSTEM RECONNECT ZOOKEEPER")
+            inserts.wait_for_more(5)
+        selects.wait_for_more(QUERY_NODES)
+
+        # A Keeper server hangs, first the leader: requests time out with an unknown outcome. After the pause it is behind the
+        # others for a moment, and serves its clients.
+        leader = keeper_leader()
+        for keeper in [leader] + [keeper for keeper in KEEPERS if keeper != leader]:
+            others = [other for other in KEEPERS if other != keeper]
+            with cluster.pause_container(keeper, wait_for_paused=False):
+                wait_until("Keeper has a leader", lambda: keeper_leader(others))
+                inserts.wait_for_more(20)
+            selects.wait_for_more(QUERY_NODES)
+
+        # The leader dies.
+        leader = wait_until("Keeper has a leader", keeper_leader)
+        cluster.kill_zookeeper_nodes([leader])
+        wait_until("Keeper has a leader", lambda: keeper_leader([keeper for keeper in KEEPERS if keeper != leader]))
+        inserts.wait_for_more(20)
+        cluster.start_zookeeper_nodes([leader])
+        selects.wait_for_more(QUERY_NODES)
+
+        # Nothing is left of the old sessions.
+        def one_reader_per_node():
+            readers = table.readers(node1)
+            return sorted(readers) == sorted(n.name for n in QUERY_NODES + WORKERS) and all(
+                len(records) == 1 for records in readers.values()
+            )
+
+        wait_until("every node is registered once", one_reader_per_node)
+        assert old_reader not in [records[0][0] for records in table.readers(node1).values()]
+    table.drop()
+
+
+def test_long_query_under_gc(started_cluster):
+    # The parts of the four partitions are read one after the other, so that the last blobs are opened long after GC would have
+    # deleted them, were it not for the query. Only `OPTIMIZE` merges.
+    table = Table(
+        "long_query",
+        "p UInt8, k UInt64, s String",
+        ", max_bytes_to_merge_at_max_space_in_pool = 1",
+        merges_executor="local",
+        partition_by="p",
+    )
+    around = Table("around", "k UInt64", merges_executor="local")
+    content = f"SELECT count(), sum(cityHash64(p, k, s)) FROM {table.name}"
+
+    def insert_and_merge():
+        for node in QUERY_NODES:
+            node.query(f"INSERT INTO {table.name} SELECT number % 4, number, randomString(100000) FROM numbers(40)")
+        node1.query(f"OPTIMIZE TABLE {table.name} FINAL")
+        node2.query(f"SYSTEM SYNC REPLICA {table.name}")
+
+    with ThreadPoolExecutor() as executor:
+        insert_and_merge()
+        inserted = table.blobsets("kind = 'insert'")
+        merged = table.blobsets("kind = 'merge'")
+        assert merged
+        expected = node2.query(content)
+        assert expected.startswith("120\t")
+
+        # It takes 30 s, six times `old_parts_lifetime`.
+        long_query = executor.submit(
+            node2.query,
+            f"{content} WHERE NOT sleepEachRow(0.25)",
+            query_id="long_query",
+            settings={"max_threads": 1, "max_block_size": 1, "function_sleep_max_microseconds_per_block": 60_000_000},
+        )
+        wait_until(
+            "the query runs",
+            lambda: node2.query("SELECT read_rows > 0 FROM system.processes WHERE query_id = 'long_query'") == "1\n",
+        )
+        # The merge removes the parts that the query reads.
+        insert_and_merge()
+        for node in QUERY_NODES:
+            wait_until("the new parts are visible", lambda: node.query(f"SELECT count() FROM {table.name}") == "240\n")
+        [(_, pinned, applied)] = wait_until(
+            "the node publishes its positions",
+            lambda: [reader for reader in table.readers(node1)["node2"] if reader[1] < reader[2]],
+        )
+
+        # Meanwhile GC collects what was removed later in another table, and what was removed before the query in this one.
+        node3.query(f"INSERT INTO {around.name} SELECT number FROM numbers(100)")
+        node3.query(f"TRUNCATE TABLE {around.name}")
+        wait_until("GC collects the other table", lambda: not around.blobsets())
+        wait_until("GC collects the older parts", lambda: not inserted & table.blobsets())
+        assert table.horizon(node1) <= pinned < applied
+        assert merged <= table.blobsets()
+        assert not long_query.done()
+
+        assert long_query.result(timeout=120) == expected
+        # It was only the query that kept them.
+        wait_until("GC collects the parts of the query", lambda: not merged & table.blobsets())
+        assert table.horizon(node1) > pinned
+
+    for node in QUERY_NODES:
+        assert node.query(f"SELECT count(), uniqExact(p, s) FROM {table.name}") == "240\t240\n", node.name
+    table.check()
+    table.drop()
+    around.drop()

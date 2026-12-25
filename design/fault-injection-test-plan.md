@@ -54,7 +54,7 @@ sit at every boundary:
 |-----------|-------|----------|-------------------------------------|------|
 | `scmt_insert_before_intent` | X | Nothing written yet. | Nothing to clean. | sh |
 | `scmt_m_intent_after` | A | Intent applied, response lost. | New blobset UUID (3.7); the lost one is `writing` with an `attempts/<b>` node: self-cleanup (8.3) or GC (`M-GC-ABANDON`, 8.8) abandons it; its blobs are none. | sh |
-| `scmt_insert_after_intent` | X, P | Blobset `writing`, no object. | Self-cleanup after restart; zombie variant (P): GC abandons after `owner` is dead, then the resumed writer's commit fails (`I-NO-COMMIT-AFTER-ABANDON`), it gets `definitive`. | int (X); sh (P) |
+| `scmt_insert_after_intent` | X, P | Blobset `writing`, no object. | Self-cleanup after restart; zombie variant (P): GC abandons after `owner` is dead, then the resumed writer's commit fails (`I-NO-COMMIT-AFTER-ABANDON`), it gets `definitive`. | int (X, `P1.24`: `test_kill_query_nodes`); sh (P) |
 | `scmt_insert_before_blob_write` | B | Journal entry written, blob not yet. | Journal entry names a missing object; GC's orphan scan and abandon tolerate a missing object. | sh |
 | `scmt_insert_after_blob_write` | B, X | Blob written, journal and manifest not. (Journal entry is first, so the object is always listed.) | Abandon deletes the blob listed in the journal. | sh |
 | `scmt_insert_blob_write_fail_after_n` | `ONCE` with a count setting | Object store write of the n-th blob fails (retryable, then permanent). | Retry per object-store policy; permanent: `M-ABANDON-OWN`, error to the client, no part visible. | sh |
@@ -62,9 +62,9 @@ sit at every boundary:
 | `scmt_insert_after_manifest_write` | B, X | Blobs and manifest written, commit not sent. | Abandon; the manifest and blobs are deleted by GC; no part visible. | sh |
 | `scmt_m_insert_before` | B | Commit not sent. | `retry` once; then client error; abandon. | sh |
 | `scmt_m_insert_after` | A | Commit applied, response lost. | Resolution 3.6 step 3: blobset `committed` → applied; the insert is acknowledged after the node applied its group; a retried client `INSERT` with insert dedup returns no duplicate rows. | sh |
-| `scmt_m_insert_late` | L | Commit lost, applied after the re-issued commit. | Step 2: the re-issued commit fails on the guard or succeeds first; the late copy fails on `set ... v0` of the blobset; exactly one group in the log. | int |
+| `scmt_m_insert_late` | L | Commit lost, applied after the re-issued commit. | Step 2: the re-issued commit fails on the guard or succeeds first; the late copy fails on `set ... v0` of the blobset; exactly one group in the log. `P1.24`: `06370_scmt_insert_late_copy_of_closed_session` (Keeper is in the test server, so one server is enough). | sh |
 | `scmt_m_insert_after_unresolvable` | A + log truncated | Blobset gone and log truncated past the applied position (3.6 step 5). | `UNKNOWN_STATUS_OF_INSERT`; the test forces truncation with `M-TRUNCATE` between. `P1.17`: `CatalogSnapshotGc.CommitOvertakenByASnapshotHasAnUnknownOutcome` does it with real GC rounds, for an insert and for a mutation, whose node loads the snapshot. | gtest |
-| `scmt_insert_before_ack` | P | Committed, own group not yet applied. | Acknowledged only after own group is applied (design §5.10). Kill here (X): data present after restart, client got an error or `UNKNOWN_STATUS_OF_INSERT`, never a silent loss. | int |
+| `scmt_insert_before_ack` | P | Committed, own group not yet applied. | Acknowledged only after own group is applied (design §5.10). Kill here (X): data present after restart, client got an error or `UNKNOWN_STATUS_OF_INSERT`, never a silent loss. `P1.24`: `test_kill_query_nodes`, where the client repeats the block on another node. | int |
 | `scmt_insert_dedup_conflict` | `REGULAR` | The dedup node exists at commit. | `ZNODEEXISTS` on dedup → abandon, return the existing part's result (7.1 "On failure"). | sh |
 
 The table is repeated for the other blobset writers with the same positions, substituting the commit: `M-MERGE` (7.2,
@@ -178,7 +178,9 @@ Independent of failpoints, the following run on the engine's test suite (`P1.21`
    session close while a commit is paused (P); covers K11 (an ephemeral node created by a late request of a closed
    session is removed again) for `M-LEADER-CANDIDATE` and node registration.
 3. **Keeper restart during a `multi`** and **Keeper leader change**: integration, three Keeper nodes; the writer must
-   resolve through 3.6 with a `sync` that goes to the new leader.
+   resolve through 3.6 with a `sync` that goes to the new leader. `P1.24`: `test_keeper_session_loss`, under inserts, reads and
+   merges; it also hangs every Keeper server in turn, so that a follower that is behind serves its clients again (item 4), and
+   requests time out (item 6).
 4. **Stale follower reads** (reads without `sync`): the test routes reads to a lagging follower (paused applier) and
    asserts that no decision uses them (I-READ): every state-dependent decision in sections 7–11 is preceded by `sync` or
    a version-checked write.
