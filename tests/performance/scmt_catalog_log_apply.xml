@@ -1,0 +1,40 @@
+<test>
+    <!-- P1.27: Catalog log apply rate on `SharedCatalogMergeTree` when replaying the catalog log on attach. -->
+    <settings>
+        <max_threads>4</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_partitions_per_insert_block>500</max_partitions_per_insert_block>
+        <optimize_on_insert>0</optimize_on_insert>
+        <async_insert>0</async_insert>
+    </settings>
+
+    <create_query>
+        CREATE TABLE scmt_log_apply (p UInt16, k UInt64)
+        ENGINE = SharedCatalogMergeTree
+        PARTITION BY p
+        ORDER BY k
+        SETTINGS
+            disk = 'scmt_local_disk',
+            merges_executor = 'local',
+            max_bytes_to_merge_at_max_space_in_pool = 1
+    </create_query>
+
+    <!-- Two 450-part inserts = 900 parts and 902 log entries (below default snapshot_min_log_entries = 1000). -->
+    <fill_query>
+        INSERT INTO scmt_log_apply
+        SELECT number % 450, number
+        FROM numbers(450)
+        SETTINGS max_block_size = 450
+    </fill_query>
+    <fill_query>
+        INSERT INTO scmt_log_apply
+        SELECT number % 450, 1000 + number
+        FROM numbers(450)
+        SETTINGS max_block_size = 450
+    </fill_query>
+    <fill_query>SELECT throwIf(count() != 900) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active</fill_query>
+
+    <query file="scmt_catalog_log_apply.sql"/>
+
+    <drop_query>DROP TABLE IF EXISTS scmt_log_apply SYNC</drop_query>
+</test>

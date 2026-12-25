@@ -1,0 +1,69 @@
+<test>
+    <!-- P1.27: Queries over many small parts: manifest-based part storage (`SharedCatalogMergeTree`)
+         against normal `MergeTree` parts. -->
+    <settings>
+        <max_threads>4</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_partitions_per_insert_block>512</max_partitions_per_insert_block>
+        <optimize_on_insert>0</optimize_on_insert>
+        <async_insert>0</async_insert>
+    </settings>
+
+    <create_query>
+        CREATE TABLE mt_many_small_parts (p UInt16, k UInt64, v UInt64, s String)
+        ENGINE = MergeTree
+        PARTITION BY p
+        ORDER BY k
+        SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0
+    </create_query>
+
+    <create_query>
+        CREATE TABLE scmt_many_small_parts (p UInt16, k UInt64, v UInt64, s String)
+        ENGINE = SharedCatalogMergeTree
+        PARTITION BY p
+        ORDER BY k
+        SETTINGS
+            disk = 'scmt_local_disk',
+            merges_executor = 'local',
+            min_rows_for_wide_part = 0,
+            min_bytes_for_wide_part = 0
+    </create_query>
+
+    <fill_query>
+        INSERT INTO mt_many_small_parts
+        SELECT number % 512, number, cityHash64(number), toString(number % 1000)
+        FROM numbers(2097152)
+        SETTINGS max_block_size = 2097152
+    </fill_query>
+
+    <fill_query>
+        INSERT INTO scmt_many_small_parts
+        SELECT number % 512, number, cityHash64(number), toString(number % 1000)
+        FROM numbers(2097152)
+        SETTINGS max_block_size = 2097152
+    </fill_query>
+
+    <!-- Reattach so `scmt_many_small_parts` loads all parts from catalog manifests. -->
+    <fill_query>DETACH TABLE mt_many_small_parts SYNC</fill_query>
+    <fill_query>ATTACH TABLE mt_many_small_parts</fill_query>
+    <fill_query>DETACH TABLE scmt_many_small_parts SYNC</fill_query>
+    <fill_query>ATTACH TABLE scmt_many_small_parts</fill_query>
+
+    <fill_query>SELECT throwIf(count() != 512 OR sum(rows) != 2097152) FROM system.parts WHERE database = currentDatabase() AND table = 'mt_many_small_parts' AND active</fill_query>
+    <fill_query>SELECT throwIf(count() != 512 OR sum(rows) != 2097152) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_many_small_parts' AND active</fill_query>
+
+    <!-- Partition-pruned subset of small parts -->
+    <query>SELECT sum(v), count() FROM mt_many_small_parts WHERE p &lt; 64 FORMAT Null</query>
+    <query>SELECT sum(v), count() FROM scmt_many_small_parts WHERE p &lt; 64 FORMAT Null</query>
+
+    <!-- Full scan across all 512 small parts -->
+    <query>SELECT sum(v), sum(length(s)) FROM mt_many_small_parts FORMAT Null</query>
+    <query>SELECT sum(v), sum(length(s)) FROM scmt_many_small_parts FORMAT Null</query>
+
+    <!-- Selective filter across all 512 small parts -->
+    <query>SELECT sum(v), count() FROM mt_many_small_parts WHERE k % 17 = 0 FORMAT Null</query>
+    <query>SELECT sum(v), count() FROM scmt_many_small_parts WHERE k % 17 = 0 FORMAT Null</query>
+
+    <drop_query>DROP TABLE IF EXISTS mt_many_small_parts SYNC</drop_query>
+    <drop_query>DROP TABLE IF EXISTS scmt_many_small_parts SYNC</drop_query>
+</test>
