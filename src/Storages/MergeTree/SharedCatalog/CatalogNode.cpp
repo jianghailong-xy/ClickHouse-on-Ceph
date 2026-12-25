@@ -336,6 +336,8 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
         global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, scheduler_eligible,
         gc_settings, self_cleanup_interval_ms));
     instance = created;
+    if (gc_leader_eligible && global_context->getApplicationType() == Context::ApplicationType::SERVER)
+        global_context->holdSharedCatalogNode(created);
     return created;
 }
 

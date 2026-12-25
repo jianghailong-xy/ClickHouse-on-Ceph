@@ -138,6 +138,11 @@ using QueryMaxThreadsSnapshotPtr = std::shared_ptr<QueryMaxThreadsSnapshot>;
 class IcebergMetadataFilesCache;
 class PaimonMetadataFilesCache;
 class ParquetMetadataCache;
+
+namespace SharedCatalog
+{
+class CatalogNode;
+}
 #if USE_GPU
 namespace GPU
 {
@@ -2248,6 +2253,13 @@ public:
 
     void shutdown();
     bool isShutdownCalled() const;
+
+    /// Keeps a GC-leader-eligible `SharedCatalog::CatalogNode` alive across the drop of the server's last
+    /// `SharedCatalogMergeTree` table until server shutdown, and starts it at server startup when the catalog root
+    /// already exists in Keeper.
+    void holdSharedCatalogNode(const std::shared_ptr<SharedCatalog::CatalogNode> & node) const;
+    void startSharedCatalogNodeIfNeeded() const;
+    void rescheduleSharedCatalogStartupCheck() const;
 
     bool isInternalQuery() const { return is_internal_query; }
     void setInternalQuery(bool internal) { is_internal_query = internal; }

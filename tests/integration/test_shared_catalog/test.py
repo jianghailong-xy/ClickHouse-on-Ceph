@@ -114,8 +114,7 @@ class Table:
         self.uuid = node1.query(
             f"SELECT uuid FROM system.tables WHERE database = '{database}' AND name = 't'"
         ).strip()
-        # GC purges the table of the previous test first, and does nothing for this one meanwhile. This cannot wait in `drop`:
-        # GC does not run on a server without a table.
+        # GC purges the table of the previous test first, and does nothing for this one meanwhile.
         zk = cluster.get_kazoo_client("zoo1")
         tables = f"{CATALOG_ROOT}/tables"
         wait_until(
@@ -791,3 +790,92 @@ def test_long_query_under_gc(started_cluster):
     table.check()
     table.drop()
     around.drop()
+
+
+def test_gc_after_last_table_drop(started_cluster):
+    zk = started_cluster.get_kazoo_client("zoo1")
+
+    def remaining_data_objects():
+        return [
+            obj.object_name
+            for obj in started_cluster.minio_client.list_objects(
+                started_cluster.minio_bucket, prefix="data/", recursive=True
+            )
+            if not any(
+                meta in obj.object_name
+                for meta in ("scmt/meta/gc_state", "scmt/meta/tombstones", "scmt/meta/orphans")
+            )
+        ]
+
+    # Wait for any tables from earlier tests to be purged before testing the last-table-drop case.
+    wait_until(
+        "previous tables are purged",
+        lambda: not zk.exists(f"{CATALOG_ROOT}/tables") or not zk.get_children(f"{CATALOG_ROOT}/tables"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until(
+        "previous blobsets are purged",
+        lambda: not zk.exists(f"{CATALOG_ROOT}/blobsets") or not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until("previous objects are purged", lambda: not remaining_data_objects(), timeout=GC_TIMEOUT)
+
+    # 1. Drop the last SharedCatalogMergeTree table on all servers: background GC must purge it without SYSTEM SCMT GC.
+    table = Table("last_drop", "k UInt64", merges_executor="local")
+    table_uuid = table.uuid
+    node1.query(f"INSERT INTO {table.name} SELECT number FROM numbers(100)")
+    assert zk.exists(f"{CATALOG_ROOT}/tables/{table_uuid}")
+    assert zk.get_children(f"{CATALOG_ROOT}/blobsets")
+    assert remaining_data_objects()
+
+    table.drop()
+
+    wait_until(
+        "dropped table catalog is purged by background GC without SYSTEM SCMT GC",
+        lambda: not zk.exists(f"{CATALOG_ROOT}/tables/{table_uuid}"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until(
+        "dropped table blobsets are purged by background GC",
+        lambda: not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until(
+        "dropped table objects are purged by background GC",
+        lambda: not remaining_data_objects(),
+        timeout=GC_TIMEOUT,
+    )
+
+    # 2. Restart all GC-eligible servers with no SharedCatalogMergeTree tables while a dropped table is still unpurged.
+    table2 = Table("last_drop_restart", "k UInt64", merges_executor="local")
+    table2_uuid = table2.uuid
+    node1.query(f"INSERT INTO {table2.name} SELECT number FROM numbers(100)")
+    assert zk.exists(f"{CATALOG_ROOT}/tables/{table2_uuid}")
+
+    # Hold GC with the latch so the dropped table stays unpurged across the drop and restarts.
+    zk.ensure_path(f"{CATALOG_ROOT}/gc")
+    zk.create(f"{CATALOG_ROOT}/gc/latch", b"test pause")
+    table2.drop()
+    assert zk.exists(f"{CATALOG_ROOT}/tables/{table2_uuid}")
+
+    for node in QUERY_NODES:
+        node.restart_clickhouse()
+
+    # Release the latch: the restarted servers have no SharedCatalogMergeTree tables, yet must elect a GC leader and purge.
+    zk.delete(f"{CATALOG_ROOT}/gc/latch")
+
+    wait_until(
+        "dropped table catalog is purged after restart without tables",
+        lambda: not zk.exists(f"{CATALOG_ROOT}/tables/{table2_uuid}"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until(
+        "dropped table blobsets are purged after restart without tables",
+        lambda: not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
+        timeout=GC_TIMEOUT,
+    )
+    wait_until(
+        "dropped table objects are purged after restart without tables",
+        lambda: not remaining_data_objects(),
+        timeout=GC_TIMEOUT,
+    )

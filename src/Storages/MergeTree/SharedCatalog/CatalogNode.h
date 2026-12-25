@@ -21,8 +21,11 @@ namespace DB::SharedCatalog
 
 /// The catalog runtime of this server process (work item `P1.9`): the catalog root in Keeper, `M-BOOTSTRAP`
 /// (protocol section 11.3), the node record with `M-NODE-START` and a periodic `M-NODE-HEARTBEAT` (protocol
-/// section 11.1). Every `SharedCatalogMergeTree` table of the process shares one instance; it lives while a table
-/// uses it, and a new instance starts with a new process ID, as a process start does.
+/// section 11.1). Every `SharedCatalogMergeTree` table of the process shares one instance. On a server that is
+/// eligible as the GC leader (`shared_catalog.gc_leader_eligible`), the server holds the instance until shutdown once
+/// started (or at startup when the catalog root already exists in Keeper), so GC keeps running after the last table
+/// is dropped and after a restart without tables. Otherwise it lives while a table uses it. A new instance starts with
+/// a new process ID, as a process start does.
 ///
 /// Server configuration:
 ///     <shared_catalog>

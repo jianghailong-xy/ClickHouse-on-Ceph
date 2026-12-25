@@ -177,6 +177,8 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/JIT/CompiledExpressionCache.h>
 #include <Storages/MergeTree/BackgroundJobsAssignee.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MaterializedView/RefreshSet.h>
 #include <Interpreters/Lemmatizers.h>
 #include <Interpreters/ClusterDiscovery.h>
@@ -854,6 +856,11 @@ struct ContextSharedPart : boost::noncopyable
     OnceFlag streaming_schedule_pool_initialized;
     mutable BackgroundSchedulePoolPtr streaming_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that runs streaming background jobs
 
+    mutable std::mutex shared_catalog_node_mutex;
+    bool shared_catalog_node_stopped TSA_GUARDED_BY(shared_catalog_node_mutex) = false;
+    std::shared_ptr<SharedCatalog::CatalogNode> shared_catalog_node TSA_GUARDED_BY(shared_catalog_node_mutex);
+    mutable BackgroundSchedulePoolTaskHolder shared_catalog_startup_task TSA_GUARDED_BY(shared_catalog_node_mutex);
+
 #if defined(OS_LINUX) || defined(OS_DARWIN)
     OnceFlag directory_watch_reactor_initialized;
     mutable std::mutex directory_watch_reactor_mutex;
@@ -1319,6 +1326,20 @@ struct ContextSharedPart : boost::noncopyable
         {
             SHUTDOWN(log, "system logs", TSA_SUPPRESS_WARNING_FOR_READ(system_logs), flushAndShutdown());
         });
+
+        {
+            BackgroundSchedulePoolTaskHolder startup_task;
+            std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
+            {
+                std::lock_guard lock(shared_catalog_node_mutex);
+                shared_catalog_node_stopped = true;
+                startup_task = std::move(shared_catalog_startup_task);
+                catalog_node = std::move(shared_catalog_node);
+            }
+            if (startup_task)
+                startup_task->deactivate();
+            catalog_node.reset();
+        }
 
         stopIntrospectionServers();
 
@@ -9558,6 +9579,68 @@ void Context::stopServers(const ServerType & server_type) const
 void Context::shutdown() TSA_NO_THREAD_SAFETY_ANALYSIS
 {
     shared->shutdown();
+}
+
+void Context::holdSharedCatalogNode(const std::shared_ptr<SharedCatalog::CatalogNode> & node) const
+{
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (!shared->shared_catalog_node_stopped)
+        shared->shared_catalog_node = node;
+}
+
+void Context::rescheduleSharedCatalogStartupCheck() const
+{
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (!shared->shared_catalog_node_stopped && shared->shared_catalog_startup_task)
+        shared->shared_catalog_startup_task->scheduleAfter(5000);
+}
+
+void Context::startSharedCatalogNodeIfNeeded() const
+{
+    if (getApplicationType() != ApplicationType::SERVER || !hasZooKeeper())
+        return;
+
+    if (!getConfigRefSlow().getBool("shared_catalog.gc_leader_eligible", true))
+        return;
+
+    if (SharedCatalog::CatalogNode::getIfStarted())
+        return;
+
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (shared->shared_catalog_node_stopped || shared->shared_catalog_startup_task)
+        return;
+
+    shared->shared_catalog_startup_task = getSchedulePool()->createTask(
+        StorageID::createEmpty(),
+        "SCMTNodeStartupCheck",
+        [global_context = getGlobalContext(), log = shared->log]
+        {
+            if (global_context->isShutdownCalled() || SharedCatalog::CatalogNode::getIfStarted())
+                return;
+            try
+            {
+                auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNode::startupCheck");
+                auto zookeeper = global_context->getZooKeeper();
+                const String root = SharedCatalog::CatalogNode::rootFromConfig(global_context);
+                if (zookeeper->exists(SharedCatalog::CatalogPaths::clusterIdPath(root)))
+                    SharedCatalog::CatalogNode::get(global_context);
+            }
+            catch (const Coordination::Exception & e)
+            {
+                if (Coordination::isHardwareError(e.code))
+                {
+                    if (!global_context->isShutdownCalled())
+                        global_context->rescheduleSharedCatalogStartupCheck();
+                    return;
+                }
+                tryLogCurrentException(log, "Cannot check SharedCatalog root in Keeper at startup");
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Cannot check SharedCatalog root in Keeper at startup");
+            }
+        });
+    shared->shared_catalog_startup_task->activateAndSchedule();
 }
 
 bool Context::isShutdownCalled() const

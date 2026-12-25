@@ -105,7 +105,9 @@ catalog, which follows the catalog log, and then reads the part data from shared
 blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand. In the
 delivered system the GC leader is elected among the merge workers, which are the only servers with the GC keyring;
 that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
-included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`.
+included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`. A GC-leader-eligible server holds its
+catalog node until shutdown once started, and starts it at startup when the catalog root already exists in Keeper, so
+GC keeps running after the last table is dropped and after a restart without tables.
 
 **Merges.** With `merges_executor = 'service'`, dedicated `merge_worker` nodes elect a per-table scheduler leader
 (`T/leaders/scheduler`), write merge assignments to `T/merges/queue`, and claim and execute merges (including
