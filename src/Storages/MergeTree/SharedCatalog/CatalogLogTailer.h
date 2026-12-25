@@ -2,6 +2,7 @@
 
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/WatchFallback.h>
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -58,6 +59,8 @@ enum class CatalogWaitResult : UInt8
 ///  - Watches `T/dropped` (`exists` watch while absent, data watch once present), re-reads it on every
 ///    `T/snapshot` watch event, and transitions to `Purging` when `T/dropped` is `Purging` or `T/snapshot` /
 ///    `T/log` is missing.
+///  - Without an event the background thread sends nothing but one multi-read per `watch_fallback_poll_ms` (with jitter), which
+///    compares the watched nodes with what the last step saw (`watchedNodesUnchanged`): a lost watch is noticed there.
 ///  - Tracks registered `commit_id`s so a committer resolving an unknown outcome (protocol section 3.6, step 4)
 ///    learns whether its header was applied after `syncAndApplyToTip`.
 class CatalogLogTailer
@@ -76,7 +79,7 @@ public:
         CatalogState initial_state = {},
         UInt64 retry_backoff_ms_ = 50,
         StatusCallback status_callback_ = {},
-        UInt64 watch_fallback_poll_ms_ = 5000);
+        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
 
     CatalogLogTailer(
         CatalogTablePaths paths_,
@@ -84,7 +87,7 @@ public:
         CatalogState initial_state = {},
         UInt64 retry_backoff_ms_ = 50,
         StatusCallback status_callback_ = {},
-        UInt64 watch_fallback_poll_ms_ = 5000);
+        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
 
     ~CatalogLogTailer();
 
@@ -193,7 +196,30 @@ public:
     UInt64 sessionReestablishments() const;
 
 private:
+    /// What tells one state of a node from another.
+    struct NodeState
+    {
+        bool exists = false;
+        Int64 czxid = 0;
+        int32_t version = 0;
+
+        bool operator==(const NodeState &) const = default;
+    };
+
+    /// What the last complete background step saw, after it set all its watches and found no entry `next_seq`.
+    struct WatchedNodes
+    {
+        UInt64 next_seq = 0;
+        NodeState snapshot;
+        NodeState dropped;
+    };
+
     CatalogTailerStatus stepImpl(bool arm_watches);
+    /// The background step without an event: a complete step only if a watched node changed, that is, a watch was lost.
+    CatalogTailerStatus fallbackStep();
+    bool watchedNodesUnchanged();
+    /// After a hardware error: the next step takes a new session, or checks the session again.
+    void forgetSession(const Coordination::Exception & e);
     ZooKeeperWithFaultInjectionPtr ensureSession();
     CatalogTailerStatus checkSnapshotAndLifecycle(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, bool arm_watches);
     void transitionStatus(CatalogTailerStatus new_status, int error_code = 0, String error_message = {});
@@ -213,6 +239,11 @@ private:
     std::weak_ptr<zkutil::ZooKeeper> last_raw_keeper;
     bool has_established_session = false;
     bool need_session_recheck = true;
+    /// `T/snapshot` and `T/dropped` as the last `checkSnapshotAndLifecycle` read them.
+    NodeState last_snapshot_node;
+    NodeState last_dropped_node;
+    /// Empty unless every watch of the background thread was set. Guarded by `io_mutex`, as everything above.
+    std::optional<WatchedNodes> watched_nodes;
 
     mutable std::mutex state_mutex;
     mutable std::condition_variable state_cv;

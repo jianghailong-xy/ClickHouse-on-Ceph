@@ -148,12 +148,14 @@ CatalogNode::CatalogNode(
     bool gc_leader_eligible,
     bool scheduler_eligible_,
     GarbageCollectorSettings gc_settings,
-    UInt64 self_cleanup_interval_ms_)
+    UInt64 self_cleanup_interval_ms_,
+    UInt64 watch_fallback_interval_ms_)
     : global_context(std::move(global_context_))
     , catalog_root(std::move(root_))
     , scheduler_eligible(scheduler_eligible_)
     , merge_worker(global_context->getServerSettings()[ServerSetting::merge_worker])
     , owner_timeout_ms(gc_settings.blobset_owner_timeout_ms)
+    , watch_fallback_interval_ms(watch_fallback_interval_ms_)
     /// The role of the node record is informational (protocol section 11.1).
     , node_registry(catalog_root, node_id_, toString(UUIDHelpers::generateV4()), getFQDNOrHostName(), merge_worker ? "merge" : "query")
     , log(getLogger("SharedCatalogNode"))
@@ -346,10 +348,13 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
             "`shared_catalog.gc.blobset_owner_timeout_ms` must exceed the heartbeat interval of {} ms", HEARTBEAT_INTERVAL_MS);
 
     const UInt64 self_cleanup_interval_ms = config.getUInt64("shared_catalog.self_cleanup_interval_ms", 60'000);
+    const UInt64 watch_fallback_interval_ms = config.getUInt64("shared_catalog.watch_fallback_interval_ms", DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
+    if (watch_fallback_interval_ms == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.watch_fallback_interval_ms` must be positive");
 
     std::shared_ptr<CatalogNode> created(new CatalogNode(
         global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, scheduler_eligible,
-        gc_settings, self_cleanup_interval_ms));
+        gc_settings, self_cleanup_interval_ms, watch_fallback_interval_ms));
     instance = created;
     if (gc_leader_eligible && global_context->getApplicationType() == Context::ApplicationType::SERVER)
         global_context->holdSharedCatalogNode(created);
