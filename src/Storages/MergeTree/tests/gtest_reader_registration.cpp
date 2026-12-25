@@ -940,6 +940,52 @@ TEST(ReaderRegistration, SessionLossRefusesQueriesCancelsAfterGraceAndReregister
     EXPECT_EQ(quick.registration->phase(), ReaderPhase::Serving);
 }
 
+/// Keeper stays unreachable after the session is lost, so that asking for a new session does not return: queries are refused
+/// and cancelled all the same (design section 5.9). GC does not wait for this node any more.
+TEST(ReaderRegistry, SessionLossWhileKeeperIsUnreachable)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 tip = reference.add(harness, "u1");
+
+    /// `get_zookeeper` waits for `reachable`, as the server does for a connection.
+    std::promise<void> reachable;
+    std::atomic<bool> unreachable = false;
+    TableNode node(harness, &reference, "n1", reference.at.at(tip));
+    ReaderRegistrationSettings registration_settings;
+    registration_settings.session_loss_query_grace_ms = 10;
+    auto get_zookeeper = [&, future = reachable.get_future().share()]
+    {
+        if (unreachable)
+            future.wait();
+        return wrap(node.session());
+    };
+    auto registration = std::make_shared<ReaderRegistration>(
+        harness.table_paths, "n2", 1, get_zookeeper, *node.tailer, ReaderRegistration::SnapshotLoader{}, registration_settings);
+
+    ReaderRegistrySettings settings;
+    settings.upkeep_interval_ms = 10;
+    ReaderRegistry registry(get_zookeeper, settings);
+    registry.add(registration);
+    registry.start();
+    ASSERT_TRUE(registration->waitUntilServing(10'000));
+
+    auto pin = registration->acquireQueryPin();
+    std::promise<void> cancelled;
+    pin->setCancelCallback([&] { cancelled.set_value(); });
+    unreachable = true;
+    node.control->expireSession();
+    EXPECT_EQ(errorCodeOf([&] { registration->acquireQueryPin(); }), ErrorCodes::SCMT_TABLE_NOT_SERVED);
+    EXPECT_EQ(cancelled.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_EQ(registration->phase(), ReaderPhase::Lost);
+
+    unreachable = false;
+    reachable.set_value();
+    registry.remove(registration);
+    registry.stop();
+}
+
 /// A vanished reader node while the session is alive (`scmt_reader_node_vanished`), a truncation past the applied
 /// position, and a purge (protocol 10.6, fault-injection test plan 3.5).
 /// `CHECK TABLE` reports a missing blob only while the pin protected it (work item `P5.8`).
