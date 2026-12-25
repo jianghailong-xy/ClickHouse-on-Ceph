@@ -1867,6 +1867,11 @@ Status and evidence of each: plan section 7, "Decision record".
   `creation_tid = EmptyTID`. That made an ordinary catalog part look involved in a transaction in Release too. Debug destruction
   then tried to validate the in-memory state against `txn_version.txt`, which a sealed manifest does not contain, and logged
   `CANNOT_OPEN_FILE` during `UNDROP TABLE`. Loading now initializes the non-transactional state, without writing to the manifest.
+- **The manifest checksum states its intentional wrapping arithmetic.** Its 64-bit FNV-1a multiplication now uses
+  `common::mulIgnoreOverflow`, so a UBSan run does not stop on the defined modulo-2^64 arithmetic. The checksum and manifest
+  bytes are unchanged.
+- **Empty in-memory files skip their zero-length copy.** `ReadBufferFromMemoryFileBase` no longer passes the null data pointer of an
+  empty `std::string_view` to `memcpy`. The existing empty manifest file gtest covers this case under UBSan.
 - **Expected `LOGICAL_ERROR` exceptions in gtests are checked in Release.** Their assertions are guarded by
   `DEBUG_OR_SANITIZER_BUILD`, as in the other repository tests; the surrounding positive checks still run in every build.
 
