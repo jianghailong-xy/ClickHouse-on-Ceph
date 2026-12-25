@@ -635,7 +635,9 @@ code reading; no multi-replica test was written.
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every
 commit. After a watch fires, it reads forward until the first missing name. A gap cannot occur, because a group is
-created atomically.
+created atomically. The end of a session fires all its watches, so the only event that can be missed is a watch lost by a bug.
+Against that, a node without events reads the `Stat` of the nodes it watches with one multi-read every
+`shared_catalog.watch_fallback_interval_ms` (60 s by default, jittered), and reads the log again only if one of them changed.
 
 **Truncation detection.** A missing next entry looks the same whether the node is at the tip of the log or the
 entries were truncated. Truncation is therefore always announced first: GC sets `truncated_below` in the `snapshot`
@@ -1427,9 +1429,11 @@ transactions):
 - The median commit takes 1.0 ms at 500 inserts per second, with no parts as with 1 million. The longest commits grow with the number of
   parts, to 0.5 s at 1 million: they wait for Keeper's own snapshots.
 - Capacity: about 3,000 inserts per second with their merges, collection and log truncation; about 2,200 with three servers on one host.
-- **Limit: idle tables.** Each node reads Keeper about 2.6 times per second for every table it serves, without any work. 10 thousand tables
-  on 50 nodes would need about 1.3 million requests per second, more than one server answers (0.65 million). Until this is fixed, one
-  Keeper server carries about 30 thousand pairs of table and node.
+- Idle tables: a node sends Keeper about 0.05 requests per second for a table without work, three small checks against lost watches per
+  minute (0.04 measured on the node that also collects garbage, 100 tables). 10 thousand tables on 50 nodes extrapolate to about 25
+  thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
+  table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
+  0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
 - **Limit: garbage collection.** One GC thread collects about 170 removed parts per second, enough for about 155 one-part inserts per second.
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
@@ -1586,6 +1590,12 @@ round. Every write of a round carries `SCHED-FENCE`.
 
 `P2.6`: a round assigns `MUTATE` before the merge selectors run, and cancels the assignments of a killed mutation
 (section 9.1).
+
+A round that finds nothing to do sends nothing to Keeper (follow-up of `P1.25`). `MergeQueueWatch` remembers that the queue was
+empty, with the version of `T/merges/queue`, until its children watch fires or the session changes; `CatalogLeaderElection`
+remembers the result of the election in the same way, with watches on the own candidate and on its predecessor. The selectors
+still run in every round over the applied state. What a round plans on remembered values is as safe as before: `M-ASSIGN` checks
+the candidate and the version of the queue. Both are checked against a lost watch as in section 5.4.
 
 ### 8.3 Leases
 
@@ -1858,6 +1868,19 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P1.25` follow-up (requests of idle tables, 2026-12-26)
+
+- A table without work sends Keeper about 0.05 requests per second and node instead of 2.6 (section 6). Its rounds and its log applier
+  rely on their watches. The end of a session fires all of them; a watch lost by a bug is found by a check of the watched nodes once per
+  `shared_catalog.watch_fallback_interval_ms` (new, default 60000; 5 s before, for the log applier only).
+- `CatalogLogTailer`: the check is one multi-read of four nodes instead of the whole step (section 5.4).
+- `CatalogLeaderElection::refreshIfChanged` and `MergeQueueWatch::knownEmpty`: background rounds neither repeat the election nor list an
+  empty queue while nothing changed (section 8.2). `OPTIMIZE` and GC still do a complete refresh of the election.
+- Background GC rounds leave out tables without changes (protocol section 8.5). The regression checks still cover every table in every
+  round. `SYSTEM SCMT GC` leaves nothing out.
+- No commit check, fence, reference rule or part of the horizon protocol changed.
+- New failpoint `scmt_merge_queue_drop_watch`; `test_shared_catalog/test.py::test_lost_watches`.
 
 ### Changes in `P1.27` (hot-path performance tests and benchmarks, 2026-12-26)
 

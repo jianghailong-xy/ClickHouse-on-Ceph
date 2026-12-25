@@ -527,8 +527,8 @@ expected result; the long `updates` configuration was not among them.
   below `old_parts_lifetime` (8 minutes by default; design section 5.9).
 - Risk R3: its early-warning signal fired for memory. `P0.9` measured 2,233 B of Keeper memory per part against the
   trigger of 1.5 KB. `P1.25` confirmed it on dedicated hardware (2.1 KB). The fallback, separate installations with one
-  Keeper cluster each, is not needed at the target: it takes 2.4 GB and at most 3.3 GB. The requests of idle tables have to be
-  reduced before a deployment of 10,000 tables on 50 nodes ([report](keeper-capacity/sizing.md)).
+  Keeper cluster each, is not needed at the target: it takes 2.4 GB and at most 3.3 GB. The requests of idle tables, too
+  many for 10,000 tables on 50 nodes, were reduced from 2.6 to 0.05 per second, table and node on 2026-12-26 ([report](keeper-capacity/sizing.md)).
 - `reader_position_update_interval`: by the rule of protocol specification 10.4.1, the `P0.9` numbers make the default
   60 s instead of 30 s ([report](keeper-capacity/report.md)). Applied on 2026-12-20: the server default of
   `shared_catalog.reader_position_update_interval_ms` is 60000.

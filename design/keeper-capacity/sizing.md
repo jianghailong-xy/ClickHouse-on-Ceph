@@ -15,12 +15,11 @@ generator: `utils/keeper-bench/scmt/` (`sizing.py`, `scmt_keeper_bench.cpp`). It
 | Capacity, one server | about **3,000 inserts/s** with their whole life cycle (92,000 write operations/s) at 500,000 parts; 12% less at 1,000,000 parts than at 0 |
 | Capacity, three servers on one host | about 2,200 inserts/s (68,000 write operations/s) at 100,000 parts |
 | Reader updates at 10,000 tables × 50 nodes, every 60 s | 1,667 operations/s, 1.8–2.4% of the capacity: the 10% rule passes. Every 30 s would pass too (3.6–4.9%) |
-| **Idle tables** | **not solved:** a table without work costs about 2.6 requests/s on every node, about 1.3 million/s at 10,000 tables × 50 nodes. One server answered 0.65 million/s at most |
+| Idle tables | about 0.05 requests/s per table and node, about 25,000/s at 10,000 tables × 50 nodes. One server answered 655,000/s at most. It was 2.6 per table, 1.3 million/s, when this report was written (fixed on 2026-12-26) |
 | Garbage collection by one thread | about **170 removed parts/s**, enough for about 155 one-part inserts/s |
 
-**Does the 10,000-table, 50-node deployment fit one Keeper cluster?** Its memory and its writes do. Its reads do not, until the
-requests of idle tables are reduced (follow-up task "idle `SharedCatalogMergeTree` tables send Keeper about 2.6 requests per second per table
-and node"). Several Keeper clusters are not needed for the writes, and would be the wrong remedy for polling.
+**Does the 10,000-table, 50-node deployment fit one Keeper cluster?** Yes: its memory, its writes, and since 2026-12-26 also the reads of its
+idle tables, by extrapolation from one server with 500 tables.
 
 The design names no target insert rate in numbers. This report therefore gives the latency at 100, 500 and 1,000 inserts per
 second and the capacity.
@@ -157,7 +156,21 @@ At 10,000 tables and 50 nodes this extrapolates to about 1.3 million requests/s.
 | 10,000 | 87,000 | 1.0 ms | 26 ms |
 | 100,000 | 655,000 (81,000 re-checks answered) | **13.9 ms** | 25–54 ms |
 
-So until this is fixed, plan at most about 30,000 pairs of table and node per Keeper server, for example 600 tables on 50 nodes, which is what the 87,000-request row carries.
+With these rates one Keeper server carried about 30,000 pairs of table and node, which is what the 87,000-request row carries.
+
+**After the fix** (2026-12-26). Nodes rely on their watches, and check them with three small requests per table and minute; background GC rounds leave out tables without
+changes. The same scenario on the development machine (24 cores, other load), before and after:
+
+| Idle tables | Before, requests/s | per table | After, requests/s | per table |
+|---|---|---|---|---|
+| 0 | 0 | | 0 | |
+| 100 | 319 | 3.19 | 14.2 | 0.142 |
+| 500 | 1,425 | 2.85 | 29.6 | 0.059 |
+
+GC makes one complete pass, about 12 requests, over each new table, and in the row of 100 tables this pass falls into the 120 s. Afterwards 100 tables cost 0.042 requests/s each,
+GC included. At 10,000 tables and 50 nodes, 3 requests per minute, table and node make about 25,000 requests/s, less than the 87,000-request row above.
+A multi-read counts as one request, as Keeper counts it. The check of the log applier reads four nodes, that of the election one or two, and GC reads four nodes per table and
+round, 250 tables in one request.
 
 **Active tables.** Every node that serves a table reads each commit: about 11 requests per insert and node. With 10 nodes, 500 inserts/s made
 62,000 requests/s and the median commit took 1.1 ms; the capacity fell from 3,400 to 2,300 inserts/s.
@@ -178,14 +191,14 @@ deduplication cleanup.
 | Memory per part on dedicated hardware with the real znodes | 2.1 KB: confirmed, above the trigger |
 | Does commit latency grow with the number of parts? | The median does not. Pauses during Keeper snapshots do |
 | The combined target state, and 1,000,000 parts | Both ran in one Keeper: 2.4 GB, and 3.0 GB for 1,000,000 parts in 100 tables |
-| Does the 10,000-table, 50-node deployment need several Keeper clusters? | Not for memory and writes. The reads of idle tables must be reduced first |
+| Does the 10,000-table, 50-node deployment need several Keeper clusters? | No. The reads of idle tables were too many until 2026-12-26 |
 | Approximations of the prototype | Replaced by the engine's own transactions |
 
 ## What this does not show
 
 - Three Keeper servers on separate hosts. The three-server rows share one machine and one disk and have no network between them; the numbers of a real cluster differ
   in both directions.
-- 50 real servers. The reader nodes, watches and re-checks of 50 nodes come from one client process. The 1.3 million requests/s of idle tables are extrapolated from one
+- 50 real servers. The reader nodes, watches and re-checks of 50 nodes come from one client process. The requests of idle tables at 50 nodes are extrapolated from one
   server with at most 500 tables.
 - Reads spread over followers. All sessions were on the leader, or on the only server.
 - Object storage. No blobs, manifests or snapshot objects were written, and no object was deleted.
