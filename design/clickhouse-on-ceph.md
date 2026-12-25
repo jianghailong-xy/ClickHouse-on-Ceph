@@ -1244,20 +1244,22 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 - `SYSTEM CHECK SCMT CATALOG [db.]table` is the catalog invariant checker of the fault-injection test plan (section 2,
   item 3). It returns one row per violation, with the columns `invariant` (the name in protocol section 6, or
   `RULE-4.3-1`), `path` (the Keeper node), and `found`; no row means that every invariant it checks holds. A violation
-  is a row, never an exception; a catalog it cannot read is an exception (no catalog, a table being purged, a truncated
-  log, a record of an unsupported format version or that does not parse, a Keeper error). It needs the grant of
+  is a row, never an exception; a catalog it cannot read is an exception (no catalog, a table being purged, a published
+  snapshot with a missing or damaged object, a record of an unsupported format version or that does not parse, a Keeper error). It needs the grant of
   `CHECK TABLE` (`SHOW TABLES` on the table). It is a `SYSTEM` statement rather than a system table because it reads
-  the whole catalog of one table after `sync` and applies the whole log, which is not a scan to run for every table.
+  the whole catalog of one table after `sync` and applies its log, which is not a scan to run for every table.
 
-  It reads the tree after `sync`, applies the whole log `T/log` to an applied state of its own
-  (`SharedCatalog::checkCatalog`), and compares. The comparisons of the tree with the applied state are bracketed by
-  the child version of `T/log` and repeated when a group was committed meanwhile, so they see one state; the other
+  It reads the tree after `sync`, builds an applied state of its own (`SharedCatalog::checkCatalog`), and compares. The state
+  is that of the whole log `T/log`; if the log is truncated (`truncated_below > 0`), it is the state in the published snapshot
+  (section 5.8) with the log after it. The comparisons of the tree with the applied state are bracketed by
+  the child version of `T/log` and repeated when a group was committed or entries were deleted meanwhile, so they see one
+  state. A snapshot that GC replaced and deleted while the checker loaded it is read again. The other
   checks read in an order in which a concurrent writer cannot produce a false row, and re-read before reporting. It
   checks:
 
   | Invariant | What a consistent read checks |
   |-----------|-------------------------------|
-  | `I-LOG` | `T/log` exists while the table is not purged; it has only `entry-<seq>` children; the entries are consecutive from 0; entry 0 and only entry 0 is `CREATE_TABLE`; every header is followed by exactly its `part_count` part nodes and no part node follows no header; no two headers share a `commit_id` (item 2 of the resolution oracle); no group is skipped by the defense-in-depth checks of protocol section 5.3 (a skipped group is reported under the invariant its reason breaks); `T/metadata` holds the applied metadata at the applied metadata version. |
+  | `I-LOG` | `T/log` exists while the table is not purged; it has only `entry-<seq>` children; the entries are consecutive from 0, or from `truncated_below` if the log is truncated, and reach the snapshot position; entry 0 and only entry 0 is `CREATE_TABLE`; every header is followed by exactly its `part_count` part nodes and no part node follows no header; no two headers share a `commit_id` (item 2 of the resolution oracle); no group is skipped by the defense-in-depth checks of protocol section 5.3 (a skipped group is reported under the invariant its reason breaks); `T/metadata` holds the applied metadata at the applied metadata version. |
   | `I-PART` | Every record `T/parts/<u>` is at data version 0 or 1, with the state in its data matching the version; at version 0 the part is active in the applied state, or removed by a range drop and not yet collected; at version 1 it is detached; every active and detached part of the applied state has its record; a record lists the blobsets of the part node. |
   | `I-FENCE` | `T/table_fence` and every `T/fences/<q>` are at the version the applied state has; no fence exists that no group bumped. |
   | `I-PATCH` | The same for `T/patch_fences/<q>`. |
@@ -1268,7 +1270,7 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   | `I-BS1` | The data version of a blobset matches its state (0 `writing`, 1 `committed` or `abandoned`, 2 `deleting`); a `writing` blobset has its attempt entry `R/nodes/<n>/attempts/<b>`, a `committed` or `deleting` one has none; no attempt entry of the table is without its blobset. |
   | `I-H1` | Every reader `T/readers/<r>` and every pinning operation `T/ops/<o>` pins at least `H` of `T/gc_horizon`. |
   | `I-H2` | Every part removed at a position above `H` still has its references, and the record of one covered by a range drop. |
-  | `I-T1` | `truncated_below` is at most the snapshot position, `applied + 1` of every reader, and `pinned + 1` of every pinning operation. |
+  | `I-T1` | `truncated_below` is at most the snapshot position, `applied + 1` of every reader, and `pinned + 1` of every pinning operation. The pointer `T/snapshot` names a snapshot with a checksum, or it is the one that `M-TABLE-CREATE` writes. If the log is truncated, the snapshot has the position and the checksum of the pointer, and its position is the end of a group. If the log is whole, the state that the log gives at the position of the pointer has the checksum of the pointer. |
   | `RULE-4.3-1` | `T` has no child that the frozen layout does not define (rule 1 of protocol section 4.3). |
 
   It cannot check, from one read of the tree: `I-BASIS`, `I-OP`, `I-GC`, `R3`, and the parts of `I-FENCE`, `I-LAYOUT`,
@@ -1276,8 +1278,14 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   `P0.2`–`P0.4` and the fault-injection tests check); `I-BS2` (it needs the object store); `I-PART`'s "a record never
   returns to version 0" beyond the version values (the history of a node is not in the tree); the references of other
   tables' parts to the table's blobsets (another table's log is needed); and `I-BS1`'s "every attempt leaves `writing`
-  eventually" (a liveness property). It does not read snapshots yet, so a log truncated below a position other than 0
-  is an exception (`NOT_IMPLEMENTED`): starting the check from a snapshot is a follow-up of `P1.17`.
+  eventually" (a liveness property). Of a truncated part of the log, only its result in the snapshot is checked: not the
+  structure of its groups, its `commit_id`s, or the groups that every node skipped in it. While the log is whole, the checker does not read the objects
+  of the snapshot, only its pointer.
+
+  Two states are no violation. Entries below `truncated_below` can still exist: `M-TRUNCATE` announces the value, `M-LOG-DELETE`
+  deletes them afterwards, and if the leader dies in between, a later leader does (protocol section 10.2). And
+  `truncated_below` can be above `H`: a long query holds the GC horizon, not the log. The snapshot carries the parts that
+  wait for GC, so `I-H2` holds for them although the groups that removed them are truncated.
 
 ### 5.14 Backup
 
@@ -1848,6 +1856,15 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in the `P1.17` follow-up (`SYSTEM CHECK SCMT CATALOG` on a truncated log, 2026-12-25)
+
+- **The checker starts from the snapshot.** On a truncated log it was `NOT_IMPLEMENTED`. It loads the published snapshot and applies
+  the log after it (section 5.13). A snapshot that cannot be read is an exception, a pointer that disagrees with its snapshot or
+  with the log is a row of `I-T1`, and a missing entry at or above `truncated_below` is a row of `I-LOG`.
+- **No violation:** entries below `truncated_below` that are not deleted yet, and a `truncated_below` above the GC horizon.
+- **Verification.** `06369_scmt_catalog_check_snapshot`, and the gtests `CatalogSnapshotCheck` for a truncation in progress and for a
+  snapshot that GC replaces while the checker loads it.
+
 ### Changes in `P1.25` (Keeper sizing at 500 thousand parts, 2026-12-25)
 
 - **Measured** (section 6, `design/keeper-capacity/sizing.md`): memory, commit latency and capacity of one Keeper at 500 thousand parts,
@@ -1923,7 +1940,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **`system.scmt_catalog`** takes the truncation from `T/snapshot` in Keeper, so `lag` is right for a node that the truncation overtook.
   `system.scmt_gc` has four new columns: snapshots published, logs truncated, entries deleted, snapshot objects deleted.
 - **Not carried by a snapshot.** The list of skipped log groups in `system.scmt_catalog` starts anew. It is a diagnostic of the node.
-- **Limits.** `SYSTEM CHECK SCMT CATALOG` refuses a truncated log (a follow-up task). Partition objects are loaded one after another.
+- **Limits.** `SYSTEM CHECK SCMT CATALOG` refuses a truncated log (done in the follow-up above). Partition objects are loaded one after another.
   Objects that a former leader writes after the purge of the table stay until the orphan scan (`P1.16`).
 
 ### Changes in the `P5.3` follow-up (`restore_broken_parts_as_detached`, 2026-12-25)
