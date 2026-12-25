@@ -1,4 +1,4 @@
-<!-- Keeper for the P0.9 capacity prototype. `run.py` replaces @...@ placeholders. -->
+<!-- Keeper of `run.py` (`P0.9`) and `sizing.py` (`P1.25`), which replace @...@ placeholders. -->
 <clickhouse>
     <logger>
         <level>warning</level>
@@ -20,6 +20,7 @@
             <session_timeout_ms>120000</session_timeout_ms>
             <force_sync>@FORCE_SYNC@</force_sync>
             <raft_logs_level>warning</raft_logs_level>
+            @SETTINGS@
         </coordination_settings>
         <raft_configuration>
 @SERVERS@

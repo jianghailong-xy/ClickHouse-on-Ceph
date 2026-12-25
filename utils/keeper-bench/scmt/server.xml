@@ -1,0 +1,27 @@
+<!-- The server of the `engine` scenario of `sizing.py`, which replaces @...@ placeholders. -->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+        <log>@DIR@/server.log</log>
+        <errorlog>@DIR@/server.err.log</errorlog>
+    </logger>
+    <listen_host>127.0.0.1</listen_host>
+    <interserver_http_host>clickhouse-00.example.com</interserver_http_host>
+    <tcp_port>19000</tcp_port>
+    <path>@DIR@/data/</path>
+    <tmp_path>@DIR@/tmp/</tmp_path>
+    <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
+    <mark_cache_size>268435456</mark_cache_size>
+    <custom_local_disks_base_directory>@DIR@/</custom_local_disks_base_directory>
+    <zookeeper>
+        <node><host>127.0.0.1</host><port>19181</port></node>
+        <operation_timeout_ms>60000</operation_timeout_ms>
+        <session_timeout_ms>100000</session_timeout_ms>
+    </zookeeper>
+    <shared_catalog>
+        <gc><interval_ms>@GC_INTERVAL_MS@</interval_ms></gc>
+    </shared_catalog>
+    <profiles><default><async_insert>0</async_insert></default></profiles>
+    <users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users>
+    <quotas><default/></quotas>
+</clickhouse>

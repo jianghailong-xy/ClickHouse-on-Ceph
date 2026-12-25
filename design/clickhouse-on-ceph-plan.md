@@ -87,8 +87,9 @@ Exit:
       `06361_scmt_snapshot_faults` to `06364_scmt_snapshot_restart`, gtests `CatalogSnapshotObjects` and
       `CatalogSnapshotGc`).
 - [ ] Manifest conformance suite passes on the plain-object layout.
-- [ ] Keeper operations per second, latency, and memory measured at 500 thousand active parts and the target
-      insert rate (§6); report published.
+- [x] Keeper operations per second, latency, and memory measured at 500 thousand active parts and the target
+      insert rate (§6); report published (`P1.25`: [`keeper-capacity/sizing.md`](keeper-capacity/sizing.md); the design has no
+      number for the insert rate, so the report gives the latency at 100, 500 and 1,000 inserts per second and the capacity).
 
 ### P1R — `RadosObjectStorage` (30 ew, parallel)
 
@@ -465,7 +466,7 @@ L = likelihood, I = impact (H / M / L).
 |---|------|---|---|----------------------|------------|-----------------------------|
 | R1 | librados does not load cleanly into the binary (static TLS exhaustion, tcmalloc pulled in, unwinding through its frames fails) | M | H | `P1R.1` result; `std::terminate` or allocator mismatch under ASan | Do `P1R.1` in Weeks 1–2, before any other RADOS code | Week 2, gate D1: switch to the out-of-process sidecar (adds about 6–8 ew to P1R; `IObjectStorage` surface unchanged); RGW with `type=s3` remains for unsupported builds |
 | R2 | The model finds a protocol flaw that changes the Keeper layout | M | H | Invariant violations late in `P0.3` / `P0.4`; more than one design revision during P0 | Model the riskiest parts first (GC horizon, R1–R3, truncation); freeze `P1.3` formats only after `P0.4` | Week 7: P0 exit is a hard gate for `P1.3`, `P1.4`, `P1.9`; track C items are unaffected |
-| R3 | Keeper capacity: memory or latency at 500 thousand parts, or `readers/*` and heartbeat write rates | M | H | `P0.9` shows more than 1.5 KB per part or commit latency growing with part count (met for memory: about 2.2 KB per part, `design/keeper-capacity/report.md`); `P1.25` confirms | Batch position updates (`P0.7`); cap `max_parts_per_commit`; keep per-part nodes minimal | After `P1.25` (Week 26): split the tables between separate installations, each with its own Keeper cluster (§6), and copy data between them; a server serves one Keeper cluster (decision of 2026-12-24, §13) |
+| R3 | Keeper capacity: memory or latency at 500 thousand parts, or `readers/*` and heartbeat write rates | M | H | `P0.9` shows more than 1.5 KB per part or commit latency growing with part count (met for memory: about 2.2 KB per part, `design/keeper-capacity/report.md`); `P1.25` confirmed it (2.1 KB; the median latency does not grow, pauses of Keeper snapshots do), and found the reads of idle tables to be the nearer limit (`design/keeper-capacity/sizing.md`) | Batch position updates (`P0.7`); cap `max_parts_per_commit`; keep per-part nodes minimal | After `P1.25` (Week 26): split the tables between separate installations, each with its own Keeper cluster (§6), and copy data between them; a server serves one Keeper cluster (decision of 2026-12-24, §13) |
 | R4 | `DataPartStorageFromManifest` touches more of `MergeTreeData` than expected (code that assumes a disk path, hardlinks, renames, `checksums.txt` on disk) | H | M | `P1.6` exceeds 5 ew; allow-list above 15% of the suite at Week 20 | Start `P1.6` at Week 8; run the suite from the first working insert | Week 20: narrow P1 to wide + compact parts without projections (already P5) and defer packed parts on the catalog |
 | R5 | Stateless allow-list does not shrink (features in P2 and P5 are used by many tests) | H | M | Weekly allow-list count flat for 3 weeks | Classify failures by missing feature, not by test; P1 exit is judged on the "unexplained" class being empty | P1 exit review at Week 27 |
 | R6 | D3 benchmark is inconclusive or logical ranges win | M | M | `P4.1` differences within noise on the target workloads | Fix the workloads and the decision rule before running | Week 31: default to `bucket_count = 1` (logical ranges), keep physical buckets as a table option only if `P4.2` is cheap; `P4.2`, `P4.5`, `P4.8` shrink |
@@ -523,12 +524,14 @@ expected result; the long `updates` configuration was not among them.
   `blobset_owner_timeout` 10 minutes, `session_loss_query_grace` 30 seconds. `session_loss_query_grace` must stay well
   below `old_parts_lifetime` (8 minutes by default; design section 5.9).
 - Risk R3: its early-warning signal fired for memory. `P0.9` measured 2,233 B of Keeper memory per part against the
-  trigger of 1.5 KB. `P1.25` confirms it on dedicated hardware, which also decides whether the fallback, separate
-  installations with one Keeper cluster each, is needed.
+  trigger of 1.5 KB. `P1.25` confirmed it on dedicated hardware (2.1 KB). The fallback, separate installations with one
+  Keeper cluster each, is not needed at the target: it takes 2.4 GB and at most 3.3 GB. The requests of idle tables have to be
+  reduced before a deployment of 10,000 tables on 50 nodes ([report](keeper-capacity/sizing.md)).
 - `reader_position_update_interval`: by the rule of protocol specification 10.4.1, the `P0.9` numbers make the default
   60 s instead of 30 s ([report](keeper-capacity/report.md)). Applied on 2026-12-20: the server default of
   `shared_catalog.reader_position_update_interval_ms` is 60000.
-- The `P0.9` throughput numbers come from a shared host and are not capacity limits.
+- The `P0.9` throughput numbers come from a shared host and are not capacity limits. `P1.25` measured the capacity: about
+  3,000 one-part inserts per second with one server, 2,200 with three servers on one host.
 
 ### Performance targets (`P0.12`, recorded 2026-12-20)
 
@@ -604,7 +607,7 @@ cache), which separates the cost of the engine from the cost of the storage when
   benchmark machine, and Ceph on it is reached over loopback, as MinIO is by the reference.
 - T5 and T6 are added: `P0.11` measured startup with many parts, and `P6.6` reports the rebalance time of `P4.7`.
 - Keeper latency has no bound of its own: `ZooKeeperWaitMicroseconds` reads 0 for the `RMT` inserts, so the baseline
-  does not measure it. `P1.25` measures commit latency.
+  does not measure it. `P1.25` measured the commit latency: 1.0 ms at the median at 500 inserts per second.
 
 A missed target is reported as a failure by `P6.6`; changing a threshold is a change of this table with its reason.
 
