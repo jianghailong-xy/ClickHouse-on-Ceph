@@ -758,6 +758,9 @@ void LocalObjectStorage::removeObject(const StoredObject & object) const
     if (0 != platformUnlink(resolved_path))
     {
         error_code = errno;
+        /// Another process, which `directories_mutex` does not exclude, has removed the file since the check above.
+        if (error_code == ENOENT)
+            return;
         error_message = errnoToString();
         auto elapsed = watch.elapsedMicroseconds();
 
