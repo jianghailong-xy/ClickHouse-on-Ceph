@@ -634,15 +634,22 @@ def test_pool_quota_and_insert_headroom(native_rados):
         # its librados profile event must reach SQL.
         set_quota(native_rados, "max_bytes", 1)
         wait_condition(pool_is_full, bool, max_attempts=60, delay=0.5)
-        query_id = "rados-quota-rejected"
-        error = node.query_and_get_error(
-            "INSERT INTO rados_quota VALUES (10001, 'quota')",
-            query_id=query_id,
-            settings=SYNC_INSERT,
-            timeout=8,
-        )
+        # The monitor marks the pool, and the OSD rejects writes once it has the new map: until then it accepts them.
+        query_ids = []
+
+        def insert_over_quota():
+            query_ids.append(f"rados-quota-rejected-{len(query_ids)}")
+            _, error = node.query_and_get_answer_with_error(
+                "INSERT INTO rados_quota VALUES (10001, 'quota')",
+                query_id=query_ids[-1],
+                settings=SYNC_INSERT,
+                timeout=8,
+            )
+            return error
+
+        error = wait_condition(insert_over_quota, bool, max_attempts=60, delay=0.5)
         assert "NOT_ENOUGH_SPACE" in error
-        assert_request_failure_events(query_id, timed_out=False)
+        assert_request_failure_events(query_ids[-1], timed_out=False)
     finally:
         set_quota(native_rados, "max_bytes", 0)
         wait_condition(pool_is_full, lambda full: not full, max_attempts=60, delay=0.5)
