@@ -1430,7 +1430,7 @@ transactions):
   parts, to 0.5 s at 1 million: they wait for Keeper's own snapshots.
 - Capacity: about 3,000 inserts per second with their merges, collection and log truncation; about 2,200 with three servers on one host.
 - Idle tables: a node sends Keeper about 0.05 requests per second for a table without work, three small checks against lost watches per
-  minute (0.04 measured on the node that also collects garbage, 100 tables). 10 thousand tables on 50 nodes extrapolate to about 25
+  minute (0.054 with the GC rounds, measured over 4 minutes with 100 tables). 10 thousand tables on 50 nodes extrapolate to about 25
   thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.

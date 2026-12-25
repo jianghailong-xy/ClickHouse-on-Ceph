@@ -167,8 +167,8 @@ changes. The same scenario on the development machine (24 cores, other load), be
 | 100 | 319 | 3.19 | 14.2 | 0.142 |
 | 500 | 1,425 | 2.85 | 29.6 | 0.059 |
 
-GC makes one complete pass, about 12 requests, over each new table, and in the row of 100 tables this pass falls into the 120 s. Afterwards 100 tables cost 0.042 requests/s each,
-GC included. At 10,000 tables and 50 nodes, 3 requests per minute, table and node make about 25,000 requests/s, less than the 87,000-request row above.
+GC makes one complete pass, about 12 requests, over each new table, and in the row of 100 tables this pass falls into the 120 s. Afterwards 100 tables cost 0.054 requests/s each on
+average over 4 minutes (0.036 to 0.076 in windows of 30 s), GC included. At 10,000 tables and 50 nodes, 3 requests per minute, table and node make about 25,000 requests/s, less than the 87,000-request row above.
 A multi-read counts as one request, as Keeper counts it. The check of the log applier reads four nodes, that of the election one or two, and GC reads four nodes per table and
 round, 250 tables in one request.
 
