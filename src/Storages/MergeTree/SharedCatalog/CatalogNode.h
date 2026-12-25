@@ -103,6 +103,8 @@ public:
     /// Throws `ABORTED` once a heartbeat found that this process is a zombie (protocol section 11.1): another
     /// process took over the node ID, or the node record was removed. A zombie stops all catalog work.
     void checkNotZombie() const;
+    bool isZombie() const { return zombie.load(); }
+    ZombieReason zombieReason() const { return zombie_reason.load(); }
 
     /// Whether this node is eligible to compete for per-table scheduler leadership under `T/leaders/scheduler`.
     bool isSchedulerEligible() const { return scheduler_eligible; }
@@ -172,6 +174,7 @@ private:
     NodeRegistry node_registry;
     LoggerPtr log;
     std::atomic<bool> zombie{false};
+    std::atomic<ZombieReason> zombie_reason{ZombieReason::None};
     std::unique_ptr<ReaderRegistry> reader_registry;
     /// The GC of this node if it is eligible as the GC leader; empty otherwise.
     std::unique_ptr<GarbageCollector> garbage_collector;

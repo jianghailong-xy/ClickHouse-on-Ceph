@@ -2258,6 +2258,8 @@ public:
     /// `SharedCatalogMergeTree` table until server shutdown, and starts it at server startup when the catalog root
     /// already exists in Keeper.
     void holdSharedCatalogNode(const std::shared_ptr<SharedCatalog::CatalogNode> & node) const;
+    std::shared_ptr<SharedCatalog::CatalogNode> releaseSharedCatalogNodeIfMatch(const SharedCatalog::CatalogNode * expected) const;
+    void onSharedCatalogNodeZombie() const;
     void startSharedCatalogNodeIfNeeded() const;
     void rescheduleSharedCatalogStartupCheck() const;
 

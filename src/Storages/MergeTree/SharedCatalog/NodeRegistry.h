@@ -12,6 +12,13 @@
 namespace DB::SharedCatalog
 {
 
+enum class ZombieReason : uint8_t
+{
+    None,
+    NodeRemoved,
+    TakenOver,
+};
+
 /// The content of `nodes/<node_id>` (protocol section 11.1). The heartbeat is the `mtime` of the node, not a field.
 struct NodeRecord
 {
@@ -64,6 +71,7 @@ public:
     const String & processId() const { return record.process; }
     NodeOwner owner() const { return {node_id, record.incarnation, record.process}; }
     String nodePath() const { return root + "/nodes/" + node_id; }
+    ZombieReason zombieReason() const { return zombie_reason; }
 
     /// The records of this process identity that are in use (protocol section 8.3, "Self-cleanup"): every writer that
     /// creates an attempt or an operation of this owner tracks it here before it sends the creating write. Copies of
@@ -89,6 +97,7 @@ private:
     const String role;
     NodeRecord record;
     int32_t version = -1;
+    ZombieReason zombie_reason = ZombieReason::None;
     OwnRecordTrackerPtr own_records = OwnRecordTracker::create();
 };
 

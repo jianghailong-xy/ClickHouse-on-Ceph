@@ -1868,8 +1868,9 @@ Status and evidence of each: plan section 7, "Decision record".
   teardown) whenever `shared_catalog.gc_leader_eligible` is true on a `SERVER` (`clickhouse-local` stays ineligible).
   At server startup, a background task on `SchedulePool` checks whether Keeper is configured and `R/cluster_id` exists
   in Keeper, and starts `CatalogNode` if so; servers without Keeper or without a catalog root do not open catalog state
-  or fail startup. Because `DROP ... SYNC` on the last table no longer destroys `CatalogNode`, it does not wait for a GC
-  round.
+  or fail startup. If a held `CatalogNode` becomes a zombie while no table uses it, `Context` drops its reference
+  outside the node's own background tasks so a new node can start (while a zombie still used by tables stays a zombie).
+  Because `DROP ... SYNC` on the last table no longer destroys `CatalogNode`, it does not wait for a GC round.
 - **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
 ### Changes in the Debug and sanitizer follow-up (2026-12-25)
