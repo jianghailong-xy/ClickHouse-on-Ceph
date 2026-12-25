@@ -223,7 +223,10 @@ void NodeRegistry::heartbeat(const ZooKeeperGetter & get_zookeeper, size_t max_r
             if (code != Coordination::Error::ZBADVERSION && !Coordination::isHardwareError(code))
             {
                 if (code == Coordination::Error::ZNONODE)
+                {
+                    zombie_reason = ZombieReason::NodeRemoved;
                     throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
+                }
                 throw zkutil::KeeperException::fromPath(code, path);
             }
         }
@@ -240,9 +243,15 @@ void NodeRegistry::heartbeat(const ZooKeeperGetter & get_zookeeper, size_t max_r
             Coordination::Stat stat;
             auto current = readAfterSync(*zookeeper, stat);
             if (!current)
+            {
+                zombie_reason = ZombieReason::NodeRemoved;
                 throw Exception(ErrorCodes::ABORTED, "The node `{}` was removed: this process is a zombie", path);
+            }
             if (current->process != record.process)
+            {
+                zombie_reason = ZombieReason::TakenOver;
                 throw Exception(ErrorCodes::ABORTED, "The node `{}` is owned by process {}: this process is a zombie", path, current->process);
+            }
             /// An earlier heartbeat applied with its response lost: adopt the version.
             version = stat.version;
             return;

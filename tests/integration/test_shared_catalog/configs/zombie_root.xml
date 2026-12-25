@@ -1,0 +1,19 @@
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <zombie_shared>
+                <type>s3</type>
+                <endpoint>http://minio1:9001/root/zombie_data/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+            </zombie_shared>
+        </disks>
+    </storage_configuration>
+    <shared_catalog>
+        <root>/clickhouse/scmt_zombie</root>
+        <gc>
+            <interval_ms>500</interval_ms>
+            <drop_delay_sec>0</drop_delay_sec>
+        </gc>
+    </shared_catalog>
+</clickhouse>
