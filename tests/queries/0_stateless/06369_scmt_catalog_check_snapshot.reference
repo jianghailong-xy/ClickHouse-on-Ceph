@@ -1,0 +1,13 @@
+truncated: 1	1	1	1
+-- after inserts and a snapshot
+-- the snapshot, and a range drop, a merge and inserts in the log after it
+truncated: 1	1	1	1
+-- after the next snapshot
+rows	70	31315
+-- the position of the pointer is not that of the snapshot
+I-T1	/clickhouse/scmt/tables/<table>/snapshot	position <n>, the snapshot `snapshots/<table>/<attempt>/root.bin` is at position <n>
+-- the log is truncated above the snapshot
+I-T1	/clickhouse/scmt/tables/<table>/snapshot	truncated_below <n> is above the snapshot position <n>
+-- the pointer is back
+truncated: 1	1	1	1
+-- after one more snapshot
