@@ -9,10 +9,7 @@ import sys
 
 
 def median_spread(values):
-    med = statistics.median(values)
-    lo = min(values)
-    hi = max(values)
-    return med, lo, hi
+    return statistics.median(values), min(values), max(values)
 
 
 def summarize_perf_tsv(path):
@@ -28,7 +25,7 @@ def summarize_perf_tsv(path):
                 names[idx] = parts[2].replace("\\n", " ")
             elif parts[0] == "query":
                 idx = int(parts[1])
-                t = float(parts[4]) * 1000.0  # ms
+                t = float(parts[4]) * 1000.0
                 samples.setdefault(idx, []).append(t)
     rows = []
     for idx in sorted(samples):
@@ -52,7 +49,10 @@ def summarize_insert_tsv(path):
         p95 = median_spread([float(x["p95_ms"]) for x in items])
         p99 = median_spread([float(x["p99_ms"]) for x in items])
         mx = median_spread([float(x["max_ms"]) for x in items])
-        rows.append((key, len(items), qps, p50, p95, p99, mx))
+        fs_cnt = statistics.median([float(x["file_sync_mean"]) for x in items])
+        fs_p50 = median_spread([float(x["file_sync_p50_ms"]) for x in items])
+        fs_p99 = median_spread([float(x["file_sync_p99_ms"]) for x in items])
+        rows.append((key, len(items), qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99))
     return rows
 
 
@@ -94,6 +94,23 @@ def summarize_orphan_tsv(path):
     return rows
 
 
+def summarize_large_orphan_tsv(path):
+    groups = {}
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for r in reader:
+            key = int(r["target_objects"])
+            groups.setdefault(key, []).append(r)
+    rows = []
+    for key in sorted(groups):
+        items = groups[key]
+        scan_ms = median_spread([float(x["scan_ms"]) for x in items])
+        scanned = int(statistics.median([int(x["scanned_objects"]) for x in items]))
+        scan_ops = median_spread([float(x["scan_objs_per_sec"]) for x in items])
+        rows.append((key, len(items), scanned, scan_ms, scan_ops))
+    return rows
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <results_dir>", file=sys.stderr)
@@ -113,23 +130,22 @@ def main():
     ins = os.path.join(rdir, "insert_concurrency.tsv")
     if os.path.exists(ins):
         print("## Insert commit latency under concurrency\n")
-        print("| Nodes | Engine | `async_insert` | Clients | Reps | QPS median (min–max) | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) |")
+        print("| Nodes | Engine | `async_insert` | Clients | Reps | QPS median (min–max) | p50 ms | p99 ms | FileSync count | FileSync p50 ms |")
         print("|---:|---|---:|---:|---:|---|---:|---:|---:|---:|")
-        for (nodes, eng, async_ins, conc), n, qps, p50, p95, p99, mx in summarize_insert_tsv(ins):
+        for (nodes, eng, async_ins, conc), n, qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99 in summarize_insert_tsv(ins):
             print(
                 f"| {nodes} | `{eng}` | {async_ins} | {conc} | {n} | "
                 f"{qps[0]:.1f} ({qps[1]:.1f}–{qps[2]:.1f}) | "
                 f"{p50[0]:.2f} ({p50[1]:.2f}–{p50[2]:.2f}) | "
-                f"{p95[0]:.2f} | "
                 f"{p99[0]:.2f} ({p99[1]:.2f}–{p99[2]:.2f}) | "
-                f"{mx[0]:.2f} |"
+                f"{fs_cnt:.1f} | {fs_p50[0]:.2f} |"
             )
         print()
 
     gc = os.path.join(rdir, "gc_throughput.tsv")
     if os.path.exists(gc):
         print("## GC throughput (`SYSTEM SCMT GC`)\n")
-        print("| Parts | Reps | Duration median (ms) | Parts/s median (min–max) | Objects/s median (min–max) | Blobsets | Objects | Log entries |")
+        print("| Parts | Reps | Duration median ms (min–max) | Parts/s median (min–max) | Objects/s median (min–max) | Blobsets | Objects | Log entries |")
         print("|---:|---:|---:|---|---|---:|---:|---:|")
         for parts, n, dur, pps, ops, bs, ob, lg in summarize_gc_tsv(gc):
             print(
@@ -142,7 +158,7 @@ def main():
     orph = os.path.join(rdir, "orphan_scan_throughput.tsv")
     if os.path.exists(orph):
         print("## Orphan-scan throughput (`SYSTEM SCMT GC`)\n")
-        print("| Orphan objects | Reps | Scan median (ms) | Scan obj/s (min–max) | Recheck+Delete median (ms) | Delete obj/s (min–max) |")
+        print("| Orphan objects | Reps | Scan median ms (min–max) | Scan obj/s (min–max) | Recheck+Delete median ms (min–max) | Delete obj/s (min–max) |")
         print("|---:|---:|---:|---|---:|---|")
         for n_objs, n, scan_ms, del_ms, scan_ops, del_ops in summarize_orphan_tsv(orph):
             print(
@@ -150,6 +166,18 @@ def main():
                 f"{scan_ops[0]:.1f} ({scan_ops[1]:.1f}–{scan_ops[2]:.1f}) | "
                 f"{del_ms[0]:.0f} ({del_ms[1]:.0f}–{del_ms[2]:.0f}) | "
                 f"{del_ops[0]:.1f} ({del_ops[1]:.1f}–{del_ops[2]:.1f}) |"
+            )
+        print()
+
+    large = os.path.join(rdir, "orphan_scan_large.tsv")
+    if os.path.exists(large):
+        print("## Large-storage orphan scan (>= 100,000 objects)\n")
+        print("| Target objects | Scanned objects | Reps | Scan median ms (min–max) | Scan obj/s (min–max) |")
+        print("|---:|---:|---:|---:|---|")
+        for tgt, n, scanned, scan_ms, scan_ops in summarize_large_orphan_tsv(large):
+            print(
+                f"| {tgt} | {scanned} | {n} | {scan_ms[0]:.0f} ({scan_ms[1]:.0f}–{scan_ms[2]:.0f}) | "
+                f"{scan_ops[0]:.1f} ({scan_ops[1]:.1f}–{scan_ops[2]:.1f}) |"
             )
         print()
 

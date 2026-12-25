@@ -1,0 +1,4 @@
+target_objects	rep	loadavg_1m	scan_ms	scanned_objects	unattributed_objects	scan_objs_per_sec
+100000	1	10.59	1985	100012	100000	50383.9
+100000	2	10.59	1996	100012	100000	50106.2
+100000	3	10.59	2009	100012	100000	49782.0

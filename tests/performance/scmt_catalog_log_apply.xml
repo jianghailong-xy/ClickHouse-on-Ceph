@@ -1,5 +1,6 @@
 <test>
-    <!-- P1.27: Catalog log apply rate on `SharedCatalogMergeTree` when replaying the catalog log on attach. -->
+    <!-- P1.27: Catalog log apply rate on `SharedCatalogMergeTree` when replaying a log with
+         many removed parts so log replay dominates over active part loading. -->
     <settings>
         <max_threads>4</max_threads>
         <max_insert_threads>1</max_insert_threads>
@@ -19,20 +20,14 @@
             max_bytes_to_merge_at_max_space_in_pool = 1
     </create_query>
 
-    <!-- Two 450-part inserts = 900 parts and 902 log entries (below default snapshot_min_log_entries = 1000). -->
-    <fill_query>
-        INSERT INTO scmt_log_apply
-        SELECT number % 450, number
-        FROM numbers(450)
-        SETTINGS max_block_size = 450
-    </fill_query>
-    <fill_query>
-        INSERT INTO scmt_log_apply
-        SELECT number % 450, 1000 + number
-        FROM numbers(450)
-        SETTINGS max_block_size = 450
-    </fill_query>
-    <fill_query>SELECT throwIf(count() != 900) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active</fill_query>
+    <!-- 4 x 500 parts + TRUNCATE + 10 active parts = ~2016 log entries, only 10 active parts to load on ATTACH. -->
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 1000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 2000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 500, 3000 + number FROM numbers(500) SETTINGS max_block_size = 500</fill_query>
+    <fill_query>TRUNCATE TABLE scmt_log_apply</fill_query>
+    <fill_query>INSERT INTO scmt_log_apply SELECT number % 10, 4000 + number FROM numbers(10) SETTINGS max_block_size = 10</fill_query>
+    <fill_query>SELECT throwIf(count() != 10) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_log_apply' AND active</fill_query>
 
     <query file="scmt_catalog_log_apply.sql"/>
 

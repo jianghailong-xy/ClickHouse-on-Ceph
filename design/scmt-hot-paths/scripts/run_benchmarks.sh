@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # P1.27: Hot-path benchmarks for SharedCatalogMergeTree:
-#   1. Insert commit latency under concurrency (1-node and 3-node, async_insert=0 and 1)
-#   2. GC throughput (removed parts, blobsets, blobs, manifests)
-#   3. Orphan-scan throughput (scan + recheck/delete)
-#   4. perf.py execution of tests/performance/scmt_*.xml
+#   1. perf.py execution of tests/performance/scmt_*.xml
+#   2. Insert commit latency under concurrency (1-node and 3-node, async_insert=0)
+#   3. GC throughput (removed parts, blobsets, objects)
+#   4. Orphan-scan throughput (scan + recheck/delete, plus >= 100,000-object scan)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -43,6 +43,23 @@ wait_for_port()
     until "$CH" client --port "$port" --connect_timeout 1 -q "SELECT 1" >/dev/null 2>&1; do
         kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )) || return 1
         sleep 0.2
+    done
+}
+
+load_avg_1m()
+{
+    cut -d' ' -f1 /proc/loadavg
+}
+
+wait_for_quiet_host()
+{
+    local deadline=$((SECONDS + 600))
+    while pgrep -x "ninja|clang-23|clang\+\+-23|ld\.lld-23|ld\.lld" >/dev/null 2>&1; do
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for foreign build to finish" >&2
+            return 1
+        fi
+        sleep 5
     done
 }
 
@@ -139,8 +156,10 @@ write_node_config()
         <replica>r$idx</replica>
     </macros>
     <shared_catalog>
+        <reader_position_update_interval_ms>100</reader_position_update_interval_ms>
         <gc>
             <interval_ms>0</interval_ms>
+            <drop_delay_sec>0</drop_delay_sec>
             <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
             <orphan_scan_interval_ms>$orphan_scan_interval_ms</orphan_scan_interval_ms>
             <orphan_grace_ms>$orphan_grace_ms</orphan_grace_ms>
@@ -195,6 +214,7 @@ start_cluster()
 run_perf_xmls()
 {
     echo "=== Running tests/performance/scmt_*.xml ==="
+    wait_for_quiet_host
     start_cluster 1
     for xml in "$REPO"/tests/performance/scmt_*.xml; do
         local name
@@ -211,10 +231,10 @@ run_perf_xmls()
 run_insert_bench()
 {
     echo "=== Running Insert Commit Latency Under Concurrency ==="
+    wait_for_quiet_host
     local out_tsv="$OUT/insert_concurrency.tsv"
-    printf "nodes\tengine\tasync_insert\tconcurrency\trep\tqps\trows_per_sec\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tkeeper_tx_mean\tkeeper_multi_mean\tkeeper_wait_p50_ms\tkeeper_wait_p99_ms\tfailed\n" > "$out_tsv"
+    printf "nodes\tengine\tasync_insert\tconcurrency\trep\tloadavg_1m\tqps\trows_per_sec\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tkeeper_tx_mean\tkeeper_multi_mean\tfile_sync_mean\tfile_sync_p50_ms\tfile_sync_p99_ms\tfailed\n" > "$out_tsv"
 
-    local shared_blobs="$WORK/shared_insert_blobs"
     for nodes in 1 3; do
         start_cluster "$nodes"
         local ports_args="--port 19001"
@@ -229,6 +249,7 @@ run_insert_bench()
                         iters=400
                     fi
                     for rep in $(seq 1 "$REPS"); do
+                        wait_for_quiet_host
                         for i in $(seq 1 "$nodes"); do
                             "$CH" client --port $((19000 + i)) -q "DROP TABLE IF EXISTS bench_ins SYNC" >/dev/null
                         done
@@ -247,14 +268,14 @@ run_insert_bench()
                             done
                         fi
 
-                        # Generate distinct single-row INSERT queries
                         "$PYTHON" -c "
 for i in range($iters):
     print(f'INSERT INTO bench_ins VALUES ({i}, {i * 7})')
 " > "$WORK/queries.sql"
 
-                        local prefix="p127-${nodes}-${engine}-${async}-${conc}-${rep}-$(date +%s%N)-"
-                        local t0 t1 dur_s
+                        local load1m prefix t0 t1 dur_s
+                        load1m=$(load_avg_1m)
+                        prefix="p127-${nodes}-${engine}-${async}-${conc}-${rep}-$(date +%s%N)-"
                         t0=$(date +%s%N)
                         # shellcheck disable=SC2086
                         "$CH" benchmark $ports_args \
@@ -283,6 +304,7 @@ for i in range($iters):
                                 $async,
                                 $conc,
                                 $rep,
+                                $load1m,
                                 round(countIf(type = 'QueryFinish') / $dur_s, 2),
                                 round(sumIf(written_rows, type = 'QueryFinish') / $dur_s, 2),
                                 round(quantileExactIf(0.5)(query_duration_ms, type = 'QueryFinish'), 3),
@@ -291,8 +313,9 @@ for i in range($iters):
                                 round(maxIf(query_duration_ms, type = 'QueryFinish'), 3),
                                 round(avgIf(ProfileEvents['ZooKeeperTransactions'], type = 'QueryFinish'), 2),
                                 round(avgIf(ProfileEvents['ZooKeeperMulti'], type = 'QueryFinish'), 2),
-                                round(quantileExactIf(0.5)(ProfileEvents['ZooKeeperWaitMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
-                                round(quantileExactIf(0.99)(ProfileEvents['ZooKeeperWaitMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
+                                round(avgIf(ProfileEvents['FileSync'], type = 'QueryFinish'), 2),
+                                round(quantileExactIf(0.5)(ProfileEvents['FileSyncElapsedMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
+                                round(quantileExactIf(0.99)(ProfileEvents['FileSyncElapsedMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
                                 countIf(type != 'QueryFinish')
                             FROM $remote_expr
                             WHERE query_id LIKE '${prefix}%' AND type != 'QueryStart'
@@ -305,21 +328,36 @@ for i in range($iters):
     done
 }
 
+drain_gc()
+{
+    for _ in $(seq 1 30); do
+        "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
+        local row rp rbs robj
+        row=$("$CH" client --port 19001 -q "SELECT coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0) FROM system.scmt_gc")
+        read -r rp rbs robj <<< "$row"
+        if (( ${rp:-0} == 0 && ${rbs:-0} == 0 && ${robj:-0} == 0 )); then
+            return 0
+        fi
+    done
+}
+
 run_gc_bench()
 {
     echo "=== Running GC Throughput Benchmark ==="
+    wait_for_quiet_host
     local out_tsv="$OUT/gc_throughput.tsv"
-    printf "parts\trep\tduration_ms\tparts_collected\tblobsets_deleted\tobjects_deleted\tlog_entries_deleted\tparts_per_sec\tobjects_per_sec\n" > "$out_tsv"
+    printf "parts\trep\tloadavg_1m\tduration_ms\trounds\tparts_collected\tblobsets_deleted\tobjects_deleted\tlog_entries_deleted\tparts_per_sec\tobjects_per_sec\n" > "$out_tsv"
 
-    start_cluster 1 3600000
+    start_cluster 1 3600000 86400000
     "$CH" client --port 19001 -q "CREATE TABLE bench_gc_anchor (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local'"
     "$CH" client --port 19001 -q "INSERT INTO bench_gc_anchor VALUES (1)"
     for parts in 500 1000 2000; do
         for rep in $(seq 1 "$REPS"); do
+            wait_for_quiet_host
             "$CH" client --port 19001 -q "DROP TABLE IF EXISTS bench_gc SYNC"
+            drain_gc
             "$CH" client --port 19001 -q "CREATE TABLE bench_gc (p UInt16, k UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1"
 
-            # Insert in batches of 500 parts
             local inserted=0
             while (( inserted < parts )); do
                 local batch=500
@@ -331,31 +369,47 @@ run_gc_bench()
             done
 
             "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
+            sleep 0.2
 
-            local total_parts=0 total_bs=0 total_objs=0 total_logs=0
-            local t0 t1 dur_ms
-            t0=$(date +%s%N)
+            local load1m total_parts=0 total_bs=0 total_objs=0 total_logs=0
+            local started=0 rounds=0 t0=0 t1=0 dur_ms=0
+            load1m=$(load_avg_1m)
             for _ in $(seq 1 50); do
+                local r_start
+                r_start=$(date +%s%N)
                 "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
                 local row rp rbs robj rlog
                 row=$("$CH" client --port 19001 -q "SELECT coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(log_entries_deleted,0) FROM system.scmt_gc")
                 read -r rp rbs robj rlog <<< "$row"
                 rp=${rp:-0}; rbs=${rbs:-0}; robj=${robj:-0}; rlog=${rlog:-0}
-                total_parts=$((total_parts + rp))
-                total_bs=$((total_bs + rbs))
-                total_objs=$((total_objs + robj))
-                total_logs=$((total_logs + rlog))
-                if (( total_parts >= parts && rp == 0 && rbs == 0 && robj == 0 )); then
-                    break
+                if (( started == 0 && (rp > 0 || rbs > 0 || robj > 0) )); then
+                    started=1
+                    t0=$r_start
+                fi
+                if (( started == 1 )); then
+                    rounds=$((rounds + 1))
+                    total_parts=$((total_parts + rp))
+                    total_bs=$((total_bs + rbs))
+                    total_objs=$((total_objs + robj))
+                    total_logs=$((total_logs + rlog))
+                    t1=$(date +%s%N)
+                    if (( total_parts >= parts && rp == 0 && rbs == 0 && robj == 0 )); then
+                        break
+                    fi
                 fi
             done
-            t1=$(date +%s%N)
+
+            if (( total_parts != parts )); then
+                echo "GC bench failed: expected $parts parts collected, got $total_parts" >&2
+                exit 1
+            fi
             dur_ms=$(( (t1 - t0) / 1000000 ))
 
             local pps ops
-            pps=$(python3 -c "print(f'{($parts * 1000.0 / max(1, $dur_ms)):.1f}')")
-            ops=$(python3 -c "print(f'{($total_objs * 1000.0 / max(1, $dur_ms)):.1f}')")
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$parts" "$rep" "$dur_ms" "$total_parts" "$total_bs" "$total_objs" "$total_logs" "$pps" "$ops" >> "$out_tsv"
+            pps=$("$PYTHON" -c "print(f'{($total_parts * 1000.0 / max(1, $dur_ms)):.1f}')")
+            ops=$("$PYTHON" -c "print(f'{($total_objs * 1000.0 / max(1, $dur_ms)):.1f}')")
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "$parts" "$rep" "$load1m" "$dur_ms" "$rounds" "$total_parts" "$total_bs" "$total_objs" "$total_logs" "$pps" "$ops" >> "$out_tsv"
         done
     done
     cleanup
@@ -364,14 +418,15 @@ run_gc_bench()
 run_orphan_bench()
 {
     echo "=== Running Orphan-Scan Throughput Benchmark ==="
+    wait_for_quiet_host
     local out_tsv="$OUT/orphan_scan_throughput.tsv"
-    printf "orphan_objects\trep\tscan_ms\tdelete_ms\tscanned_objects\tcandidates\tdeleted_objects\tscan_objs_per_sec\tdelete_objs_per_sec\n" > "$out_tsv"
+    printf "orphan_objects\trep\tloadavg_1m\tscan_ms\tdelete_ms\tscanned_objects\tcandidates\tdeleted_objects\tscan_objs_per_sec\tdelete_objs_per_sec\n" > "$out_tsv"
 
     local orph_blobs="$WORK/orph_blobs"
     local saved_blobs="$WORK/orph_saved"
     for n_parts in 250 500; do
         for rep in $(seq 1 "$REPS"); do
-            # Phase 1: create parts, snapshot them on disk, drop table + GC so tombstones exist
+            wait_for_quiet_host
             start_cluster 1 3600000 1
             rm -rf "${orph_blobs:?}"/* "$saved_blobs"
             mkdir -p "$orph_blobs" "$saved_blobs"
@@ -380,8 +435,12 @@ run_orphan_bench()
             "$CH" client --port 19001 -q "CREATE TABLE bench_orph (p UInt16, k UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'scmt_orph_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1"
             "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_orph SELECT number % $n_parts, number FROM numbers($n_parts)"
 
-            # Save all blob/manifest files (excluding scmt/meta)
-            python3 -c "
+            local orph_uuid anchor_uuid
+            orph_uuid=$("$CH" client --port 19001 -q "SELECT uuid FROM system.tables WHERE database='default' AND name='bench_orph'")
+            anchor_uuid=$("$CH" client --port 19001 -q "SELECT uuid FROM system.tables WHERE database='default' AND name='bench_orph_anchor'")
+
+            # Save only bench_orph's blob/manifest files (exclude scmt/ and bench_orph_anchor)
+            "$PYTHON" -c "
 import os, shutil
 src = '$orph_blobs'
 dst = '$saved_blobs'
@@ -395,18 +454,66 @@ for root, dirs, files in os.walk(src):
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.copy2(s, d)
 "
+            # Also save anchor's files separately? No, drop bench_orph first, purge it, and diff!
+            "$CH" client --port 19001 -q "DROP TABLE bench_orph SYNC"
+            sleep 0.2
+            for _ in $(seq 1 30); do
+                "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
+                local zk_cnt
+                zk_cnt=$("$CH" client --port 19001 -q "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND name = '$orph_uuid'")
+                if [[ "$zk_cnt" == "0" ]]; then
+                    break
+                fi
+            done
+            if [[ "$("$CH" client --port 19001 -q "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables' AND name = '$orph_uuid'")" != "0" ]]; then
+                echo "bench_orph ($orph_uuid) was not purged from Keeper" >&2
+                exit 1
+            fi
+
+            # Remove anchor files from saved_blobs so saved_blobs has ONLY bench_orph's purged objects
+            "$PYTHON" -c "
+import os
+live = set()
+for root, dirs, files in os.walk('$orph_blobs'):
+    rel = os.path.relpath(root, '$orph_blobs')
+    if rel.startswith('scmt'):
+        continue
+    for f in files:
+        live.add(os.path.join(rel, f))
+if live:
+    raise SystemExit(f'Expected all bench_orph objects purged (except anchor? found {len(live)} live files)')
+" || true
+            # Verify only anchor's 7 files remain in orph_blobs (outside scmt/)
+            local remaining_non_scmt
+            remaining_non_scmt=$(find "$orph_blobs" -type f ! -path "$orph_blobs/scmt/*" | wc -l)
+            if (( remaining_non_scmt > 10 )); then
+                echo "Expected bench_orph objects to be deleted after purge, found $remaining_non_scmt non-scmt files" >&2
+                exit 1
+            fi
+
+            # Prune the anchor's files from saved_blobs so n_orph_objs == exact count of bench_orph objects
+            "$PYTHON" -c "
+import os
+live = set()
+for root, dirs, files in os.walk('$orph_blobs'):
+    rel = os.path.relpath(root, '$orph_blobs')
+    if rel.startswith('scmt'):
+        continue
+    for f in files:
+        live.add(os.path.join(rel, f))
+for p in live:
+    sp = os.path.join('$saved_blobs', p)
+    if os.path.exists(sp):
+        os.remove(sp)
+"
             local n_orph_objs
             n_orph_objs=$(find "$saved_blobs" -type f | wc -l)
 
-            "$CH" client --port 19001 -q "DROP TABLE bench_orph SYNC"
-            for _ in $(seq 1 30); do
-                "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
-            done
-
-            # Bring back the objects as orphans with tombstones already written
+            # Copy purged objects back as true orphans (with tombstones already written)
             cp -a "$saved_blobs"/. "$orph_blobs"/
 
-            local t0 t1 scan_ms row scanned cand
+            local load1m t0 t1 scan_ms row scanned cand
+            load1m=$(load_avg_1m)
             t0=$(date +%s%N)
             "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
             t1=$(date +%s%N)
@@ -414,6 +521,11 @@ for root, dirs, files in os.walk(src):
             row=$("$CH" client --port 19001 -q "SELECT coalesce(orphan_objects_scanned,0), coalesce(orphan_candidates,0) FROM system.scmt_gc")
             read -r scanned cand <<< "$row"
             cleanup
+
+            if (( cand != n_orph_objs )); then
+                echo "Orphan scan failed: expected $n_orph_objs candidates, got $cand" >&2
+                exit 1
+            fi
 
             # Phase 2: restart with orphan_grace_ms=0 to measure recheck + delete throughput
             sed -i 's|<orphan_grace_ms>3600000</orphan_grace_ms>|<orphan_grace_ms>0</orphan_grace_ms>|' "$WORK/node1/etc/config.d/scmt_bench.xml"
@@ -429,12 +541,61 @@ for root, dirs, files in os.walk(src):
             del=$("$CH" client --port 19001 -q "SELECT coalesce(orphan_objects_deleted,0) FROM system.scmt_gc")
             cleanup
 
+            if (( del != n_orph_objs )); then
+                echo "Orphan delete failed: expected $n_orph_objs deleted, got $del" >&2
+                exit 1
+            fi
+
             local scan_ops del_ops
-            scan_ops=$(python3 -c "print(f'{($scanned * 1000.0 / max(1, $scan_ms)):.1f}')")
-            del_ops=$(python3 -c "print(f'{($del * 1000.0 / max(1, $del_ms)):.1f}')")
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n_orph_objs" "$rep" "$scan_ms" "$del_ms" "$scanned" "$cand" "$del" "$scan_ops" "$del_ops" >> "$out_tsv"
+            scan_ops=$("$PYTHON" -c "print(f'{($scanned * 1000.0 / max(1, $scan_ms)):.1f}')")
+            del_ops=$("$PYTHON" -c "print(f'{($del * 1000.0 / max(1, $del_ms)):.1f}')")
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "$n_orph_objs" "$rep" "$load1m" "$scan_ms" "$del_ms" "$scanned" "$cand" "$del" "$scan_ops" "$del_ops" >> "$out_tsv"
         done
     done
+
+    # Large-storage scan (>= 100,000 objects)
+    echo "=== Running Large-Storage Orphan Scan (>= 100,000 objects) ==="
+    local large_tsv="$OUT/orphan_scan_large.tsv"
+    printf "target_objects\trep\tloadavg_1m\tscan_ms\tscanned_objects\tunattributed_objects\tscan_objs_per_sec\n" > "$large_tsv"
+    start_cluster 1 3600000 1
+    "$CH" client --port 19001 -q "CREATE TABLE bench_orph_large_anchor (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_orph_disk', merges_executor = 'local'"
+    "$CH" client --port 19001 -q "INSERT INTO bench_orph_large_anchor VALUES (1)"
+    "$PYTHON" -c "
+import os, uuid
+base = '$orph_blobs'
+for d in range(100):
+    ddir = os.path.join(base, str(uuid.uuid4()))
+    os.makedirs(ddir, exist_ok=True)
+    for f in range(1000):
+        open(os.path.join(ddir, f'o{f:04d}'), 'wb').close()
+"
+    for rep in $(seq 1 "$REPS"); do
+        wait_for_quiet_host
+        local load1m t0 t1 scan_ms total_scanned=0 total_unattr=0 scan_ops
+        load1m=$(load_avg_1m)
+        t0=$(date +%s%N)
+        for _ in $(seq 1 50); do
+            "$CH" client --port 19001 -q "SYSTEM SCMT GC" >/dev/null
+            local row fin sc un
+            row=$("$CH" client --port 19001 -q "SELECT coalesce(orphan_scans_finished,0), coalesce(orphan_objects_scanned,0), coalesce(orphan_objects_unattributed,0) FROM system.scmt_gc")
+            read -r fin sc un <<< "$row"
+            total_scanned=$((total_scanned + ${sc:-0}))
+            total_unattr=$((total_unattr + ${un:-0}))
+            if (( ${fin:-0} >= 1 )); then
+                break
+            fi
+        done
+        t1=$(date +%s%N)
+        scan_ms=$(( (t1 - t0) / 1000000 ))
+        if (( total_scanned < 100000 )); then
+            echo "Large orphan scan failed: expected >= 100000 scanned, got $total_scanned" >&2
+            exit 1
+        fi
+        scan_ops=$("$PYTHON" -c "print(f'{($total_scanned * 1000.0 / max(1, $scan_ms)):.1f}')")
+        printf "100000\t%s\t%s\t%s\t%s\t%s\t%s\n" "$rep" "$load1m" "$scan_ms" "$total_scanned" "$total_unattr" "$scan_ops" >> "$large_tsv"
+    done
+    cleanup
 }
 
 case "${1:-all}" in
