@@ -79,9 +79,11 @@ function wait_metric()
 }
 
 echo "1. single-stripe blobs (< 100) fill the max_inflight_ops = 4 window concurrently"
+# Without statistics: their files can be larger than a stripe.
 $CLICKHOUSE_CLIENT -q "
     CREATE TABLE t_single (c1 UInt64, c2 UInt64, c3 UInt64, c4 UInt64) ENGINE = MergeTree ORDER BY c1
-    SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
+    SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0,
+        auto_statistics_types = ''"
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t_single"
 $CLICKHOUSE_CLIENT --async_insert 0 -q "INSERT INTO t_single SELECT number, number + 1, number + 2, number + 3 FROM numbers(10)"
 
@@ -95,12 +97,16 @@ $CLICKHOUSE_CLIENT -q "
         GROUP BY remote_path
     )"
 
+# A drop does not wait for the removal of its blobs. No removal of an earlier test may be left.
+$CLICKHOUSE_CLIENT -q "SYSTEM WAIT BLOBS CLEANUP 'rados_small_stripes'"
+$CLICKHOUSE_CLIENT -q "SYSTEM WAIT BLOBS CLEANUP 'rados'"
 pause_cluster
 $CLICKHOUSE_CLIENT -q "DROP TABLE t_single SYNC" &
 drop_pid=$!
 wait_metric RadosAioOperations "= 4" && echo "in-flight removals while paused: 4"
 resume_cluster_and_wait
 wait "$drop_pid"
+$CLICKHOUSE_CLIENT -q "SYSTEM WAIT BLOBS CLEANUP 'rados_small_stripes'"
 wait_metric RadosAioOperations "= 0" && echo "completed cleanly: 1"
 
 echo "2. multi-stripe blobs (< 100) issue all non-head stripes concurrently and hold heads until stripes finish"
@@ -116,8 +122,8 @@ $CLICKHOUSE_CLIENT --async_insert 0 -q "
     SELECT randomString(1500), randomString(2500) FROM numbers(6200)"
 
 uuid_multi=$($CLICKHOUSE_CLIENT -q "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 't_multi'")
-# `DROP TABLE ... SYNC` first removes all part files (`/%/%`) and waits for their blob removal before unlinking
-# `format_version.txt` of the table directory, so while paused only the part files are in the removal batch.
+# `DROP TABLE ... SYNC` first removes all part files (`/%/%`) and then `format_version.txt` of the table directory. The
+# round of the blob killer that the pause holds takes the part files, and the other blobs if they are queued by then.
 read -r blobs multi_blobs part_stripes expected_inflight < <(
     $CLICKHOUSE_CLIENT -q "
         SELECT
@@ -151,17 +157,16 @@ $CLICKHOUSE_CLIENT -q "DROP TABLE t_multi SYNC" &
 drop_pid=$!
 wait_metric RadosAioOperations ">= $expected_inflight"
 # Even with free slots left in the 64-op window, none of the multi-stripe heads may be started while their stripes are in flight.
-$CLICKHOUSE_CLIENT -q "SELECT value = $expected_inflight FROM system.metrics WHERE metric = 'RadosAioOperations'"
+all_inflight=$(( all_table_stripes - multi_blobs ))
+$CLICKHOUSE_CLIENT -q "SELECT value IN ($expected_inflight, $all_inflight) FROM system.metrics WHERE metric = 'RadosAioOperations'"
 paused_rm=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 'RadosRemoveRequests'")
-echo "heads held back while stripes in flight: $(( paused_rm - before_rm == expected_inflight ))"
+# One blob outside of the parts and two heads: a started head cannot be taken for the former.
+echo "blobs outside of the parts: $(( all_inflight - expected_inflight ))"
+echo "heads held back while stripes in flight: $(( paused_rm - before_rm == expected_inflight || paused_rm - before_rm == all_inflight ))"
 resume_cluster_and_wait
 wait "$drop_pid"
-after_rm=0
-for _ in $(seq 300); do
-    after_rm=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 'RadosRemoveRequests'")
-    [ $(( after_rm - before_rm )) -eq "$all_table_stripes" ] && break
-    sleep 0.1
-done
+$CLICKHOUSE_CLIENT -q "SYSTEM WAIT BLOBS CLEANUP 'rados'"
+after_rm=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 'RadosRemoveRequests'")
 wait_metric RadosAioOperations "= 0"
 echo "all stripes and heads removed: $(( after_rm - before_rm == all_table_stripes ))"
 
