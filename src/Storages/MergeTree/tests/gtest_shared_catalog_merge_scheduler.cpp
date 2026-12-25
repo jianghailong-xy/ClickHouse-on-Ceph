@@ -1597,6 +1597,14 @@ TEST(SharedCatalogMergeScheduler, ElectionWithoutChanges)
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     EXPECT_FALSE(checked_first.refreshIfChanged(first_zk));
     EXPECT_TRUE(checked_second.refreshIfChanged(lossy_zk));
+
+    /// A session that lost its watches expires, so nothing announces it: the candidate of the old session counts no more.
+    const String lost_candidate = *checked_second.candidatePath();
+    lossy_control->expireSession();
+    ZooKeeperWithFaultInjection next_zk(env.harness.newSession().first);
+    checked_second.refreshIfChanged(next_zk);
+    ASSERT_TRUE(checked_second.candidatePath().has_value());
+    EXPECT_NE(*checked_second.candidatePath(), lost_candidate);
 }
 
 /// Rounds of a table without assignments do not read the queue, and an `M-ASSIGN` over an outdated empty queue fails.
