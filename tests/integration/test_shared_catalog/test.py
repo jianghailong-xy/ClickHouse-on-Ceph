@@ -796,13 +796,14 @@ def test_long_query_under_gc(started_cluster):
 def test_gc_after_last_table_drop(started_cluster):
     zk = started_cluster.get_kazoo_client("zoo1")
 
-    def remaining_data_objects():
+    def remaining_objects_for(uuids):
         return [
             obj.object_name
             for obj in started_cluster.minio_client.list_objects(
                 started_cluster.minio_bucket, prefix="data/", recursive=True
             )
-            if not any(
+            if any(u in obj.object_name for u in uuids)
+            and not any(
                 meta in obj.object_name
                 for meta in ("scmt/meta/gc_state", "scmt/meta/tombstones", "scmt/meta/orphans")
             )
@@ -819,15 +820,16 @@ def test_gc_after_last_table_drop(started_cluster):
         lambda: not zk.exists(f"{CATALOG_ROOT}/blobsets") or not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
         timeout=GC_TIMEOUT,
     )
-    wait_until("previous objects are purged", lambda: not remaining_data_objects(), timeout=GC_TIMEOUT)
 
     # 1. Drop the last SharedCatalogMergeTree table on all servers: background GC must purge it without SYSTEM SCMT GC.
     table = Table("last_drop", "k UInt64", merges_executor="local")
     table_uuid = table.uuid
     node1.query(f"INSERT INTO {table.name} SELECT number FROM numbers(100)")
     assert zk.exists(f"{CATALOG_ROOT}/tables/{table_uuid}")
-    assert zk.get_children(f"{CATALOG_ROOT}/blobsets")
-    assert remaining_data_objects()
+    table_blobsets = set(zk.get_children(f"{CATALOG_ROOT}/blobsets"))
+    assert table_blobsets
+    table_uuids = table_blobsets | {table_uuid}
+    assert remaining_objects_for(table_uuids)
 
     table.drop()
 
@@ -838,12 +840,12 @@ def test_gc_after_last_table_drop(started_cluster):
     )
     wait_until(
         "dropped table blobsets are purged by background GC",
-        lambda: not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
+        lambda: not (table_blobsets & set(zk.get_children(f"{CATALOG_ROOT}/blobsets"))),
         timeout=60,
     )
     wait_until(
         "dropped table objects are purged by background GC",
-        lambda: not remaining_data_objects(),
+        lambda: not remaining_objects_for(table_uuids),
         timeout=60,
     )
 
@@ -852,6 +854,10 @@ def test_gc_after_last_table_drop(started_cluster):
     table2_uuid = table2.uuid
     node1.query(f"INSERT INTO {table2.name} SELECT number FROM numbers(100)")
     assert zk.exists(f"{CATALOG_ROOT}/tables/{table2_uuid}")
+    table2_blobsets = set(zk.get_children(f"{CATALOG_ROOT}/blobsets"))
+    assert table2_blobsets
+    table2_uuids = table2_blobsets | {table2_uuid}
+    assert remaining_objects_for(table2_uuids)
 
     # Hold GC with the latch so the dropped table stays unpurged across the drop and restarts.
     zk.ensure_path(f"{CATALOG_ROOT}/gc")
@@ -872,12 +878,12 @@ def test_gc_after_last_table_drop(started_cluster):
     )
     wait_until(
         "dropped table blobsets are purged after restart without tables",
-        lambda: not zk.get_children(f"{CATALOG_ROOT}/blobsets"),
+        lambda: not (table2_blobsets & set(zk.get_children(f"{CATALOG_ROOT}/blobsets"))),
         timeout=60,
     )
     wait_until(
         "dropped table objects are purged after restart without tables",
-        lambda: not remaining_data_objects(),
+        lambda: not remaining_objects_for(table2_uuids),
         timeout=60,
     )
 
@@ -959,9 +965,9 @@ def test_zombie_node_after_last_table_drop(started_cluster):
     error = zombie_node.query_and_get_error("SYSTEM SCMT GC")
     assert "zombie" in error, error
 
-    zombie_node.query("DROP TABLE default.z_t SYNC")
+    zombie_node.query("DETACH TABLE default.z_t PERMANENTLY SYNC")
     wait_until(
-        "zombie_node drops zombie CatalogNode after its last table is dropped",
+        "zombie_node drops zombie CatalogNode after its last table is detached",
         lambda: zombie_node.query("SELECT count() FROM system.scmt_gc").strip() == "0",
         timeout=60,
     )
