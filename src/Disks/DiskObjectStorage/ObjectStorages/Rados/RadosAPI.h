@@ -36,6 +36,7 @@ struct RadosAPI
     rados_read_fn read = nullptr;
     rados_remove_fn remove = nullptr;
     rados_stat_fn stat = nullptr;
+    rados_stat2_fn stat2 = nullptr;
     rados_getxattr_fn getxattr = nullptr;
 
     rados_create_write_op_fn create_write_op = nullptr;
@@ -45,6 +46,17 @@ struct RadosAPI
     rados_write_op_setxattr_fn write_op_setxattr = nullptr;
     rados_write_op_remove_fn write_op_remove = nullptr;
     rados_write_op_operate_fn write_op_operate = nullptr;
+
+    rados_write_op_omap_set2_fn write_op_omap_set2 = nullptr;
+    rados_write_op_omap_rm_keys2_fn write_op_omap_rm_keys2 = nullptr;
+    rados_write_op_omap_cmp2_fn write_op_omap_cmp2 = nullptr;
+    rados_create_read_op_fn create_read_op = nullptr;
+    rados_release_read_op_fn release_read_op = nullptr;
+    rados_read_op_operate_fn read_op_operate = nullptr;
+    rados_read_op_omap_get_vals2_fn read_op_omap_get_vals2 = nullptr;
+    rados_read_op_omap_get_vals_by_keys2_fn read_op_omap_get_vals_by_keys2 = nullptr;
+    rados_omap_get_next2_fn omap_get_next2 = nullptr;
+    rados_omap_get_end_fn omap_get_end = nullptr;
 
     rados_object_list_begin_fn object_list_begin = nullptr;
     rados_object_list_end_fn object_list_end = nullptr;

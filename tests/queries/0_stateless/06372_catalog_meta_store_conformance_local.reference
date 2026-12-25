@@ -1,0 +1,57 @@
+objects
+1
+0
+content: first, size: 5
+1
+empty: '', size: 0
+1
+large: same
+missing: exit code 107
+1
+0
+exclusive creation
+winners: 1, of the content: 1
+maps
+k1	v1
+k2	v2
+k3	v3
+k4	v4
+k5	v5
+k6	v6
+k7	v7
+k8	v8
+shared	x
+by name
+k3	v3
+k7	v7
+2500 entries: same
+after the removal: 0, again: 0
+monotonic values
+missing: ''
+9
+10
+10
+after concurrent writers: 23
+listing
+orphans/a/1
+orphans/a/b/2
+orphans/a/b/c/3
+by pages
+orphans/a/1 orphans/a/b/2 orphans/ab/4 orphans/a/b/c/3 
+orphans/a/1 orphans/a/b/2 orphans/ab/4 orphans/a/b/c/3 
+orphans/a/1 orphans/a/b/2 orphans/ab/4 orphans/a/b/c/3 
+nothing: 0 0
+removed: 3
+orphans/ab/4
+snapshots
+snapshots/t1/10-1/all
+snapshots/t1/10-1/root.bin
+snapshots/t1/20-2/root.bin
+1
+snapshots/t1/10-1/root.bin
+snapshots/t1/20-2/root.bin
+removed: 2, left: 0, again: 0
+snapshots/t2/10-1/root.bin
+1
+3
+1

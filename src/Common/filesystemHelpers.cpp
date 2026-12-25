@@ -292,7 +292,20 @@ bool pathStartsWith(const std::filesystem::path & path, const std::filesystem::p
     if (containsEmbeddedNul(path) || containsEmbeddedNul(prefix_path))
         return false;
 
-    auto rel = fs::relative(path, prefix_path);
+    /// The path is resolved component by component, and fails with `ENOENT` if another process removes the file between two
+    /// steps. The next attempt resolves the path without the file, as if it had been removed before the call.
+    constexpr size_t max_attempts = 10;
+    fs::path rel;
+    std::error_code ec;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        rel = fs::relative(path, prefix_path, ec);
+        if (ec != std::errc::no_such_file_or_directory)
+            break;
+    }
+    if (ec)
+        throw fs::filesystem_error("Cannot resolve a path", path, prefix_path, ec);
+
     if (rel.empty() || rel == "..")
         return false;
 

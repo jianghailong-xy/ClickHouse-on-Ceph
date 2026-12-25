@@ -234,7 +234,14 @@ XML
     for f in "${CONFORMANCE_FILES[@]}"; do
         conformance_disks "remove $f"
     done
-    echo "empty storage: $(conformance_disks "list-objects" | wc -l)"
+    # `remove` only records the blobs in `.metadata/blobs_to_remove.log`; the next processes that open the disk remove
+    # them in the background, so a listing may still see the last ones.
+    local left
+    for _ in {1..60}; do
+        left=$(conformance_disks "list-objects" | wc -l)
+        [ "$left" = 0 ] && break
+    done
+    echo "empty storage: $left"
     # Below the logical objects: every object of the storage, such as the stripes of RADOS, which a logical listing
     # does not show. Each test defines `conformance_storage_objects`.
     echo "objects of the storage left: $(conformance_storage_objects | wc -l)"

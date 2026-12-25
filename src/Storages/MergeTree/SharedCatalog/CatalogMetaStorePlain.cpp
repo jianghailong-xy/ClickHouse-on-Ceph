@@ -99,9 +99,11 @@ public:
         return true;
     }
 
+    bool hasNativeMaps() const override { return false; }
+
     bool mapCreate(const String &, const CatalogMap &, const String &) override
     {
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only the RADOS manifest layout supports omap creation");
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only the RADOS layout of the meta store supports the creation of maps");
     }
 
     void mapAppend(const String & key, const CatalogMap & entries) override
@@ -168,12 +170,17 @@ public:
         return keys;
     }
 
-    VectorWithMemoryTracking<ListedObject> listPage(const String & directory, const String & start_after, size_t limit) override
+    ListedPage listPage(const String & directory, const String & cursor, size_t limit, bool /*with_time*/) override
     {
-        auto objects = listObjectsAfter(storage, prefix + directory + "/", start_after.empty() ? "" : prefix + start_after, limit);
-        for (auto & object : objects)
+        /// The cursor is the last key.
+        ListedPage page;
+        page.objects = listObjectsAfter(storage, prefix + directory + "/", cursor.empty() ? "" : prefix + cursor, limit);
+        for (auto & object : page.objects)
             object.key = object.key.substr(prefix.size());
-        return objects;
+        if (page.objects.size() >= limit)
+            page.next = page.objects.back().key;
+        page.walked = page.objects.size();
+        return page;
     }
 
     void removeKeys(const VectorWithMemoryTracking<String> & keys) override
@@ -189,6 +196,13 @@ public:
         }
     }
 
+    size_t removeDirectory(const String & directory) override
+    {
+        const auto keys = listKeys(directory);
+        removeKeys(keys);
+        return keys.size();
+    }
+
     String identity() const override
     {
         return fmt::format("{}\n{}\n{}", storage->getName(), storage->getObjectsNamespace(), prefix);
@@ -199,6 +213,9 @@ public:
         /// Every value has its own object, and the largest one counts, so a late writer with a lower value changes nothing.
         putIfAbsent(fmt::format("{}/{:020}", key, value), "");
         const auto largest = readMonotonic(key);
+        /// A listing of `Local` is not atomic: while others write larger values and remove lower ones, it can miss all of them.
+        if (!largest)
+            return;
         VectorWithMemoryTracking<String> lower;
         for (const auto & object_key : listKeys(key))
             if (object_key < fmt::format("{}/{:020}", key, *largest))

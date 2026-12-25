@@ -40,7 +40,8 @@ namespace CatalogSnapshotKeys
     String directoryNameOf(const UUID & table_uuid, const String & key);
 }
 
-/// The object of one partition. Partitions of patch parts have their own objects.
+/// The object of one partition. Partitions of patch parts have their own objects. In a store with maps (RADOS) it is a map with
+/// an entry per part and per pending removal, and the checksum in the root is still that of `serialize`.
 struct CatalogSnapshotPartition
 {
     String partition_id;
@@ -61,7 +62,7 @@ struct CatalogSnapshotRoot
     {
         /// The attempt that wrote the object.
         String directory;
-        /// `sipHash128` of the object.
+        /// `sipHash128` of `CatalogSnapshotPartition::serialize`.
         UInt128 checksum{};
 
         bool operator==(const Partition &) const = default;

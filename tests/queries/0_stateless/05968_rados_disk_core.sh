@@ -83,6 +83,8 @@ echo "head: $(exists "$small_key"), stripe 1: $(exists "$small_key.1")"
 # A removal must not need the head: remove it behind the disk's back, then drop the table.
 rados_cli -p "$POOL" -N "$NAMESPACE" rm "$large_key"
 $CLICKHOUSE_CLIENT -q "DROP TABLE t SYNC"
+# The drop does not wait for the removal of the blobs.
+$CLICKHOUSE_CLIENT -q "SYSTEM WAIT BLOBS CLEANUP 'rados_small_stripes'"
 echo "after DROP TABLE"
 echo "stripes 1 and N-1 of the object without head: $(exists "$large_key.1") $(exists "$large_key.$((large_count - 1))")"
 echo "head of the small object: $(exists "$small_key")"

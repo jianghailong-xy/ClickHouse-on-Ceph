@@ -61,8 +61,9 @@ struct RadosSettings
 class RadosCluster
 {
 public:
-    /// Creates the handle, applies the configuration and connects. Throws `RADOS_ERROR` if it cannot connect.
-    explicit RadosCluster(const RadosSettings & settings);
+    /// Creates the handle, applies the configuration and connects. Throws `RADOS_ERROR` if it cannot connect. The unit tests
+    /// pass a librados of their own.
+    explicit RadosCluster(const RadosSettings & settings, const RadosAPI & rados_ = RadosAPI::instance());
     ~RadosCluster();
 
     RadosCluster(const RadosCluster &) = delete;
@@ -74,6 +75,9 @@ public:
     rados_ioctx_t getIoCtx(const String & pool, const String & nspace);
 
     String getFSID() const;
+
+    /// The number of RADOS objects in the pool of `ioctx`, of all namespaces, as the manager last reported it.
+    UInt64 getPoolObjectCount(rados_ioctx_t ioctx) const;
 
     double getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) const;
 

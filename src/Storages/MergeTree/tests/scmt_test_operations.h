@@ -15,6 +15,7 @@
 #include <Storages/MergeTree/SharedCatalog/OwnRecordTracker.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
+#include <Storages/MergeTree/tests/scmt_test_meta_store.h>
 
 #include <Common/FailPoint.h>
 #include <Common/MapWithMemoryTracking.h>
@@ -79,7 +80,7 @@ struct OpEnv
         owner_registry.start(getter());
         gc_registry.start(getter());
         object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", dir.path.string(), false));
-        meta_store = createPlainCatalogMetaStore(object_storage, "scmt/");
+        meta_store = createTestMetaStore(object_storage);
 
         GarbageCollectorSettings settings;
         settings.interval_ms = 0;
