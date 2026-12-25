@@ -177,6 +177,8 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/JIT/CompiledExpressionCache.h>
 #include <Storages/MergeTree/BackgroundJobsAssignee.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MaterializedView/RefreshSet.h>
 #include <Interpreters/Lemmatizers.h>
 #include <Interpreters/ClusterDiscovery.h>
@@ -854,6 +856,13 @@ struct ContextSharedPart : boost::noncopyable
     OnceFlag streaming_schedule_pool_initialized;
     mutable BackgroundSchedulePoolPtr streaming_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that runs streaming background jobs
 
+    mutable std::mutex shared_catalog_node_mutex;
+    bool shared_catalog_node_stopped TSA_GUARDED_BY(shared_catalog_node_mutex) = false;
+    std::shared_ptr<SharedCatalog::CatalogNode> shared_catalog_node TSA_GUARDED_BY(shared_catalog_node_mutex);
+    SharedCatalog::ZombieReason shared_catalog_last_zombie_reason TSA_GUARDED_BY(shared_catalog_node_mutex) = SharedCatalog::ZombieReason::None;
+    mutable BackgroundSchedulePoolTaskHolder shared_catalog_startup_task TSA_GUARDED_BY(shared_catalog_node_mutex);
+    mutable BackgroundSchedulePoolTaskHolder shared_catalog_zombie_task TSA_GUARDED_BY(shared_catalog_node_mutex);
+
 #if defined(OS_LINUX) || defined(OS_DARWIN)
     OnceFlag directory_watch_reactor_initialized;
     mutable std::mutex directory_watch_reactor_mutex;
@@ -1319,6 +1328,24 @@ struct ContextSharedPart : boost::noncopyable
         {
             SHUTDOWN(log, "system logs", TSA_SUPPRESS_WARNING_FOR_READ(system_logs), flushAndShutdown());
         });
+
+        {
+            BackgroundSchedulePoolTaskHolder startup_task;
+            BackgroundSchedulePoolTaskHolder zombie_task;
+            std::shared_ptr<SharedCatalog::CatalogNode> catalog_node;
+            {
+                std::lock_guard lock(shared_catalog_node_mutex);
+                shared_catalog_node_stopped = true;
+                startup_task = std::move(shared_catalog_startup_task);
+                zombie_task = std::move(shared_catalog_zombie_task);
+                catalog_node = std::move(shared_catalog_node);
+            }
+            if (startup_task)
+                startup_task->deactivate();
+            if (zombie_task)
+                zombie_task->deactivate();
+            catalog_node.reset();
+        }
 
         stopIntrospectionServers();
 
@@ -9558,6 +9585,145 @@ void Context::stopServers(const ServerType & server_type) const
 void Context::shutdown() TSA_NO_THREAD_SAFETY_ANALYSIS
 {
     shared->shutdown();
+}
+
+void Context::holdSharedCatalogNode(const std::shared_ptr<SharedCatalog::CatalogNode> & node) const
+{
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (!shared->shared_catalog_node_stopped)
+    {
+        shared->shared_catalog_node = node;
+        shared->shared_catalog_last_zombie_reason = SharedCatalog::ZombieReason::None;
+    }
+}
+
+std::shared_ptr<SharedCatalog::CatalogNode> Context::releaseSharedCatalogNodeIfMatch(const SharedCatalog::CatalogNode * expected) const
+{
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (shared->shared_catalog_node.get() == expected)
+    {
+        if (shared->shared_catalog_node->isZombie())
+            shared->shared_catalog_last_zombie_reason = shared->shared_catalog_node->zombieReason();
+        return std::move(shared->shared_catalog_node);
+    }
+    return nullptr;
+}
+
+void Context::onSharedCatalogNodeZombie() const
+{
+    if (getApplicationType() != ApplicationType::SERVER)
+        return;
+
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (shared->shared_catalog_node_stopped)
+        return;
+
+    if (!shared->shared_catalog_zombie_task)
+    {
+        shared->shared_catalog_zombie_task = getSchedulePool()->createTask(
+            StorageID::createEmpty(),
+            "SCMTNodeZombieCleanup",
+            [global_context = getGlobalContext()]
+            {
+                std::shared_ptr<SharedCatalog::CatalogNode> zombie_node;
+                {
+                    std::lock_guard inner_lock(global_context->shared->shared_catalog_node_mutex);
+                    if (global_context->shared->shared_catalog_node_stopped)
+                        return;
+                    if (global_context->shared->shared_catalog_node && global_context->shared->shared_catalog_node->isZombie())
+                    {
+                        global_context->shared->shared_catalog_last_zombie_reason = global_context->shared->shared_catalog_node->zombieReason();
+                        zombie_node = std::move(global_context->shared->shared_catalog_node);
+                    }
+                }
+                /// Drop outside the mutex and outside the node's own heartbeat task: if no table holds it, ~CatalogNode() runs here.
+                zombie_node.reset();
+                if (global_context->isShutdownCalled())
+                    return;
+
+                if (auto still_alive = SharedCatalog::CatalogNode::getIfStarted(); still_alive && still_alive->isZombie())
+                {
+                    /// A table still holds the zombie node: keep checking until it is dropped so GC can resume if needed.
+                    std::lock_guard inner_lock(global_context->shared->shared_catalog_node_mutex);
+                    if (!global_context->shared->shared_catalog_node_stopped && global_context->shared->shared_catalog_zombie_task)
+                        global_context->shared->shared_catalog_zombie_task->scheduleAfter(1000);
+                    return;
+                }
+
+                SharedCatalog::ZombieReason reason = SharedCatalog::ZombieReason::None;
+                {
+                    std::lock_guard inner_lock(global_context->shared->shared_catalog_node_mutex);
+                    if (global_context->shared->shared_catalog_node_stopped)
+                        return;
+                    reason = global_context->shared->shared_catalog_last_zombie_reason;
+                    global_context->shared->shared_catalog_last_zombie_reason = SharedCatalog::ZombieReason::None;
+                }
+                /// Restart automatically only when the node record was removed, never when another process took over the node ID.
+                if (reason == SharedCatalog::ZombieReason::NodeRemoved && !SharedCatalog::CatalogNode::getIfStarted())
+                    global_context->startSharedCatalogNodeIfNeeded();
+            });
+        shared->shared_catalog_zombie_task->activate();
+    }
+    shared->shared_catalog_zombie_task->schedule();
+}
+
+void Context::rescheduleSharedCatalogStartupCheck() const
+{
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (!shared->shared_catalog_node_stopped && shared->shared_catalog_startup_task)
+        shared->shared_catalog_startup_task->scheduleAfter(5000);
+}
+
+void Context::startSharedCatalogNodeIfNeeded() const
+{
+    if (getApplicationType() != ApplicationType::SERVER || !hasZooKeeper())
+        return;
+
+    if (!getConfigRefSlow().getBool("shared_catalog.gc_leader_eligible", true))
+        return;
+
+    if (SharedCatalog::CatalogNode::getIfStarted())
+        return;
+
+    std::lock_guard lock(shared->shared_catalog_node_mutex);
+    if (shared->shared_catalog_node_stopped)
+        return;
+
+    if (!shared->shared_catalog_startup_task)
+    {
+        shared->shared_catalog_startup_task = getSchedulePool()->createTask(
+            StorageID::createEmpty(),
+            "SCMTNodeStartupCheck",
+            [global_context = getGlobalContext(), log = shared->log]
+            {
+                if (global_context->isShutdownCalled() || SharedCatalog::CatalogNode::getIfStarted())
+                    return;
+                try
+                {
+                    auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNode::startupCheck");
+                    auto zookeeper = global_context->getZooKeeper();
+                    const String root = SharedCatalog::CatalogNode::rootFromConfig(global_context);
+                    if (zookeeper->exists(SharedCatalog::CatalogPaths::clusterIdPath(root)))
+                        SharedCatalog::CatalogNode::get(global_context);
+                }
+                catch (const Coordination::Exception & e)
+                {
+                    if (Coordination::isHardwareError(e.code))
+                    {
+                        if (!global_context->isShutdownCalled())
+                            global_context->rescheduleSharedCatalogStartupCheck();
+                        return;
+                    }
+                    tryLogCurrentException(log, "Cannot check SharedCatalog root in Keeper at startup");
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(log, "Cannot check SharedCatalog root in Keeper at startup");
+                }
+            });
+        shared->shared_catalog_startup_task->activate();
+    }
+    shared->shared_catalog_startup_task->schedule();
 }
 
 bool Context::isShutdownCalled() const

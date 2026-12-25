@@ -811,7 +811,10 @@ Keeper data version is the state version.
 **Garbage collection** runs on the GC leader (section 5.16), with its own cephx user (section 4.10). Every Keeper
 `multi` it issues is fenced by its leadership (section 5.16), by the `gc_generation` version that the current round
 wrote, and by the absence of the latch `gc/latch`, so that a latch or a Keeper restored to an older generation stops
-even a round in progress.
+even a round in progress. A GC-leader-eligible server (`shared_catalog.gc_leader_eligible`) holds its `CatalogNode`
+until shutdown once started, and starts it in the background at startup when `R/cluster_id` already exists in Keeper,
+so GC keeps collecting dropped tables, abandoned attempts, and release records after the last table is dropped and
+after a restart without tables.
 
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
@@ -1860,11 +1863,26 @@ Status and evidence of each: plan section 7, "Decision record".
 
 - **Added three `tests/performance` suites** using `scmt_local_disk` (`tests/performance/scripts/config/config.d/scmt_disk.xml`):
   `tests/performance/scmt_many_small_parts.xml` (512 wide parts, `MergeTree` vs `SharedCatalogMergeTree`),
-  `tests/performance/scmt_catalog_log_apply.xml` (900 parts, 902 log entries on `ATTACH`), and
+  `tests/performance/scmt_catalog_log_apply.xml` (~2,016 log entries, 10 active parts on `ATTACH`), and
   `tests/performance/scmt_snapshot_load_parts.xml` (1,100 parts loaded from a published snapshot on `ATTACH`).
 - **Published hot-path benchmark report** in `design/scmt-hot-paths/README.md` (`run_benchmarks.sh`, `summarize.py`, raw TSVs
   in `design/scmt-hot-paths/results/2026-12-26-workstation/`): 1-node and 3-node insert commit latency under concurrency
-  (`async_insert = 0`), `SYSTEM SCMT GC` throughput, and orphan-scan throughput on `local_blob_storage`.
+  (`async_insert = 0`, `FileSync` breakdown), `SYSTEM SCMT GC` throughput, and orphan-scan throughput (including a
+  100,012-object scan) on `local_blob_storage`.
+
+### Changes in GC after the last table is dropped (2026-12-26)
+
+- **`CatalogNode` lifetime on GC-leader-eligible servers** (section 5.6): `CatalogNode` was previously held only by a
+  `weak_ptr` and destroyed when a server's last `SharedCatalogMergeTree` table was dropped, leaving no GC leader to
+  purge the dropped table after `drop_delay_sec` (nor after a restart without tables). Now `Context` holds `CatalogNode`
+  until `Context::shutdown()` (released after `DatabaseCatalog::shutdown` and before disk, Keeper, and schedule-pool
+  teardown) whenever `shared_catalog.gc_leader_eligible` is true on a `SERVER` (`clickhouse-local` stays ineligible).
+  At server startup, a background task on `SchedulePool` checks whether Keeper is configured and `R/cluster_id` exists
+  in Keeper, and starts `CatalogNode` if so; servers without Keeper or without a catalog root do not open catalog state
+  or fail startup. If a held `CatalogNode` becomes a zombie while no table uses it, `Context` drops its reference
+  outside the node's own background tasks so a new node can start (while a zombie still used by tables stays a zombie).
+  Because `DROP ... SYNC` on the last table no longer destroys `CatalogNode`, it does not wait for a GC round.
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
 ### Changes in the Debug and sanitizer follow-up (2026-12-25)
 

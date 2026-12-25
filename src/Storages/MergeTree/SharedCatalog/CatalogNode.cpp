@@ -283,11 +283,26 @@ std::shared_ptr<CatalogNode> CatalogNode::getIfStarted()
 
 std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 {
+    const auto global_context = context->getGlobalContext();
+    std::shared_ptr<CatalogNode> released_from_context;
+    {
+        std::lock_guard lock(instance_mutex);
+        if (auto existing = instance.lock())
+        {
+            if (!existing->isZombie())
+                return existing;
+            released_from_context = global_context->releaseSharedCatalogNodeIfMatch(existing.get());
+            if (!released_from_context)
+                return existing;
+        }
+    }
+    /// Drop Context's reference outside `instance_mutex`: if no table holds it, ~CatalogNode() runs here and `instance` expires.
+    released_from_context.reset();
+
     std::lock_guard lock(instance_mutex);
     if (auto existing = instance.lock())
         return existing;
 
-    const auto global_context = context->getGlobalContext();
     const auto & config = global_context->getConfigRefSlow();
     String root = rootFromConfig(global_context);
     String node_id = config.getString("shared_catalog.node_id", getFQDNOrHostName() + "-" + toString(global_context->getTCPPort()));
@@ -336,6 +351,8 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
         global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, scheduler_eligible,
         gc_settings, self_cleanup_interval_ms));
     instance = created;
+    if (gc_leader_eligible && global_context->getApplicationType() == Context::ApplicationType::SERVER)
+        global_context->holdSharedCatalogNode(created);
     return created;
 }
 
@@ -473,8 +490,11 @@ void CatalogNode::heartbeat()
     {
         if (e.code() == ErrorCodes::ABORTED)
         {
+            const auto reason = node_registry.zombieReason();
+            zombie_reason.store(reason == ZombieReason::None ? ZombieReason::TakenOver : reason);
             zombie.store(true);
             LOG_ERROR(log, "{}", e.message());
+            global_context->onSharedCatalogNodeZombie();
             return;
         }
         /// A Keeper error: the next heartbeat retries. Liveness is hygiene, not safety (protocol section 8.4).
