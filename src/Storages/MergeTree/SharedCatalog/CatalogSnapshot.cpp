@@ -223,11 +223,10 @@ CatalogSnapshotPartition partitionFromMap(const CatalogMap & entries, const UUID
         return readText(in);
     });
 
-    const auto add = [&](auto & to, const String & name, std::string_view prefix, auto record)
+    const auto add = [&](auto & to, const String & name, auto record)
     {
-        if (record.partition_id != result.partition_id || name != String(prefix) + toString(record.part_uuid))
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The entry `{}` of the snapshot object `{}` is of part {} of partition {}",
-                name, key, record.part_uuid, record.partition_id);
+        if (record.partition_id != result.partition_id)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The entry `{}` of the snapshot object `{}` is of partition {}", name, key, record.partition_id);
         to.push_back(std::move(record));
     };
     for (const auto & [name, value] : entries)
@@ -235,20 +234,23 @@ CatalogSnapshotPartition partitionFromMap(const CatalogMap & entries, const UUID
         if (name == MAP_HEADER)
             continue;
         if (name.starts_with(MAP_ACTIVE))
-            add(result.active_parts, name, MAP_ACTIVE, CatalogPartRecord::parse(value));
+            add(result.active_parts, name, CatalogPartRecord::parse(value));
         else if (name.starts_with(MAP_DETACHED))
-            add(result.detached_parts, name, MAP_DETACHED, CatalogPartRecord::parse(value));
+            add(result.detached_parts, name, CatalogPartRecord::parse(value));
         else if (name.starts_with(MAP_REMOVAL))
-            add(result.pending_removals, name, MAP_REMOVAL, parseCatalogRecord(value, "pending removal of a snapshot",
+            add(result.pending_removals, name, parseCatalogRecord(value, "pending removal of a snapshot",
                 [&](ReadBuffer & in) { return readRemoval(result.partition_id, in); }));
-        else
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected entry `{}` of the snapshot object `{}`", name, key);
     }
     /// The order of the state, which is not that of the text form.
     const auto by_uuid = [](const auto & left, const auto & right) { return left.part_uuid < right.part_uuid; };
     std::sort(result.active_parts.begin(), result.active_parts.end(), by_uuid);
     std::sort(result.detached_parts.begin(), result.detached_parts.end(), by_uuid);
     std::sort(result.pending_removals.begin(), result.pending_removals.end(), by_uuid);
+
+    /// The checksum is of the parsed partition, so on its own it does not cover the names of the entries, unknown entries, and bytes
+    /// that are parsed as the same value.
+    if (partitionToMap(result, table_uuid) != entries)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The entries of the snapshot object `{}` are not as they are written", key);
     return result;
 }
 

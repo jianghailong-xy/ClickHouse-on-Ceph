@@ -122,5 +122,6 @@ function run_catalog_meta_store_conformance()
 
     meta_store remove-directory manifests
     meta_store remove-directory orphans
+    meta_store remove-directory gc_state > /dev/null
     rm -rf "$META_STORE_WORK"
 }

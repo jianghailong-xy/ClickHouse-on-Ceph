@@ -2508,7 +2508,7 @@ Keeper memory per part low (design section 6).
   chunks. `gc_state/<root>/generation` is an omap with the entry `value`, 20 decimal digits. A partition object of a snapshot is an omap
   without payload: `h` (format version, `'Q'`, table UUID, partition ID), `a/<part_uuid>` and `d/<part_uuid>` (active and detached parts, as
   the string of the part node), `r/<part_uuid>` (the format version and a pending removal, encoded as above). The `sipHash128` in the root is that of the partition object as
-  it is encoded above, which the reader makes from the entries. `snapshots/<table_uuid>` is an omap whose entries, with empty values, are the
+  it is encoded above, which the reader makes from the entries; entries that are not exactly as the writer makes them are an error. `snapshots/<table_uuid>` is an omap whose entries, with empty values, are the
   names of the objects below it.
 - **`R/blobsets/<b>`** (`P1.7`, `P1.9`): format version, one state byte (`'W'` writing, `'C'` committed, `'A'`
   abandoned, `'D'` deleting; redundant with the Keeper data version, as for part records), the owner's node ID as a
