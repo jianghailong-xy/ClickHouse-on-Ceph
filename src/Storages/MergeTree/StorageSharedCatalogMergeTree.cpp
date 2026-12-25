@@ -30,6 +30,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/QueryMetadataCache.h>
@@ -191,10 +192,16 @@ void checkCatalogRoot(const SharedCatalog::CatalogNode & node, const SharedCatal
             node.root(), table_id.getNameForLogs(), paths.root);
 }
 
-/// The data of a storage snapshot of the engine (work item `P1.13`): the parts of the working set, captured at a catalog
-/// position at least the query's pin, and what the query holds while it reads them.
-struct SharedCatalogSnapshotData final : public MergeTreeData::SnapshotData
+/// Resources of a storage snapshot of the engine (work item `P1.13`), held by `SnapshotData::keepalive` so that the
+/// snapshot data itself stays exactly `MergeTreeData::SnapshotData` for the shared code.
+struct SharedCatalogSnapshotResources final
 {
+    SharedCatalogSnapshotResources(SharedCatalog::ReaderQueryPinPtr pin_, SharedCatalog::BucketMapLeasePtr bucket_map_lease_)
+        : pin(std::move(pin_))
+        , bucket_map_lease(std::move(bucket_map_lease_))
+    {
+    }
+
     /// Keeps the node's published `pinned` position at or below the position of `parts`, so that GC collects none of them.
     SharedCatalog::ReaderQueryPinPtr pin;
     /// Keeps the node's published `bucket_map_epoch` at or below the epoch of the map the query uses (design section 7.3).
@@ -952,6 +959,9 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCat
         .withPartFormatFromDisk()
         .build();
     part->loadColumnsChecksumsIndexes(/*require_columns_checksums=*/ true, /*check_consistency=*/ true);
+    /// A catalog record is already committed and its manifest has no `txn_version.txt`. Initialize the same
+    /// non-transactional state as the ordinary part loader; `EmptyTID` otherwise looks transactional in every build type.
+    part->version->loadAndUpdateMetadata();
 
     /// The record and the manifest are written by the same attempt: a difference is corruption (fail closed).
     if (part->rows_count != record.rows)
@@ -1428,13 +1438,12 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::createPinnedStorageSnapshot(
         }
     }
 
-    auto data = std::make_shared<SharedCatalogSnapshotData>();
+    auto data = std::make_shared<SnapshotData>();
     data->storage = base.storage;
     data->parts = std::move(parts);
     data->mutations_snapshot = base.mutations_snapshot;
     data->uk_read_snapshot = base.uk_read_snapshot;
-    data->pin = std::move(pin);
-    data->bucket_map_lease = std::move(bucket_map_lease);
+    data->keepalive = std::make_shared<SharedCatalogSnapshotResources>(std::move(pin), std::move(bucket_map_lease));
     return snapshot->clone(std::move(data));
 }
 
@@ -1472,7 +1481,8 @@ void StorageSharedCatalogMergeTree::read(
     /// The parts of the snapshot are pinned (`getStorageSnapshot`). A snapshot taken otherwise, such as one without data,
     /// is replaced by a pinned one.
     StorageSnapshotPtr pinned_snapshot = storage_snapshot;
-    if (!typeid_cast<const SharedCatalogSnapshotData *>(storage_snapshot->data.get()))
+    const auto * snapshot_data = typeid_cast<const SnapshotData *>(storage_snapshot->data.get());
+    if (!snapshot_data || !snapshot_data->keepalive)
         pinned_snapshot = createPinnedStorageSnapshot(storage_snapshot->metadata, local_context);
 
     QueryPlanPtr plan = MergeTreeDataSelectExecutor(*this).read(

@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/PartManifest.h>
 
+#include <base/arithmeticOverflow.h>
 #include <Common/Exception.h>
 
 #include <cstring>
@@ -109,7 +110,7 @@ UInt64 checksum(std::string_view data)
     for (unsigned char c : data)
     {
         hash ^= c;
-        hash *= 0x100000001b3ULL;
+        hash = common::mulIgnoreOverflow(hash, 0x100000001b3ULL);
     }
     return hash;
 }

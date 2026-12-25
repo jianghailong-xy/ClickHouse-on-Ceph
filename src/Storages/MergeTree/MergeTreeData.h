@@ -780,6 +780,9 @@ public:
 
         /// Taken no later than `parts`. Null for a table without a unique key.
         DeleteBitmapSnapshotPtr uk_read_snapshot;
+
+        /// Engine-specific resources that must live as long as `parts`.
+        std::shared_ptr<const void> keepalive;
     };
 
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;

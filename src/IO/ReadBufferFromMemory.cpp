@@ -77,7 +77,7 @@ ReadBufferFromMemoryFileBase::ReadBufferFromMemoryFileBase(bool owns_memory,
 {
     chassert(data.size() == internal_buffer.size());
 
-    if (owns_memory)
+    if (owns_memory && !data.empty())
         std::memcpy(internal_buffer.begin(), data.data(), data.size());
 
     setWorkingBufferFromInternal();
