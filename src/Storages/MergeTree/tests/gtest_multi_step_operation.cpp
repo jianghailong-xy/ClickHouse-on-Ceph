@@ -131,7 +131,10 @@ TEST(MultiStepOperation, PinReferenceCommitReleaseFinish)
     EXPECT_EQ(snapshot_after.version, snapshot_before.version + 1);
 
     /// The serving gate of the operation.
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
     EXPECT_EQ(errorCodeOf([&] { op->checkSourcePosition(4); }), ErrorCodes::LOGICAL_ERROR);
+#endif
     op->checkSourcePosition(5);
 
     auto op_high = env.pin(/*applied=*/ 7);
@@ -476,7 +479,10 @@ TEST(MultiStepOperation, MissingReferenceContainerIsAViolation)
     auto op = env.pin(/*applied=*/ 0);
     /// What a broken GC would do: delete a blobset that the pin protects.
     env.zk->remove(CatalogPaths::blobsetRefsPath(env.root, blobset));
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
     EXPECT_EQ(errorCodeOf([&] { op->reference({blobset}); }), ErrorCodes::LOGICAL_ERROR);
+#endif
     EXPECT_TRUE(env.children(env.paths.opBatches(op->id())).empty());
 }
 
@@ -561,7 +567,10 @@ TEST(OwnerSelfCleanup, Tracker)
         auto handle = tracker->trackAttempt(blobset);
         auto copy = handle;
         EXPECT_TRUE(tracker->isAttemptTracked(blobset));
+#ifndef DEBUG_OR_SANITIZER_BUILD
+        /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
         EXPECT_EQ(errorCodeOf([&] { tracker->trackAttempt(blobset); }), ErrorCodes::LOGICAL_ERROR);
+#endif
         handle.reset();
         EXPECT_TRUE(tracker->isAttemptTracked(blobset));
     }

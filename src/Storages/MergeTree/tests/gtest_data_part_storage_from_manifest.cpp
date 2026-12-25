@@ -269,7 +269,10 @@ TEST_F(DataPartStorageFromManifestTest, ProjectionView)
     EXPECT_EQ(projection->getRelativePath(), "data/db/table/all_1_2_1/proj1.proj");
 
     EXPECT_EQ(errorCodeOf([&] { s->getProjection("proj2.proj"); }), ErrorCodes::FILE_DOESNT_EXIST);
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
     EXPECT_EQ(errorCodeOf([&] { s->getProjection("data.bin"); }), ErrorCodes::LOGICAL_ERROR);
+#endif
 }
 
 TEST_F(DataPartStorageFromManifestTest, ManifestIsValidatedAtConstruction)
@@ -292,11 +295,14 @@ TEST_F(DataPartStorageFromManifestTest, ReadOnlyMethods)
     WriteSettings write_settings;
     EXPECT_EQ(errorCodeOf([&] { s->writeFile("new.bin", 1024, WriteMode::Rewrite, write_settings); }), ErrorCodes::NOT_IMPLEMENTED);
     EXPECT_EQ(errorCodeOf([&] { s->createFile("new.bin"); }), ErrorCodes::NOT_IMPLEMENTED);
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exceptions only in Release.
     EXPECT_EQ(errorCodeOf([&] { s->removeFile("x.bin"); }), ErrorCodes::LOGICAL_ERROR);
     EXPECT_EQ(errorCodeOf([&] { s->removeRecursive(); }), ErrorCodes::LOGICAL_ERROR);
     EXPECT_EQ(errorCodeOf([&] {
         s->remove([](void) { return CanRemoveDescription{true, {}}; }, MergeTreeDataPartChecksums{}, {}, false, nullptr);
     }), ErrorCodes::LOGICAL_ERROR);
+#endif
     EXPECT_TRUE(s->isReadonly());
     EXPECT_FALSE(s->hasActiveTransaction());
     EXPECT_FALSE(s->hasSharedTransaction());
@@ -461,7 +467,10 @@ TEST_F(ManifestWriterTest, SyntheticProjectionOnLoadedManifest)
     output.rename("table", "all_1_1_0", {}, false, false);
 
     DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, attempt.manifestKey(part), object_storage);
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
     EXPECT_THROW(reader.getProjectionNoInitialize("synth.tmp_proj"), DB::Exception);
+#endif
 
     auto synthetic = reader.getSyntheticProjection("synth.tmp_proj");
     ASSERT_NE(synthetic, nullptr);
