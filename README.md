@@ -468,6 +468,8 @@ BACKUP TABLE demo.events TO Disk('backups', 'events_in_place') SETTINGS shared_c
 SYSTEM DROP SCMT BACKUP 'before-migration';
 ```
 
+The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
+
 ### Copying data to another installation
 
 A server serves the `SharedCatalogMergeTree` tables of one Keeper cluster. Beyond that, run a separate installation with
@@ -512,11 +514,8 @@ installation fails with `BACKUP_NOT_FOUND`.
 SELECT count(), sum(cityHash64(*)), groupBitXor(cityHash64(*)) FROM demo.events;
 ```
 
-The [previous section](#server-setting-and-system-statements) describes these statements, and the [known limits](#known-limits) list what to watch for.
-
 ## Known limits
 
-* The catalog log in Keeper is never truncated (catalog snapshots are planned in `P1.17`).
 * Use `async_insert = 0` for `SharedCatalogMergeTree` tables. Synchronous inserts into the same partition can run concurrently on one server. Async insert deduplication is tracked in `P1.10`.
 * `ALTER`, `DELETE` and `UPDATE` of a `SharedCatalogMergeTree` table act on the shared table of all servers. Run them once, on any server: `ON CLUSTER` is refused.
 * `BACKUP` of a `SharedCatalogMergeTree` table fails while a partition has lightweight updates that are not applied (run `ALTER TABLE ... APPLY PATCHES` first), and while an `ALTER` still converts the parts.

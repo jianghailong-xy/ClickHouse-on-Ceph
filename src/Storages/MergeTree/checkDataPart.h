@@ -25,7 +25,6 @@ bool isIOErrorException(std::exception_ptr exception_ptr);
 /// which can surface from inside a part read and says nothing about the part.
 bool isQueryCancellation(std::exception_ptr exception_ptr);
 
-/// True for an object store answering "this object does not exist" (S3 NoSuchKey, Azure HTTP 404).
 /// Whether the error describes the disk or the configuration of this server rather than the contents of
 /// the backup. The files of the part have already been copied from the backup to the destination disk, so
 /// an OS-level failure while accessing them is a failure of that disk (no space, readonly filesystem,
@@ -35,6 +34,7 @@ bool isQueryCancellation(std::exception_ptr exception_ptr);
 /// nothing about the backup either.
 bool isDestinationSideError(const Exception & e);
 
+/// True for an object store answering "this object does not exist" (S3 NoSuchKey, Azure HTTP 404).
 /// Disjoint from isRetryableException: both providers classify not-found as non-retryable.
 bool isObjectStorageNotFoundException(std::exception_ptr exception_ptr);
 

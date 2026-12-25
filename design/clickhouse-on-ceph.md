@@ -2002,8 +2002,8 @@ Status and evidence of each: plan section 7, "Decision record".
   the server's main Keeper cluster. Sections 5.6, 5.7 and 5.12, the protocol specification, and the plan are corrected too.
 - **An auxiliary ZooKeeper today.** All engines of the family refuse `'<name>:<path>'` in the engine arguments, and
   create nothing. A `Replicated` database on an auxiliary Keeper works, with the catalogs of its tables on the main one.
-  The server setting `shared_catalog.root` is not validated: with `<name>:<path>` the server starts, but creating a table
-  fails with `Session expired`, because the invalid path closes the server's Keeper session.
+  `CatalogNode::rootFromConfig` validates `shared_catalog.root` and refuses empty values, paths not starting with `/`
+  (such as `<name>:<path>`), and paths ending with `/` with `BAD_ARGUMENTS`.
 - **Kept.** The copy between Keeper clusters (`M-ATTACH-COPY`, protocol section 9.4) and its tests stay. SQL reaches it
   only with the failpoint `scmt_attach_from_another_cluster`.
 

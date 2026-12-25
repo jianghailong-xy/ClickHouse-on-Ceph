@@ -341,7 +341,22 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
 
 String CatalogNode::rootFromConfig(const ContextPtr & context)
 {
-    return context->getGlobalContext()->getConfigRefSlow().getString("shared_catalog.root", "/clickhouse/scmt");
+    String root = context->getGlobalContext()->getConfigRefSlow().getString("shared_catalog.root", "/clickhouse/scmt");
+    if (root.empty() || root.front() != '/')
+    {
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Invalid `shared_catalog.root` ('{}'): path must begin with `/`; an auxiliary ZooKeeper is not supported (one server serves one Keeper cluster)",
+            root);
+    }
+    if (root.back() == '/')
+    {
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Invalid `shared_catalog.root` ('{}'): path must not end with `/`",
+            root);
+    }
+    return root;
 }
 
 zkutil::ZooKeeperPtr CatalogNode::getZooKeeper() const
