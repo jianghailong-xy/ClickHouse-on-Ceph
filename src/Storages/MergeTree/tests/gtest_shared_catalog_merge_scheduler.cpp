@@ -2865,8 +2865,11 @@ TEST(SharedCatalogAttachCommit, CommitsBatchesOnceAndInOrder)
     /// The old part, the concurrent one, and two parts per batch.
     EXPECT_EQ(env.tailer->stateSnapshot().activeParts().size(), 2 + 2 * batch);
     /// Every batch is guarded by its number.
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exceptions only in Release.
     EXPECT_THROW(operation->batchGuard(batch), Exception);
     EXPECT_THROW(operation->batchGuard(batch + 2), Exception);
+#endif
 
     operation->finishBatches();
     EXPECT_TRUE(operation->finished());

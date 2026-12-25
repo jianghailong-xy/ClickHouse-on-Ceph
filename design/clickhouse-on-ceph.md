@@ -1856,6 +1856,45 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Changes in the Debug and sanitizer follow-up (2026-12-25)
+
+- **The snapshot data is exactly `MergeTreeData::SnapshotData` again.** `SharedCatalogSnapshotData` derived from it, and every
+  `assert_cast<const MergeTreeData::SnapshotData &>` in shared read and trivial-`count()` code therefore raised `LOGICAL_ERROR`
+  in Debug and sanitizer builds. The base snapshot now has an engine-specific `keepalive`; the engine stores its reader pin and
+  bucket-map lease there, with the same lifetime as before. The trivial `count()` optimization stays enabled and is checked by
+  `05988_scmt_load_parts_from_catalog`.
+- **Catalog-loaded parts initialize their version metadata.** `loadPartFromCatalog` did not call `loadAndUpdateMetadata`, leaving
+  `creation_tid = EmptyTID`. That made an ordinary catalog part look involved in a transaction in Release too. Debug destruction
+  then tried to validate the in-memory state against `txn_version.txt`, which a sealed manifest does not contain, and logged
+  `CANNOT_OPEN_FILE` during `UNDROP TABLE`. Loading now initializes the non-transactional state, without writing to the manifest.
+- **The manifest checksum states its intentional wrapping arithmetic.** Its 64-bit FNV-1a multiplication now uses
+  `common::mulIgnoreOverflow`, so a UBSan run does not stop on the defined modulo-2^64 arithmetic. The checksum and manifest
+  bytes are unchanged.
+- **Empty in-memory files skip their zero-length copy.** `ReadBufferFromMemoryFileBase` no longer passes the null data pointer of an
+  empty `std::string_view` to `memcpy`. The existing empty manifest file gtest covers this case under UBSan.
+- **Expected `LOGICAL_ERROR` exceptions in gtests are checked in Release.** Their assertions are guarded by
+  `DEBUG_OR_SANITIZER_BUILD`, as in the other repository tests; the surrounding positive checks still run in every build.
+
+### Changes in `P1.24` (3-node correctness test, 2026-12-25)
+
+- **`tests/integration/test_shared_catalog`** has a third query node and three tests, in which the query nodes insert, read and merge
+  all the time. Every read is checked: whole blocks, no row twice, no wrong value, nothing missing that the node acknowledged or
+  returned before. At the end the rows are exact on every node, `SYSTEM CHECK SCMT CATALOG` and `CHECK TABLE` find nothing, and no
+  server logged a `LOGICAL_ERROR` or `SCMT_BLOB_MISSING`.
+  - `kill -9` of a node after `M-INTENT`, between the commit and the acknowledgement of an insert, after a claimed merge, and of the
+    GC leader between `deleting` and the deletion of the objects. The clients repeat the block on another node.
+  - The loss of the Keeper session: a node without network to Keeper, closed sessions, every Keeper server hanging in turn (the leader
+    too), and `kill -9` of the Keeper leader.
+  - A query six times longer than `old_parts_lifetime`, whose parts were merged away: GC collects what was removed before the query
+    and in another table, and keeps the parts of the query until it ends.
+- **A defect it found: a node that cannot reach Keeper went on serving after it had lost its session** (section 5.9). Upkeep asked for a
+  new session, which waits for a connection, before it looked at the old one, and the cancellation after `session_loss_query_grace` ran on
+  the same thread. For as long as Keeper was unreachable, new queries read a stale state without protection from GC. Now a query checks
+  the session of the registration itself, and a second thread of `ReaderRegistry` detects the loss and cancels without Keeper
+  (`ReaderRegistration::runLocalUpkeep`). No commit check, fence, `refs` rule (R1), or GC horizon rule changed.
+- **`scmt_m_insert_late` end to end** needs only one server, so it is a stateless test: `06370_scmt_insert_late_copy_of_closed_session`.
+- **Verification.** The module, `06370`, and the gtest `ReaderRegistry.SessionLossWhileKeeperIsUnreachable`.
+
 ### Changes in the `P1.17` follow-up (`SYSTEM CHECK SCMT CATALOG` on a truncated log, 2026-12-25)
 
 - **The checker starts from the snapshot.** On a truncated log it was `NOT_IMPLEMENTED`. It loads the published snapshot and applies
@@ -3088,7 +3127,7 @@ Status and evidence of each: plan section 7, "Decision record".
   | §1 Wrapper (`scmt_m_*_before`/`_after` for all 65 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
-  | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Failpoints registered; dispatcher Class L + `v0` guard tested in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; end-to-end `int` tests deferred | `P1.24` (and `P1.17` for `M-TRUNCATE`) |
+  | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Covered | `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; `P1.24`: `06370`, `test_shared_catalog::test_kill_query_nodes`; `P1.17`: `CatalogSnapshotGc.CommitOvertakenByASnapshotHasAnUnknownOutcome` |
   | §3.1 Other blobset writers (`M-MERGE`, `M-PATCH`, `M-ATTACH-COPY`/`M-OP-REF`, `M-RESTORE-ATTACH`) | `M-MERGE` covered (`P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-ATTACH-COPY` and `M-RESTORE-ATTACH` of a `RESTORE` covered (`P5.5`: `SharedCatalogAttachCommit.*`, `06322`, `06323`); `M-PATCH` covered (`P2.8`: `SharedCatalogPatchCommit.*`, `06313`); `M-MERGE` of patch parts covered (`P2.9`: `06330`); `M-OP-REF` and `M-ATTACH-COPY` of `PARTITION FROM` covered (`P5.4`: `06353`, `06354`) | — |
   | §3.2 Commits without blobset (`M-PART-DROP`, `M-DROP-RANGE`, `M-DETACH`/`M-DROP-DETACHED`/`M-ATTACH-DETACHED`, `M-MUTATION`/`M-KILL-MUTATION`, `M-ALTER`, `M-OP-COMMIT-*`, `scmt_m_merge_leader_lost`) | `M-PART-DROP`, `M-DROP-RANGE`, and `scmt_m_merge_leader_lost` covered (`P1.14`: `05994`; `P1.18`: `gtest_shared_catalog_merge`, `06211`); `M-MUTATION`, `M-KILL-MUTATION`, `M-ALTER` covered (`P2.6`: `06308`; `P2.7`: `06316`; late copies, also of `M-PART-DROP`, `P2.9`: `06330`, `SharedCatalogMergeMutations.*`, `SharedCatalogAlterCommit.*`, `SharedCatalogMergeTtl.PartDropLateCopy`); the commits of `DETACH`/`ATTACH` covered (`P5.3`); `M-OP-COMMIT-*` covered (`P5.4`: `06353`) | — |
   | §3.3 Garbage collection (`M-HORIZON-ADVANCE` covered; `M-GC-*`, orphan scan/latch, GC leader fence, `M-LOG-DELETE`/`M-TRUNCATE` not yet implemented) | `M-HORIZON-ADVANCE` covered (`ScmtFaultInjection.ReaderRegistrationAndHorizonFaultPaths`); remaining GC failpoints registered | `P1.15`, `P1.16`, `P1.17` |
@@ -3097,7 +3136,7 @@ Status and evidence of each: plan section 7, "Decision record".
   | §3.5 Supporting — merge queue (`M-ASSIGN`/`M-CLAIM`/`M-RELEASE`/`M-CANCEL`/`M-REASSIGN`) | Covered | `P2.9`: `06331_scmt_merge_queue_keeper_faults`, `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`, `SharedCatalogMergeScheduler.ClaimUnknownOutcome` |
   | §3.5 Supporting — not yet implemented in `P1.21` (`M-SNAPSHOT-PUBLISH`, `M-LEADER-CANDIDATE`, `M-TABLE-DROP`/`UNDROP`/`PURGE`, `M-DEDUP-CLEANUP`/`CLEAR`) | Failpoints registered | `P1.17`, `P1.15`, `P1.19` |
   | §4.1 `ZooKeeperWithFaultInjection` on all catalog paths (`insert_keeper_fault_injection_probability`, `scmt_keeper_fault_injection_probability`) | Covered for insert, drop, and merge paths | `05983`, `05985`, `05994`, `06211`, `ScmtFaultInjection.ZooKeeperWithFaultInjectionBeforeAndAfterModes` |
-  | §4.2–4.6 Keeper-level integration scenarios (K11 live session close for leader/node registration, Keeper restart/leader change, stale follower reads, Keeper snapshot restore + GC latch, slow Keeper timeout) | Dispatcher K11 primitive verified in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; multi-Keeper integration scenarios deferred | `P1.24`, `P1.16`, `P6.5` |
+  | §4.2–4.6 Keeper-level integration scenarios (K11 live session close for leader/node registration, Keeper restart/leader change, stale follower reads, Keeper snapshot restore + GC latch, slow Keeper timeout) | K11 at the dispatcher in `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`, and closed sessions, restart, leader change and hanging servers under load in `P1.24`: `test_shared_catalog::test_keeper_session_loss`; restore in `P1.16`: `test_shared_catalog_keeper_restore` | the drills in `P6.5` |
   | §5 Object-store fault paths (write error, lost write reply, read error, delete error, eventual listing; RADOS striped partial write) | Covered on `local_blob_storage`; RADOS/MinIO integration deferred | `05986`, `ScmtFaultInjection.ObjectStorageFaultPaths`; RADOS/MinIO in `P3.4` |
 
 ### Changes in `P4.3` (bucket map, 2026-12-10)

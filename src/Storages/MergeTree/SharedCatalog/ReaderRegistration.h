@@ -140,7 +140,7 @@ public:
     UInt64 generation() const { return pin_generation; }
     bool isCancelled() const { return cancelled.load(std::memory_order_acquire); }
 
-    /// Called once, from the thread that runs registration upkeep, when the grace period after a session loss expires.
+    /// Called once, from a thread that runs registration upkeep, when the grace period after a session loss expires.
     /// If the pin is already cancelled, the callback is invoked at once.
     void setCancelCallback(CancelCallback callback);
 
@@ -208,7 +208,7 @@ public:
     bool registerWithRetries(size_t max_attempts = 0);
 
     /// The serving gate (design section 5.8): promotes `Gated` to `Serving` once the applied position is at least the
-    /// pinned position, and returns whether the table is served now.
+    /// pinned position, and returns whether the table is served now. Detects an expired session itself.
     bool checkServingGate();
 
     /// Waits until the table is served (registered and through the serving gate), or the timeout expires.
@@ -230,7 +230,13 @@ public:
     /// Returns the time until the next due action, or nullopt if nothing is scheduled.
     std::optional<std::chrono::milliseconds> runUpkeep();
 
-    /// Detects the loss of the registration's session or of its reader node, without writing anything.
+    /// The part of the upkeep that must not wait for Keeper, which may be unreachable after the session is lost: detects that
+    /// the session of the registration expired, and cancels the pins of lost registrations whose grace expired. Only reads
+    /// memory. Returns the time until the next grace expires, or nullopt if none runs.
+    std::optional<std::chrono::milliseconds> runLocalUpkeep();
+
+    /// Detects the loss of the registration's session or of its reader node, without writing anything. Asks for the current
+    /// session of the server, which waits for a new connection if there is none.
     void checkSession();
 
     /// Reaction to the tailer's status (protocol section 10.6): `Truncated` stops serving and leads to a snapshot
@@ -297,6 +303,9 @@ private:
     void releasePin(UInt64 pin_id);
     /// Moves the registration to `Lost` (requires `mutex`); returns whether it changed.
     bool markLostLocked(const char * reason);
+    /// Marks the registration lost if its session has expired. Never waits for Keeper.
+    void checkRegisteredSession();
+    void cancelExpiredPins();
     void wake();
     std::chrono::milliseconds nextBackoffLocked();
     /// Selects the pins of lost generations whose grace expired; they are cancelled after `mutex` is released.
@@ -380,8 +389,9 @@ struct ReaderRegistrySettings
 
 /// The per-node half of reader registration: one thread per node writes the `M-READER-UPDATE`s of all its tables in
 /// batched `multi`s on a jittered interval, only for tables whose positions changed (protocol section 10.4.1, the
-/// decision of `P0.7`), and runs the upkeep of every registration (re-registration with jitter, grace of lost
-/// sessions).
+/// decision of `P0.7`), and runs the upkeep of every registration (re-registration with jitter). A second thread runs the
+/// local upkeep (lost sessions and their grace): the first one waits while Keeper is unreachable, and just then the queries
+/// of the node lose the protection from GC.
 class ReaderRegistry
 {
 public:
@@ -394,7 +404,7 @@ public:
     ReaderRegistry & operator=(const ReaderRegistry &) = delete;
 
     void add(const ReaderRegistrationPtr & registration);
-    /// Removes the registration and waits until the worker no longer uses it (a round of upkeep and flush in progress
+    /// Removes the registration and waits until the threads no longer use it (a round of upkeep and flush in progress
     /// finishes first), so that the caller may destroy what the registration refers to, such as the table's applier.
     void remove(const ReaderRegistrationPtr & registration);
 
@@ -426,6 +436,7 @@ public:
 private:
     VectorWithMemoryTracking<ReaderRegistrationPtr> snapshotRegistrations() const;
     void workerLoop();
+    void localUpkeepLoop();
 
     /// Shared with the wake callbacks of the registrations, which hold it weakly, so that a registration that outlives
     /// the registry never touches it.
@@ -450,12 +461,15 @@ private:
 
     /// Held by the worker for one round of upkeep and flush; `remove` takes it to wait for the round.
     std::mutex round_mutex;
+    /// The same for one round of the local upkeep.
+    std::mutex local_round_mutex;
 
     mutable std::mutex mutex;
     VectorWithMemoryTracking<ReaderRegistrationPtr> registrations;
 
-    /// Declared last so that every member above outlives the thread.
+    /// Declared last so that every member above outlives the threads.
     ThreadFromGlobalPool worker_thread;
+    ThreadFromGlobalPool local_upkeep_thread;
 };
 
 /// `T/readers/*` with their data, read after `sync` (protocol sections 10.2, 10.5). A record that does not parse fails

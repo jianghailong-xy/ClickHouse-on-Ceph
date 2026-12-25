@@ -867,7 +867,10 @@ TEST(ScmtFaultInjection, ObjectStorageFaultPaths)
         FailPointInjection::enableFailPoint("scmt_object_storage_write_lost_reply");
         EXPECT_EQ(scmt_test::errorCodeOf([&] { out->finalize(); }), ErrorCodes::ABORTED);
         /// Manifest cannot be sealed because the pending file slot never completed.
+#ifndef DEBUG_OR_SANITIZER_BUILD
+        /// `LOGICAL_ERROR` aborts in debug and sanitizer builds; check the exception only in Release.
         EXPECT_THROW(storage.commitTransaction(), Exception);
+#endif
         EXPECT_FALSE(meta_store->size(bs.manifestKey(part_uuid)).has_value());
         /// The journal recorded the blob key and the underlying storage has the persisted object.
         const auto journal_entries = meta_store->mapRead(bs.journalKey(), std::nullopt);

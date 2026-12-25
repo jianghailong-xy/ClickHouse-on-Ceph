@@ -1,0 +1,8 @@
+1	0
+-- the commit is held back in Keeper, the session is lost, and the insert commits in a new session
+acknowledged
+log entries +2, parts +1
+the old session is still open: 1
+-- Keeper processes the late copy, and then closes the old session
+log entries +0, parts +0
+100	100

@@ -704,6 +704,7 @@ bool ReaderRegistration::registerWithRetries(size_t max_attempts)
 
 bool ReaderRegistration::checkServingGate()
 {
+    checkRegisteredSession();
     std::lock_guard lock(mutex);
     if (current_phase == ReaderPhase::Gated && registered_positions)
     {
@@ -838,8 +839,55 @@ void ReaderRegistration::cancelPins(const VectorWithMemoryTracking<std::weak_ptr
             pin->cancel();
 }
 
+void ReaderRegistration::cancelExpiredPins()
+{
+    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> to_cancel;
+    {
+        std::lock_guard lock(mutex);
+        to_cancel = collectExpiredPinsLocked(std::chrono::steady_clock::now());
+    }
+    if (to_cancel.empty())
+        return;
+    LOG_WARNING(log, "Cancelling {} queries of `{}`: their reader registration was lost more than {} ms ago",
+        to_cancel.size(), paths.root, settings.session_loss_query_grace_ms);
+    cancelPins(to_cancel);
+}
+
+void ReaderRegistration::checkRegisteredSession()
+{
+    bool changed = false;
+    {
+        std::lock_guard lock(mutex);
+        if (!isLive(current_phase))
+            return;
+        auto registered = registered_keeper.lock();
+        if (!registered || registered->expired())
+            changed = markLostLocked("the Keeper session expired");
+    }
+    if (changed)
+        wake();
+}
+
+std::optional<std::chrono::milliseconds> ReaderRegistration::runLocalUpkeep()
+{
+    checkRegisteredSession();
+    cancelExpiredPins();
+
+    std::lock_guard lock(mutex);
+    std::optional<std::chrono::steady_clock::time_point> next;
+    for (const auto & lost : lost_generations)
+        next = next ? std::min(*next, lost.cancel_at) : lost.cancel_at;
+    if (!next)
+        return std::nullopt;
+    return std::max(std::chrono::milliseconds(0),
+        std::chrono::ceil<std::chrono::milliseconds>(*next - std::chrono::steady_clock::now()));
+}
+
 void ReaderRegistration::checkSession()
 {
+    /// First without `get_zookeeper`, which waits for a new connection.
+    checkRegisteredSession();
+
     auto current = get_zookeeper ? get_zookeeper() : nullptr;
     const zkutil::ZooKeeperPtr current_keeper = current && !current->expired() ? current->getKeeper() : nullptr;
 
@@ -912,16 +960,15 @@ void ReaderRegistration::onTailerStatus(CatalogTailerStatus status)
 std::optional<std::chrono::milliseconds> ReaderRegistration::runUpkeep()
 {
     checkSession();
+    cancelExpiredPins();
 
     const auto now = std::chrono::steady_clock::now();
-    VectorWithMemoryTracking<std::weak_ptr<ReaderQueryPin>> to_cancel;
     bool attempt_due = false;
     bool rearm = false;
     zkutil::ZooKeeperPtr keeper;
     String id;
     {
         std::lock_guard lock(mutex);
-        to_cancel = collectExpiredPinsLocked(now);
         attempt_due = !unregistered
             && (current_phase == ReaderPhase::Unregistered || current_phase == ReaderPhase::Lost)
             && now >= next_attempt_at;
@@ -931,13 +978,6 @@ std::optional<std::chrono::milliseconds> ReaderRegistration::runUpkeep()
             id = reader_id;
             rearm = keeper != nullptr;
         }
-    }
-
-    if (!to_cancel.empty())
-    {
-        LOG_WARNING(log, "Cancelling {} queries of `{}`: their reader registration was lost more than {} ms ago",
-            to_cancel.size(), paths.root, settings.session_loss_query_grace_ms);
-        cancelPins(to_cancel);
     }
 
     if (rearm)
@@ -1173,6 +1213,7 @@ void ReaderRegistry::remove(const ReaderRegistrationPtr & registration)
     /// Wait for the round of the worker that may still use the registration: the registration refers to the table's
     /// applier, which the table destroys after `remove` returns.
     std::lock_guard round_lock(round_mutex);
+    std::lock_guard local_round_lock(local_round_mutex);
 }
 
 void ReaderRegistry::WakeState::wake()
@@ -1357,6 +1398,7 @@ void ReaderRegistry::start()
         wake_state->stop_requested = false;
     }
     worker_thread = ThreadFromGlobalPool([this] { workerLoop(); });
+    local_upkeep_thread = ThreadFromGlobalPool([this] { localUpkeepLoop(); });
 }
 
 void ReaderRegistry::stop() noexcept
@@ -1368,6 +1410,31 @@ void ReaderRegistry::stop() noexcept
     wake_state->cv.notify_all();
     if (worker_thread.joinable())
         worker_thread.join();
+    if (local_upkeep_thread.joinable())
+        local_upkeep_thread.join();
+}
+
+void ReaderRegistry::localUpkeepLoop()
+{
+    while (true)
+    {
+        auto delay = std::chrono::milliseconds(settings.upkeep_interval_ms);
+        try
+        {
+            std::lock_guard round_lock(local_round_mutex);
+            for (const auto & registration : snapshotRegistrations())
+                if (auto due = registration->runLocalUpkeep())
+                    delay = std::min(delay, std::max(*due, std::chrono::milliseconds(1)));
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Local upkeep of the readers failed");
+        }
+
+        std::unique_lock lock(wake_state->mutex);
+        if (wake_state->cv.wait_for(lock, delay, [this] { return wake_state->stop_requested; }))
+            return;
+    }
 }
 
 void ReaderRegistry::workerLoop()
