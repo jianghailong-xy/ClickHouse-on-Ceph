@@ -1,5 +1,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosRequest.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/ReadBufferFromRados.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/WriteBufferFromRados.h>
 
@@ -8,7 +9,6 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
-#include <Common/Stopwatch.h>
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/logger_useful.h>
 #include <Common/noexcept_scope.h>
@@ -56,9 +56,6 @@ namespace ProfileEvents
     extern const Event RadosListRequests;
     extern const Event RadosReadBytes;
     extern const Event RadosWriteBytes;
-    extern const Event RadosRequestErrors;
-    extern const Event RadosTimeouts;
-    extern const Event RadosRequestMicroseconds;
 }
 
 namespace DB
@@ -66,7 +63,6 @@ namespace DB
 
 namespace ErrorCodes
 {
-    extern const int ACCESS_DENIED;
     extern const int ARGUMENT_OUT_OF_BOUND;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
@@ -99,65 +95,6 @@ constexpr auto layout_key = ".ch.layout";
 
 /// Objects per request of a listing without an explicit batch size.
 constexpr size_t default_list_batch_size = 1000;
-
-/// Makes one librados request `call` (returning a librados result: negative errno or a non-negative value) and
-/// counts it in the profile events: the request in `requests`, its time, and its failure. A missing object
-/// (`-ENOENT`) and an existing one on an exclusive creation (`-EEXIST`) are answers, not failures.
-template <typename Call>
-int radosRequest(ProfileEvents::Event requests, Call && call)
-{
-    ProfileEvents::increment(requests);
-    Stopwatch watch;
-    const int rc = call();
-    ProfileEvents::increment(ProfileEvents::RadosRequestMicroseconds, watch.elapsedMicroseconds());
-    if (rc < 0 && rc != -ENOENT && rc != -EEXIST)
-    {
-        ProfileEvents::increment(ProfileEvents::RadosRequestErrors);
-        if (rc == -ETIMEDOUT)
-            ProfileEvents::increment(ProfileEvents::RadosTimeouts);
-    }
-    return rc;
-}
-
-int errorCodeFor(int rados_code)
-{
-    switch (-rados_code)
-    {
-        case ENOENT:
-            return ErrorCodes::FILE_DOESNT_EXIST;
-        case ENOSPC:
-        case EDQUOT:
-            return ErrorCodes::NOT_ENOUGH_SPACE;
-        case ETIMEDOUT:
-            return ErrorCodes::SOCKET_TIMEOUT;
-        case EACCES:
-        case EPERM:
-            return ErrorCodes::ACCESS_DENIED;
-        default:
-            return ErrorCodes::RADOS_ERROR;
-    }
-}
-
-/// Owns a `rados_write_op_t`.
-class WriteOperation
-{
-public:
-    explicit WriteOperation(const RadosAPI & rados_) : rados(rados_), op(rados.create_write_op())
-    {
-        if (!op)
-            throw Exception(ErrorCodes::RADOS_ERROR, "Cannot create a RADOS write operation");
-    }
-    ~WriteOperation() { rados.release_write_op(op); }
-
-    WriteOperation(const WriteOperation &) = delete;
-    WriteOperation & operator=(const WriteOperation &) = delete;
-
-    rados_write_op_t get() const { return op; }
-
-private:
-    const RadosAPI & rados;
-    rados_write_op_t op;
-};
 
 std::optional<String> tryGetXattr(const RadosAPI & rados, rados_ioctx_t ioctx, const String & key, const char * name, int & error)
 {
@@ -236,8 +173,8 @@ String RadosSettings::getNamespace() const
 }
 
 
-RadosCluster::RadosCluster(const RadosSettings & settings)
-    : rados(RadosAPI::instance())
+RadosCluster::RadosCluster(const RadosSettings & settings, const RadosAPI & rados_)
+    : rados(rados_)
 {
     if (int rc = rados.create2(&cluster, "ceph", settings.client_name.c_str(), 0); rc < 0)
         throw Exception(ErrorCodes::RADOS_ERROR, "Cannot create a RADOS cluster handle for {}: {}", settings.client_name, errnoToString(-rc));
@@ -274,7 +211,7 @@ RadosCluster::RadosCluster(const RadosSettings & settings)
 
         if (int rc = rados.connect(cluster); rc < 0)
             throw Exception(
-                errorCodeFor(rc) == ErrorCodes::SOCKET_TIMEOUT ? ErrorCodes::SOCKET_TIMEOUT : ErrorCodes::RADOS_ERROR,
+                radosErrorCode(rc) == ErrorCodes::SOCKET_TIMEOUT ? ErrorCodes::SOCKET_TIMEOUT : ErrorCodes::RADOS_ERROR,
                 "Cannot connect to the Ceph cluster as {} (configuration '{}', monitors '{}'): {}",
                 settings.client_name, settings.ceph_conf, settings.mon_host, errnoToString(-rc));
     }
@@ -307,6 +244,14 @@ RadosCluster::~RadosCluster()
     rados.shutdown(cluster);
 }
 
+UInt64 RadosCluster::getPoolObjectCount(rados_ioctx_t ioctx) const
+{
+    rados_pool_stat_t usage{};
+    if (int rc = rados.ioctx_pool_stat(ioctx, &usage); rc < 0)
+        throw Exception(radosErrorCode(rc), "Cannot get the usage of a RADOS pool: {}", errnoToString(-rc));
+    return usage.num_objects;
+}
+
 rados_ioctx_t RadosCluster::getIoCtx(const String & pool, const String & nspace)
 {
     std::lock_guard lock(mutex);
@@ -321,7 +266,7 @@ rados_ioctx_t RadosCluster::getIoCtx(const String & pool, const String & nspace)
     {
         ioctxs.erase(it);
         throw Exception(
-            rc == -ENOENT ? ErrorCodes::BAD_ARGUMENTS : errorCodeFor(rc),
+            rc == -ENOENT ? ErrorCodes::BAD_ARGUMENTS : radosErrorCode(rc),
             "Cannot open the RADOS pool {}: {}", pool, errnoToString(-rc));
     }
     /// Set once, before the context is shared: the namespace is state of the context.
@@ -342,7 +287,7 @@ double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) 
     SCOPE_EXIT(if (reply) rados.buffer_free(reply));
     int rc = rados.mon_command(cluster, &command_ptr, 1, nullptr, 0, &reply, &reply_size, nullptr, nullptr);
     if (rc < 0)
-        throw Exception(errorCodeFor(rc), "Cannot get the quota of RADOS pool '{}': {}", pool, errnoToString(-rc));
+        throw Exception(radosErrorCode(rc), "Cannot get the quota of RADOS pool '{}': {}", pool, errnoToString(-rc));
     if (!reply || !reply_size)
         throw Exception(ErrorCodes::RADOS_ERROR, "Ceph returned an empty quota for RADOS pool '{}'", pool);
 
@@ -363,11 +308,11 @@ double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) 
         rados_pool_stat_t usage{};
         rc = rados.ioctx_pool_stat(ioctx, &usage);
         if (rc < 0)
-            throw Exception(errorCodeFor(rc), "Cannot get RADOS pool '{}' usage: {}", pool, errnoToString(-rc));
+            throw Exception(radosErrorCode(rc), "Cannot get RADOS pool '{}' usage: {}", pool, errnoToString(-rc));
         rados_cluster_stat_t capacity{};
         rc = rados.cluster_stat(cluster, &capacity);
         if (rc < 0)
-            throw Exception(errorCodeFor(rc), "Cannot get RADOS cluster capacity: {}", errnoToString(-rc));
+            throw Exception(radosErrorCode(rc), "Cannot get RADOS cluster capacity: {}", errnoToString(-rc));
         if (!capacity.kb)
             throw Exception(ErrorCodes::RADOS_ERROR, "Ceph reports zero cluster capacity");
         byte_ratio = static_cast<double>(usage.num_bytes) / (1024.0 * static_cast<double>(capacity.kb));
@@ -433,7 +378,7 @@ String RadosStripedObjects::generateObjectID()
 
 void RadosStripedObjects::throwError(int code, const String & operation, const String & key) const
 {
-    throw Exception(errorCodeFor(code), "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
+    throw Exception(radosErrorCode(code), "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
 }
 
 void RadosStripedObjects::startRead(
@@ -704,7 +649,7 @@ void RadosStripedObjects::checkLayout(bool read_only) const
         if (read_only)
             return;
 
-        WriteOperation op(rados);
+        RadosWriteOperation op(rados);
         rados.write_op_create(op.get(), LIBRADOS_CREATE_EXCLUSIVE, nullptr);
         rados.write_op_setxattr(op.get(), xattr_stripe, stripe_value.data(), stripe_value.size());
         const int rc = radosRequest(ProfileEvents::RadosWriteRequests, [&]
@@ -770,7 +715,7 @@ bool RadosObjectLister::nextBatch(VectorWithMemoryTracking<RadosListedObject> & 
         const int count = radosRequest(ProfileEvents::RadosListRequests, [&]
             { return rados.object_list(ioctx, current, finish, items.size(), nullptr, 0, items.data(), &current); });
         if (count < 0)
-            throw Exception(errorCodeFor(count), "RADOS listing of {} failed: {}", description, errnoToString(-count));
+            throw Exception(radosErrorCode(count), "RADOS listing of {} failed: {}", description, errnoToString(-count));
         /// The strings of the items belong to librados.
         SCOPE_EXIT(rados.object_list_free(static_cast<size_t>(count), items.data()));
 
