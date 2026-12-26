@@ -635,7 +635,10 @@ code reading; no multi-replica test was written.
 **Tailing.** A node waits for the next entry with an `exists` watch on the exact name of the next expected node
 (`log/entry-<applied + 1>`), not with a child watch on `log/`, which would return the whole child list on every
 commit. After a watch fires, it reads forward until the first missing name. A gap cannot occur, because a group is
-created atomically. The end of a session fires all its watches, so the only event that can be missed is a watch lost by a bug.
+created atomically. It reads several entries with one request, more of them the further it is behind (4 at the tip, up to 512 entries or about 1 MB),
+applies the complete groups before the first missing entry together, and then wakes the inserts that wait for them. So the
+rate of the commits of a table does not depend on the time of one read, and a node that fell behind catches up with few
+requests (protocol section 10.6). The end of a session fires all its watches, so the only event that can be missed is a watch lost by a bug.
 Against that, a node without events reads the `Stat` of the nodes it watches with one multi-read every
 `shared_catalog.watch_fallback_interval_ms` (60 s by default, jittered), and reads the log again only if one of them changed.
 
@@ -1899,6 +1902,16 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
+
+- **`CatalogLogTailer` reads several log entries with one request** (section 5.4; protocol section 10.6), instead of two requests for every
+  group, and applies the complete groups under one lock, with one notification. One table got about 160 inserts per second over all nodes; now 720 with 32 clients, and
+  a node applies 10,000 entries in less than 0.1 s instead of 2.5 s (`design/scmt-hot-paths/README.md`, section "Reading the catalog log ahead").
+- **An idle table and a single insert cost no more requests**: the window has 4 entries at the tip, which covers an insert into one partition.
+- **The semantics are unchanged**: groups are applied whole and in order, nothing after a missing entry is used, a gap leads to the same checks in the same session, and
+  the only watch on the log is on the next entry. The new property K14 of the protocol says what a multi-read guarantees and that tailing needs less.
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
 ### Commit records (follow-up of `P1.16`, 2026-12-26)
 

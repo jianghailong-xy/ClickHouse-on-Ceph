@@ -139,8 +139,78 @@ Where the thread that writes and commits a part spends its time, in ms per inser
 | Blobs, `syncWorkingSet`, other | 1.6 (3%) | 1.7 (8%) | 2.0 (1%) | 1.5 (1%) |
 
 - **With one client**, the insert is a chain of four round trips of 4 to 5 ms: intent, journal, manifest, commit.
-- **With 16 and more clients, the log tailer of the table limits the rate**, before the change too: an insert returns when the tailer of its node has applied its log entry, and the tailer applies one entry after another, with two sequential reads from Keeper for each: the header, then the parts. Of the samples of its thread, 96% wait for these two reads (`profile_insert.sh` with `TAILER_PERIOD_NS`: [`insert_tailer_c32_tailer.txt`](results/2026-12-26-workstation-journal/after/insert_tailer_c32_tailer.txt)). At 6 to 7 ms per entry, one table gets about 150 inserts/s, however fast its objects are written. That is why the batching doubles the rate with 1 to 4 clients, but adds only 10–22% with 16 and 32. Reading several entries with one request would raise this limit; it is not a part of this change.
+- **With 16 and more clients, the log tailer of the table limits the rate**, before the change too: an insert returns when the tailer of its node has applied its log entry, and the tailer applies one entry after another, with two sequential reads from Keeper for each: the header, then the parts. Of the samples of its thread, 96% wait for these two reads (`profile_insert.sh` with `TAILER_PERIOD_NS`: [`insert_tailer_c32_tailer.txt`](results/2026-12-26-workstation-journal/after/insert_tailer_c32_tailer.txt)). At 6 to 7 ms per entry, one table gets about 150 inserts/s, however fast its objects are written. That is why the batching doubles the rate with 1 to 4 clients, but adds only 10–22% with 16 and 32. Reading several entries with one request raises this limit: see [the next section](#log-read-ahead).
 - **A wide part** gains at every number of clients (9 to 19 times the rate), because its 306 sequential writes to the journal were slower than the tailer.
+
+## Reading the catalog log ahead {#log-read-ahead}
+
+The profile above led to the next change: `CatalogLogTailer` reads a window of log entries with one multi-read, applies all complete groups in it under one
+lock, and wakes the waiting inserts once (protocol, section 10.6). The window has 4 entries at the tip, and doubles up to 512 entries or
+about 1 MB while the applier is behind.
+
+Host as above. Before is commit `c9a3d0d723b0`, after is `55a2acc172cf`, with the same build options (`env.txt`). Three rounds, in which the two binaries alternate, with
+2 repetitions each, so 6 per row (job `bgj_68d1bba79df8`): median (min–max). With 16 and 32 clients a repetition has 800 inserts, and not 400 as
+in the sections above, because 400 now take only half a second. Raw rows, with the number of the round: [`before`](results/2026-12-26-workstation-tailer/before),
+[`after`](results/2026-12-26-workstation-tailer/after).
+
+### Inserts {#log-read-ahead-inserts}
+
+| Nodes | Engine | Clients | Inserts/s before | Inserts/s after | p50 ms before | p50 ms after | p99 ms before | p99 ms after |
+|---:|---|---:|---|---|---|---|---:|---:|
+| 1 | `SharedCatalogMergeTree` | 1 | 41.7 (4.3–46.7) | 46.2 (39.1–50.0) | 22 (19–193) | 19 (17–22) | 39 | 32 |
+| 1 | `SharedCatalogMergeTree` | 4 | 102.0 (91.7–111.9) | 131.1 (120.0–137.8) | 34 (31–39) | 26 (25–28) | 56 | 42 |
+| 1 | `SharedCatalogMergeTree` | 16 | 158.7 (146.8–176.1) | 401.5 (84.6–427.7) | 98 (89–107) | 35 (32–191) | 146 | 61 |
+| 1 | `SharedCatalogMergeTree` | 32 | 159.5 (139.3–172.4) | 726.0 (154.2–798.1) | 188 (176–203) | 38 (34–172) | 280 | 62 |
+| 2 | `SharedCatalogMergeTree` | 1 | 40.4 (21.4–48.4) | 40.8 (13.7–48.1) | 22 (18–24) | 22 (18–29) | 38 | 59 |
+| 2 | `SharedCatalogMergeTree` | 4 | 109.9 (91.4–118.1) | 125.7 (117.7–130.9) | 30 (28–32) | 26 (25–29) | 60 | 44 |
+| 2 | `SharedCatalogMergeTree` | 16 | 173.5 (141.2–175.3) | 426.1 (408.6–457.6) | 58 (49–119) | 31 (29–32) | 205 | 60 |
+| 2 | `SharedCatalogMergeTree` | 32 | 162.5 (150.3–182.7) | 719.0 (668.3–798.4) | 62 (43–80) | 36 (31–39) | 468 | 62 |
+| 1 | `ReplicatedMergeTree` | 1 | 79.7 (26.8–87.9) | 91.2 (82.2–98.5) | 10 (10–13) | 9 (9–10) | 22 | 15 |
+| 1 | `ReplicatedMergeTree` | 4 | 295.3 (217.4–312.0) | 278.1 (256.2–305.3) | 10 (9–11) | 10 (9–11) | 30 | 28 |
+| 1 | `ReplicatedMergeTree` | 16 | 1054.2 (195.7–1190.3) | 1162.1 (1090.8–1172.9) | 11 (9–70) | 10 (9–11) | 30 | 29 |
+| 1 | `ReplicatedMergeTree` | 32 | 1870.5 (271.9–1915.7) | 1835.5 (1785.4–1907.2) | 10 (10–102) | 10 (10–10) | 26 | 26 |
+| 2 | `ReplicatedMergeTree` | 1 | 85.3 (76.9–92.8) | 85.0 (79.3–93.8) | 10 (9–11) | 10 (9–10) | 18 | 18 |
+| 2 | `ReplicatedMergeTree` | 4 | 266.0 (81.1–301.0) | 285.9 (256.9–294.1) | 11 (9–40) | 10 (9–11) | 31 | 29 |
+| 2 | `ReplicatedMergeTree` | 16 | 1141.6 (1000.3–1215.5) | 1125.4 (968.0–1165.0) | 10 (9–12) | 10 (9–12) | 23 | 30 |
+| 2 | `ReplicatedMergeTree` | 32 | 1736.5 (1620.0–1766.2) | 1634.6 (1470.7–1805.0) | 11 (10–12) | 12 (10–13) | 28 | 32 |
+
+- **With 32 clients the rate is 4.4 to 4.6 times the rate before, on one node and on two**, and with 16 clients 2.5 times. The inserts of all nodes go through one log, so
+  the limit of about 160 inserts/s was one of the table, not of a node.
+- **With one client the difference is within the noise**: the insert is a chain of round trips to Keeper and the storage, and the wait for the log applier was a small part of it.
+- **The minima are stalls of the disk of this shared host**, which hit both binaries and `ReplicatedMergeTree`: in the repetition with 154 inserts/s (after, one
+  node, 32 clients) the `fsync` calls of an insert took 42 ms (median) instead of 8 to 17 ms. No row was left out.
+
+### Catching up {#log-read-ahead-catch-up}
+
+Node 1 writes 5,000 parts with 5,000 inserts and truncates the table; then node 2, which had detached the table, attaches it. `ATTACH` returns after the
+log is applied: 10,002 entries in 5,002 groups. The table has no parts to load.
+
+| | Before | After |
+|---|---|---|
+| `ATTACH TABLE` | 2,542 ms (2,311–2,733) | 68 ms (57–75) |
+| The same query with an empty log | 39 ms (28–47) | 36 ms (32–47) |
+| Requests to Keeper of the query | 10,026 | 49 |
+
+This Keeper is on the same host and idle. The time before is that of 10,000 sequential reads, so the latency of a real network is added about 10,000 times before the change, and about 50 times after it.
+
+### What limits the rate now {#insert-limit-after-read-ahead}
+
+As in the section above: ms per insert of the thread that writes and commits a part, `Real` profiler with a period of 20 ms.
+
+| Step | 32 clients before | 32 clients after |
+|---|---:|---:|
+| `CatalogLogTailer::waitForPosition` | **164.7 (85%)** | 7.7 (20%) |
+| Keeper `multi` of `M-INSERT` | 5.4 (3%) | 7.3 (19%) |
+| Keeper `multi` of `M-INTENT` | 6.5 (3%) | 6.4 (17%) |
+| Manifest | 4.5 (2%) | 5.1 (13%) |
+| Journal | 5.6 (3%) | 4.7 (12%) |
+| Blobs, `syncWorkingSet`, the commit record, other | 6.2 (3%) | 7.2 (19%) |
+
+- **No single step limits the rate any more.** An insert is a chain of round trips of 5 to 8 ms, to Keeper and to the storage, and 32 clients that wait about 40 ms
+  for each insert cannot make more than about 800 inserts/s. The rate with more clients was not measured.
+- **What is left of the wait** is the cycle of the applier. Of the samples of its thread, 59% are in the `exists` and `get` requests that set the watches and check
+  `T/snapshot`, `T/dropped` and `T/log`, one after another, 21% in the multi-read of the entries, and 20% wait for work ([`insert_tailer_c32_tailer.txt`](results/2026-12-26-workstation-tailer/after/insert_tailer_c32_tailer.txt)).
+  Sending these checks together would shorten the cycle, by at most the 20% that the inserts still wait.
 
 ## GC and orphan-scan throughput {#gc-orphan}
 
@@ -218,7 +288,7 @@ bash design/scmt-hot-paths/scripts/run_benchmarks.sh all
 python3 design/scmt-hot-paths/scripts/summarize.py design/scmt-hot-paths/results/2026-12-26-workstation
 ```
 
-Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment.
+Individual phases: `env`, `perf`, `insert`, `insert_wide`, `catchup`, `gc`, `orphan`. `INSERT_NODES`, `INSERT_ENGINES`, `INSERT_CONCURRENCY`, `INSERT_ITERATIONS` and `REPS` select what `insert` runs. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment.
 
 ## Gaps {#gaps}
 
