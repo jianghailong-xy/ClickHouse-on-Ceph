@@ -1,0 +1,29 @@
+-- MATERIALIZE PROJECTION writes a blobset that has only the projection
+C1+ -0 C1+
+0	334	166833
+1	333	166167
+2	333	166500
+-- a mutation of another column: the new part refers to that blobset for the projection alone, and GC keeps it
+C1+ -0 C1+ C1+
+0	334	166833
+1	333	166167
+2	333	166500
+-- a mutation of a column of the projection writes it again: GC deletes the blobset
+C1+ -0 -0 C1+ C1+
+1	334	166833
+2	333	166167
+3	333	166500
+-- a merge of the projections, and the same merge with a rebuild of the projection from several blocks
+1	334	166833
+2	333	166167
+3	333	166500
+5	1200000	721199400000
+-0 -0 -0 -0 -0 -0 -0 C1+
+objects of the blocks stay in the blobset: 1
+-- GC deletes them with the blobset of the part
+-0 -0 -0 -0 -0 -0 -0 -0 C1+
+objects of a merge without a rebuild: 1
+1	334	166833
+2	333	166167
+3	333	166500
+5	1200000	721199400000
