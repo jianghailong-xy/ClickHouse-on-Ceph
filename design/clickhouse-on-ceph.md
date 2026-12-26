@@ -869,9 +869,12 @@ after a restart without tables.
      catches a restore point taken after the last GC round, when the generations are equal, until new commits overtake
      that position; after that the missing tombstones show it). If any check fails, Keeper was restored from an older state or
      replaced: **all** deletion (steps 1–4) stops until an operator decides. Data written after the Keeper restore point
-     is then recoverable from the object storage. One case is left: a blobset that was `writing` at the restore point and
-     was committed after it. If the restore point is also later than the last round, GC takes it for a failed attempt and
-     deletes it in step 3 (open item in section 13).
+     is then recoverable from the object storage.
+   - **Commit records.** A blobset that was `writing` at a restore point later than the last round, and that was committed after it, has a node
+     again, which looks like a failed attempt. So a statement that adds data writes the object `commits/<blobset>` to the meta store after its commit applied
+     and before it is acknowledged, and step 3 looks for it before it deletes an `abandoned` blobset. If it exists, Keeper was restored: the latch
+     is set, and nothing is deleted. Step 2 deletes the record with the journal. Merges need no record: their sources are in the restored catalog, and
+     step 1 collects only parts that were removed before the round began (protocol section 8.11).
 
 **Safety argument, in one place.**
 
@@ -885,7 +888,8 @@ after a restart without tables.
   the manifests in it alive.
 - Time-based parameters (`old_parts_lifetime`, `orphan_grace`, `blobset_owner_timeout`,
   `session_loss_query_grace`) only bound how long garbage lives or protect against operational accidents; none is
-  needed for safety in the protocol model.
+  needed for safety in the protocol model. One assumption about time exists: Keeper cannot be restored within 1 s (commit
+  records, protocol section 8.11).
 - A blob missing on read nevertheless raises a retryable exception, never marks a part broken.
 
 **Sharing scope.** Blobsets live in one Keeper cluster (`/clickhouse/scmt/blobsets/`). A server
@@ -1361,7 +1365,7 @@ table's disk: the RADOS layout for `rados` (`P1R.14`), otherwise the plain one, 
 
 | Operation | Used for | RADOS (meta pool) | S3 / MinIO | `local_blob_storage` |
 |-----------|----------|-------------------|------------|----------------------|
-| `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists, tombstones | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
+| `putIfAbsent(key, bytes)` | snapshot objects, plain manifests, orphan candidate lists, tombstones, commit records | `rados_write_op_create` exclusive + `write_full` | `PutObject` with `If-None-Match: *` (already used by the Iceberg writer in this tree) | file created with `O_EXCL`, then `fsync` |
 | `get`, `getRange`, `remove` | all; `remove` by GC only | read / remove | `GetObject` / `DeleteObject` | file read / unlink |
 | `listKeys(directory)`, `listPage` (resumable pages, optionally with the time of the last change), `removeDirectory` | snapshot objects of one table, candidate lists, tombstones, the orphan scan; by GC only | an index per table for its snapshots, otherwise PG slices of the pool filtered by prefix (below) | `ListObjectsV2` with the prefix | list the directory recursively |
 | `mapCreate(key, entries, payload)` | omap manifests, snapshot partitions | exclusive create + `omap_set2` + payload | not used (plain manifest instead) | not used |
@@ -1896,6 +1900,27 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Commit records (follow-up of `P1.16`, 2026-12-26)
+
+- **Decision of the owner: protect commits that were in flight at the restore point of a Keeper backup automatically.** The options and the measured
+  cost are in the protocol specification, section 14: about 0 ms of about 22 ms (MinIO) and 96 ms (Ceph RGW) of the smallest insert.
+- **New: the commit record** `commits/<blobset>` in the meta store (section 5.6; protocol section 8.11). `INSERT`, lightweight `UPDATE`,
+  `ATTACH` / `REPLACE PARTITION FROM` and `RESTORE` write it after the commit applied and before the acknowledgement. Before GC deletes an `abandoned`
+  blobset, it looks for the record; if there is one, Keeper was restored, and GC sets the latch with the reason `lost_commit`.
+- **A writer that survives the restore does not acknowledge**: if the commit and the record took more than 1 s, it reads the blobset again.
+- **A deduplicated insert writes the record of the insert that it repeats**, whose writer may have failed before it did.
+- **GC collects only parts that were removed before the round began.** Otherwise a restore to a point inside the round could undo a merge
+  whose sources the round had deleted, and the generation would not show it. This adds a check. With `old_parts_lifetime` above 0 it changes nothing.
+- **Failure of the write**: the statement ends with an unknown outcome (`UNKNOWN_STATUS_OF_INSERT`, `UNKNOWN_STATUS_OF_TRANSACTION`), as when the
+  node cannot apply its own commit. A repetition of the insert is deduplicated.
+- **Not kept**: commits that were never acknowledged. The runbook rule (`P6.3`: the latch before a restored Keeper serves requests) stays as a
+  second protection.
+- **Model**: `restore_b_open` passes, with `restore_b_open_orphan`, `_dedup`, `_merge`, `_update` and `commit_record`; five mutants fail. It also found
+  a gap that is older than this change and loses no rows (`restore_b_stale_horizon`; protocol section 14).
+- **Verification**: `test_shared_catalog_keeper_restore::test_insert_in_flight_at_the_restore_point`, `06377_scmt_commit_record`, gtests
+  `CatalogCommitRecord`. New failpoints `scmt_commit_record_before_write` and `scmt_commit_record_write_error`.
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was weakened.**
+
 ### Changes in the batching of the blobset journal (follow-up of `P1.27`, 2026-12-26)
 
 - **The keys of new objects are recorded in blocks** (section 5.6, "Journal"): `BlobsetJournal` wrote one record per blob and one for the
@@ -2041,7 +2066,7 @@ Status and evidence of each: plan section 7, "Decision record".
   operator set the latch first. GC now writes a tombstone before it removes the node of a blobset or of a purged table, and the
   scan deletes only what has one. A forgotten blobset sets the latch. The cost is one small object per ended blobset; a commit
   pays nothing. Model: `restore_b` and `restore_b_idle` pass without the runbook rule.
-- **Open, for the owner.** A blobset that was `writing` at such a restore point and was committed after it (`restore_b_open`). Keeper and
+- **Open, for the owner** (decided and closed on 2026-12-26, see "Commit records" above). A blobset that was `writing` at such a restore point and was committed after it (`restore_b_open`). Keeper and
   the meta store look as after a failed attempt. A defence is a durable object per commit, written before the commit
   is acknowledged. The runbook (`P6.3`) must set the latch before a restored Keeper serves requests.
 - **`orphan_fraction_min_count`.** The fraction latch applies only above this number of candidates.
@@ -3814,8 +3839,7 @@ Gaps found while writing the project plan:
   block in a way that `2 · seq` and `2P + 1` break (`design/max-block-number-audit.md`).
 - Found while writing the protocol specification (its section 14): Keeper's `int32` `cversion` wraps on busy parents
   (`P0.6`); a Keeper restored to a point inside the last GC round (closed by `P1.16` with tombstones, except for a blobset
-  that was `writing` at the restore point and was committed after it: that needs one more durable object per commit, a
-  decision for the owner; until then the runbook latch of `P6.3`); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
+  that was `writing` at the restore point and was committed after it: closed by the commit records, section 5.6); whether operation pins need to hold the log back (answered by `P0.3`: they do not; the
   rule stays as written until a decision to simplify it); the size of the final commit of a large
   `REPLACE PARTITION FROM` (`P0.9`); backups and restores of partitions with patch parts (`P5.5`: they stay refused).
 

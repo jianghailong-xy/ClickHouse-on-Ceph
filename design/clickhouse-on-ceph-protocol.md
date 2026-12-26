@@ -581,6 +581,8 @@ the restore commit and of in-place backups checks.
   before it touches the operation's references. So no commit of an operation applies after its abandonment.
 - **I-TS.** If the node of a blobset that existed is gone, the meta store has a tombstone of the blobset (section 8.7),
   unless Keeper was restored to an older state or replaced, or the tombstone expired (section 8.9).
+- **I-CR.** After a restore of Keeper, GC deletes no object that acknowledged data needs. Without a restore, no `abandoned` blobset has a commit
+  record (section 8.11).
 - **I-GC.** Every `multi` of the GC leader, except `M-GC-LATCH` and `M-GC-GENERATION` (which check what they can),
   includes `GC-FENCE`.
 
@@ -605,7 +607,7 @@ Operations:
 5. `GROUP(ADD_PARTS {blobset: b}; u_1, ..., u_k)`.
 
 Result: part `u_i` gets the block number `2 · seq` of its part node, from `path_created`. The group end is the
-insert's position, returned to the client (`scmt_min_catalog_version`, design §5.10).
+insert's position, returned to the client (`scmt_min_catalog_version`, design §5.10). Before that, the writer records the commit (section 8.11).
 
 On failure:
 
@@ -614,7 +616,7 @@ On failure:
 - 2, `ZNODEEXISTS`: a duplicate. Call `sync`, read which of the commit's hashes exist, and drop from the commit every
   part whose hashes all exist; for an asynchronous insert, filter out the duplicated sub-inserts and rewrite the part
   into `b`, which is still `writing`. Retry with the rest, with the same blobset `b`. If nothing remains,
-  `M-ABANDON-OWN(b)` and report the block as deduplicated, as today. Never move the rest to a new blobset while `b`
+  `M-ABANDON-OWN(b)` and report the block as deduplicated, as today, after the commit records of the duplicates (section 8.11). Never move the rest to a new blobset while `b`
   is `writing` (section 3.5): the deduplication node is the one check that does not only grow, and a lost copy of the
   first `multi` could apply later and bring the dropped rows back.
 - 3, `ZBADVERSION`: a layout-changing `ALTER` committed after the basis. Definitive; retryable exception to the
@@ -1054,8 +1056,8 @@ moves neither `gc_horizon` nor `truncated_below`, so it can only delay a collect
 1. `check R/leaders/gc/<c>`.
 2. `create R/gc/latch {reason, details}`.
 
-It is written by a failed regression check, by a scan with too many candidates, and by a scan that finds a blobset that
-Keeper forgot (section 8.9). The round ends with it.
+It is written by a failed regression check, by a scan with too many candidates, by a scan that finds a blobset that
+Keeper forgot (section 8.9), and by step 3 when it finds the commit record of an `abandoned` blobset (section 8.11). The round ends with it.
 
 `ZNODEEXISTS`: already latched. Only an operator removes the latch (`remove R/gc/latch`). While it exists, every
 `GC-FENCE` fails, so no deletion-enabling write of GC succeeds, including those of a round in progress (section 13).
@@ -1082,7 +1084,8 @@ The `mtime` in the response is the round's Keeper time, compared with the `mtime
 
 Candidates: parts removed from the catalog (section 3.1), from GC's applied state or a snapshot's pending-removal list,
 whose removal position `r` is at or before `H` (`r ≤ H`, I-H2), and whose removing group is older than
-`old_parts_lifetime` in Keeper time (hygiene). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
+`old_parts_lifetime` in Keeper time (hygiene) and older than `M-GC-GENERATION` of the round (safety, section 8.11: the `czxid` of the group's header
+is not above the `mzxid` of that write; a header that was truncated is older). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
 after `sync`; any value it holds is safe (I-H1).
 
 "Removed below `H`" in design §5.9 means exactly this: removed by a group that ends at or before `H`. The strict
@@ -1124,7 +1127,7 @@ deleted while referenced (K8, R1).
 On failure: 3, `ZNOTEMPTY`: still referenced; not a candidate any more. 2, `ZBADVERSION`: an earlier attempt applied
 (the state is `deleting`); continue below.
 
-Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal. Then it writes the
+Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal and the commit record `commits/<b>` (section 8.11). Then it writes the
 **tombstone** of `b` to the meta store: a durable record that GC ended this blobset, which a restore of Keeper does not
 undo (`tombstones/<root>/blobsets/<b>`). Only then:
 
@@ -1151,7 +1154,8 @@ Deleting an object twice, or after a zombie leader did, or one that the journal 
 Every round, GC lists `R/nodes/*/attempts/*`. For each entry `b` it reads `R/blobsets/<b>`:
 
 - `writing` and the owner is dead (section 8.4): `M-GC-ABANDON`, then as `abandoned`;
-- `abandoned`: delete the objects listed in the journal, the journal, then `M-GC-REMOVE-BLOBSET`;
+- `abandoned`: look for the commit record `commits/<b>` first; if it exists, Keeper was restored to a point before the commit of `b`: `M-GC-LATCH`
+  (section 8.11). Otherwise delete the objects listed in the journal, the journal, then `M-GC-REMOVE-BLOBSET`;
 - `committed`, `deleting`, or no node: the listing and the read are not one snapshot, so a commit or a removal may
   have happened in between. GC reads the entry again after `sync`; if it no longer exists, there is nothing to do. Only
   an entry that still exists next to such a blobset is a violation (`COMMIT-BLOBSET` removes the entry in the same
@@ -1207,6 +1211,48 @@ removes them, through `R/gc/released/<id>` (sections 9.5–9.7), and GC removes 
 is still referenced or deleted completely (`M-GC-RELEASED`). So a crash of the GC leader never leaves an unreferenced
 `committed` or a `deleting` blobset that no later round looks at. An optional, infrequent full listing of `R/blobsets`
 that looks for `committed` blobsets with an empty `refs`, and for `deleting` ones, is a backstop against bugs.
+
+### 8.11 Commit records
+
+A restore of Keeper to a point at which a blobset `b` was `writing` undoes the commit of `b`, and leaves a blobset that looks like a
+failed attempt. The **commit record** `commits/<b>` in the meta store, which a restore does not undo, tells them apart.
+
+**The writer.** A statement that a user waits for and that adds data (`M-INSERT`, `M-PATCH`, `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`,
+`M-ATTACH-COPY`, `M-RESTORE-ATTACH`) does the following between its commit and its acknowledgement:
+
+1. The commit is known to have applied: its answer, or the resolution of section 3.6.
+2. `putIfAbsent(commits/<b>)`. If it fails, the statement ends with an exception that says that the outcome is unknown.
+3. Confirmation: `sync`, then read `R/blobsets/<b>`. `committed` and `deleting` are as expected. Anything else (`writing`, `abandoned`, or no
+   node) means that Keeper was restored since step 1, or that `b` was merged and collected meanwhile, which cannot be told from it: the outcome is
+   unknown. Without this step, GC of the restored Keeper could look for the record before step 2, and delete the objects after it. The step is left
+   out if less than 1 s passed since before the commit was sent, measured with a clock that also runs while the machine is suspended.
+
+The rule of 1 s is an assumption about time: all Keeper servers cannot be stopped, given an older state, started again, and elect a leader
+within it (the lower bound of the election timeout alone is 1 s by default). It saves two requests to Keeper in every fast commit.
+
+The record is never written before the commit is known to have applied. Otherwise a writer that dies in between would leave a record of a
+failed attempt, and GC would latch without a restore.
+
+**Duplicates.** A deduplicated insert acknowledges the data of another commit, whose writer may have died between its commit and its record. So for
+every dropped part or sub-insert, `M-INSERT` reads the blobset `b'` from the deduplication node, and `R/blobsets/<b'>`. If `b'` is `committed`, it writes
+and confirms `commits/<b'>` as its own. If `b'` is `deleting` or gone, nothing is needed: its parts were removed before a GC round began (section 8.6), so a
+restore to a point before its commit is older than a `gc_generation` bump, and the regression checks find it.
+
+**GC.** Before the first object of an `abandoned` blobset is deleted (section 8.8), GC looks for `commits/<b>`. If it exists: `M-GC-LATCH` with the reason
+`lost_commit`, and nothing is deleted. For a `deleting` blobset (section 8.7) GC deletes the record together with the journal. The orphan scan lists
+`commits/` like the other objects of blobsets (section 8.9), for records that were written after that.
+
+**Merges and mutations** write no record. After a restore their blobset may be abandoned and deleted, and the restored catalog has the sources. Their
+objects still exist, because a round collects only what was removed before it began (section 8.6), and the next round finds the restore.
+
+**What is not kept**: a commit that was never acknowledged. Its statement ended with an exception or with the death of the client or the server.
+
+Invariant (**I-CR**): after a restore of Keeper, GC deletes no object that acknowledged data needs, unless the operator gave it up
+(`InvAckedKept` in the model). Without a restore, no `abandoned` blobset has a record (`InvLostCommitOnlyAfterRestore`).
+
+Cost: one `PUT` per commit and one small object per blobset with an acknowledged commit; one read per abandoned attempt; one more deletion per
+deleted blobset; one more directory in the orphan scan, which on RADOS is one more walk over the meta pool. Keeper: nothing for a fast commit,
+one read per deduplicated part and per original blobset.
 
 ## 9. Multi-step operations (design §5.7, §5.14)
 
@@ -2310,25 +2356,28 @@ For the model (`P0.2`–`P0.4`):
   that Keeper forgot. Since `P1.16` it deletes only what has a tombstone (section 8.9), so it latches instead: the model
   (`utils/scmt-model`) passes with the restore point inside a GC round and between rounds (`restore_b`, `restore_b_idle`,
   `restore_b_zombie`), and fails without the tombstone (`mut_orphan_no_tombstone`).
-- Open, found by `P1.16`: a blobset that was `writing` at the restore point and that the lost history committed is
+- Found by `P1.16`, answered by its follow-up: a blobset that was `writing` at the restore point and that the lost history committed is
   `writing` again in the restored Keeper. Its owner's self-cleanup, or GC once the owner is dead, abandons it (sections
-  8.3, 8.8) and GC deletes its objects, although the commit was acknowledged. Only a restore point after the last
-  `gc_generation` bump is affected; an older one latches GC in the first round. The model shows it (`restore_b_open`). Nothing in Keeper
-  or the meta store tells such an attempt from one that failed, so a defence needs a durable record of the commit outside Keeper.
+  8.3, 8.8), and GC deleted its objects, although the commit was acknowledged. Only a restore point after the last
+  `gc_generation` bump is affected; an older one latches GC in the first round. Nothing in Keeper
+  or the meta store told such an attempt from one that failed, so a defence needs a durable record of the commit outside Keeper.
   The exposed commits are those between their `M-INTENT` and their commit at the restore point: tens of milliseconds for a small
   `INSERT`, the whole duration for a long one. In every option the restored catalog does not list what was committed after the restore
-  point; the question is only whether its objects stay, so that an operator can recover them.
-  - **Option A, the runbook rule only** (as now): the operator creates `R/gc/latch` in the restored Keeper before it serves requests
+  point; the question was only whether its objects stay, so that an operator can recover them.
+
+  **Decision: option B**, by the owner of the project on 2026-12-26. Section 8.11 specifies it. The model has it (`restore_b_open` and
+  `restore_b_open_*` pass, `mut_record_*` and `mut_collect_same_round` fail). The options were:
+  - **Option A, the runbook rule only**: the operator creates `R/gc/latch` in the restored Keeper before it serves requests
     (`restore_latched_zombie`). It costs nothing. If the operator forgets it, GC deletes the objects of these commits
     after `blobset_owner_timeout` without any sign.
   - **Option B, a commit record**: after its commit applied and before the acknowledgement, the writer creates the object
-    `commits/<root>/<b>` in the meta store. Before GC deletes the objects of an `abandoned` blobset it looks for the record; if there is
+    `commits/<b>` in the meta store. Before GC deletes the objects of an `abandoned` blobset it looks for the record; if there is
     one, Keeper was restored: `M-GC-LATCH`, and nothing is deleted. GC deletes the record together with the objects of a `deleting`
     blobset. An attempt that crashed before the record was not acknowledged, and a record never exists for a failed attempt, so without a restore it never
     latches. The runbook rule stays, as a second protection. Cost: one more PUT per commit and one small object per live blobset,
     one read per abandoned attempt, one more deletion per ended blobset.
   - **Option C, the same record written after the acknowledgement**: no latency at all, but a node that dies in the milliseconds between the two
-    leaves the commit unprotected, so `restore_b_open` still fails. The measurement gives it no advantage over B.
+    leaves the commit unprotected, so `restore_b_open` would still fail. The measurement gives it no advantage over B.
 
   Measured latency of an `INSERT` of one row (`async_insert = 0`) on the benchmark machine, everything on one host
   (2026-12-26, [report](scmt-hot-paths/README.md#commit-record)):
@@ -2343,7 +2392,11 @@ For the model (`P0.2`–`P0.4`):
 
   The PUT overlaps with work that the insert waits for anyway: its node applies the log entry and loads the new part. So the upper bound of
   the cost is the PUT itself (about 1.4 ms for a write of 64 bytes to RADOS without RGW), and it would show if that wait became shorter.
-  **Decision: pending**, asked of the owner of the project on 2026-12-26. Until then the runbook rule below is required for this case.
+- Open, found by the model of the commit records (`restore_b_stale_horizon`): a GC round that is in progress when Keeper is restored to
+  a point inside the same round goes on, because `GC-FENCE` passes, with the horizon that it holds in memory. If the restored `T/gc_horizon` is
+  older, the round deletes the sources of merges above it. No row is lost, because the restored catalog has the merged parts. But a reader
+  or an operation that registers at a position between the two horizons can meet a missing blob, which is a retryable exception (design §5.6).
+  In practice GC loses its Keeper session at the restore, and the round ends.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.
@@ -2407,9 +2460,11 @@ restoring patch parts would need their versions kept in order with the data vers
 
 For `P6.3` (runbook): before restoring Keeper from a backup, stop all GC-eligible nodes, and create `R/gc/latch` in the
 restored Keeper before starting them again. The orphan scan and the regression checks latch GC without this rule
-too, except for the open item above. Before removing the latch, the operator resolves its cause, because the same check latches GC
+too, and the commit records protect acknowledged commits that were in flight at the restore point (section 8.11); the rule stays as a second
+protection, and it also keeps commits that were never acknowledged. Before removing the latch, the operator resolves its cause, because the same check latches GC
 again otherwise: raise `R/gc_generation` above the value in the meta store; for tables whose snapshots are newer than their log, and for
-blobsets that Keeper forgot, recover or delete the objects.
+blobsets that Keeper forgot, recover or delete the objects; for a `lost_commit`, recover the data of the blobset that `details` names, for example
+by a server with the Keeper data from before the restore, or give it up by deleting `commits/<b>`, after which GC deletes the blobset as a failed attempt.
 
 ## 15. Review record
 
@@ -2576,6 +2631,8 @@ Keeper memory per part low (design section 6).
   milliseconds, 20 digits. A list of candidates is the format version, then per object one byte (`'B'` a blob in the object storage of
   the disk, `'M'` an object of the meta store) and its key as a string. The object `orphans/<root>/<scan_id>/done` is written last; without it
   the lists are not used. The value of every entry of `journals/<b>` is `R` (empty before `P1.16`).
+- **Commit records in the meta store** (`P1.16` follow-up, section 8.11): `commits/<b>`, text: the lines `format version: 1` and `root: <R>`. Only the
+  existence counts.
 - **Blobset lists** (`P1.20`): `T/ops/<o>/batches/<k>`, `R/gc/released/<release_id>` and `R/backups/<id>/batches/<k>`:
   format version, a varint count, then the blobset UUIDs. `<k>` is the batch number in decimal; the `release_id` of
   `M-OP-RELEASE` and `M-GC-OP-CLEANUP` is `<o>-<k>`. The containers `T/ops/<o>/batches` have no data.
