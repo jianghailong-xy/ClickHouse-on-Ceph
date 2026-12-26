@@ -101,6 +101,7 @@ function gc_until_states()
         sleep 0.2
     done
     echo "$result"
+    [ "$result" == "$expected" ] || exit 1
 }
 
 # The objects of a blobset, without its manifest and journal.
