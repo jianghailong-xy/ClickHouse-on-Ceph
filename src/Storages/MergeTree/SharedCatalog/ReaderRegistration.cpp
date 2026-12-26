@@ -1651,6 +1651,7 @@ LogTruncationResult truncateCatalogLog(
     Coordination::Stat snapshot_stat;
     auto pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot(), &snapshot_stat));
     result.truncated_below = pointer.truncated_below;
+    result.snapshot_position = pointer.position;
     if (pointer.position <= pointer.truncated_below)
         return result;
 

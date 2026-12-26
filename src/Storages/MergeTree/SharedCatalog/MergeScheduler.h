@@ -30,6 +30,8 @@ struct MergeSchedulerRoundResult
     Strings new_assignments;
     /// The assignments in the queue after the round (the cancelled ones removed, the reassigned ones without an owner).
     QueuedMergeAssignments queue;
+    /// Set if the round found the queue empty and assigned nothing.
+    std::optional<EmptyMergeQueue> empty_queue;
 
     String toString() const;
 };
@@ -66,6 +68,12 @@ struct MergeSchedulerRoundResult
 /// was listed (`needsStateAtTip`), and `M-ASSIGN` fails if the queue got an assignment since the listing: then the round
 /// assigns nothing, and the next one plans again.
 ///
+/// The rounds of a table without assignments send nothing to Keeper: a round that found the queue empty returns
+/// `empty_queue`, and the next one takes it as `known_empty_queue` instead of listing the queue, as long as `MergeQueueWatch`
+/// vouches for it. The selectors still run, because new parts and the time alone (a TTL) can give them work. What they plan
+/// is as safe as after a listing: `M-ASSIGN` fails if the version of the queue moved since. With patch parts, the
+/// state must have reached the tip of the log after the listing, which every later applied state has too.
+///
 /// The selector is the storage's: the existing selectors of `src/Storages/MergeTree/Compaction/` over `PartProperties`
 /// built from the applied state, with `SharedCatalogPartsCollector` and `SharedCatalogMergePredicate`, which forbids
 /// merging parts across a pending mutation version.
@@ -93,7 +101,8 @@ public:
         UInt64 max_merge_attempts = 0,
         const Selector & mutation_selector = {},
         size_t max_mutations_in_queue = 0,
-        const StateAtTip & state_at_tip = {});
+        const StateAtTip & state_at_tip = {},
+        const std::optional<EmptyMergeQueue> & known_empty_queue = {});
 
     /// Why the commit of `assignment` would fail definitively at the applied state `state`, or nullopt if it can still
     /// commit. Requires `state` at or after the assignment's basis.

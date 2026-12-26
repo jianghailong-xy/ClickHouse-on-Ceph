@@ -660,6 +660,9 @@ void MergeSharedCatalogTask::releaseClaimIfUncommitted(const String & reason) no
     if (!merge_entry || !merge_entry->claim || committed.load(std::memory_order_acquire) || abandoned.exchange(true, std::memory_order_acq_rel))
         return;
 
+    /// The commit may have failed because the node does not lead the scheduler any more.
+    storage.recheck_scheduler_election.store(true);
+
     auto component_guard = Coordination::setCurrentComponent("MergeSharedCatalogTask::releaseClaim");
     const auto & claim = *merge_entry->claim;
     String exception = reason;

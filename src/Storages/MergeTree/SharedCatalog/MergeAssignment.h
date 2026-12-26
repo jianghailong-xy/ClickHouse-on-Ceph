@@ -169,6 +169,16 @@ std::optional<UInt64> parseAssignmentSequence(std::string_view name);
 /// not null, receives the data version of `T/merges/queue` as of the listing, which `assignMerges` requires.
 QueuedMergeAssignments listMergeQueue(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, int32_t * queue_version = nullptr);
 
+/// A listing of `T/merges/queue` that found no assignment. It holds until an `M-ASSIGN`, the only write that adds one, which
+/// also moves the version of the node.
+struct EmptyMergeQueue
+{
+    /// The version of the node as of the listing, for `assignMerges`.
+    int32_t version = 0;
+    /// The applied state reached the tip of the log after the listing (`MergeScheduler::needsStateAtTip`).
+    bool applied_to_tip = false;
+};
+
 /// Reads one assignment after `sync`; nullopt if it does not exist.
 std::optional<QueuedMergeAssignment> readMergeAssignment(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, const String & name);
 

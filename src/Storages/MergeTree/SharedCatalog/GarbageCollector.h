@@ -64,6 +64,8 @@ struct GarbageCollectorRoundStats
     bool latched = false;
     UInt64 generation = 0;
     UInt64 tables = 0;
+    /// Of these, the tables that the round left alone, because nothing changed since the last round found nothing to do.
+    UInt64 tables_unchanged = 0;
     UInt64 horizons_advanced = 0;
     UInt64 parts_collected = 0;
     UInt64 blobsets_deleted = 0;
@@ -160,7 +162,12 @@ public:
     ~GarbageCollector();
 
     /// One round. Rounds are serialized. Returns `leader = false` if this process is not the GC leader.
-    GarbageCollectorRoundStats runRound();
+    ///
+    /// `skip_unchanged_tables` (the background rounds): step 4 leaves out a table for which it would do nothing. That is
+    /// known if the last pass over the table left nothing to do (`TableState::nothing_left`), and since then its log got no
+    /// entry, it has no operation and it was not dropped. The regression checks still cover every table in every round. A
+    /// table left out is only not collected, which is always safe; it gets a complete pass now and then all the same.
+    GarbageCollectorRoundStats runRound(bool skip_unchanged_tables = false);
 
     /// The callback of the leader election's predecessor watch (a new election may make this process the leader).
     void setWakeCallback(std::function<void()> callback);
@@ -207,6 +214,9 @@ private:
     void useStorage(Round & round, const BlobsetStorage & storage);
     /// Records the generation of the round in the meta store, once per round.
     void recordGeneration(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store);
+    /// Reads, with one multi-read for many tables, the nodes that tell whether the log of a table still has the last entry
+    /// that GC applied, and whether anything changed since: `Round::tables_with_known_log_end`, `Round::unchanged_tables`.
+    void probeTables(Round & round, const VectorWithMemoryTracking<UUID> & table_uuids);
     /// Whether the log of the table has reached `position`.
     bool keeperKnowsPosition(Round & round, const CatalogTablePaths & paths, UInt64 position);
 
@@ -218,6 +228,8 @@ private:
     void bumpGeneration(Round & round);
     void readClock(Round & round);
 
+    /// Whether the round leaves the table out (`runRound`).
+    bool canSkip(const Round & round, const UUID & table_uuid);
     void collectTable(Round & round, const UUID & table_uuid);
     void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
 
@@ -228,7 +240,8 @@ private:
     /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
     /// older than the last `snapshot_retention`.
     void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, const CatalogState & state);
-    void snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table);
+    /// Returns whether the log is truncated up to the latest snapshot: until the next snapshot there is nothing to truncate.
+    bool snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table);
     /// `M-LOG-DELETE` (protocol section 10.2) of the entries below `truncated_below`, which the pointer announces already.
     void deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below);
     std::vector<std::pair<UInt64, String>> listLogEntries(Round & round, const CatalogTablePaths & paths);

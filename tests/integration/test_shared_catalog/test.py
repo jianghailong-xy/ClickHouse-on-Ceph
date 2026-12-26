@@ -11,7 +11,8 @@
 # P2.10, the merge service (design sections 5.5, 8 and 9.2):
 # - `kill -9` of the scheduler leader, of the other worker, and of both, while they hold claims and inserts go on;
 # - a merge that takes longer than 10 minutes commits although inserts into its partition never stop;
-# - metadata-only and layout-changing `ALTER`s while a merge is in progress.
+# - metadata-only and layout-changing `ALTER`s while a merge is in progress;
+# - a worker without work finds new assignments after its Keeper session expired, and after its watches were lost.
 #
 # What one server can show is in the stateless tests (`06254`, `06255`, `06304`, `06315`).
 
@@ -597,6 +598,36 @@ def test_long_merge_under_inserts(started_cluster):
         worker1.exec_in_container(["rm", "-f", bandwidth_config])
         worker1.restart_clickhouse()
         worker2.query("SYSTEM DISABLE FAILPOINT scmt_merge_executor_idle")
+
+
+def test_lost_watches(started_cluster):
+    # An idle worker sends nothing to Keeper until a watch fires. Two merges: after the session expired, which sets the watches
+    # again, and then in a session whose watches are all lost, where only the fallback check can find the assignment.
+    table = Table("lost_watches", "k UInt64")
+    scheduler = wait_until("a scheduler is elected", table.scheduler)
+    [worker] = [w for w in WORKERS if w is not scheduler]
+    watches = ["scmt_catalog_tailer_drop_watch", "scmt_merge_queue_drop_watch"]
+    # The scheduler assigns the merges and leaves them to the other worker.
+    scheduler.query("SYSTEM ENABLE FAILPOINT scmt_merge_executor_idle")
+    try:
+        for lost in [False, True]:
+            for failpoint in watches if lost else []:
+                worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+            worker.query("SYSTEM RECONNECT ZOOKEEPER")
+            wait_until(
+                "the worker is registered in its new session",
+                lambda: worker.name in table.readers(node1),
+            )
+            for _ in range(10):
+                node1.query(f"INSERT INTO {table.name} SELECT number FROM numbers(10)")
+            wait_until("the worker merges the parts", lambda: table.active_parts() <= 6)
+            assert table.scheduler() is scheduler
+    finally:
+        scheduler.query("SYSTEM DISABLE FAILPOINT scmt_merge_executor_idle")
+        for failpoint in watches:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+    table.check()
+    table.drop()
 
 
 def test_kill_query_nodes(started_cluster):

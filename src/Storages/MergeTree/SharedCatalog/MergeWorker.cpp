@@ -1,6 +1,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Core/UUID.h>
 #include <IO/WriteHelpers.h>
 
@@ -11,6 +12,11 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+}
+
+namespace DB::FailPoints
+{
+    extern const char scmt_merge_queue_drop_watch[];
 }
 
 namespace DB::SharedCatalog
@@ -101,8 +107,9 @@ Int64 MergeWorker::readKeeperClock(ZooKeeperWithFaultInjection & zk, const Strin
     return stat.mtime;
 }
 
-MergeQueueWatch::MergeQueueWatch(std::function<void()> wake)
+MergeQueueWatch::MergeQueueWatch(std::function<void()> wake, UInt64 watch_fallback_ms)
     : hook(std::make_shared<Hook>())
+    , watch_fallback(watch_fallback_ms)
 {
     hook->wake = std::move(wake);
     callback = std::make_shared<Coordination::WatchCallback>(
@@ -110,6 +117,7 @@ MergeQueueWatch::MergeQueueWatch(std::function<void()> wake)
         {
             if (auto locked = weak.lock())
             {
+                locked->changed.store(true);
                 std::lock_guard lock(locked->mutex);
                 if (locked->wake)
                     locked->wake();
@@ -130,7 +138,34 @@ void MergeQueueWatch::stop()
 
 void MergeQueueWatch::arm(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
 {
-    zk.getChildrenWatch(paths.mergeQueue(), nullptr, callback);
+    empty_queue.reset();
+    /// Before the request: a change from here on is either in the listing that follows, or makes it stale.
+    hook->changed.store(false);
+    /// Without a watch (the request failed), an empty listing is not remembered.
+    armed_session.reset();
+    bool drop_watch = false;
+    fiu_do_on(FailPoints::scmt_merge_queue_drop_watch, { drop_watch = true; });
+    if (!drop_watch)
+        zk.getChildrenWatch(paths.mergeQueue(), nullptr, callback);
+    armed_session = zk.getKeeper();
+    watch_fallback.restart();
+}
+
+std::optional<EmptyMergeQueue> MergeQueueWatch::knownEmpty(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
+{
+    if (!empty_queue || hook->changed.load())
+        return std::nullopt;
+    const auto keeper = zk.getKeeper();
+    if (!keeper || keeper->expired() || armed_session.lock() != keeper)
+        return std::nullopt;
+    if (watch_fallback.isDue())
+    {
+        Coordination::Stat stat;
+        if (!zk.exists(paths.mergeQueue(), &stat) || stat.version != empty_queue->version || stat.numChildren != 0)
+            return std::nullopt;
+        watch_fallback.restart();
+    }
+    return empty_queue;
 }
 
 }

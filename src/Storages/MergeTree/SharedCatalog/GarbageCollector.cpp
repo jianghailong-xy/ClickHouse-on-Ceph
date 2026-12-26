@@ -98,13 +98,13 @@ bool isSessionGone(const Coordination::Exception & e, const ZooKeeperWithFaultIn
 String GarbageCollectorRoundStats::toString() const
 {
     return fmt::format(
-        "leader {}, latched {}, generation {}, tables {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
+        "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
         "tables purged {}, orphan scans finished {}, objects scanned {}, orphan candidates {}, orphaned objects deleted {}, "
         "unattributed objects {}, tombstones expired {}, errors {}",
-        leader, latched, generation, tables, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
+        leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
         operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
         logs_truncated, log_entries_deleted, tables_purged, orphans.scans_finished, orphans.objects_scanned, orphans.candidates,
@@ -113,6 +113,7 @@ String GarbageCollectorRoundStats::toString() const
 
 struct GarbageCollector::Round
 {
+    bool skip_unchanged_tables = false;
     ZooKeeperWithFaultInjectionPtr zk;
     Coordination::RequestPtr leader_fence;
     /// `w_gen`: the version of `R/gc_generation` written by this round's `M-GC-GENERATION`.
@@ -131,6 +132,10 @@ struct GarbageCollector::Round
     SetWithMemoryTracking<String> recorded_generation;
     /// The tables whose storage could not be checked.
     SetWithMemoryTracking<UUID> skipped_tables;
+    /// `probeTables`: `T/dropped` does not exist and `T/log` has the last entry that GC applied.
+    SetWithMemoryTracking<UUID> tables_with_known_log_end;
+    /// `probeTables`: of those, the tables whose log has no further entry and which have no operation.
+    SetWithMemoryTracking<UUID> unchanged_tables;
 };
 
 struct GarbageCollector::TableState
@@ -140,7 +145,21 @@ struct GarbageCollector::TableState
     SetWithMemoryTracking<String> cleared_dedup;
     /// This collector deleted the log entries below this position. An entry that an earlier leader left is deleted too.
     UInt64 log_deleted_below = 0;
+    /// The last pass over the table left nothing to do: `gc_horizon` is at the end of the log as applied, every removed part
+    /// is collected, and the log is truncated up to the latest snapshot. Only a new log entry, an operation or a drop
+    /// gives GC work again.
+    bool nothing_left = false;
+    /// Background rounds that may leave the table out before its next complete pass.
+    UInt64 rounds_to_skip = 0;
 };
+
+namespace
+{
+
+/// A table without changes gets a complete pass after this many background rounds, plus or minus a half.
+constexpr UInt64 ROUNDS_BETWEEN_COMPLETE_PASSES = 40;
+
+}
 
 GarbageCollector::GarbageCollector(
     String root_,
@@ -420,7 +439,11 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
         verified_stores.clear();
         verified_tables.clear();
         first_generation = round.previous_generation;
+        for (auto & [_, table] : tables)
+            table->nothing_left = false;
     }
+
+    probeTables(round, table_uuids);
 
     for (const auto & table_uuid : table_uuids)
     {
@@ -429,6 +452,10 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
         {
             const auto storage = tableStorage(round, paths, table_uuid);
             useStorage(round, storage);
+
+            /// The checks below, already answered: the table is not being purged, and Keeper knows the position.
+            if (verified_tables.contains(table_uuid) && round.tables_with_known_log_end.contains(table_uuid))
+                continue;
 
             /// A purge removes the log before the snapshots (protocol section 11.4).
             String dropped;
@@ -463,11 +490,66 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
     }
 }
 
-GarbageCollectorRoundStats GarbageCollector::runRound()
+void GarbageCollector::probeTables(Round & round, const VectorWithMemoryTracking<UUID> & table_uuids)
+{
+    struct Probe
+    {
+        UUID table_uuid;
+        CatalogTablePaths paths;
+        UInt64 position;
+        UInt64 next_sequence;
+    };
+    VectorWithMemoryTracking<Probe> probes;
+    for (const auto & table_uuid : table_uuids)
+    {
+        const auto it = tables.find(table_uuid);
+        if (it == tables.end())
+            continue;
+        if (const auto position = it->second->tailer->appliedPosition())
+            probes.push_back({table_uuid, CatalogTablePaths(CatalogPaths::tablePath(root, table_uuid)), *position, it->second->tailer->nextExpectedSequence()});
+    }
+
+    constexpr size_t nodes_per_table = 4;
+    constexpr size_t batch = 250;
+    for (size_t begin = 0; begin < probes.size(); begin += batch)
+    {
+        if (stop_requested.load())
+            throw Exception(ErrorCodes::ABORTED, "The GC round stops before the regression checks: this catalog node shuts down");
+        const size_t end = std::min(probes.size(), begin + batch);
+        std::vector<String> node_paths;
+        node_paths.reserve((end - begin) * nodes_per_table);
+        for (size_t i = begin; i < end; ++i)
+        {
+            node_paths.push_back(probes[i].paths.dropped());
+            node_paths.push_back(probes[i].paths.logEntry(probes[i].position));
+            node_paths.push_back(probes[i].paths.logEntry(probes[i].next_sequence));
+            node_paths.push_back(probes[i].paths.ops());
+        }
+
+        auto responses = round.zk->exists(node_paths);
+        for (size_t i = 0; i < node_paths.size(); ++i)
+            if (responses[i].error != Coordination::Error::ZOK && responses[i].error != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(responses[i].error, node_paths[i]);
+
+        for (size_t i = begin; i < end; ++i)
+        {
+            const size_t first = (i - begin) * nodes_per_table;
+            const auto exists = [&](size_t node) { return responses[first + node].error == Coordination::Error::ZOK; };
+            if (exists(0) || !exists(1))
+                continue;
+            round.tables_with_known_log_end.insert(probes[i].table_uuid);
+            if (!exists(2) && exists(3) && responses[first + 3].stat.numChildren == 0)
+                round.unchanged_tables.insert(probes[i].table_uuid);
+        }
+    }
+}
+
+GarbageCollectorRoundStats GarbageCollector::runRound(bool skip_unchanged_tables)
 {
     std::lock_guard round_lock(round_mutex);
 
     Round round;
+    round.skip_unchanged_tables = skip_unchanged_tables;
     round.zk = get_zookeeper();
     if (!election.refresh(*round.zk))
         return round.stats;
@@ -540,6 +622,11 @@ void GarbageCollector::runLedRound(Round & round)
         ++round.stats.tables;
         if (round.skipped_tables.contains(table_uuid))
             continue;
+        if (canSkip(round, table_uuid))
+        {
+            ++round.stats.tables_unchanged;
+            continue;
+        }
         try
         {
             collectTable(round, table_uuid);
@@ -558,6 +645,20 @@ void GarbageCollector::runLedRound(Round & round)
     collectBackups(round);
     collectReleased(round);
     scanForOrphans(round);
+}
+
+bool GarbageCollector::canSkip(const Round & round, const UUID & table_uuid)
+{
+    if (!round.skip_unchanged_tables || !round.unchanged_tables.contains(table_uuid))
+        return false;
+    /// It changes when a snapshot is due, which the last pass could not know.
+    bool snapshot_every_commit = false;
+    fiu_do_on(FailPoints::scmt_gc_snapshot_every_commit, { snapshot_every_commit = true; });
+    auto & table = *tables.at(table_uuid);
+    if (!table.nothing_left || table.rounds_to_skip == 0 || snapshot_every_commit)
+        return false;
+    --table.rounds_to_skip;
+    return true;
 }
 
 void GarbageCollector::scanForOrphans(Round & round)
@@ -686,6 +787,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         created->tailer = std::make_unique<CatalogLogTailer>(paths, getter, std::move(initial_state));
         table = std::move(created);
     }
+    table->nothing_left = false;
 
     /// Before the horizon: an operation abandoned now no longer pins in this round (protocol section 9.6).
     collectOperations(round, paths, /*purge=*/ false);
@@ -740,7 +842,11 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     collectRemovedParts(round, table_uuid, *table, collect_below);
 
     /// After the collection, so that the pending-removal list of the snapshot is short.
-    snapshotAndTruncate(round, table_uuid, *table);
+    const bool log_truncated = snapshotAndTruncate(round, table_uuid, *table);
+
+    /// An operation that exists already is found by the probe of the next round.
+    table->nothing_left = log_truncated && collect_below == tailer.appliedPosition() && tailer.pendingRemovals().empty();
+    table->rounds_to_skip = ROUNDS_BETWEEN_COMPLETE_PASSES / 2 + thread_local_rng() % (ROUNDS_BETWEEN_COMPLETE_PASSES + 1);
 }
 
 CatalogState GarbageCollector::loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid)
@@ -823,7 +929,7 @@ void GarbageCollector::publishSnapshot(
     round.stats.snapshot_objects_deleted += removeOldCatalogSnapshots(*store, table_uuid, pointer, settings.snapshot_retention);
 }
 
-void GarbageCollector::snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table)
+bool GarbageCollector::snapshotAndTruncate(Round & round, const UUID & table_uuid, TableState & table)
 {
     const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
     auto & zk = *round.zk;
@@ -878,6 +984,7 @@ void GarbageCollector::snapshotAndTruncate(Round & round, const UUID & table_uui
     }
     /// `truncated_below` never moves back, so what the pointer had before a conflict or an unknown outcome is still announced.
     deleteTruncatedEntries(round, paths, table, truncation.truncated_below);
+    return truncation.truncated_below >= truncation.snapshot_position;
 }
 
 void GarbageCollector::deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below)

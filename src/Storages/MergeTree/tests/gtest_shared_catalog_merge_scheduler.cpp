@@ -1460,6 +1460,212 @@ TEST(SharedCatalogMergeWorker, QueueWatch)
     EXPECT_EQ(wakes, 2u);
 }
 
+/// The empty queue is remembered until its watch fires, the session changes, or the check against a lost watch finds a change.
+TEST(SharedCatalogMergeWorker, QueueWatchRemembersAnEmptyQueue)
+{
+    SchedulerEnv env;
+    auto [raw_session, control] = env.harness.newSession();
+    ZooKeeperWithFaultInjection session(raw_session);
+    const auto list = [&](MergeQueueWatch & watch)
+    {
+        watch.arm(session, env.paths);
+        int32_t version = -1;
+        EXPECT_TRUE(listMergeQueue(session, env.paths, &version).empty());
+        watch.listedEmpty({.version = version, .applied_to_tip = false});
+        return version;
+    };
+    const auto change_queue = [&]
+    {
+        const String name = env.harness.writer_zk->create(env.paths.mergeQueue() + "/assign-", "", zkutil::CreateMode::PersistentSequential);
+        env.harness.writer_zk->set(env.paths.mergeQueue(), "");
+        env.harness.writer_zk->remove(name);
+    };
+
+    MergeQueueWatch watch({}, /*watch_fallback_ms=*/ 0);
+    EXPECT_FALSE(watch.knownEmpty(session, env.paths).has_value());
+    const int32_t version = list(watch);
+    const size_t requests = control->requestCount();
+    for (size_t i = 0; i < 3; ++i)
+    {
+        const auto known = watch.knownEmpty(session, env.paths);
+        ASSERT_TRUE(known.has_value());
+        EXPECT_EQ(known->version, version);
+    }
+    EXPECT_EQ(control->requestCount(), requests);
+
+    /// An assignment that came and went: the version of the queue moved.
+    change_queue();
+    EXPECT_FALSE(watch.knownEmpty(session, env.paths).has_value());
+    EXPECT_GT(list(watch), version);
+    EXPECT_TRUE(watch.knownEmpty(session, env.paths).has_value());
+
+    /// A failure of the round.
+    watch.invalidate();
+    EXPECT_FALSE(watch.knownEmpty(session, env.paths).has_value());
+
+    /// Another session has no watch.
+    list(watch);
+    EXPECT_FALSE(watch.knownEmpty(*env.zk(), env.paths).has_value());
+
+    /// A lost watch: found by the check, which reads one node.
+    MergeQueueWatch checked({}, /*watch_fallback_ms=*/ 1);
+    control->setDropWatches(true);
+    list(checked);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const size_t before_check = control->requestCount();
+    EXPECT_TRUE(checked.knownEmpty(session, env.paths).has_value());
+    EXPECT_EQ(control->requestCount(), before_check + 1);
+    change_queue();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_FALSE(checked.knownEmpty(session, env.paths).has_value());
+
+    /// The session is gone.
+    control->setDropWatches(false);
+    list(watch);
+    control->expireSession();
+    EXPECT_FALSE(watch.knownEmpty(session, env.paths).has_value());
+}
+
+/// `refreshIfChanged` sends nothing while the watches on the own candidate and on the predecessor are silent.
+TEST(SharedCatalogMergeScheduler, ElectionWithoutChanges)
+{
+    SchedulerEnv env;
+    env.election->resign(*env.leader_zk);
+    const String dir = env.paths.root + "/leaders/scheduler";
+    NodeRegistry other_registry(env.root, "sched-node-2", "proc-2", "host", "query");
+    other_registry.start(env.getter());
+
+    auto [first_raw, first_control] = env.harness.newSession();
+    auto [second_raw, second_control] = env.harness.newSession();
+    ZooKeeperWithFaultInjection first_zk(first_raw);
+    ZooKeeperWithFaultInjection second_zk(second_raw);
+    CatalogLeaderElection first(dir, env.registry->owner(), env.log, /*watch_fallback_ms=*/ 0);
+    CatalogLeaderElection second(dir, other_registry.owner(), env.log, /*watch_fallback_ms=*/ 0);
+    size_t second_wakes = 0;
+    second.setWakeCallback([&] { ++second_wakes; });
+
+    EXPECT_TRUE(first.refreshIfChanged(first_zk));
+    EXPECT_FALSE(second.refreshIfChanged(second_zk));
+    const size_t first_requests = first_control->requestCount();
+    const size_t second_requests = second_control->requestCount();
+    for (size_t i = 0; i < 3; ++i)
+    {
+        EXPECT_TRUE(first.refreshIfChanged(first_zk));
+        EXPECT_FALSE(second.refreshIfChanged(second_zk));
+    }
+    EXPECT_EQ(first_control->requestCount(), first_requests);
+    EXPECT_EQ(second_control->requestCount(), second_requests);
+
+    /// After a failed fence.
+    first.invalidate();
+    EXPECT_TRUE(first.refreshIfChanged(first_zk));
+    EXPECT_GT(first_control->requestCount(), first_requests);
+
+    /// The candidate of the leader is removed: the leader notices it, and the next candidate leads.
+    env.harness.writer_zk->remove(*first.candidatePath());
+    EXPECT_FALSE(first.refreshIfChanged(first_zk));
+    EXPECT_GE(second_wakes, 1u);
+    EXPECT_TRUE(second.refreshIfChanged(second_zk));
+
+    /// The session of the leader expires: with a new session it needs a new candidate, which is behind the other one.
+    const String old_candidate = *second.candidatePath();
+    second_control->expireSession();
+    env.harness.writer_zk->remove(old_candidate);
+    EXPECT_TRUE(first.refreshIfChanged(first_zk));
+    ZooKeeperWithFaultInjection new_zk(env.harness.newSession().first);
+    EXPECT_FALSE(second.refreshIfChanged(new_zk));
+    EXPECT_NE(*second.candidatePath(), old_candidate);
+
+    first.resign(first_zk);
+    EXPECT_TRUE(second.refreshIfChanged(new_zk));
+    second.resign(new_zk);
+
+    /// Lost watches, on the own candidate and on the predecessor: the check finds that the nodes are gone.
+    CatalogLeaderElection checked_first(dir, env.registry->owner(), env.log, /*watch_fallback_ms=*/ 1);
+    CatalogLeaderElection checked_second(dir, other_registry.owner(), env.log, /*watch_fallback_ms=*/ 1);
+    first_control->setDropWatches(true);
+    auto [lossy_raw, lossy_control] = env.harness.newSession();
+    ZooKeeperWithFaultInjection lossy_zk(lossy_raw);
+    lossy_control->setDropWatches(true);
+    EXPECT_TRUE(checked_first.refreshIfChanged(first_zk));
+    EXPECT_FALSE(checked_second.refreshIfChanged(lossy_zk));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const size_t before_check = lossy_control->requestCount();
+    EXPECT_FALSE(checked_second.refreshIfChanged(lossy_zk));
+    EXPECT_EQ(lossy_control->requestCount(), before_check + 1);
+    env.harness.writer_zk->remove(*checked_first.candidatePath());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_FALSE(checked_first.refreshIfChanged(first_zk));
+    EXPECT_TRUE(checked_second.refreshIfChanged(lossy_zk));
+
+    /// A session that lost its watches expires, so nothing announces it: the candidate of the old session counts no more.
+    const String lost_candidate = *checked_second.candidatePath();
+    lossy_control->expireSession();
+    ZooKeeperWithFaultInjection next_zk(env.harness.newSession().first);
+    checked_second.refreshIfChanged(next_zk);
+    ASSERT_TRUE(checked_second.candidatePath().has_value());
+    EXPECT_NE(*checked_second.candidatePath(), lost_candidate);
+}
+
+/// Rounds of a table without assignments do not read the queue, and an `M-ASSIGN` over an outdated empty queue fails.
+TEST(SharedCatalogMergeScheduler, RoundsOverAKnownEmptyQueue)
+{
+    SchedulerEnv env;
+    auto [raw_session, control] = env.harness.newSession();
+    ZooKeeperWithFaultInjection session(raw_session);
+    size_t refreshes = 0;
+    const auto run = [&](const std::optional<EmptyMergeQueue> & known)
+    {
+        EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        return env.scheduler.runRound(
+            session, env.tailer->stateSnapshot(), env.election->fence(), SchedulerEnv::allPartsOfOnePartition(), 10, 4,
+            std::numeric_limits<Int64>::max(), 0, {}, 0, [&] { ++refreshes; return env.tailer->stateSnapshot(); }, known);
+    };
+
+    const auto empty = run({}).empty_queue;
+    ASSERT_TRUE(empty.has_value());
+    size_t requests = control->requestCount();
+    EXPECT_EQ(run(empty).empty_queue->version, empty->version);
+    EXPECT_EQ(control->requestCount(), requests);
+
+    /// New parts are planned without a listing; then the queue is not empty any more.
+    env.insertPart("a1", "1");
+    env.insertPart("a2", "1");
+    const auto assigned = run(empty);
+    EXPECT_EQ(assigned.assigned, 1u);
+    EXPECT_FALSE(assigned.empty_queue.has_value());
+
+    /// The queue changed since: `M-ASSIGN` fails on its version, and nothing says that the queue is empty.
+    env.insertPart("b1", "2");
+    env.insertPart("b2", "2");
+    const auto outdated = run(empty);
+    EXPECT_EQ(outdated.assigned, 0u);
+    EXPECT_FALSE(outdated.empty_queue.has_value());
+    EXPECT_EQ(env.queue().size(), 1u);
+    EXPECT_FALSE(run({}).empty_queue.has_value());
+    for (const auto & queued : env.queue())
+    {
+        const auto claim = env.claim(*env.registry, queued);
+        ASSERT_TRUE(claim.has_value());
+        env.commitClaim(*claim, env.election->candidatePath());
+    }
+
+    /// With patch parts the state must have reached the tip after the listing.
+    const auto without_tip = run({}).empty_queue;
+    ASSERT_TRUE(without_tip.has_value());
+    EXPECT_FALSE(without_tip->applied_to_tip);
+    EXPECT_EQ(refreshes, 0u);
+    env.patchNow("x", "1");
+    const auto with_tip = run(without_tip).empty_queue;
+    EXPECT_EQ(refreshes, 1u);
+    ASSERT_TRUE(with_tip.has_value());
+    EXPECT_TRUE(with_tip->applied_to_tip);
+    requests = control->requestCount();
+    EXPECT_TRUE(run(with_tip).empty_queue.has_value());
+    EXPECT_EQ(refreshes, 1u);
+    EXPECT_EQ(control->requestCount(), requests);
+}
+
 /// The pending mutation versions in the merge predicate (design section 8.2): parts on different sides of a pending
 /// mutation version are not merged, and a mutation scoped to another partition does not matter.
 TEST(SharedCatalogMergeScheduler, PredicateForPendingMutationVersions)

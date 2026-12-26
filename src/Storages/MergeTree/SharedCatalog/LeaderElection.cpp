@@ -89,12 +89,24 @@ LeaderCandidateRecord LeaderCandidateRecord::parse(std::string_view data)
     return result;
 }
 
-CatalogLeaderElection::CatalogLeaderElection(String candidates_dir_, NodeOwner owner_, LoggerPtr log_)
+CatalogLeaderElection::CatalogLeaderElection(String candidates_dir_, NodeOwner owner_, LoggerPtr log_, UInt64 watch_fallback_ms)
     : candidates_dir(std::move(candidates_dir_))
     , owner(std::move(owner_))
     , log(std::move(log_))
+    , watch_fallback(watch_fallback_ms)
     , wake_hook(std::make_shared<WakeHook>())
 {
+    watch_callback = std::make_shared<Coordination::WatchCallback>(
+        [weak = std::weak_ptr<WakeHook>(wake_hook)](const Coordination::WatchResponse &)
+        {
+            if (auto locked = weak.lock())
+            {
+                locked->changed.store(true);
+                std::lock_guard hook_lock(locked->mutex);
+                if (locked->callback)
+                    locked->callback();
+            }
+        });
 }
 
 CatalogLeaderElection::~CatalogLeaderElection()
@@ -147,6 +159,13 @@ void CatalogLeaderElection::reset()
     candidate.reset();
     candidate_session.reset();
     leader = false;
+    settled = false;
+}
+
+void CatalogLeaderElection::invalidate()
+{
+    std::lock_guard lock(mutex);
+    settled = false;
 }
 
 std::optional<String> CatalogLeaderElection::adoptOwnCandidate(ZooKeeperWithFaultInjection & zk, const std::optional<String> & keep)
@@ -221,6 +240,51 @@ String CatalogLeaderElection::createCandidate(ZooKeeperWithFaultInjection & zk)
 
 bool CatalogLeaderElection::refresh(ZooKeeperWithFaultInjection & zk)
 {
+    return refreshImpl(zk, /*watch_own_candidate=*/ false);
+}
+
+bool CatalogLeaderElection::refreshIfChanged(ZooKeeperWithFaultInjection & zk)
+{
+    if (isSettled(zk))
+        return isLeader();
+    return refreshImpl(zk, /*watch_own_candidate=*/ true);
+}
+
+bool CatalogLeaderElection::isSettled(ZooKeeperWithFaultInjection & zk)
+{
+    std::vector<String> node_paths;
+    {
+        std::lock_guard lock(mutex);
+        if (!settled || !candidate || wake_hook->changed.load() || !isCurrentSession(zk.getKeeper()))
+            return false;
+        if (!watch_fallback.isDue())
+            return true;
+        node_paths.push_back(*candidate);
+        if (!predecessor_path.empty())
+            node_paths.push_back(predecessor_path);
+    }
+
+    auto responses = zk.exists(node_paths);
+    for (size_t i = 0; i < node_paths.size(); ++i)
+    {
+        if (responses[i].error == Coordination::Error::ZNONODE)
+        {
+            LOG_DEBUG(log, "The leader candidate {} is gone and no watch fired in time, electing again", node_paths[i]);
+            return false;
+        }
+        if (responses[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(responses[i].error, node_paths[i]);
+    }
+    std::lock_guard lock(mutex);
+    watch_fallback.restart();
+    return true;
+}
+
+bool CatalogLeaderElection::refreshImpl(ZooKeeperWithFaultInjection & zk, bool watch_own_candidate)
+{
+    /// Before any request: a watch that fires from here on makes the result of this refresh stale.
+    wake_hook->changed.store(false);
+
     const auto keeper = zk.getKeeper();
     std::optional<String> current;
     {
@@ -233,11 +297,12 @@ bool CatalogLeaderElection::refresh(ZooKeeperWithFaultInjection & zk)
             candidate_session.reset();
         }
         leader = false;
+        settled = false;
         current = candidate;
     }
 
     /// The candidate may have been removed (an operator, or a resignation): elect again with a new one.
-    if (current && !zk.exists(*current))
+    if (current && !(watch_own_candidate ? zk.existsWatch(*current, nullptr, watch_callback) : zk.exists(*current)))
     {
         LOG_INFO(log, "Leader candidate {} no longer exists", *current);
         current.reset();
@@ -247,6 +312,9 @@ bool CatalogLeaderElection::refresh(ZooKeeperWithFaultInjection & zk)
     {
         current = createCandidate(zk);
         LOG_INFO(log, "Created leader candidate {}", *current);
+        /// If it is gone already, the listing below does not find it.
+        if (watch_own_candidate)
+            zk.existsWatch(*current, nullptr, watch_callback);
     }
 
     /// Removes the candidates of this process other than `current` (a lost `create` that applied late).
@@ -291,29 +359,30 @@ bool CatalogLeaderElection::refresh(ZooKeeperWithFaultInjection & zk)
     if (!own_found)
         return false;
 
+    const auto settle = [&]
+    {
+        std::lock_guard lock(mutex);
+        settled = watch_own_candidate;
+        predecessor_path = predecessor ? predecessor->second : String{};
+        watch_fallback.restart();
+    };
+
     if (predecessor)
     {
         /// Watch the predecessor: when it disappears, this candidate may be the lowest.
-        auto hook = std::weak_ptr<WakeHook>(wake_hook);
-        auto callback = std::make_shared<Coordination::WatchCallback>([hook](const Coordination::WatchResponse &)
-        {
-            if (auto locked = hook.lock())
-            {
-                std::lock_guard hook_lock(locked->mutex);
-                if (locked->callback)
-                    locked->callback();
-            }
-        });
-        if (!zk.existsWatch(predecessor->second, nullptr, callback))
+        if (!zk.existsWatch(predecessor->second, nullptr, watch_callback))
         {
             /// Gone between the listing and the watch: elect again right away.
             std::lock_guard hook_lock(wake_hook->mutex);
             if (wake_hook->callback)
                 wake_hook->callback();
+            return false;
         }
+        settle();
         return false;
     }
 
+    settle();
     /// The design's adversary "a leader paused right after it saw itself lowest" (fault-injection plan section 3.5).
     FailPointInjection::pauseFailPoint(FailPoints::scmt_leader_paused_after_win);
     return true;
@@ -328,6 +397,7 @@ void CatalogLeaderElection::resign(ZooKeeperWithFaultInjection & zk) noexcept
         candidate.reset();
         candidate_session.reset();
         leader = false;
+        settled = false;
     }
     if (!current)
         return;

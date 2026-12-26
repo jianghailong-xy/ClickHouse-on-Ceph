@@ -540,8 +540,9 @@ private:
     SharedCatalog::MergeExecutionRole mergeExecutionRole() const;
 
     /// Ensures this node participates in `T/leaders/scheduler/` if its role schedules, and returns its
-    /// own candidate path if it is currently the scheduler leader.
-    std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context);
+    /// own candidate path if it is currently the scheduler leader. `only_if_changed` (the background rounds): no request
+    /// while nothing changed (`CatalogLeaderElection::refreshIfChanged`).
+    std::optional<String> ensureSchedulerLeadership(const ContextPtr & query_context, bool only_if_changed = false);
 
     /// The selectors of `src/Storages/MergeTree/Compaction/` over the applied catalog state `state` (work item `P2.2`,
     /// design section 8.2): chooses one merge among the active parts that does not conflict with `usage` (of the assignments
@@ -624,8 +625,12 @@ private:
     MergeQueueLimits getMergeQueueLimits() const;
 
     /// One round of the merge scheduler (`SharedCatalog::MergeScheduler`) in the leader role of `candidate_path`.
+    /// `known_empty_queue`: from `merge_queue_watch`.
     SharedCatalog::MergeSchedulerRoundResult runSchedulerRound(
-        const String & candidate_path, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
+        const String & candidate_path,
+        const StorageMetadataPtr & metadata_snapshot,
+        const ContextPtr & query_context,
+        const std::optional<SharedCatalog::EmptyMergeQueue> & known_empty_queue);
 
     /// The worker (work items `P2.2`, `P2.3`): claims the assignment `queued` (`M-CLAIM`) and prepares its merge. A
     /// non-empty `candidate_path` is the local executor's leader role, whose commit carries `SCHED-FENCE`; a worker of the
@@ -770,8 +775,10 @@ private:
     std::unique_ptr<SharedCatalog::CatalogLeaderElection> scheduler_election;
     /// The merge scheduler of the table (work item `P2.2`); used while this node is the scheduler leader.
     std::unique_ptr<SharedCatalog::MergeScheduler> merge_scheduler;
-    /// Wakes the worker of the merge service when the queue changes (work item `P2.3`); guarded by
-    /// `scheduler_election_mutex`, stopped by the deactivation.
+    /// A commit in the scheduler role failed, or may have: the next background round does a complete election refresh.
+    std::atomic<bool> recheck_scheduler_election{false};
+    /// Wakes the worker of the merge service when the queue changes (work item `P2.3`), and tells the background rounds
+    /// that the queue is still empty; guarded by `scheduler_election_mutex`, stopped by the deactivation.
     std::unique_ptr<SharedCatalog::MergeQueueWatch> merge_queue_watch;
 
     mutable std::mutex currently_merging_mutex;

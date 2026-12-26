@@ -514,6 +514,84 @@ TYPED_TEST(CatalogSnapshotGc, PublishesAndTruncatesOnceTheLogGrew)
     EXPECT_TRUE(env.startedNode().sharedStateEquals(env.reference));
 }
 
+/// Background rounds leave out a table for which they would do nothing. Whatever gives GC work ends that at once.
+TYPED_TEST(CatalogSnapshotGc, BackgroundRoundsSkipUnchangedTables)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 100);
+    const auto round = [&] { return env.gc->runRound(/*skip_unchanged_tables=*/ true); };
+    const auto part = env.add("p1");
+    EXPECT_EQ(round().tables_unchanged, 0u);
+
+    const size_t requests = env.harness.writer_control->requestCount();
+    auto stats = round();
+    const size_t skipped_round = env.harness.writer_control->requestCount() - requests;
+    EXPECT_EQ(stats.tables, 1u);
+    EXPECT_EQ(stats.tables_unchanged, 1u);
+    EXPECT_EQ(stats.errors, 0u);
+    /// `SYSTEM SCMT GC` leaves nothing out.
+    const size_t before_complete = env.harness.writer_control->requestCount();
+    EXPECT_EQ(env.gcRound().tables_unchanged, 0u);
+    EXPECT_LT(skipped_round + 8, env.harness.writer_control->requestCount() - before_complete);
+    EXPECT_EQ(round().tables_unchanged, 1u);
+
+    /// A removed part that a query still uses, and then does not.
+    const UInt64 removal = env.dropPart(part);
+    env.setReader(/*applied=*/ removal, /*pinned=*/ removal - 1);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        stats = round();
+        EXPECT_EQ(stats.tables_unchanged, 0u);
+        EXPECT_EQ(stats.parts_collected, 0u);
+    }
+    env.setReader(/*applied=*/ removal, /*pinned=*/ removal);
+    EXPECT_EQ(round().parts_collected, 1u);
+    EXPECT_FALSE(env.blobExists(part.manifest_blobset));
+    EXPECT_EQ(round().tables_unchanged, 1u);
+
+    /// An operation, until its record is gone.
+    auto op = env.pin(/*applied=*/ removal);
+    EXPECT_EQ(round().tables_unchanged, 0u);
+    op->abandon("test");
+    for (size_t i = 0; i < 3 && !env.children(env.paths.ops()).empty(); ++i)
+        EXPECT_EQ(round().tables_unchanged, 0u);
+    EXPECT_TRUE(env.children(env.paths.ops()).empty());
+    round();
+    EXPECT_EQ(round().tables_unchanged, 1u);
+
+    /// Now and then a complete pass, all the same.
+    size_t skipped = 0;
+    while (skipped < 1000 && round().tables_unchanged == 1)
+        ++skipped;
+    EXPECT_LT(skipped, 1000u);
+    EXPECT_EQ(round().tables_unchanged, 1u);
+
+    /// Another process led GC in between: everything is checked anew.
+    env.gc->resign();
+    EXPECT_TRUE(env.other_gc->runRound().leader);
+    env.other_gc->resign();
+    EXPECT_EQ(round().tables_unchanged, 0u);
+    EXPECT_EQ(round().tables_unchanged, 1u);
+
+    env.drop();
+    stats = round();
+    EXPECT_EQ(stats.tables_unchanged, 0u);
+    EXPECT_EQ(stats.tables_purged, 1u);
+}
+
+/// A table that is left out is still checked against a Keeper restored from an older state, in every round.
+TYPED_TEST(CatalogSnapshotGc, SkippedTablesAreCheckedForARegression)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 100);
+    env.add("p1");
+    env.add("p2");
+    const auto round = [&] { return env.gc->runRound(/*skip_unchanged_tables=*/ true); };
+    round();
+    EXPECT_EQ(round().tables_unchanged, 1u);
+    const auto entries = env.entries();
+    env.zk->remove(env.paths.logEntry(entries.back()));
+    EXPECT_TRUE(round().latched);
+}
+
 TYPED_TEST(CatalogSnapshotGc, ReadersOperationsAndTheLifetimeOfPartsHoldTheLog)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
