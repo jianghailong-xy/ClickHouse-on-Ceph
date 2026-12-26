@@ -2314,9 +2314,36 @@ For the model (`P0.2`–`P0.4`):
   `writing` again in the restored Keeper. Its owner's self-cleanup, or GC once the owner is dead, abandons it (sections
   8.3, 8.8) and GC deletes its objects, although the commit was acknowledged. Only a restore point after the last
   `gc_generation` bump is affected; an older one latches GC in the first round. The model shows it (`restore_b_open`). Nothing in Keeper
-  or the meta store tells such an attempt from one that failed, so a defence needs a durable record of the commit outside Keeper:
-  one more object per commit, written before the commit is acknowledged. Until the owner of the project decides on that cost, the
-  runbook rule below is required for this case.
+  or the meta store tells such an attempt from one that failed, so a defence needs a durable record of the commit outside Keeper.
+  The exposed commits are those between their `M-INTENT` and their commit at the restore point: tens of milliseconds for a small
+  `INSERT`, the whole duration for a long one. In every option the restored catalog does not list what was committed after the restore
+  point; the question is only whether its objects stay, so that an operator can recover them.
+  - **Option A, the runbook rule only** (as now): the operator creates `R/gc/latch` in the restored Keeper before it serves requests
+    (`restore_latched_zombie`). It costs nothing. If the operator forgets it, GC deletes the objects of these commits
+    after `blobset_owner_timeout` without any sign.
+  - **Option B, a commit record**: after its commit applied and before the acknowledgement, the writer creates the object
+    `commits/<root>/<b>` in the meta store. Before GC deletes the objects of an `abandoned` blobset it looks for the record; if there is
+    one, Keeper was restored: `M-GC-LATCH`, and nothing is deleted. GC deletes the record together with the objects of a `deleting`
+    blobset. An attempt that crashed before the record was not acknowledged, and a record never exists for a failed attempt, so without a restore it never
+    latches. The runbook rule stays, as a second protection. Cost: one more PUT per commit and one small object per live blobset,
+    one read per abandoned attempt, one more deletion per ended blobset.
+  - **Option C, the same record written after the acknowledgement**: no latency at all, but a node that dies in the milliseconds between the two
+    leaves the commit unprotected, so `restore_b_open` still fails. The measurement gives it no advantage over B.
+
+  Measured latency of an `INSERT` of one row (`async_insert = 0`) on the benchmark machine, everything on one host
+  (2026-12-26, [report](scmt-hot-paths/README.md#commit-record)):
+
+  | Storage | Clients | p50 without a record, ms | Added by B, ms (quartiles) | The PUT itself, p50 / p99, ms |
+  |---|---:|---:|---|---|
+  | MinIO | 1 | 21.7 | +0.4 (-1.0..+2.0) | 2.5 / 24.5 |
+  | MinIO | 16 | 123.5 | -0.3 (-2.2..+1.0) | 3.8 / 8.2 |
+  | Ceph RGW | 1 | 96.0 | -0.1 (-0.2..+0.1) | 3.8 / 5.9 |
+  | Ceph RGW | 4 | 118.8 | +1.2 (+0.8..+7.0) | 5.0 / 8.6 |
+  | Ceph RGW | 16 | 213.1 | -0.1 (-5.0..+15.3) | 8.9 / 23.2 |
+
+  The PUT overlaps with work that the insert waits for anyway: its node applies the log entry and loads the new part. So the upper bound of
+  the cost is the PUT itself (about 1.4 ms for a write of 64 bytes to RADOS without RGW), and it would show if that wait became shorter.
+  **Decision: pending**, asked of the owner of the project on 2026-12-26. Until then the runbook rule below is required for this case.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.

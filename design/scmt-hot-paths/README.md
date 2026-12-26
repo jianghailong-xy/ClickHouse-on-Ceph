@@ -175,6 +175,42 @@ Verified table purge in Keeper and deletion of all `bench_orph` objects before r
 |---:|---:|---:|---:|---|
 | 100000 | 100012 | 3 | 1996 (1985–2009) | 50,106.2 (49,782.0–50,383.9) |
 
+## A commit record in the meta store {#commit-record}
+
+What an `INSERT` pays if every commit also writes one small object to the meta store before it is acknowledged (option B in section 14 of
+[the protocol specification](../clickhouse-on-ceph-protocol.md)). Measured on 2026-12-26 on the fixed benchmark machine `ch-ceph-bench`
+(`n2-standard-16`, job `bgj_c575c701e002`), commit `d99c89331b06` with [`measurement.patch`](results/2026-12-26-gcp-commit-record/measurement.patch),
+which is not a part of the product: one server with an embedded Keeper, `async_insert = 0`, one row of two columns per insert. MinIO,
+the Ceph cluster (Squid 19.2.3, one OSD, no replication, RGW) and the server are on one host, so there is no network latency.
+
+The record is written with `putIfAbsent` after the `multi` of `M-INSERT` applied, in sequence before the wait for the own log entry
+(`m1`), or in parallel with that wait (`m2`). `m3` writes it in the background after the acknowledgement. In `m0` there is none. One client: 400 inserts per mode in
+one shuffled stream. More clients: 8 short rounds per mode, in random order. "Added" is the median over the rounds of the difference of the medians, with quartiles.
+
+| Storage | Clients | Insert p50 without, ms | p50 with (`m1`), ms | Added, ms (quartiles) | p99 without / with, ms | The PUT itself p50 / p99, ms |
+|---|---:|---:|---:|---|---|---|
+| MinIO | 1 | 21.7 | 21.3 | +0.4 (-1.0..+2.0) | 144 / 152 | 2.5 / 24.5 |
+| MinIO | 4 | 66.5 | 61.5 | -1.2 (-8.7..+6.8) | 83 / 81 | 2.7 / 8.1 |
+| MinIO | 16 | 123.5 | 123.2 | -0.3 (-2.2..+1.0) | 351 / 183 | 3.8 / 8.2 |
+| Ceph RGW | 1 | 96.0 | 95.9 | -0.1 (-0.2..+0.1) | 101 / 99 | 3.8 / 5.9 |
+| Ceph RGW | 4 | 118.8 | 121.3 | +1.2 (+0.8..+7.0) | 148 / 169 | 5.0 / 8.6 |
+| Ceph RGW | 16 | 213.1 | 216.2 | -0.1 (-5.0..+15.3) | 306 / 267 | 8.9 / 23.2 |
+
+- **The added latency is within the noise, although the PUT takes 2.5 to 9 ms.** After its commit an insert waits until its node applied the
+  log entry and loaded the new part. The background thread of the node does this during the PUT, also in `m1`: without the record an
+  insert of one client issued 3.8 read requests for the manifest itself (3 to 5 ms), with it none.
+- **The upper bound is the PUT itself.** It would show if the wait after the commit became shorter than the PUT. A real network and
+  replicated pools make both longer.
+- **`m2` is not better than `m1`** for the same reason, so the simple sequence is enough.
+- **RADOS without RGW**: a write of 64 bytes with `rados bench` took 1.4 ms on average (maximum 15.4 ms). The engine does not run on a `rados` disk yet
+  (`P3.1`), so the insert itself could not be measured there.
+- **Not explained here**: an insert on RGW takes 96 ms with almost no spread, of which its storage requests are about 33 ms. The record does not change it.
+- The same benchmark on the shared workstation (job `bgj_9a0f0d04192d`) gave +0.2 ms (-1.9..+0.9) on MinIO with one client. Its RGW numbers were
+  too noisy to use (with one client, the medians of the rounds were between 0.1 and 0.8 s).
+
+Medians per round: [`rounds.tsv`](results/2026-12-26-gcp-commit-record/rounds.tsv); all modes: [`summary.txt`](results/2026-12-26-gcp-commit-record/summary.txt).
+Scripts: [`commit_record.py`](scripts/commit_record.py), [`commit_record_summary.py`](scripts/commit_record_summary.py).
+
 ## Reproduce {#reproduce}
 
 ```bash
