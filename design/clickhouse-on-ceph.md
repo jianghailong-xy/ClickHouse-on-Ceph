@@ -1488,11 +1488,12 @@ transactions):
   thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
-- **Garbage collection after the `P1.25` follow-up.** The real collector with 16 workers and batches of 16 reached a median of 544.2
-  removed parts per second at 2,000 parts (527.1–648.1), including object, journal, commit-record and tombstone work on local storage.
-  That covers about 495 one-part inserts per second at 1.1 removed parts per insert; the original Keeper-only, one-thread measurement was
-  about 170 parts/s. Even the slowest repetition across all sizes, 360.0 parts/s, covers about 327 inserts/s. Measurements:
-  `design/scmt-hot-paths/README.md`, section "Concurrent GC".
+- **Measured GC limit.** With the default 16 workers and batches of 100, two capped continuation rounds collected 12,000 parts in
+  56,484 ms, a sustained **212.4 parts/s**, or about **193 one-part inserts/s** at 1.1 removed parts per insert. That is above the original
+  155 inserts/s threshold but below the current table's roughly 720 inserts/s with 32 clients and the 1,000 parts/s target. The final
+  profile identifies leader waits for the pool, tombstone finalization and `fsync`, exclusive local removal locks, and metadata reads as the
+  remaining costs. This capacity gap is open. Raw measurements, environment and profile: `design/scmt-hot-paths/README.md`, section
+  "Concurrent GC and its measured limit".
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
@@ -1948,10 +1949,13 @@ Status and evidence of each: plan section 7, "Decision record".
   progress, a `sync` on every worker session, bounded live sessions over many rounds, ordinary and purge round bounds,
   isolation of invalid part records and permanent journal failures, fair rotation, and stopping other workers after a latch.
   Negative controls deliberately break each property and make its assertion fail.
-- **Measured rate and sizing:** with 16 workers and batches of 16, the real collector's median was 544.2 parts/s at 2,000 parts on the
-  `P1.27` host, 8.7 times the previous full-engine median. It is below 1,000 parts/s, but even the slowest of the nine repetitions covers
-  about 327 one-part inserts/s at 1.1 removed parts per insert, above the original 155 inserts/s backlog threshold. Raw measurements and
-  the full table are in `design/scmt-hot-paths/README.md`, section "Concurrent GC"; `design/keeper-capacity/sizing.md` has the sizing result.
+- **Measured limit and open gap:** with the default 16 workers and batches of 100, the two continuation rounds after the first cap
+  collected 12,000 parts in 56,484 ms, a sustained 212.4 parts/s, or about 193 one-part inserts/s at 1.1 removed parts per insert. The
+  original threshold was 155 inserts/s, but one table now reaches about 720 with 32 clients. GC therefore does not keep up with the current
+  insert path. The profile identifies tombstone finalization and `fsync`, exclusive local removal locks and metadata work as the remaining
+  costs. Raw measurements and the full result are in `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit";
+  `design/keeper-capacity/sizing.md` records the same gap.
+
 ### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
 
 - **`CatalogLogTailer` reads several log entries with one request** (section 5.4; protocol section 10.6), instead of two requests for every

@@ -228,19 +228,21 @@ Each repetition drained GC before starting, timed from the first collecting roun
 
 Comparison with `P1.25` and bottleneck: `P1.25` measured ~170 removed parts/s for Keeper-only GC. On the full engine (`26.7–62.4` parts/s here), the bottleneck is **sequential Keeper round trips**, not object deletion (the orphan benchmark deletes 8,427–13,100 objects/s on the same disk). In the coordinator's repeat of this `gc` phase (500 and 1,000 parts, `query_profiler_real_time_period_ns = 10 ms`, 21.9–69.9 parts/s), one round over 1,000 parts issued `8,108` Keeper requests (`3,023` `multi` of which `2,018` write, `2,021` `sync`, `1,018` `exists`, `1,030` `get`, `1,016` `list`, ~8 per part) and `4` `FileSync` calls (`15 ms` total); of ~11,300 wall-clock samples, at least `5,400` (48%) were in `ZooKeeperWithFaultInjection::sync` and `3,900` (35%) in `tryMulti` called from `collectPart` and `deleteUnreferencedBlobset`, with no object-deletion stack among the most frequent. The 2–3× duration variance at the same part count (e.g. `8,045` vs `19,406 ms` for 500 parts) is not explained from the available data.
 
-### Concurrent GC (`P1.25` follow-up, job `bgj_8e7df0f0ceec`)
+### Concurrent GC and its measured limit (`P1.25` follow-up)
 
-The real collector after the concurrency change, at commit `501d90aed961fbdb2678d4cbc09c14e1cdff2409` with project tip `c9a3d0d723b0a2cc4e89731ff6b5ae1a6511a77b` merged. Release build with `clang-23`, `USE_MUSL=OFF`, `ENABLE_THINLTO=0`, `ENABLE_RUST=OFF`. The host and storage are the same as above, with `loadavg_1m` 10.22–13.93 in these rows.
+The final real collector at commit `a335fb68de8a3da5660cf826edf7ae5e4d6e620d`, with project tip `808a510b74d28dae61576311b1d7aec029b060d2` merged. The timing run used the defaults `collection_threads = 16` and `remove_batch = 100`, `max_parts_per_table = 10000`, one blobset per part, and no profiler. The measured path includes fenced Keeper writes, actual object, journal and commit-record removals, and tombstones. All nine repetitions collected every requested part, blobset and 9 objects per part. `loadavg_1m` was 17.14–32.31, so the range also includes heavy contention from other work on this host.
 
-The run used `GC_THREADS=16`, `GC_REMOVE_BATCH=16`, `GC_MAX_PARTS_PER_TABLE=10000`, `GC_INSERT_BATCH=1`, and `GC_PROFILE_PERIOD_NS=10000000`. Every part had its own blobset and 9 objects. The measured path included the fenced Keeper writes, actual object, journal and commit-record removals, and a tombstone per blobset. As in the baseline, every repetition started with a drained GC and the reported rounds include the final empty round. Raw rows and the environment: [`gc_throughput.tsv`](results/2026-12-26-gc-final/gc_throughput.tsv), [`env.txt`](results/2026-12-26-gc-final/env.txt).
+| Parts | Reps | Duration median ms (min–max) | Parts/s median (min–max) | Objects/s median (min–max) | Blobsets per repetition | Objects per repetition |
+|---:|---:|---:|---|---|---:|---:|
+| 500 | 3 | 2232 (1370–2445) | 224.0 (204.5–365.0) | 2016.1 (1840.5–3284.7) | 500 | 4500 |
+| 1000 | 3 | 2900 (2209–8796) | 344.8 (113.7–452.7) | 3103.4 (1023.2–4074.2) | 1000 | 9000 |
+| 2000 | 3 | 23700 (6133–24698) | 84.4 (81.0–326.1) | 759.5 (728.8–2934.9) | 2000 | 18000 |
 
-| Parts | Reps | Rounds | Duration median ms (min–max) | Parts/s median (min–max) | Objects/s median (min–max) | Blobsets per repetition | Objects per repetition |
-|---:|---:|---:|---:|---|---|---:|---:|
-| 500 | 3 | 2 | 1376 (1313–1389) | 363.4 (360.0–380.8) | 3270.3 (3239.7–3427.3) | 500 | 4500 |
-| 1000 | 3 | 2 | 1837 (1715–1855) | 544.4 (539.1–583.1) | 4899.3 (4851.8–5247.8) | 1000 | 9000 |
-| 2000 | 3 | 2 | 3675 (3086–3794) | 544.2 (527.1–648.1) | 4898.0 (4744.3–5832.8) | 2000 | 18000 |
+The background run had three rounds of 10,000, 10,000 and 2,000 parts. Measured from completion of the first capped round, the two continuations collected 12,000 parts in 56,484 ms: **212.4 parts/s**, or about **193 one-part inserts/s** at 1.1 removed parts per insert. The largest completion gap was 51,273 ms and includes actual collection work. Raw rows: [`gc_throughput.tsv`](results/2026-12-26-gc-final-default/gc_throughput.tsv), [`gc_sustained.tsv`](results/2026-12-26-gc-final-default/gc_sustained.tsv), [`gc_sustained_rounds.tsv`](results/2026-12-26-gc-final-default/gc_sustained_rounds.tsv), [`env.txt`](results/2026-12-26-gc-final-default/env.txt).
 
-The measured working rate is about **544 parts/s** at 1,000 and 2,000 parts, **8.7×** the previous full-engine median at 2,000 parts. It is below 1,000 parts/s, but it clears the original requirement with margin: `P1.25` found that one-part inserts produce about 1.1 removed parts, so 155 inserts/s was where one thread stopped keeping up. Even the slowest repetition here, 360.0 parts/s, collects the removals of about 327 one-part inserts/s; the median at 2,000 parts covers about 495. All 9 repetitions collected the requested number of parts, with equal counts of deleted blobsets and 9 deleted objects per part. The independent work is bounded by `collection_threads`, `remove_batch`, and `max_parts_per_table`; all version checks, `GC-FENCE`s, the `refs` container rule, and the horizon checks remain in the measured path.
+**This does not keep up with the current insert path.** One table now reaches about 720 one-part inserts/s with 32 clients, about 790 removed parts/s, and the acceptance target is 1,000 collected parts/s. The measured limit is therefore an open gap, not evidence that GC is fast enough.
+
+A separate global profile of the same final code at 10 ms (`bgj_1928a801889c`) shows where the remaining time goes. It is for diagnosis only: profiling every worker makes collection much slower and its throughput is not used above. The largest sampled costs are the leader waiting for the worker pool (25.39%), tombstone finalization and its `fsync` (13.43% + 11.82%), and the exclusive local object-removal lock (11.37%). Journal listings, metadata reads, other removal locks, and fenced Keeper `sync` / `multi` round trips make up most of the rest. Increasing the pool to 64 workers did not improve the sustained rate and was reverted. Raw stacks: [`gc_profile_stacks.txt`](results/2026-12-26-gc-profile-final-16/gc_profile_stacks.txt).
 
 ### Orphan-scan throughput (`orphan_scan_interval_ms = 1`, job `bgj_0e0909e130bd`)
 
@@ -310,6 +312,7 @@ For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and 
 
 ## Gaps {#gaps}
 
+- **Sustained GC throughput**: the final background measurement is 212.4 removed parts/s, about 193 one-part inserts/s, below the current table's roughly 720 inserts/s and the 1,000 parts/s target. The final profile above identifies local removal, metadata, tombstone and Keeper costs. This capacity gap remains open.
 - **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` currently rejects flushes with multiple sub-inserts per part (`NOT_IMPLEMENTED`, gated on open work item `P1.10`). Only `async_insert = 0` was measured.
 - **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`.
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).
