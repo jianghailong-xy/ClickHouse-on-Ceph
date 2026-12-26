@@ -830,10 +830,10 @@ until shutdown once started, and starts it in the background at startup when `R/
 so GC keeps collecting dropped tables, abandoned attempts, and release records after the last table is dropped and
 after a restart without tables.
 
-Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 16), each with its own Keeper
+Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 64), each with its own Keeper
 session. These sessions belong to the round and close when it ends, including resignation and shutdown; they never belong
 to global-pool threads. The first phase removes the records and references of independent parts in batches of at most
-`shared_catalog.gc.remove_batch` (default 100). The second runs `M-GC-DELETE`, deletes the objects, journals and commit
+`shared_catalog.gc.remove_batch` (default 16). The second runs `M-GC-DELETE`, deletes the objects, journals and commit
 records, and writes the tombstones of the union of their blobsets; the third removes those blobset nodes. Workers join
 between phases, and each batch calls `sync` on the session from which it reads, so K9 covers every worker session. A blobset
 shared by several parts is never deleted concurrently with itself. The steps within one blobset stay in the order above,
@@ -1930,9 +1930,9 @@ Status and evidence of each: plan section 7, "Decision record".
 ### Changes in the `P1.25` follow-up (concurrent garbage collection, 2026-12-26)
 
 - **Independent parts and blobsets are collected concurrently and in batches** (section 5.6):
-  `shared_catalog.gc.collection_threads` defaults to 16. Every batch calls `sync` on its own reading session; the sessions
+  `shared_catalog.gc.collection_threads` defaults to 64. Every batch calls `sync` on its own reading session; the sessions
   belong to the round, are reused by its phases, and close when it ends. GC first removes part records and references in
-  batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the blobsets of those parts and
+  batches of at most `shared_catalog.gc.remove_batch` (default 16), then deduplicates the blobsets of those parts and
   deletes each once with the same bound. Workers join between phases. GC uses the same batched `CatalogLogTailer` as
   inserts. A shared stop flag prevents queued or paused workers from
   deleting after a latch. Ordinary failures are isolated by part or blobset, while round-ending errors stop the whole round.
