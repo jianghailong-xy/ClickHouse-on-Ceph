@@ -1480,7 +1480,11 @@ transactions):
   thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
-- **Limit: garbage collection.** One GC thread collects about 170 removed parts per second, enough for about 155 one-part inserts per second.
+- **Garbage collection after the `P1.25` follow-up.** The real collector with 16 workers and batches of 16 reached a median of 544.2
+  removed parts per second at 2,000 parts (527.1–648.1), including object, journal, commit-record and tombstone work on local storage.
+  That covers about 495 one-part inserts per second at 1.1 removed parts per insert; the original Keeper-only, one-thread measurement was
+  about 170 parts/s. Even the slowest repetition across all sizes, 360.0 parts/s, covers about 327 inserts/s. Measurements:
+  `design/scmt-hot-paths/README.md`, section "Concurrent GC".
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
@@ -1921,7 +1925,7 @@ Status and evidence of each: plan section 7, "Decision record".
   `shared_catalog.gc.collection_threads` defaults to 16, each worker with its own Keeper session. GC first removes part
   records and references in batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the
   blobsets of those parts and deletes each once with the same bound. One `sync` of the catalog root separates part
-  collection, blobset transitions and object deletion, and final blobset-node removal. GC's own applier also reads whole
+  collection, blobset transitions with object, journal and commit-record removal, and final blobset-node removal. GC's own applier also reads whole
   log groups in batches, without changing the production `CatalogLogTailer`. `shared_catalog.gc.max_parts_per_table` defaults to
   10,000 and bounds both an ordinary pass and a purge of one table; the next round resumes the backlog.
 - **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; `M-GC-DELETE` still removes the `refs`
@@ -1930,8 +1934,13 @@ Status and evidence of each: plan section 7, "Decision record".
   were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in
   `GCDelete` / `GCDestroy`; an atomic batch is a sequence of those actions with no interleaving, so it covers the workers
   without a one-collector assumption or a weakened check.
-- The `P1.27` GC harness has `GC_THREADS` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover another blobset completing
+- The `P1.27` GC harness has `GC_THREADS`, `GC_REMOVE_BATCH` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover another blobset completing
   while one worker is paused, and bounded rounds through ordinary collection and table purge.
+- **Measured rate and sizing:** with 16 workers and batches of 16, the real collector's median was 544.2 parts/s at 2,000 parts on the
+  `P1.27` host, 8.7 times the previous full-engine median. It is below 1,000 parts/s, but even the slowest of the nine repetitions covers
+  about 327 one-part inserts/s at 1.1 removed parts per insert, above the original 155 inserts/s backlog threshold. Raw measurements and
+  the full table are in `design/scmt-hot-paths/README.md`, section "Concurrent GC"; `design/keeper-capacity/sizing.md` has the sizing result.
+
 ### Commit records (follow-up of `P1.16`, 2026-12-26)
 
 - **Decision of the owner: protect commits that were in flight at the restore point of a Keeper backup automatically.** The options and the measured

@@ -17,6 +17,7 @@ generator: `utils/keeper-bench/scmt/` (`sizing.py`, `scmt_keeper_bench.cpp`). It
 | Reader updates at 10,000 tables × 50 nodes, every 60 s | 1,667 operations/s, 1.8–2.4% of the capacity: the 10% rule passes. Every 30 s would pass too (3.6–4.9%) |
 | Idle tables | about 0.05 requests/s per table and node, about 25,000/s at 10,000 tables × 50 nodes. One server answered 655,000/s at most. It was 2.6 per table, 1.3 million/s, when this report was written (fixed on 2026-12-26) |
 | Garbage collection by one thread | about **170 removed parts/s**, enough for about 155 one-part inserts/s |
+| Real GC after the follow-up, 16 workers | median **544.2 removed parts/s** at 2,000 parts, enough for about 495 one-part inserts/s; see below |
 
 **Does the 10,000-table, 50-node deployment fit one Keeper cluster?** Yes: its memory, its writes, and since 2026-12-26 also the reads of its
 idle tables, by extrapolation from one server with 500 tables.
@@ -177,9 +178,18 @@ round, 250 tables in one request.
 
 ## Garbage collection
 
-One thread, as the engine has (`collector` scenario): the Keeper steps of a removed part take 5.4 ms at the median. At 100 inserts/s it kept up; at 200 inserts/s
+One thread, as the engine had before the follow-up (`collector` scenario): the Keeper steps of a removed part take 5.4 ms at the median. At 100 inserts/s it kept up; at 200 inserts/s
 (about 220 removed parts/s) it reached 171 parts/s and fell behind. The real GC also deletes the objects and writes tombstones, so its limit is lower.
 With 128 collectors the same Keeper collected over 3,000 parts/s, so Keeper is not the limit. A follow-up task covers it.
+
+The follow-up measured the real collector on the `P1.27` harness on `workstation` at commit `501d90aed961`, with 16 workers, batches of 16,
+one blobset per part, local object storage and embedded Keeper. At 500, 1,000 and 2,000 parts the medians of three repetitions were **363.4,
+544.4 and 544.2 parts/s** respectively. At 2,000 parts the range was 527.1–648.1, and all nine repetitions across the sizes collected every
+part, its blobset and nine objects, including the journal, commit record and tombstone work. This is below 1,000 parts/s but sufficient for
+the backlog bound above: even the slowest repetition, 360.0 parts/s, covers about 327 one-part inserts/s at 1.1 removed parts per insert,
+and the median at 2,000 covers about 495. The earlier full-engine median at 2,000 was 62.4 parts/s. The independent work remains bounded by
+`shared_catalog.gc.collection_threads`, `remove_batch` and `max_parts_per_table`. Raw rows, environment and comparison with the baseline:
+`design/scmt-hot-paths/README.md`, section "Concurrent GC".
 
 An insert costs about 32 write operations over its life: 12 for the insert itself, 14 for the collection of the parts, the rest for merges, truncation and
 deduplication cleanup.
