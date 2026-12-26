@@ -829,8 +829,8 @@ after a restart without tables.
 
 Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 16), each with its own Keeper
 session. The first phase removes the records and references of independent parts in batches of at most
-`shared_catalog.gc.remove_batch` (default 100). The second runs `M-GC-DELETE` and deletes the objects, journals and
-tombstones of the union of their blobsets, and the third removes those blobset nodes. One `sync` of the catalog root
+`shared_catalog.gc.remove_batch` (default 100). The second runs `M-GC-DELETE`, deletes the objects, journals and commit
+records, and writes the tombstones of the union of their blobsets; the third removes those blobset nodes. One `sync` of the catalog root
 separates the phases after their workers joined, so the multi-reads see all worker sessions' earlier writes. A blobset
 shared by several parts is never deleted concurrently with itself. The steps within one blobset stay in the order above,
 and every Keeper `multi` has `GC-FENCE`. A part leaves the pending-removal list only after every one of its
@@ -1925,8 +1925,8 @@ Status and evidence of each: plan section 7, "Decision record".
   log groups in batches, without changing the production `CatalogLogTailer`. `shared_catalog.gc.max_parts_per_table` defaults to
   10,000 and bounds both an ordinary pass and a purge of one table; the next round resumes the backlog.
 - **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; `M-GC-DELETE` still removes the `refs`
-  container with a plain `remove` (R1); the order of the transition, object and journal removals, tombstone, and node
-  removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
+  container with a plain `remove` (R1); the order of the transition, object, journal and commit-record removals, tombstone,
+  and node removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
   were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in
   `GCDelete` / `GCDestroy`; an atomic batch is a sequence of those actions with no interleaving, so it covers the workers
   without a one-collector assumption or a weakened check.

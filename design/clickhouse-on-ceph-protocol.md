@@ -1112,11 +1112,11 @@ Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
 
 **Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 16), each with
 its own Keeper session. Collection has three phases: `M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE`
-and the object and journal removals and tombstones for the union of their blobsets, each once; and
+and the object, journal and commit-record removals and tombstones for the union of their blobsets, each once; and
 `M-GC-REMOVE-BLOBSET` for those blobsets. One `sync` of the catalog root separates these phases after all workers of the
 previous phase joined, so multi-reads see their writes on every worker session. Deduplication matters because several
 parts can share one blobset. For every part, its step 1 precedes step 2 of each of its blobsets; the order of
-`M-GC-DELETE`, the object and journal removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not
+`M-GC-DELETE`, the object, journal and commit-record removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not
 change. Every `multi` still leads with `GC-FENCE`. At most `shared_catalog.gc.max_parts_per_table` parts (default 10,000)
 are selected in one pass over a table, including a purge; the backlog continues in the next round, so one large table does
 not monopolize the round. The model's existential choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every
