@@ -499,6 +499,12 @@ files `columns.txt`, `checksums.txt`, `count.txt`, `partition.dat`, the minmax i
 projections with their own file lists. It does not contain the part name, so a part is named at commit time
 (section 5.4).
 
+**Projections.** The files of a projection, small ones included, are blobs of the same blobset. A mutation that does not change a
+projection lists the source's blobs again, so a part can refer to a blobset for a projection alone. A merge or mutation that
+rebuilds a projection from more than one block (about a million rows each) writes a temporary projection per block and merges them.
+The manifest lists only the result. The objects of the temporary ones stay in the blobset, without a reference, until GC
+deletes the blobset with the part (I-BS2: an object is never deleted from a blobset that is in use).
+
 The manifest is accessed through an interface `IPartManifestStore` with two layouts. Both are covered by one
 manifest conformance test suite that runs against each layout.
 
@@ -1902,6 +1908,21 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Projections (`P5.1`, 2026-12-27)
+
+- **Projections work as on `MergeTree`** in inserts, merges, mutations, lightweight deletes and updates, and the partition operations. The file
+  lists and the temporary projections were there since `P1` and `P2`; `P5.1` tested them (`06378_scmt_projections`,
+  `06379_scmt_projections_gc`, gtests `ManifestWriterTest.TemporaryProjections` and `UnfinishedTemporaryProjection`) and fixed two defects.
+- **Fixed: the name of the disk.** `disk_name` of the system tables of parts and `_disk_name` had the kind of the object storage (`S3`, `Local`).
+- **Fixed: the size of a part whose checksums are not used** (`calculateTotalSizeOnDisk`) did not include its projections.
+- **Accepted: space of temporary projections** (section 5.3). Measured with a part of 10 million rows and 346 MB, 178 MB of them in the projection: after a merge or a
+  mutation that rebuilds the projection, its blobset has 520 MB, one more copy of the projection. A merge of ready projections leaves nothing.
+  Above about 10 million rows the merge has one more level, and so one more copy.
+  Deleting them early would need an exception from I-BS2, which this change does not make.
+- **Allow-list**: of the 19 entries of phase `P5.1`, 5 tests pass and 14 are `non-goal`: they fail on part names (9), transactions (2), incremental
+  refresh (2) and the name of the engine in a text (1). None fails on projections.
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
 ### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
 
