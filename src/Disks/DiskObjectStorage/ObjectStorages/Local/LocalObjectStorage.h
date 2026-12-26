@@ -115,6 +115,8 @@ public:
 
 private:
     void removeObject(const StoredObject & object) const;
+    std::optional<std::filesystem::path> removeObjectUnlocked(const StoredObject & object) const;
+    void removeEmptyParents(const std::filesystem::path & root, const std::filesystem::path & resolved_parent) const;
     void removeObjects(const StoredObjects &  objects) const;
 
     void throwIfReadonly() const;
