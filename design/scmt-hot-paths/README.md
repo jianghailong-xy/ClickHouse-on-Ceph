@@ -232,7 +232,9 @@ bash design/scmt-hot-paths/scripts/run_benchmarks.sh all
 python3 design/scmt-hot-paths/scripts/summarize.py design/scmt-hot-paths/results/2026-12-26-workstation
 ```
 
-Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment. The `gc` phase takes `GC_THREADS` (default 16), `GC_MAX_PARTS_PER_TABLE` (default 10,000), `GC_REMOVE_BATCH` (default 100), and `GC_INSERT_BATCH` (default 500; use 1 for one blobset per part), and records them in every row of `gc_throughput.tsv`. `GC_PROFILE_PERIOD_NS` sets `query_profiler_real_time_period_ns` in the server's default user profile (default 0, disabled; use 10000000 for 10 ms wall-clock sampling).
+Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment. The `gc` phase takes `GC_THREADS` (default 16), `GC_MAX_PARTS_PER_TABLE` (default 10,000), `GC_REMOVE_BATCH` (default 100), and `GC_INSERT_BATCH` (default 500; use 1 for one blobset per part), and records them in every row of `gc_throughput.tsv`. `GC_PROFILE_PERIOD_NS` sets `query_profiler_real_time_period_ns` in the server's default user profile (default 0, disabled; use 10000000 for 10 ms wall-clock sampling) and writes `gc_profile_stacks.txt`.
+
+For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and `GC_SUSTAINED_PARTS` (default 22,000), above twice `GC_MAX_PARTS_PER_TABLE`. This restarts with background rounds enabled and writes every observed round to `gc_sustained_rounds.tsv`. `gc_sustained.tsv` measures from the first capped round's completion through at least two continuation rounds, and fails if a gap reaches the interval or if the parts, blobsets and objects do not match.
 
 ## Gaps {#gaps}
 
