@@ -1243,7 +1243,7 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
                 const auto parent = round.zk->getKeeper();
                 if (!parent->getArgs().hosts.empty())
                 {
-                    session->owned_parent = parent->startNewSession();
+                    session->owned_parent = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(parent->getArgs());
                     session->zk->setKeeper(session->owned_parent);
                 }
             }
