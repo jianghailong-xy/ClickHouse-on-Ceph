@@ -13,10 +13,15 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/06367_scmt_local_catalog.lib
 trap drop_catalog EXIT
 
-# The writes to the journal of the blobset `$1`: on this disk each one is a file.
+# The writes to the journal of the blobset `$1`: on this disk each one is a file. A file `.tmp_*` is a write that is not finished.
 function journal_writes()
 {
-    find "$disk_path" -type f -path "*/journals/$1/*" | wc -l
+    find "$disk_path" -type f -path "*/journals/$1/*" -not -name ".tmp_*" | wc -l
+}
+
+function unfinished_journal_writes()
+{
+    find "$disk_path" -type f -path "*/journals/$1/.tmp_*" | wc -l
 }
 
 # The blobs and manifests of the blobset `$1`.
@@ -101,7 +106,8 @@ ${CLICKHOUSE_BINARY} local --config-file "$node_dir/killed.xml" --path "$node_di
 writer=$!
 for _ in $(seq 1 600); do
     killed=$(comm -13 <(echo "$before") <(list_blobsets))
-    [ -n "$killed" ] && [ "$(journal_writes "$killed")" -gt 0 ] && break
+    # The writer is in the failpoint, or between the end of the write to the journal and the failpoint.
+    [ -n "$killed" ] && [ "$(journal_writes "$killed")" -gt 0 ] && [ "$(unfinished_journal_writes "$killed")" -eq 0 ] && break
     kill -0 "$writer" 2>/dev/null || break
     sleep 0.1
 done
