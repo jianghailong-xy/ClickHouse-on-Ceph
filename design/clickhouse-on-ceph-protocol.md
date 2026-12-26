@@ -1107,6 +1107,16 @@ checks fences). 2 or 3, `ZNONODE`: an earlier attempt of GC applied; re-read and
 
 Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
 
+**Concurrent collection.** One round collects independent parts with at most `shared_catalog.gc.collection_threads` workers
+(default 16). It first finishes `M-GC-COLLECT-PART` for a bounded set of parts, then takes the union of their blobsets and
+runs step 2 for each blobset once, with the same worker bound. This deduplication matters because several parts can share
+one blobset. For every part, its step 1 precedes step 2 of each of its blobsets; the order of `M-GC-DELETE`, the object and
+journal removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not change. Every `multi` still leads
+with `GC-FENCE`. At most `shared_catalog.gc.max_parts_per_table` parts (default 10,000) are selected in one pass over a
+table, including a purge; the backlog continues in the next round, so one large table does not monopolize the round.
+The model's existential choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every interleaving of these
+independent actions: it assumes atomic Keeper writes, never one GC worker or one global order between different parts.
+
 ### 8.7 `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`: step 2, unreferenced blobsets
 
 Candidates: blobsets of collected parts (section 8.6) and blobsets listed in `R/gc/released/*` (released operation
@@ -1202,7 +1212,8 @@ side.
 
 Liveness rules; safety does not depend on them. A part leaves the pending-removal list of the next snapshot only after
 `M-GC-COLLECT-PART` succeeded and, for each of its blobsets, `M-GC-DELETE` failed with `ZNOTEMPTY` or the blobset was
-deleted completely (`M-GC-REMOVE-BLOBSET`). References released by an owner are handed to GC in the same `multi` that
+deleted completely (`M-GC-REMOVE-BLOBSET`). When the two phases run concurrently, an error for one blobset keeps every
+part collected in this pass that names it on the list; a shared blobset is still attempted only once. References released by an owner are handed to GC in the same `multi` that
 removes them, through `R/gc/released/<id>` (sections 9.5–9.7), and GC removes that record only once each of its blobsets
 is still referenced or deleted completely (`M-GC-RELEASED`). So a crash of the GC leader never leaves an unreferenced
 `committed` or a `deleting` blobset that no later round looks at. An optional, infrequent full listing of `R/blobsets`

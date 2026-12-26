@@ -11,6 +11,7 @@
 #include <Common/Logger.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 
@@ -48,6 +49,10 @@ struct GarbageCollectorSettings
     size_t remove_batch = 100;
     /// Objects per delete request.
     size_t object_delete_batch = 100;
+    /// Independent part collections and blobset deletions in flight. Every worker uses the round's `GC-FENCE`.
+    size_t collection_threads = 16;
+    /// Parts collected in one pass over a table, including a table purge. A backlog continues in the next round.
+    size_t max_parts_per_table = 10'000;
     /// A snapshot of a table is published once its log has this many entries after the previous one (design section 5.8).
     UInt64 snapshot_min_log_entries = 1000;
     /// `snapshot_retention`: how many published snapshots of a table are kept, with the latest one.
@@ -128,10 +133,10 @@ using TableStorageResolver = std::function<BlobsetStorage(const String & table_m
 ///     `abandoned` one (abandoned by GC or by its owner): per batch record, the removal of its `op-<o>` references with
 ///     the operation-version `check`, handing the blobsets to step 2 through `R/gc/released/<o>-<k>`, and finally the
 ///     record. Then `M-HORIZON-ADVANCE` through GC's own applier of the table's log, with the pins of the operations that
-///     are not abandoned (`parseOperationPin`), then step 1 for every part removed
-///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`), `M-DEDUP-CLEAR` for the partitions of
-///     parts covered by a range drop, and step 2 (`M-GC-DELETE`, the objects of the journal, the journal,
-///     `M-GC-REMOVE-BLOBSET`) for their blobsets. Then a snapshot, if the log grew enough since the last one
+///     are not abandoned (`parseOperationPin`), then step 1 for a bounded set of parts removed
+///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`, independent parts in parallel), step 2
+///     (`M-GC-DELETE`, the objects of the journal, the journal, `M-GC-REMOVE-BLOBSET`) once for each of their blobsets,
+///     and `M-DEDUP-CLEAR` for the partitions of parts covered by a range drop. Then a snapshot, if the log grew enough since the last one
 ///     (`M-SNAPSHOT-PUBLISH`), and the truncation of the log up to it (`M-TRUNCATE`, `M-LOG-DELETE`). A table whose `T/dropped` is `purging`, or `dropped` for longer than
 ///     the drop delay, is purged instead (`M-TABLE-PURGE`).
 ///  5. Step 3: the attempts of every node (`R/nodes/*/attempts/*`): `M-GC-ABANDON` for a `writing` blobset whose
@@ -232,6 +237,14 @@ private:
     bool canSkip(const Round & round, const UUID & table_uuid);
     void collectTable(Round & round, const UUID & table_uuid);
     void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
+    /// Removes part records and references concurrently, then deletes each candidate blobset once. A part is returned
+    /// only after all its blobsets reached a terminal or still-referenced state, as protocol section 8.10 requires.
+    VectorWithMemoryTracking<UUID> collectParts(
+        Round & round,
+        const UUID & table_uuid,
+        const CatalogTablePaths & paths,
+        const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts,
+        bool purge);
 
     /// The storage of the disk of the table.
     const BlobsetStorage & tableStorage(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
@@ -295,20 +308,26 @@ private:
     std::atomic<bool> stop_requested = false;
 
     std::mutex round_mutex;
+    /// Workers serialize storage resolution and the regression bookkeeping it shares with the leader thread.
+    std::mutex storage_mutex;
     /// GC's own appliers of the tables' logs, kept across rounds. Guarded by `round_mutex`.
     MapWithMemoryTracking<UUID, std::unique_ptr<TableState>> tables;
     /// The disk of a table never changes. Guarded by `round_mutex`.
     MapWithMemoryTracking<UUID, BlobsetStorage> table_storages;
-    /// The storages that the rounds of this process used, by the identity of the meta store: the orphan scan covers them.
+    /// Parts of dropped tables that completed steps 4 and 5 of the purge. A round limit must not select them again.
     /// Guarded by `round_mutex`.
+    MapWithMemoryTracking<UUID, SetWithMemoryTracking<UUID>> collected_purge_parts;
+    /// The storages that the rounds of this process used, by the identity of the meta store: the orphan scan covers them.
+    /// Guarded by `round_mutex` and `storage_mutex` while collection workers run.
     MapWithMemoryTracking<String, BlobsetStorage> known_storages;
     /// The value of the last `M-GC-GENERATION` of this process. Another value in Keeper means that another process led GC
     /// since, or that Keeper was restored. Guarded by `round_mutex`.
     std::optional<UInt64> last_generation;
-    /// The generation before the first of the consecutive rounds of this process. Guarded by `round_mutex`.
+    /// The generation before the first of the consecutive rounds of this process. Guarded by `round_mutex` and
+    /// `storage_mutex` while collection workers run.
     UInt64 first_generation = 0;
     /// What the regression checks have compared with Keeper since `first_generation`: a meta store that cannot be read is
-    /// compared later, with what Keeper had then. Guarded by `round_mutex`.
+    /// compared later, with what Keeper had then. Guarded by `round_mutex` and `storage_mutex` while collection workers run.
     SetWithMemoryTracking<String> verified_stores;
     SetWithMemoryTracking<UUID> verified_tables;
     /// Guarded by `round_mutex`.

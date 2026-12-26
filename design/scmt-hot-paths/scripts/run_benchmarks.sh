@@ -16,6 +16,9 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 REPS=${REPS:-3}
 PERF_RUNS=${PERF_RUNS:-7}
+GC_THREADS=${GC_THREADS:-16}
+GC_MAX_PARTS_PER_TABLE=${GC_MAX_PARTS_PER_TABLE:-10000}
+GC_INSERT_BATCH=${GC_INSERT_BATCH:-500}
 # The clients of the insert phases.
 INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
 
@@ -163,6 +166,8 @@ write_node_config()
             <interval_ms>0</interval_ms>
             <drop_delay_sec>0</drop_delay_sec>
             <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+            <collection_threads>$GC_THREADS</collection_threads>
+            <max_parts_per_table>$GC_MAX_PARTS_PER_TABLE</max_parts_per_table>
             <orphan_scan_interval_ms>$orphan_scan_interval_ms</orphan_scan_interval_ms>
             <orphan_grace_ms>$orphan_grace_ms</orphan_grace_ms>
             <orphan_max_fraction>1.0</orphan_max_fraction>
@@ -359,7 +364,7 @@ run_gc_bench()
     echo "=== Running GC Throughput Benchmark ==="
     wait_for_quiet_host
     local out_tsv="$OUT/gc_throughput.tsv"
-    printf "parts\trep\tloadavg_1m\tduration_ms\trounds\tparts_collected\tblobsets_deleted\tobjects_deleted\tlog_entries_deleted\tparts_per_sec\tobjects_per_sec\n" > "$out_tsv"
+    printf "parts\trep\tloadavg_1m\tduration_ms\trounds\tparts_collected\tblobsets_deleted\tobjects_deleted\tlog_entries_deleted\tparts_per_sec\tobjects_per_sec\tcollection_threads\tmax_parts_per_table\tinsert_batch\n" > "$out_tsv"
 
     start_cluster 1 3600000 86400000
     "$CH" client --port 19001 -q "CREATE TABLE bench_gc_anchor (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local'"
@@ -373,7 +378,7 @@ run_gc_bench()
 
             local inserted=0
             while (( inserted < parts )); do
-                local batch=500
+                local batch=$GC_INSERT_BATCH
                 if (( inserted + batch > parts )); then
                     batch=$((parts - inserted))
                 fi
@@ -421,8 +426,9 @@ run_gc_bench()
             local pps ops
             pps=$("$PYTHON" -c "print(f'{($total_parts * 1000.0 / max(1, $dur_ms)):.1f}')")
             ops=$("$PYTHON" -c "print(f'{($total_objs * 1000.0 / max(1, $dur_ms)):.1f}')")
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-                "$parts" "$rep" "$load1m" "$dur_ms" "$rounds" "$total_parts" "$total_bs" "$total_objs" "$total_logs" "$pps" "$ops" >> "$out_tsv"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "$parts" "$rep" "$load1m" "$dur_ms" "$rounds" "$total_parts" "$total_bs" "$total_objs" "$total_logs" "$pps" "$ops" \
+                "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" >> "$out_tsv"
         done
     done
     cleanup

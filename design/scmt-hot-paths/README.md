@@ -182,7 +182,7 @@ bash design/scmt-hot-paths/scripts/run_benchmarks.sh all
 python3 design/scmt-hot-paths/scripts/summarize.py design/scmt-hot-paths/results/2026-12-26-workstation
 ```
 
-Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment.
+Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment. The `gc` phase takes `GC_THREADS` (default 16), `GC_MAX_PARTS_PER_TABLE` (default 10,000), and `GC_INSERT_BATCH` (default 500; use 1 for one blobset per part), and records them in every row of `gc_throughput.tsv`.
 
 ## Gaps {#gaps}
 

@@ -321,6 +321,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     gc_settings.interval_ms = config.getUInt64("shared_catalog.gc.interval_ms", gc_settings.interval_ms);
     gc_settings.blobset_owner_timeout_ms = config.getInt64("shared_catalog.gc.blobset_owner_timeout_ms", gc_settings.blobset_owner_timeout_ms);
     gc_settings.old_parts_lifetime_ms = config.getInt64("shared_catalog.gc.old_parts_lifetime_ms", gc_settings.old_parts_lifetime_ms);
+    gc_settings.collection_threads = config.getUInt64("shared_catalog.gc.collection_threads", gc_settings.collection_threads);
+    gc_settings.max_parts_per_table = config.getUInt64("shared_catalog.gc.max_parts_per_table", gc_settings.max_parts_per_table);
+    if (gc_settings.collection_threads == 0 || gc_settings.max_parts_per_table == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`shared_catalog.gc.collection_threads` and `shared_catalog.gc.max_parts_per_table` must be positive");
     gc_settings.snapshot_min_log_entries = config.getUInt64("shared_catalog.gc.snapshot_min_log_entries", gc_settings.snapshot_min_log_entries);
     gc_settings.snapshot_retention = config.getUInt64("shared_catalog.gc.snapshot_retention", gc_settings.snapshot_retention);
     if (gc_settings.snapshot_min_log_entries == 0 || gc_settings.snapshot_retention == 0)

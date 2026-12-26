@@ -827,6 +827,16 @@ until shutdown once started, and starts it in the background at startup when `R/
 so GC keeps collecting dropped tables, abandoned attempts, and release records after the last table is dropped and
 after a restart without tables.
 
+Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 16). A wave first removes the
+records and references of independent parts, then runs step 2 once for each blobset in the union of their blobsets; a
+blobset shared by several parts is never deleted concurrently with itself. The steps within one blobset stay in the order
+above, and every Keeper `multi` has `GC-FENCE`. A part leaves the pending-removal list only after every one of its
+blobsets was deleted or was found still referenced. One pass over a table selects at most
+`shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge, and the next round continues the
+backlog. Log application, horizon changes, snapshots, and pending-removal bookkeeping stay on the leader thread after the
+workers joined. The protocol model already quantifies over parts and blobsets in its GC actions, so its interleavings cover
+this pool without assuming one collector thread.
+
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
    `gc_horizon` in the sense of section 5.9 (the group that removed it ends at or before the horizon). GC removes its
@@ -1895,6 +1905,20 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the `P1.25` follow-up (concurrent garbage collection, 2026-12-26)
+
+- **Independent parts and blobsets are collected concurrently** (section 5.6): `shared_catalog.gc.collection_threads`
+  defaults to 16. GC first removes part records and references, then deduplicates the blobsets of those parts and deletes
+  each once with the same bound. `shared_catalog.gc.max_parts_per_table` defaults to 10,000 and bounds both an ordinary
+  pass and a purge of one table; the next round resumes the backlog.
+- **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; `M-GC-DELETE` still removes the `refs`
+  container with a plain `remove` (R1); the order of the transition, object and journal removals, tombstone, and node
+  removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
+  were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in
+  `GCDelete` / `GCDestroy`, so its interleavings cover the workers without a one-collector assumption.
+- The `P1.27` GC harness has `GC_THREADS` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover another blobset completing
+  while one worker is paused, and bounded rounds through ordinary collection and table purge.
 
 ### Changes in the batching of the blobset journal (follow-up of `P1.27`, 2026-12-26)
 

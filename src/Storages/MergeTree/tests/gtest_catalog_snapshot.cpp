@@ -7,8 +7,10 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <functional>
 #include <future>
+#include <thread>
 
 /// Snapshots of the catalog and log truncation (work item `P1.17`; design section 5.8; protocol sections 5.4, 10.1, 10.2,
 /// 11.4 and 11.6): the objects, and the rounds of the GC leader that publish, truncate and purge.
@@ -666,6 +668,97 @@ TYPED_TEST(CatalogSnapshotGc, NextLeaderCollectsThePartsWhoseRemovalWasTruncated
     EXPECT_FALSE(env.exists(env.paths.part(part.part_uuid)));
     EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, part.manifest_blobset)));
     EXPECT_FALSE(env.blobExists(part.manifest_blobset));
+}
+
+/// Independent blobsets make progress while one collection worker is paused. The second phase runs once per blobset,
+/// after the part records and references of the first phase were removed (protocol sections 8.6, 8.7 and 8.10).
+TYPED_TEST(CatalogSnapshotGc, CollectsIndependentBlobsetsConcurrently)
+{
+    SnapshotEnv env;
+    const auto first = env.add("parallel-first");
+    const auto second = env.add("parallel-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    FailPointGuard pause("scmt_gc_between_deleting_and_object_delete");
+    auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
+    FailPointInjection::waitForPause("scmt_gc_between_deleting_and_object_delete");
+
+    const bool first_is_paused = env.blobsetState(first.manifest_blobset).first == static_cast<char>(BlobsetState::Deleting);
+    const auto paused = first_is_paused ? first.manifest_blobset : second.manifest_blobset;
+    const auto other = first_is_paused ? second.manifest_blobset : first.manifest_blobset;
+    ASSERT_EQ(env.blobsetState(paused).first, static_cast<char>(BlobsetState::Deleting));
+
+    bool other_gone = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!env.exists(CatalogPaths::blobsetPath(env.root, other)))
+        {
+            other_gone = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    FailPointInjection::notifyFailPoint("scmt_gc_between_deleting_and_object_delete");
+    FailPointInjection::disableFailPoint("scmt_gc_between_deleting_and_object_delete");
+
+    ASSERT_TRUE(other_gone) << "The independent blobset did not finish while the other worker was paused";
+    const auto stats = round.get();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 2u);
+    EXPECT_EQ(stats.blobsets_deleted, 2u);
+    EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, paused)));
+}
+
+/// A large table leaves rounds for the other tables. Both ordinary collection and a purge resume after the parts that
+/// completed earlier, including parts whose records and references are already gone (protocol sections 8.10 and 11.4).
+TYPED_TEST(CatalogSnapshotGc, LimitsPartsPerTableRound)
+{
+    SnapshotEnv env;
+    auto settings = env.gc->getSettings();
+    settings.max_parts_per_table = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    const auto first = env.add("bounded-first");
+    const auto second = env.add("bounded-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_EQ(env.gcRound().parts_collected, 0u);
+
+    env.add("purge-first");
+    env.add("purge-second");
+    env.drop();
+    size_t purge_rounds = 0;
+    UInt64 tables_purged = 0;
+    while (env.exists(env.paths.root) && purge_rounds < 4)
+    {
+        stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.parts_collected, 1u);
+        tables_purged += stats.tables_purged;
+        ++purge_rounds;
+    }
+    /// The final state also revalidates the second ordinary removal, which the last published snapshot still listed.
+    EXPECT_EQ(purge_rounds, 3u);
+    EXPECT_EQ(tables_purged, 1u);
+    EXPECT_FALSE(env.exists(env.paths.root));
+    EXPECT_EQ(env.gcRound().parts_collected, 0u);
 }
 
 /// An operation pins, or a reader registers, after GC listed them and before `M-TRUNCATE` (protocol section 10.2).

@@ -13,6 +13,7 @@
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadPool.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -438,6 +439,7 @@ void GarbageCollector::checkRegression(Round & round, const VectorWithMemoryTrac
         orphan_scanner.reset();
         verified_stores.clear();
         verified_tables.clear();
+        collected_purge_parts.clear();
         first_generation = round.previous_generation;
         for (auto & [_, table] : tables)
             table->nothing_left = false;
@@ -605,6 +607,7 @@ void GarbageCollector::runLedRound(Round & round)
     /// Tables purged by an earlier leader, or never seen again.
     std::erase_if(tables, [&](const auto & item) { return !present.contains(item.first); });
     std::erase_if(table_storages, [&](const auto & item) { return !present.contains(item.first); });
+    std::erase_if(collected_purge_parts, [&](const auto & item) { return !present.contains(item.first); });
 
     checkRegression(round, table_uuids);
     bumpGeneration(round);
@@ -1061,10 +1064,7 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
     const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
     auto & zk = *round.zk;
 
-    VectorWithMemoryTracking<UUID> collected;
-    /// The partitions of parts covered by a range drop, per removing group (`M-DEDUP-CLEAR`, protocol section 11.6).
-    MapWithMemoryTracking<UInt64, SetWithMemoryTracking<String>> drops;
-
+    MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> candidates;
     for (const auto & [part_uuid, removed] : table.tailer->pendingRemovals())
     {
         /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
@@ -1080,25 +1080,20 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
                 continue;
         }
 
-        try
-        {
-            collectPart(round, paths, part_uuid, removed.blobsets, /*purge=*/ false);
-            ++round.stats.parts_collected;
-            for (const auto & blobset_uuid : removed.blobsets)
-                deleteUnreferencedBlobset(round, blobset_uuid);
-            if (removed.covered_by_range_drop)
-                drops[removed.removal_position].insert(removed.partition_id);
-            collected.push_back(part_uuid);
-        }
-        catch (const Exception & e)
-        {
-            if (isRoundEnding(e))
-                throw;
-            if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, zk))
-                throw;
-            ++round.stats.errors;
-            tryLogCurrentException(log, fmt::format("Cannot collect part {} of table {}", part_uuid, table_uuid));
-        }
+        candidates.emplace(part_uuid, removed.blobsets);
+        if (candidates.size() == settings.max_parts_per_table)
+            break;
+    }
+
+    const auto collected = collectParts(round, table_uuid, paths, candidates, /*purge=*/ false);
+
+    /// The partitions of parts covered by a range drop, per removing group (`M-DEDUP-CLEAR`, protocol section 11.6).
+    MapWithMemoryTracking<UInt64, SetWithMemoryTracking<String>> drops;
+    for (const auto & part_uuid : collected)
+    {
+        const auto removed = table.tailer->pendingRemovals().at(part_uuid);
+        if (removed.covered_by_range_drop)
+            drops[removed.removal_position].insert(removed.partition_id);
     }
 
     /// If the issuer of a range drop died before it cleared the deduplication hashes, GC does it (protocol section
@@ -1118,9 +1113,162 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
             table.cleared_dedup.insert(fmt::format("{}/{}", position, partition_id));
     }
 
-    /// A part leaves the pending-removal list only once its record, its references and its blobsets are done
-    /// (protocol section 8.10).
     table.tailer->markPartsCollected(collected);
+}
+
+VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
+    Round & round,
+    const UUID & table_uuid,
+    const CatalogTablePaths & paths,
+    const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts,
+    bool purge)
+{
+    using Job = std::function<void(Round &)>;
+    using Jobs = VectorWithMemoryTracking<Job>;
+    using Errors = VectorWithMemoryTracking<std::exception_ptr>;
+
+    auto run_jobs = [&](const Jobs & jobs)
+    {
+        VectorWithMemoryTracking<Round> rounds;
+        rounds.reserve(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i)
+        {
+            rounds.emplace_back(round);
+            auto & worker = rounds.back();
+            worker.zk = get_zookeeper();
+            worker.stats.latched = false;
+            worker.stats.parts_collected = 0;
+            worker.stats.blobsets_deleted = 0;
+            worker.stats.blobsets_still_referenced = 0;
+            worker.stats.objects_deleted = 0;
+            worker.stats.errors = 0;
+        }
+
+        Errors errors(jobs.size());
+        auto run_one = [&](size_t i)
+        {
+            auto component_guard = Coordination::setCurrentComponent("SharedCatalog::GarbageCollector");
+            try
+            {
+                jobs[i](rounds[i]);
+            }
+            catch (...)
+            {
+                errors[i] = std::current_exception();
+            }
+        };
+
+        const size_t num_threads = std::min(settings.collection_threads, jobs.size());
+        if (num_threads <= 1)
+        {
+            for (size_t i = 0; i < jobs.size(); ++i)
+                run_one(i);
+        }
+        else
+        {
+            ThreadPool pool(CurrentMetrics::end(), CurrentMetrics::end(), CurrentMetrics::end(), num_threads);
+            for (size_t i = 0; i < jobs.size(); ++i)
+                pool.scheduleOrThrowOnError([&, i] { run_one(i); });
+            pool.wait();
+        }
+
+        for (const auto & worker : rounds)
+        {
+            round.stats.latched = round.stats.latched || worker.stats.latched;
+            round.stats.parts_collected += worker.stats.parts_collected;
+            round.stats.blobsets_deleted += worker.stats.blobsets_deleted;
+            round.stats.blobsets_still_referenced += worker.stats.blobsets_still_referenced;
+            round.stats.objects_deleted += worker.stats.objects_deleted;
+            round.stats.errors += worker.stats.errors;
+        }
+        return errors;
+    };
+
+    std::exception_ptr fatal;
+    auto note_error = [&](const std::exception_ptr & error, const String & what)
+    {
+        try
+        {
+            std::rethrow_exception(error);
+        }
+        catch (const Exception & e)
+        {
+            const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e);
+            if (purge || isRoundEnding(e) || (keeper_error && isSessionGone(*keeper_error, *round.zk)))
+            {
+                if (!fatal)
+                    fatal = error;
+                return;
+            }
+            ++round.stats.errors;
+            tryLogCurrentException(log, fmt::format("Cannot collect {} of table {}", what, table_uuid));
+        }
+        catch (...)
+        {
+            if (!fatal)
+                fatal = error;
+        }
+    };
+
+    Jobs part_jobs;
+    part_jobs.reserve(parts.size());
+    for (const auto & [part_uuid, blobsets] : parts)
+        part_jobs.emplace_back(
+            [this, paths, part_uuid, blobsets, purge](Round & worker)
+            {
+                collectPart(worker, paths, part_uuid, blobsets, purge);
+                ++worker.stats.parts_collected;
+            });
+
+    const auto part_errors = run_jobs(part_jobs);
+    VectorWithMemoryTracking<UUID> collected_records;
+    MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> parts_by_blobset;
+    SetWithMemoryTracking<UUID> blobset_candidates;
+    size_t i = 0;
+    for (const auto & [part_uuid, blobsets] : parts)
+    {
+        if (part_errors[i++])
+        {
+            note_error(part_errors[i - 1], fmt::format("part {}", part_uuid));
+            continue;
+        }
+        collected_records.push_back(part_uuid);
+        for (const auto & blobset_uuid : blobsets)
+        {
+            blobset_candidates.insert(blobset_uuid);
+            parts_by_blobset[blobset_uuid].push_back(part_uuid);
+        }
+    }
+    if (fatal)
+        std::rethrow_exception(fatal);
+
+    Jobs blobset_jobs;
+    blobset_jobs.reserve(blobset_candidates.size());
+    for (const auto & blobset_uuid : blobset_candidates)
+        blobset_jobs.emplace_back(
+            [this, blobset_uuid](Round & worker) { deleteUnreferencedBlobset(worker, blobset_uuid); });
+
+    const auto blobset_errors = run_jobs(blobset_jobs);
+    SetWithMemoryTracking<UUID> completed;
+    for (const auto & part_uuid : collected_records)
+        completed.insert(part_uuid);
+    i = 0;
+    for (const auto & blobset_uuid : blobset_candidates)
+    {
+        if (!blobset_errors[i++])
+            continue;
+        note_error(blobset_errors[i - 1], fmt::format("blobset {}", blobset_uuid));
+        for (const auto & part_uuid : parts_by_blobset.at(blobset_uuid))
+            completed.erase(part_uuid);
+    }
+    if (fatal)
+        std::rethrow_exception(fatal);
+
+    VectorWithMemoryTracking<UUID> collected;
+    for (const auto & part_uuid : collected_records)
+        if (completed.contains(part_uuid))
+            collected.push_back(part_uuid);
+    return collected;
 }
 
 void GarbageCollector::collectPart(
@@ -1224,6 +1372,7 @@ bool GarbageCollector::deleteUnreferencedBlobset(Round & round, const UUID & blo
 
 BlobsetStorage GarbageCollector::resolveStorage(Round & round, const String & storage, const String & objects_namespace)
 {
+    std::lock_guard lock(storage_mutex);
     const String key = storage + '\n' + objects_namespace;
     auto it = round.storages.find(key);
     if (it == round.storages.end())
@@ -1730,6 +1879,7 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
 
     if (!already_purging)
     {
+        collected_purge_parts[table_uuid].clear();
         /// Step 1, the point of no return: `UNDROP` fails from here on (protocol section 11.4).
         auto record = CatalogDroppedRecord::parse(dropped_data);
         record.state = CatalogTableDropState::Purging;
@@ -1811,13 +1961,24 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
                 parts.emplace(part_uuid, CatalogPartStateRecord::parse(data).blobsets);
         }
 
+        MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> remaining;
+        const auto & already_collected = collected_purge_parts[table_uuid];
         for (const auto & [part_uuid, blobsets] : parts)
+            if (!already_collected.contains(part_uuid))
+                remaining.emplace(part_uuid, blobsets);
+
+        MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> selected;
+        for (const auto & [part_uuid, blobsets] : remaining)
         {
-            collectPart(round, paths, part_uuid, blobsets, /*purge=*/ true);
-            ++round.stats.parts_collected;
-            for (const auto & blobset_uuid : blobsets)
-                deleteUnreferencedBlobset(round, blobset_uuid);
+            if (selected.size() == settings.max_parts_per_table)
+                break;
+            selected.emplace(part_uuid, blobsets);
         }
+        const auto collected = collectParts(round, table_uuid, paths, selected, /*purge=*/ true);
+        for (const auto & part_uuid : collected)
+            collected_purge_parts[table_uuid].insert(part_uuid);
+        if (selected.size() < remaining.size())
+            return;
     }
 
     /// Step 6: the rest of the subtree, including the `readers/*` of lagging nodes, then the snapshots, then `T` with
@@ -1839,6 +2000,7 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
     GcMetaState(meta_store, root).writeTombstone(GcMetaState::Kind::Table, table_uuid);
     round.stats.snapshot_objects_deleted += removeAllCatalogSnapshots(*meta_store, table_uuid);
     removeSubtree(round, paths.root);
+    collected_purge_parts.erase(table_uuid);
     ++round.stats.tables_purged;
     LOG_INFO(log, "Purged dropped table {}", table_uuid);
 }
