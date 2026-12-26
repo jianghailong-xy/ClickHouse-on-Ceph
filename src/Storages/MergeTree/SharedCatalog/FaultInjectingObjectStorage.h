@@ -95,6 +95,7 @@ public:
     String getObjectsNamespace() const override { return underlying->getObjectsNamespace(); }
     std::string getUniqueId(const std::string & path) const override { return underlying->getUniqueId(path); }
     bool supportsCache() const override { return underlying->supportsCache(); }
+    const std::string & getCacheName() const override { return underlying->getCacheName(); }
     bool isReadOnly() const override { return underlying->isReadOnly(); }
     bool supportParallelWrite() const override { return underlying->supportParallelWrite(); }
     bool supportsAtomicWrite() const override { return underlying->supportsAtomicWrite(); }

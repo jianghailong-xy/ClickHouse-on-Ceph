@@ -179,6 +179,7 @@ TEST_F(DataPartStorageFromManifestTest, StorageType)
 TEST_F(DataPartStorageFromManifestTest, FileExistenceAndSizes)
 {
     auto s = storage();
+    EXPECT_EQ(s->getDiskName(), "test_disk");
     EXPECT_TRUE(s->exists());
     EXPECT_TRUE(s->existsFile("x.bin"));
     EXPECT_TRUE(s->existsFile("columns.txt"));
@@ -202,7 +203,10 @@ TEST_F(DataPartStorageFromManifestTest, FileExistenceAndSizes)
     UInt64 total = blobs["b1/rand0"].size() + blobs["b1/rand0-marks"].size()
         + manifest.small_files.at("columns.txt").size() + manifest.small_files.at("count.txt").size()
         + manifest.small_files.at("checksums.txt").size();
-    EXPECT_EQ(s->calculateTotalSizeOnDisk(), total);
+    /// The size of a part includes its projections, as that of a directory on a disk.
+    const UInt64 total_of_projection = blobs["b1/proj"].size() + blobs["b1/projm"].size() + blobs["b1/proj-columns"].size();
+    EXPECT_EQ(s->calculateTotalSizeOnDisk(), total + total_of_projection);
+    EXPECT_EQ(s->getProjection("proj1.proj")->calculateTotalSizeOnDisk(), total_of_projection);
 
     EXPECT_EQ(s->getUniqueId(), KEY);
 }
@@ -603,6 +607,95 @@ TEST_F(ManifestWriterTest, JournalOfConcurrentWriters)
     EXPECT_EQ(unique.size(), threads * files);
     EXPECT_LE(storage->journal_writes, 7);
 }
+
+/// A merge or a mutation that calculates a projection again writes it as temporary projections, one per block, and merges them
+/// until one is left, which gets the name of the projection (`MergeProjectionPartsTask`, work item `P5.1`). Only that one is in the
+/// manifest. The objects of the others stay in the journal, so GC deletes them with the blobset.
+TEST_F(ManifestWriterTest, TemporaryProjections)
+{
+    const auto attempt = intent();
+    auto output = writer(attempt);
+    output.createDirectories();
+    write(output, "x.bin", "column");
+    write(output, "count.txt", "3");
+
+    const auto write_temporary = [&](const String & name, const String & bytes)
+    {
+        auto storage = output.getProjectionNoInitialize(name + ".tmp_proj", false);
+        EXPECT_FALSE(storage->exists());
+        storage->createDirectories();
+        write(*storage, "k.bin", bytes);
+        /// Unlike those of a part, the small files of a projection are objects.
+        write(*storage, "count.txt", "1");
+        /// `MergeProjectionPartsTask` commits every temporary projection: the manifest stays writable.
+        storage->precommitTransaction();
+        storage->commitTransaction();
+        return storage;
+    };
+
+    auto first = write_temporary("p_0", "first");
+    auto second = write_temporary("p_1", "second");
+    EXPECT_EQ(readToString(first->readFile("k.bin", {}, {})), "first");
+    EXPECT_TRUE(output.existsDirectory("p_0.tmp_proj"));
+    EXPECT_FALSE(output.existsDirectory("p_0.proj"));
+    EXPECT_FALSE(output.existsDirectory("p.proj"));
+    /// Temporary projections are not a part of the contents: a mutation does not reuse them, and `CHECK TABLE` does not read them.
+    for (auto it = output.iterate(); it->isValid(); it->next())
+        EXPECT_TRUE(it->isFile()) << it->name();
+
+    auto merged = write_temporary("p_2", "firstsecond");
+    merged->rename(output.getRelativePath(), "p.proj", nullptr, true, false);
+    EXPECT_EQ(merged->getPartDirectory(), "p.proj");
+    EXPECT_FALSE(output.existsDirectory("p_2.tmp_proj"));
+    ASSERT_TRUE(output.existsDirectory("p.proj"));
+    /// The renamed storage writes to the projection it is now.
+    write(*merged, "late.bin", "late");
+
+    output.precommitTransaction();
+    output.commitTransaction();
+
+    const auto saved = manifest_store->read(attempt.manifestKey(part));
+    ASSERT_EQ(saved.projection_files.size(), 1);
+    const auto & files = saved.projection_files.at("p");
+    EXPECT_EQ(files.size(), 3);
+    EXPECT_EQ(files.at("k.bin").size, std::string_view("firstsecond").size());
+    EXPECT_TRUE(files.contains("count.txt"));
+    EXPECT_TRUE(files.contains("late.bin"));
+
+    DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, attempt.manifestKey(part), object_storage);
+    EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("k.bin", {}, {})), "firstsecond");
+    EXPECT_EQ(errorCodeOf([&] { reader.getProjection("p_0.tmp_proj"); }), ErrorCodes::FILE_DOESNT_EXIST);
+
+    const auto journal = meta->mapRead(attempt.journalKey(), {});
+    for (const auto & storage : {first, second})
+        for (const auto & key : storage->getRemotePaths("k.bin"))
+        {
+            EXPECT_TRUE(journal.contains(key)) << key;
+            EXPECT_TRUE(object_storage->exists(StoredObject(key))) << key;
+        }
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+/// A projection that is not written to the end cannot get into a manifest, under its temporary name or the final one.
+TEST_F(ManifestWriterTest, UnfinishedTemporaryProjection)
+{
+    const auto attempt = intent();
+    auto output = writer(attempt);
+    output.createDirectories();
+    auto storage = output.getProjectionNoInitialize("p_0.tmp_proj", false);
+    storage->createDirectories();
+    auto out = storage->writeFile("k.bin", 32, WriteMode::Rewrite, {});
+    out->write("part", 4);
+
+    EXPECT_EQ(errorCodeOf([&] { storage->rename("table/tmp", "p.proj", nullptr, true, false); }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_EQ(errorCodeOf([&] { output.commitTransaction(); }), ErrorCodes::LOGICAL_ERROR);
+    out->cancel();
+    EXPECT_EQ(errorCodeOf([&] { output.commitTransaction(); }), ErrorCodes::LOGICAL_ERROR);
+    EXPECT_FALSE(manifest_store->exists(attempt.manifestKey(part)));
+    /// Two temporary projections with one name would lose the files of the first.
+    EXPECT_EQ(errorCodeOf([&] { output.getProjectionNoInitialize("p_0.tmp_proj", false); }), ErrorCodes::LOGICAL_ERROR);
+}
+#endif
 
 TEST_F(ManifestWriterTest, SyntheticProjectionOnLoadedManifest)
 {
