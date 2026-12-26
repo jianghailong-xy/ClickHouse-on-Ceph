@@ -5,8 +5,11 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
 
+#include <base/scope_guard.h>
+
 #include <Poco/Event.h>
 
+#include <algorithm>
 #include <chrono>
 #include <vector>
 
@@ -32,6 +35,19 @@ namespace FailPoints
 namespace DB::SharedCatalog
 {
 
+namespace
+{
+
+/// The number of log entries that one request reads beyond the group that is being read. The minimum covers the group of an
+/// insert into one partition and shows that nothing follows it, so such an insert takes one request instead of three.
+constexpr UInt64 MIN_READ_AHEAD_ENTRIES = 4;
+constexpr UInt64 MAX_READ_AHEAD_ENTRIES = 512;
+/// The size of the entries is known only after they were read, so the limit applies to the size that the average of the last
+/// read predicts.
+constexpr UInt64 MAX_READ_AHEAD_BYTES = 1024 * 1024;
+
+}
+
 CatalogLogTailer::CatalogLogTailer(
     CatalogTablePaths paths_,
     FaultInjectingZooKeeperGetter get_zookeeper_,
@@ -46,6 +62,7 @@ CatalogLogTailer::CatalogLogTailer(
     , status_callback(std::move(status_callback_))
     , log(getLogger("CatalogLogTailer"))
     , wake_event(std::make_shared<Poco::Event>())
+    , read_ahead_entries(MIN_READ_AHEAD_ENTRIES)
     , state(std::move(initial_state))
 {
 }
@@ -221,6 +238,129 @@ CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
     return CatalogTailerStatus::Running;
 }
 
+bool CatalogLogTailer::readAhead(
+    ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<String> & entries)
+{
+    const UInt64 first_seq = next_seq + entries.size();
+    /// The rest of a group is read with one request, however long it is.
+    const UInt64 count = missing_entries + read_ahead_entries;
+    std::vector<std::string> entry_paths;
+    entry_paths.reserve(count);
+    for (UInt64 i = 0; i < count; ++i)
+        entry_paths.push_back(paths.logEntry(first_seq + i));
+
+    auto responses = zk.tryGet(entry_paths);
+    UInt64 found = 0;
+    size_t found_bytes = 0;
+    for (; found < count; ++found)
+    {
+        auto & response = responses[found];
+        /// The entries after a missing one are not used, even if they were found. `MULTI_READ` answers from one state, but without this
+        /// feature the client sends the reads one by one, and an entry can be committed between two of them (protocol section 2, K14).
+        if (response.error == Coordination::Error::ZNONODE)
+            break;
+        if (response.error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(response.error, entry_paths[found]);
+        found_bytes += response.data.size();
+        entries.push_back(std::move(response.data));
+    }
+
+    /// The window doubles while the applier is behind, and gets small at the tip.
+    UInt64 window = std::clamp<UInt64>(2 * found, MIN_READ_AHEAD_ENTRIES, MAX_READ_AHEAD_ENTRIES);
+    if (found_bytes > 0)
+        window = std::min<UInt64>(window, std::max<UInt64>(MAX_READ_AHEAD_BYTES * found / found_bytes, 1));
+    read_ahead_entries = window;
+    return found < count;
+}
+
+std::optional<CatalogLogTailer::IncompleteGroup>
+CatalogLogTailer::applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<String> & entries)
+{
+    bool applied = false;
+    /// One notification for all groups, after the lock is released. Also if a later group throws: the groups before it are applied.
+    SCOPE_EXIT({
+        if (applied)
+        {
+            state_cv.notify_all();
+            if (applied_callback)
+                applied_callback();
+        }
+    });
+
+    std::lock_guard lock(state_mutex);
+    while (!entries.empty())
+    {
+        const CatalogLogHeader header = CatalogLogHeader::parse(entries.front());
+        const UInt64 read_parts = entries.size() - 1;
+        if (read_parts < header.part_count)
+            return IncompleteGroup{.part_count = header.part_count, .missing_entries = header.part_count - read_parts};
+
+        VectorWithMemoryTracking<CatalogPartRecord> part_records;
+        part_records.reserve(header.part_count);
+        for (UInt64 i = 0; i < header.part_count; ++i)
+            part_records.push_back(CatalogPartRecord::parse(entries[1 + i]));
+
+        applyGroup(next_seq, header, part_records);
+        applied = true;
+        next_seq += header.part_count + 1;
+        entries.erase(entries.begin(), entries.begin() + static_cast<ssize_t>(header.part_count) + 1);
+    }
+    return std::nullopt;
+}
+
+void CatalogLogTailer::applyGroup(
+    UInt64 header_seq, const CatalogLogHeader & header, const VectorWithMemoryTracking<CatalogPartRecord> & part_records)
+{
+    const UInt64 end_seq = header_seq + header.part_count;
+    const auto removals_it = recorded_removals.find(header.commit_id);
+    VectorWithMemoryTracking<CatalogPartRecord> removed_parts;
+    if (removals_it != recorded_removals.end())
+        removed_parts = state.activePartsRemovedBy(header_seq, header);
+    const auto reg_it = registered_commits.find(header.commit_id);
+    MapWithMemoryTracking<UUID, UInt64> added_parts;
+    if (reg_it != registered_commits.end() && !reg_it->second)
+    {
+        for (const auto & part : part_records)
+            added_parts.emplace(part.part_uuid, 0);
+    }
+
+    bool applied_group = false;
+    try
+    {
+        state.applyGroup(header_seq, header, part_records);
+        applied_group = true;
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::LOGICAL_ERROR || state.position() != end_seq)
+            throw;
+        /// Defense-in-depth violation (protocol section 5.3): `state.applyGroup` skipped the group
+        /// identically (`position() == end_seq`) and recorded `CatalogSkippedGroup`; log the
+        /// `LOGICAL_ERROR` exception and continue tailing.
+        tryLogCurrentException(log, "Catalog defense-in-depth violation while applying log group");
+    }
+
+    if (applied_group)
+    {
+        if (removals_it != recorded_removals.end())
+            removals_it->second = std::move(removed_parts);
+        if (reg_it != registered_commits.end() && !reg_it->second)
+        {
+            for (auto & [part_uuid, min_block] : added_parts)
+            {
+                const auto * applied = state.findActivePart(part_uuid);
+                if (!applied)
+                    throw Exception(
+                        ErrorCodes::LOGICAL_ERROR,
+                        "Part {} added by catalog log group at sequence {} is missing from active parts right after applying it",
+                        part_uuid, header_seq);
+                min_block = applied->min_block;
+            }
+            reg_it->second = RegisteredCommit{.position = end_seq, .added_parts = std::move(added_parts)};
+        }
+    }
+}
+
 CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 {
     if (arm_watches)
@@ -262,34 +402,21 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
         if (health != CatalogTailerStatus::Running)
             return health;
 
+        /// Log entries that were read and not applied yet, `entries.front()` is `next_seq`. The entries of a step only come from its
+        /// session: an exception, such as the loss of the session, drops them.
+        DequeWithMemoryTracking<String> entries;
+        /// The group at the front of `entries`, if its last entries were not read yet.
+        std::optional<IncompleteGroup> incomplete_group;
         for (;;)
         {
             if (arm_watches && stop_requested.load(std::memory_order_relaxed))
                 return status();
 
-            String header_data;
-            if (!zk->tryGet(paths.logEntry(next_seq), header_data))
+            const bool found_gap = readAhead(*zk, next_seq, incomplete_group ? incomplete_group->missing_entries : 0, entries);
+
+            if (entries.size() > 1)
             {
-                /// Tailing uses an `exists` watch on `T/log/entry-<next_seq>`, never a child watch on `T/log`.
-                Coordination::EventPtr entry_watch = arm_watches ? wake_event : nullptr;
-                fiu_do_on(FailPoints::scmt_catalog_tailer_drop_watch, { entry_watch = nullptr; });
-                if (entry_watch && zk->exists(paths.logEntry(next_seq), nullptr, entry_watch))
-                    continue;
-
-                /// Re-check `T/snapshot`, `T/dropped`, and `T/log` after observing the missing entry on the same
-                /// session so a concurrent truncation or purge is detected immediately (protocol sections 2 K9, 10.6).
-                const auto tip_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
-                if (arm_watches && tip_status == CatalogTailerStatus::Running)
-                    watched_nodes = WatchedNodes{.next_seq = next_seq, .snapshot = last_snapshot_node, .dropped = last_dropped_node};
-                return tip_status;
-            }
-
-            CatalogLogHeader header = CatalogLogHeader::parse(header_data);
-            VectorWithMemoryTracking<CatalogPartRecord> part_records;
-            part_records.reserve(header.part_count);
-
-            if (header.part_count > 0)
-            {
+                /// The read was answered, and nothing of it is applied yet.
                 fiu_do_on(FailPoints::scmt_catalog_tailer_expire_mid_group,
                 {
                     if (auto raw = zk->getKeeper())
@@ -300,101 +427,43 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
                 {
                     throw zkutil::KeeperException(Coordination::Error::ZCONNECTIONLOSS);
                 });
-                std::vector<std::string> part_paths;
-                part_paths.reserve(header.part_count);
-                for (UInt64 i = 0; i < header.part_count; ++i)
-                    part_paths.push_back(paths.logEntry(next_seq + 1 + i));
-
-                auto responses = zk->tryGet(part_paths);
-                bool missing_part_node = false;
-                for (UInt64 i = 0; i < header.part_count; ++i)
-                {
-                    const auto & resp = responses[i];
-                    if (resp.error == Coordination::Error::ZNONODE)
-                    {
-                        missing_part_node = true;
-                        break;
-                    }
-                    if (resp.error != Coordination::Error::ZOK)
-                        throw zkutil::KeeperException::fromPath(resp.error, part_paths[i]);
-                    part_records.push_back(CatalogPartRecord::parse(resp.data));
-                }
-
-                if (missing_part_node)
-                {
-                    /// Whole-group application: never apply a partial group. A part node of an existing header can be
-                    /// absent only if truncation or purge deleted entries concurrently.
-                    auto mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
-                    if (mid_status != CatalogTailerStatus::Running)
-                        return mid_status;
-
-                    zk->sync(paths.log());
-                    mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
-                    if (mid_status != CatalogTailerStatus::Running)
-                        return mid_status;
-
-                    throw Exception(
-                        ErrorCodes::CORRUPTED_DATA,
-                        "Catalog log group at sequence {} is missing one of its {} part nodes without truncation or purge",
-                        next_seq, header.part_count);
-                }
             }
 
-            const UInt64 end_seq = next_seq + header.part_count;
+            incomplete_group = applyCompleteGroups(next_seq, entries);
+            if (!found_gap)
+                continue;
+
+            if (incomplete_group)
             {
-                std::lock_guard lock(state_mutex);
-                const auto removals_it = recorded_removals.find(header.commit_id);
-                VectorWithMemoryTracking<CatalogPartRecord> removed_parts;
-                if (removals_it != recorded_removals.end())
-                    removed_parts = state.activePartsRemovedBy(next_seq, header);
-                const auto reg_it = registered_commits.find(header.commit_id);
-                MapWithMemoryTracking<UUID, UInt64> added_parts;
-                if (reg_it != registered_commits.end() && !reg_it->second)
-                {
-                    for (const auto & part : part_records)
-                        added_parts.emplace(part.part_uuid, 0);
-                }
+                /// Whole-group application: never apply a partial group. A part node of an existing header can be
+                /// absent only if truncation or purge deleted entries concurrently.
+                auto mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                if (mid_status != CatalogTailerStatus::Running)
+                    return mid_status;
 
-                bool applied_group = false;
-                try
-                {
-                    state.applyGroup(next_seq, header, part_records);
-                    applied_group = true;
-                }
-                catch (const Exception & e)
-                {
-                    if (e.code() != ErrorCodes::LOGICAL_ERROR || state.position() != end_seq)
-                        throw;
-                    /// Defense-in-depth violation (protocol section 5.3): `state.applyGroup` skipped the group
-                    /// identically (`position() == end_seq`) and recorded `CatalogSkippedGroup`; log the
-                    /// `LOGICAL_ERROR` exception and continue tailing.
-                    tryLogCurrentException(log, "Catalog defense-in-depth violation while applying log group");
-                }
+                zk->sync(paths.log());
+                mid_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                if (mid_status != CatalogTailerStatus::Running)
+                    return mid_status;
 
-                if (applied_group)
-                {
-                    if (removals_it != recorded_removals.end())
-                        removals_it->second = std::move(removed_parts);
-                    if (reg_it != registered_commits.end() && !reg_it->second)
-                    {
-                        for (auto & [part_uuid, min_block] : added_parts)
-                        {
-                            const auto * applied = state.findActivePart(part_uuid);
-                            if (!applied)
-                                throw Exception(
-                                    ErrorCodes::LOGICAL_ERROR,
-                                    "Part {} added by catalog log group at sequence {} is missing from active parts right after applying it",
-                                    part_uuid, next_seq);
-                            min_block = applied->min_block;
-                        }
-                        reg_it->second = RegisteredCommit{.position = end_seq, .added_parts = std::move(added_parts)};
-                    }
-                }
+                throw Exception(
+                    ErrorCodes::CORRUPTED_DATA,
+                    "Catalog log group at sequence {} is missing one of its {} part nodes without truncation or purge",
+                    next_seq, incomplete_group->part_count);
             }
-            state_cv.notify_all();
-            if (applied_callback)
-                applied_callback();
-            next_seq = end_seq + 1;
+
+            /// Tailing uses an `exists` watch on `T/log/entry-<next_seq>`, never a child watch on `T/log`.
+            Coordination::EventPtr entry_watch = arm_watches ? wake_event : nullptr;
+            fiu_do_on(FailPoints::scmt_catalog_tailer_drop_watch, { entry_watch = nullptr; });
+            if (entry_watch && zk->exists(paths.logEntry(next_seq), nullptr, entry_watch))
+                continue;
+
+            /// Re-check `T/snapshot`, `T/dropped`, and `T/log` after observing the missing entry on the same
+            /// session so a concurrent truncation or purge is detected immediately (protocol sections 2 K9, 10.6).
+            const auto tip_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+            if (arm_watches && tip_status == CatalogTailerStatus::Running)
+                watched_nodes = WatchedNodes{.next_seq = next_seq, .snapshot = last_snapshot_node, .dropped = last_dropped_node};
+            return tip_status;
         }
     }
     catch (const Coordination::Exception & e)

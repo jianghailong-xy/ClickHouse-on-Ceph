@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/WatchFallback.h>
 
+#include <Common/DequeWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -53,6 +54,8 @@ enum class CatalogWaitResult : UInt8
 ///  - Waits for new commits with an `exists` watch on the exact next expected entry `T/log/entry-<next_seq>`,
 ///    never with a child watch (`getChildren`) on `T/log`.
 ///  - Reads forward and applies whole groups only (`header` and all `header.part_count` part nodes together).
+///  - Reads several entries with one request (`readAhead`), more of them the further it is behind, and applies the complete groups
+///    among them under one lock. It never uses an entry after a missing one.
 ///  - Watches `T/snapshot` and checks it on start, on every watch wake, after observing a missing entry, and
 ///    after every Keeper session re-establishment; transitions to `Truncated` when `applied + 1 < truncated_below`
 ///    (`0 < truncated_below` before entry 0 is applied).
@@ -69,7 +72,7 @@ public:
     using FaultInjectingZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
     using RawZooKeeperGetter = std::function<zkutil::ZooKeeperPtr()>;
     using StatusCallback = std::function<void(CatalogTailerStatus)>;
-    /// Called without locks after the applied state changed: a group was applied, or `resetFromState` replaced it.
+    /// Called without locks after the applied state changed: groups were applied, or `resetFromState` replaced it.
     /// Must not throw and must not block (it runs on the tailing thread).
     using AppliedCallback = std::function<void()>;
 
@@ -214,7 +217,22 @@ private:
         NodeState dropped;
     };
 
+    /// The first group of the entries that were read, whose last entries were not.
+    struct IncompleteGroup
+    {
+        UInt64 part_count = 0;
+        UInt64 missing_entries = 0;
+    };
+
     CatalogTailerStatus stepImpl(bool arm_watches);
+    /// Reads the log entries that follow `entries`, the first of which is `next_seq`, with one request: `missing_entries`, the rest
+    /// of a group, and `read_ahead_entries` more. Adds those before the first missing entry, and returns whether one was missing.
+    bool readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<String> & entries);
+    /// Applies the complete groups at the front of `entries`, removes them, and moves `next_seq` behind them. Returns the group that
+    /// is left, if any.
+    std::optional<IncompleteGroup> applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<String> & entries);
+    /// Under `state_mutex`.
+    void applyGroup(UInt64 header_seq, const CatalogLogHeader & header, const VectorWithMemoryTracking<CatalogPartRecord> & part_records);
     /// The background step without an event: a complete step only if a watched node changed, that is, a watch was lost.
     CatalogTailerStatus fallbackStep();
     bool watchedNodesUnchanged();
@@ -239,6 +257,8 @@ private:
     std::weak_ptr<zkutil::ZooKeeper> last_raw_keeper;
     bool has_established_session = false;
     bool need_session_recheck = true;
+    /// How many entries the next request of `readAhead` reads.
+    UInt64 read_ahead_entries;
     /// `T/snapshot` and `T/dropped` as the last `checkSnapshotAndLifecycle` read them.
     NodeState last_snapshot_node;
     NodeState last_dropped_node;
