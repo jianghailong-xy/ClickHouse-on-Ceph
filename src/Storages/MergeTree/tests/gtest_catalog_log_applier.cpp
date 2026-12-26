@@ -16,7 +16,12 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <utility>
 
 namespace DB::ErrorCodes
 {
@@ -1441,4 +1446,311 @@ TEST(CatalogLogTailer, FaultInjectionUnderKeeperErrorsAndMidGroupDisconnects)
         EXPECT_EQ(actual.checksum(), reference_state.checksum()) << "Seed " << seed;
         EXPECT_EQ(actual.skippedGroupsCount(), 0ULL);
     }
+}
+
+/// Reading ahead: the tests below fill the log with groups, and look at what one pass of the applier reads and applies.
+namespace
+{
+
+/// Adds one part to the partition `1`. Returns the position of the group.
+UInt64 commitOnePart(const SharedKeeperHarness & harness, const String & seed)
+{
+    return harness.commitGroup(
+        makeHeader(CatalogLogGroupType::AddParts, "commit-" + seed), VectorWithMemoryTracking<CatalogPartRecord>{makePart(seed, "1")}).second;
+}
+
+UInt64 commitParts(const SharedKeeperHarness & harness, const String & seed, size_t count)
+{
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (size_t i = 0; i < count; ++i)
+        parts.push_back(makePart(seed + "-" + std::to_string(i), "1"));
+    return harness.commitGroup(makeHeader(CatalogLogGroupType::AddParts, "commit-" + seed), parts).second;
+}
+
+/// Records how many nodes every multi-read of the session reads.
+std::shared_ptr<VectorWithMemoryTracking<size_t>> recordReadSizes(SpySessionControl & control)
+{
+    auto sizes = std::make_shared<VectorWithMemoryTracking<size_t>>();
+    control.on_multi = [sizes](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        sizes->push_back(requests.size());
+        return std::nullopt;
+    };
+    return sizes;
+}
+
+/// Calls `callback` before every multi-read that starts with `path` is sent.
+void beforeReadOf(SpySessionControl & control, const String & path, std::function<void()> callback)
+{
+    control.on_multi = [path, callback](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        if (requests.front()->getPath() == path)
+            callback();
+        return std::nullopt;
+    };
+}
+
+}
+
+/// An applier that is behind reads many entries with one request, and wakes the waiting threads once for all of them.
+TEST(CatalogLogTailer, ReadAheadCatchesUpWithFewRequests)
+{
+    constexpr size_t groups = 500;
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    UInt64 end = 0;
+    for (size_t i = 0; i < groups; ++i)
+        end = commitOnePart(harness, "ra" + std::to_string(i));
+    ASSERT_EQ(end, 2 * groups);
+
+    auto [zk, control] = harness.newSession();
+    const auto read_sizes = recordReadSizes(*control);
+    CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+    size_t notifications = 0;
+    tailer.setAppliedCallback([&] { ++notifications; });
+
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_EQ(tailer.appliedPosition(), end);
+    EXPECT_EQ(tailer.activePartsCount(), groups);
+    EXPECT_LT(control->requestCount(), groups / 20);
+    EXPECT_LT(notifications, groups / 20);
+    for (const size_t size : *read_sizes)
+        EXPECT_LE(size, 513UL);
+
+    /// At the tip the reads are small again.
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    read_sizes->clear();
+    commitOnePart(harness, "ra-tip");
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_EQ(tailer.appliedPosition(), end + 2);
+    ASSERT_FALSE(read_sizes->empty());
+    for (const size_t size : *read_sizes)
+        EXPECT_LE(size, 4UL);
+
+    /// Without `MULTI_READ` the client sends the reads one by one.
+    harness.features->disable(KeeperFeatureFlag::MULTI_READ);
+    auto [plain_zk, plain_control] = harness.newSession();
+    CatalogLogTailer plain_tailer(harness.table_paths, [session = plain_zk]() { return session; });
+    ASSERT_EQ(plain_tailer.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_EQ(plain_control->multi_requests, 0UL);
+    EXPECT_TRUE(plain_tailer.stateSnapshot().sharedStateEquals(tailer.stateSnapshot()));
+}
+
+/// The numbers are those of an applier that reads the header, then the parts, then finds that no entry follows.
+TEST(CatalogLogTailer, ReadAheadCostsNoMoreRequestsAtTheTip)
+{
+    /// `T/snapshot`, `T/dropped` and `T/log`, before the entries are read and after a missing one.
+    constexpr size_t checks = 6;
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    {
+        auto [zk, control] = harness.newSession();
+        CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+        const auto requests_of_a_pass = [&]
+        {
+            const size_t before = control->requestCount();
+            EXPECT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+            return control->requestCount() - before;
+        };
+        requests_of_a_pass();
+
+        EXPECT_LE(requests_of_a_pass(), checks + 1);
+
+        UInt64 end = commitOnePart(harness, "tip-one");
+        EXPECT_LE(requests_of_a_pass(), checks + 3);
+        EXPECT_EQ(tailer.appliedPosition(), end);
+
+        auto drop = makeHeader(CatalogLogGroupType::DropRange, "tip-drop");
+        drop.fence_versions = {{"1", 1}};
+        end = harness.commitGroup(drop).second;
+        EXPECT_LE(requests_of_a_pass(), checks + 2);
+        EXPECT_EQ(tailer.appliedPosition(), end);
+
+        end = commitParts(harness, "tip-many", 1000);
+        EXPECT_LE(requests_of_a_pass(), checks + 3);
+        EXPECT_EQ(tailer.appliedPosition(), end);
+        EXPECT_EQ(tailer.activePartsCount(), 1000UL);
+    }
+
+    /// The background thread also sets a watch on the next entry.
+    auto [zk, control] = harness.newSession();
+    CatalogLogTailer tailer(
+        harness.table_paths, [session = zk]() { return session; }, CatalogState{}, /*retry_backoff_ms_=*/ 5,
+        CatalogLogTailer::StatusCallback{}, /*watch_fallback_poll_ms_=*/ 0);
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    const UInt64 next = tailer.nextExpectedSequence();
+    const size_t before = control->requestCount();
+    tailer.start();
+    ASSERT_TRUE(control->waitForExistsWatch(harness.table_paths.logEntry(next), std::chrono::seconds(30)));
+    const UInt64 end = commitOnePart(harness, "tip-background");
+    ASSERT_EQ(tailer.waitForPosition(end, 30000), CatalogWaitResult::Reached);
+    ASSERT_TRUE(control->waitForExistsWatch(harness.table_paths.logEntry(end + 1), std::chrono::seconds(30)));
+    tailer.stop();
+    EXPECT_LE(control->requestCount() - before, (checks + 2) + (checks + 4));
+}
+
+/// The size of the entries limits a read too.
+TEST(CatalogLogTailer, ReadAheadIsLimitedByBytes)
+{
+    constexpr size_t entry_bytes = 200 * 1024;
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    UInt64 end = 0;
+    for (size_t i = 1; i <= 40; ++i)
+    {
+        auto alter = makeHeader(CatalogLogGroupType::AlterMetadata, "bytes-" + std::to_string(i));
+        alter.alter_metadata = String(entry_bytes, 'x');
+        alter.new_metadata_version = i;
+        end = harness.commitGroup(alter).second;
+    }
+
+    auto [zk, control] = harness.newSession();
+    const auto read_sizes = recordReadSizes(*control);
+    CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_EQ(tailer.appliedPosition(), end);
+    EXPECT_EQ(tailer.metadataVersion(), 40ULL);
+    ASSERT_GT(read_sizes->size(), 2UL);
+    /// The first read knows no size yet. The second knows that of a small entry and three large ones.
+    for (size_t i = 0; i < read_sizes->size(); ++i)
+        EXPECT_LE((*read_sizes)[i], i < 2 ? 8UL : 1024 * 1024 / entry_bytes) << "read " << i;
+}
+
+/// A read that finds an entry after a missing one applies the groups before the gap and nothing after it.
+TEST(CatalogLogTailer, ReadAheadStopsAtAMissingEntry)
+{
+    /// Entries: 0 `CREATE`, 1..2, 3..4, 5..6, 7..8. The first read has 0..3, the second starts at 4.
+    const auto fill = [](SharedKeeperHarness & harness)
+    {
+        harness.bootstrapTable();
+        for (size_t i = 0; i < 4; ++i)
+            commitOnePart(harness, "gap" + std::to_string(i));
+    };
+
+    /// The header of a group is missing, and the log is neither truncated nor purged: this is the tip.
+    {
+        SharedKeeperHarness harness;
+        fill(harness);
+        harness.writer_zk->remove(harness.table_paths.logEntry(5));
+        auto [zk, _] = harness.newSession();
+        CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+        for (size_t pass = 0; pass < 2; ++pass)
+        {
+            EXPECT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+            EXPECT_EQ(tailer.appliedPosition(), 4ULL);
+            EXPECT_EQ(tailer.activePartsCount(), 2UL);
+        }
+    }
+
+    /// A part is missing: the applier fails closed before the group.
+    {
+        SharedKeeperHarness harness;
+        fill(harness);
+        harness.writer_zk->remove(harness.table_paths.logEntry(6));
+        auto [zk, _] = harness.newSession();
+        CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+        EXPECT_EQ(errorCodeOf([&] { tailer.pollOnce(); }), ErrorCodes::CORRUPTED_DATA);
+        EXPECT_EQ(tailer.status(), CatalogTailerStatus::FailedClosed);
+        EXPECT_EQ(tailer.appliedPosition(), 4ULL);
+        EXPECT_EQ(tailer.activePartsCount(), 2UL);
+    }
+}
+
+/// The log is truncated or the table is purged after the check of `T/snapshot` and `T/dropped` at the start of a pass, before the
+/// second read of entries. A deletion in batches leaves entries after the deleted ones.
+TEST(CatalogLogTailer, ReadAheadDetectsTruncationAndPurge)
+{
+    enum class Event { Truncation, Purge, PurgedLog };
+    for (const Event event : {Event::Truncation, Event::Purge, Event::PurgedLog})
+    {
+        /// The first entry that is deleted: the header at 5, or the part at 6 of the group that the second read starts with.
+        for (const UInt64 first_deleted : {5ULL, 6ULL})
+        {
+            SCOPED_TRACE(testing::Message() << "event " << static_cast<int>(event) << ", first deleted entry " << first_deleted);
+            SharedKeeperHarness harness;
+            harness.bootstrapTable();
+            /// 1..2, 3..4, 5..7, 8..9, 10..11. The first pass applies up to 4, the next pass reads from 5.
+            commitOnePart(harness, "tp0");
+            commitOnePart(harness, "tp1");
+            auto [zk, control] = harness.newSession();
+            CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+            ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+            ASSERT_EQ(tailer.appliedPosition(), 4ULL);
+            commitParts(harness, "tp2", 2);
+            commitOnePart(harness, "tp3");
+            const UInt64 end = commitOnePart(harness, "tp4");
+            ASSERT_EQ(end, 11ULL);
+
+            bool done = false;
+            beforeReadOf(*control, harness.table_paths.logEntry(5), [&]
+            {
+                if (std::exchange(done, true))
+                    return;
+                if (event == Event::Truncation)
+                {
+                    CatalogSnapshotPointer pointer;
+                    pointer.position = 11;
+                    pointer.root = "snapshots/t/11/root";
+                    pointer.truncated_below = 10;
+                    harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+                }
+                else
+                {
+                    CatalogDroppedRecord dropped{CatalogTableDropState::Purging, "entry-0000000001"};
+                    harness.writer_zk->create(harness.table_paths.dropped(), dropped.serialize(), zkutil::CreateMode::Persistent);
+                }
+                if (event == Event::PurgedLog)
+                    harness.writer_zk->removeRecursive(harness.table_paths.log());
+                else
+                    harness.writer_zk->remove(harness.table_paths.logEntry(first_deleted));
+            });
+
+            EXPECT_EQ(tailer.pollOnce(), event == Event::Truncation ? CatalogTailerStatus::Truncated : CatalogTailerStatus::Purging);
+            EXPECT_TRUE(done);
+            EXPECT_EQ(tailer.appliedPosition(), 4ULL);
+            EXPECT_EQ(tailer.activePartsCount(), 2UL);
+        }
+    }
+}
+
+/// The session is lost after a read that ended inside a group: the groups before it stay applied, the entries that were read of
+/// it are dropped, and the next session reads it from its header.
+TEST(CatalogLogTailer, ReadAheadSurvivesSessionLoss)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    /// 1..2, 3..8, 9..10. The first read has 0..3, that is, the header at 3 without its parts.
+    commitOnePart(harness, "sl0");
+    commitParts(harness, "sl1", 5);
+    const UInt64 end = commitOnePart(harness, "sl2");
+    ASSERT_EQ(end, 10ULL);
+
+    size_t sessions = 0;
+    CatalogLogTailer tailer(harness.table_paths, [&]
+    {
+        auto [zk, control] = harness.newSession();
+        if (sessions++ == 0)
+        {
+            std::lock_guard lock(control->mutex);
+            control->expire_next_get_or_multi = true;
+            control->fail_on_path_substring = "entry-0000000005";
+        }
+        return zk;
+    });
+
+    EXPECT_THROW(tailer.pollOnce(), Coordination::Exception);
+    EXPECT_EQ(tailer.appliedPosition(), 2ULL);
+    EXPECT_EQ(tailer.activePartsCount(), 1UL);
+    EXPECT_EQ(tailer.status(), CatalogTailerStatus::Running);
+
+    EXPECT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_EQ(sessions, 2UL);
+    EXPECT_EQ(tailer.sessionReestablishments(), 1ULL);
+    EXPECT_EQ(tailer.appliedPosition(), end);
+
+    auto [zk, _] = harness.newSession();
+    CatalogLogTailer reference(harness.table_paths, [session = zk]() { return session; });
+    ASSERT_EQ(reference.pollOnce(), CatalogTailerStatus::Running);
+    EXPECT_TRUE(tailer.stateSnapshot().sharedStateEquals(reference.stateSnapshot()));
+    EXPECT_EQ(tailer.activePartsCount(), 7UL);
 }
