@@ -25,7 +25,6 @@
 #include <base/sleep.h>
 #include <Common/BlobStorageLogWriter.h>
 #include <Common/ObjectStorageKeyGenerator.h>
-#include <Common/SetWithMemoryTracking.h>
 #include <Common/StackTrace.h>
 #include <Common/Stopwatch.h>
 #include <Common/filesystemHelpers.h>
@@ -743,19 +742,12 @@ void LocalObjectStorage::removeObject(const StoredObject & object) const
 
     /// Exclusive: see `directories_mutex`.
     std::unique_lock lock(directories_mutex);
-    const auto parent = removeObjectUnlocked(object);
-    if (parent)
-        removeEmptyParents(fs::weakly_canonical(pathFromString(settings.key_prefix)), *parent);
-}
-
-std::optional<fs::path> LocalObjectStorage::removeObjectUnlocked(const StoredObject & object) const
-{
     const auto resolved = resolvePathRelativelyToKeyPrefix(object.remote_path);
     const String resolved_path = pathToString(resolved);
 
     /// For local object storage files are actually removed when "metadata" is removed.
     if (!fs::exists(resolved))
-        return std::nullopt;
+        return;
 
     auto blob_storage_log = BlobStorageLogWriter::create(settings.disk_name);
 
@@ -768,7 +760,7 @@ std::optional<fs::path> LocalObjectStorage::removeObjectUnlocked(const StoredObj
         error_code = errno;
         /// Another process, which `directories_mutex` does not exclude, has removed the file since the check above.
         if (error_code == ENOENT)
-            return std::nullopt;
+            return;
         error_message = errnoToString();
         auto elapsed = watch.elapsedMicroseconds();
 
@@ -799,22 +791,18 @@ std::optional<fs::path> LocalObjectStorage::removeObjectUnlocked(const StoredObj
             error_code,
             error_message);
 
-    return resolved.parent_path();
-}
-
-void LocalObjectStorage::removeEmptyParents(const fs::path & root, const fs::path & resolved_parent) const
-{
-    /// Both paths have to be brought into the same form before they are compared: `resolved_parent` is
+    /// Both paths have to be brought into the same form before they are compared: `resolved` is
     /// relative or otherwise not canonical when the `path` of the disk is (e.g. contains `..`), and then `dir`
     /// never compares equal to the canonicalized `root`, so the loop below would remove the root directory
     /// of the object storage itself.
+    fs::path root = fs::weakly_canonical(pathFromString(settings.key_prefix));
     std::error_code ec;
-    fs::path dir = fs::weakly_canonical(resolved_parent, ec);
+    fs::path dir = fs::weakly_canonical(resolved.parent_path(), ec);
     /// Another process is removing the directory, and the empty ones above it.
     if (ec == std::errc::no_such_file_or_directory)
         return;
     if (ec)
-        throw fs::filesystem_error("Cannot resolve a path", resolved_parent, ec);
+        throw fs::filesystem_error("Cannot resolve a path", resolved.parent_path(), ec);
     while (dir.has_parent_path() && dir.has_relative_path() && dir != root && pathStartsWith(dir, root))
     {
         LOG_TEST(log, "Removing empty directory {}, has_parent_path: {}, has_relative_path: {}, root: {}, starts with root: {}",
@@ -858,31 +846,13 @@ void LocalObjectStorage::removeObjectsIfExist( /// NOLINT
     StoredObjects * successful_objects)
 {
     throwIfReadonly();
-    std::unique_lock lock(directories_mutex);
-    SetWithMemoryTracking<fs::path> parents;
     for (const auto & object : objects)
     {
-        /// Keep the per-request latency and failures, but resolve the storage root and prune parents once per batch.
-        fiu_do_on(FailPoints::local_object_storage_slow_response, { sleepForMilliseconds(simulated_io_latency_ms); });
-        if (const auto parent = removeObjectUnlocked(object))
-            parents.insert(*parent);
+        removeObjectIfExists(object);
 
         if (successful_objects)
             successful_objects->emplace_back(object);
-
-        fiu_do_on(FailPoints::local_object_storage_network_error_during_remove, {
-            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected error after remove object {}", object.remote_path);
-        });
-
-        fiu_do_on(FailPoints::local_object_storage_network_error_during_every_remove, {
-            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected error after remove object {}", object.remote_path);
-        });
     }
-    if (parents.empty())
-        return;
-    const auto root = fs::weakly_canonical(pathFromString(settings.key_prefix));
-    for (const auto & parent : parents)
-        removeEmptyParents(root, parent);
 }
 
 std::optional<ObjectMetadata> LocalObjectStorage::tryGetObjectMetadata(const std::string & path, bool) const
