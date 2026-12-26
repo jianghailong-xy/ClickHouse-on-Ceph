@@ -11,6 +11,8 @@
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Core/UUID.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 
@@ -29,6 +31,7 @@ namespace DB::ErrorCodes
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
 
@@ -47,6 +50,24 @@ String serializeDedupNode(const UUID & blobset, const UUID & part)
     writeBinaryLittleEndian(UUIDHelpers::getHighBytes(part), out);
     writeBinaryLittleEndian(UUIDHelpers::getLowBytes(part), out);
     return out.str();
+}
+
+/// The blobset of a node written by `serializeDedupNode`.
+UUID parseBlobsetOfDedupNode(const String & data)
+{
+    ReadBufferFromString in(data);
+    char version = 0;
+    readChar(version, in);
+    if (static_cast<UInt8>(version) != CATALOG_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unsupported format version {} of a deduplication node", static_cast<UInt32>(static_cast<UInt8>(version)));
+    UInt64 high = 0;
+    UInt64 low = 0;
+    readBinaryLittleEndian(high, in);
+    readBinaryLittleEndian(low, in);
+    UUID blobset;
+    UUIDHelpers::getHighBytes(blobset) = high;
+    UUIDHelpers::getLowBytes(blobset) = low;
+    return blobset;
 }
 
 UInt64 sequenceOfCreated(const CatalogTablePaths & paths, const Coordination::Response & response)
@@ -139,12 +160,19 @@ void InsertCommit::buildOps()
             OpKind::LogPartNode, index);
 }
 
-InsertCommitResult InsertCommit::resultFromResponses(const Coordination::Responses & responses) const
+InsertCommitResult InsertCommit::makeResult() const
 {
     InsertCommitResult result;
     result.parts.resize(request.parts.size());
+    result.duplicated_blobsets.assign(duplicated_blobsets.begin(), duplicated_blobsets.end());
     result.attempts = attempts;
     result.unknown_outcomes = unknown_outcomes;
+    return result;
+}
+
+InsertCommitResult InsertCommit::resultFromResponses(const Coordination::Responses & responses) const
+{
+    InsertCommitResult result = makeResult();
     UInt64 end = 0;
     for (size_t i = 0; i < op_kinds.size(); ++i)
     {
@@ -176,10 +204,7 @@ InsertCommitResult InsertCommit::resultFromApplier()
             "the outcome of the insert is unknown",
             request.commit_id, request.blobset.id(), static_cast<int>(status));
 
-    InsertCommitResult result;
-    result.parts.resize(request.parts.size());
-    result.attempts = attempts;
-    result.unknown_outcomes = unknown_outcomes;
+    InsertCommitResult result = makeResult();
     result.position = applied_commit->position;
 
     /// The applied group is the copy of the `multi` that applied; its parts and block numbers were captured by the applier
@@ -228,13 +253,19 @@ bool InsertCommit::dropDuplicates(ZooKeeperWithFaultInjection & zookeeper)
     /// whose hashes all exist. The rest is retried with the same blobset, which is still `writing`.
     zookeeper.sync(request.paths.dedup());
     VectorWithMemoryTracking<size_t> rest;
+    SetWithMemoryTracking<UUID> originals;
     for (size_t index : remaining)
     {
         const auto & part = request.parts[index];
         size_t existing = 0;
         for (const auto & hash : part.dedup_hashes)
-            if (zookeeper.exists(request.paths.dedupEntry(part.record.partition_id, hash)))
-                ++existing;
+        {
+            String data;
+            if (!zookeeper.tryGet(request.paths.dedupEntry(part.record.partition_id, hash), data))
+                continue;
+            ++existing;
+            originals.insert(parseBlobsetOfDedupNode(data));
+        }
         if (!part.dedup_hashes.empty() && existing == part.dedup_hashes.size())
         {
             LOG_INFO(log, "Part {} of partition {} is a duplicate, dropping it from the commit {}", part.record.part_uuid, part.record.partition_id, request.commit_id);
@@ -248,6 +279,14 @@ bool InsertCommit::dropDuplicates(ZooKeeperWithFaultInjection & zookeeper)
         }
         else
             rest.push_back(index);
+    }
+    for (const auto & original : originals)
+    {
+        /// The parts of a blobset that is `deleting` or gone were merged, and GC removed them in a later round than the one in which
+        /// they were committed: a restore of Keeper to a point before their commit fails the regression checks (protocol section 8.11).
+        String data;
+        if (zookeeper.tryGet(CatalogPaths::blobsetPath(request.root, original), data) && Blobset::parseState(data) == BlobsetState::Committed)
+            duplicated_blobsets.insert(original);
     }
     if (rest.size() == remaining.size())
     {
@@ -474,11 +513,7 @@ InsertCommitResult InsertCommit::run()
                     /// Nothing remains: the owner abandons the attempt's blobset and reports the block as deduplicated.
                     if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
                         return resultFromApplier();
-                    InsertCommitResult result;
-                    result.parts.resize(request.parts.size());
-                    result.attempts = attempts;
-                    result.unknown_outcomes = unknown_outcomes;
-                    return result;
+                    return makeResult();
                 }
                 [[fallthrough]];
             case OpKind::DedupPartition:

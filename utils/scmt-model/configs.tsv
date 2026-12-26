@@ -127,7 +127,13 @@ restore_a	pass	Keeper restored from a backup taken before the last M-GC-GENERATI
 restore_b	pass	Keeper restored from a backup taken after the last M-GC-GENERATION: a round in progress passes GC-FENCE on the restored Keeper, and the snapshot check of a new round misses the restore once commits overtake the snapshot; the orphan scan finds a blobset without a node and without a tombstone and latches GC
 restore_b_idle	pass	the same without a round in progress at the restore (as when every GC process ended its round on the session loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its orphan scan latches GC
 restore_b_zombie	pass	the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no node, before and after the restore; no blobset that the lost history committed was writing at the restore point
-restore_b_open	InvRestoreSafe	open item of protocol specification 14: a blobset was writing at the restore point, after the last M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, GC declares its owner dead, abandons it, and deletes its objects
+restore_b_open	pass	a blobset was writing at the restore point, after the last M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, and GC declares its owner dead and abandons it; the commit record (8.11) keeps the objects of an acknowledged commit, whether it was acknowledged before or after the restore, and the orphan scan, which also lists the records, keeps them too
+restore_b_open_orphan	pass	the same with a second insert, which can commit before the backup, in the lost history, or after the restore, and the one round that was in progress at the restore
+restore_b_open_dedup	pass	the same with an insert that is deduplicated, in whole or in part, against another one whose committer may never have written its record: it writes the record itself before it reports the duplicate
+restore_b_open_merge	pass	the same with a merge, which writes no record: its blobset can be abandoned after the restore, and then its sources are in the restored catalog with their objects, because a round collects only what was removed before it began
+restore_b_stale_horizon	InvNoDeleteReadable	open item of protocol specification 14: a round in progress goes on in the restored Keeper with the horizon that it advanced before the restore, and deletes the sources of a merge above the restored gc_horizon: the rows are in the merged part, but a reader that is pinned below the merge gets the retryable exception of a missing blob
+restore_b_open_update	pass	the same with a lightweight update, which commits a patch part
+commit_record	pass	commit records without a restore: lost responses, owners declared dead, zombie writers, and the orphan scan; GC never finds a record on an abandoned blobset
 restore_quiet	pass	Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress
 restore_latched	pass	the runbook rule for the open item: the operator creates R/gc/latch in the restored Keeper before GC starts again, so every GC write fails GC-FENCE
 restore_a_zombie	pass	restore_a with owners declared dead and zombie writers: GC-FENCE and the regression check of the generation also keep a blobset that was writing at the restore point and was committed after it
@@ -166,6 +172,11 @@ mut_fence_ignores_latch	InvRestoreSafe	mutant of configuration restore_latched_z
 mut_orphan_no_tombstone	InvRestoreSafe	mutant of configuration restore_b: the orphan scan takes every object without a blobset node for an orphan, without asking for the tombstone
 mut_orphan_no_tombstone_idle	InvRestoreSafe	mutant of configuration restore_b_idle: the same without a round in progress at the restore
 mut_tombstone_after_remove	InvLostOnlyAfterRestore	mutant of configuration gc_zombie: GC removes the blobset node before it writes the tombstone and stops in between: the orphan scan takes the objects of a zombie for those of a blobset that Keeper forgot
+mut_record_not_checked	InvAckedKept	mutant of configuration restore_b_open: GC deletes the objects of an abandoned blobset without looking for its commit record
+mut_record_no_confirm	InvAckedKept	mutant of configuration restore_b_open: the writer acknowledges once the record is written: Keeper was restored between the commit and the record, and GC looked for the record before it was there
+mut_record_confirm_missing	InvAckedKept	mutant of configuration restore_b_open: the confirmation takes a blobset without a node for one that was merged and collected: GC of the restored Keeper abandoned and removed it
+mut_record_dedup	InvAckedKept	mutant of configuration restore_b_open_dedup: a deduplicated insert is acknowledged without the record of the insert that it repeats
+mut_collect_same_round	InvAckedKept	mutant of configuration restore_b_open_merge: a round collects the sources of a merge that committed after the round began: a restore to a point inside the round, before the merge, abandons the blobset of the merge, whose sources have no objects any more
 mut_sched_fence_by_owner	InvLeaderTerms	mutant of configuration sched_drop: SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its old term applies late, after the process's candidate of a new session (or a late candidate create of its closed session, K11) restored its fence
 mut_sched_fence_none	InvLeaderTerms	mutant of configuration sched_drop: the scheduler's multis and the interim path without SCHED-FENCE
 mut_merge_keeps_assignment	InvAssign	mutant of configuration assign: M-MERGE of a worker does not remove its assignment
@@ -228,6 +239,8 @@ w_restore_orphan_deleted	WitOrphanAfterRestore	reachability in configuration res
 w_restore_in_round	WitRestoreInRound	reachability in configuration restore_a: Keeper is restored while a GC round is in progress
 w_backup_in_round	WitBackupInRound	reachability in configuration restore_a: the restore point lies inside a GC round
 w_backup_in_round_latched	WitBackupInRound	reachability in configuration restore_latched: the restore point lies inside a GC round (the runbook latch)
+w_restore_lost_commit	WitLostCommitLatched	reachability in configuration restore_b_open: GC finds the commit record of an abandoned blobset after the restore and latches
+w_restore_ack_after	WitAckAfterRestore	reachability in configuration restore_b_open: a writer whose commit is in the lost history writes its record after the restore
 w_restore_quiet_latched	WitRestoreLatched	reachability in configuration restore_quiet: the snapshot check latches GC
 w_two_readers	WitTwoReaders	reachability in configuration readers2: both readers serve at once
 w_readers2_hz_race	WitHzRace	reachability in configuration readers2: M-HORIZON-ADVANCE fails on a registration in between

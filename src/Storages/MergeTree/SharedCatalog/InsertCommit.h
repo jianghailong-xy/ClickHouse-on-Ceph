@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 
 #include <Common/Logger.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
@@ -48,6 +49,10 @@ struct InsertCommitResult
     /// The end of the `ADD_PARTS` group: the insert's position. Empty if every part was deduplicated and the blobset
     /// was abandoned.
     std::optional<UInt64> position;
+    /// The blobsets of other commits whose data the dropped parts repeat, and which were still `committed`: the commit record of
+    /// each must exist before the duplicate is acknowledged (protocol section 8.11), because its own committer may have failed
+    /// before it wrote the record.
+    VectorWithMemoryTracking<UUID> duplicated_blobsets;
     /// How many times the `multi` was sent, including re-issues during the resolution of unknown outcomes.
     size_t attempts = 0;
     /// How many unknown outcomes were resolved.
@@ -139,6 +144,8 @@ private:
     };
 
     void buildOps();
+    /// A result with everything but the outcomes of the parts and the position.
+    InsertCommitResult makeResult() const;
     InsertCommitResult resultFromResponses(const Coordination::Responses & responses) const;
     /// Resolves an applied commit through the log applier: its group was applied, find the block numbers.
     InsertCommitResult resultFromApplier();
@@ -166,6 +173,8 @@ private:
     /// The parts still in the commit, indices into `request.parts`.
     VectorWithMemoryTracking<size_t> remaining;
     VectorWithMemoryTracking<bool> deduplicated;
+    /// See `InsertCommitResult::duplicated_blobsets`.
+    SetWithMemoryTracking<UUID> duplicated_blobsets;
     Coordination::Requests ops;
     VectorWithMemoryTracking<Op> op_kinds;
     size_t attempts = 0;

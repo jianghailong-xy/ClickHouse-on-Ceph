@@ -13,6 +13,7 @@
 #include <Storages/MergeTree/SharedCatalog/BlobsetJournal.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Common/Exception.h>
@@ -235,6 +236,7 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
             .commit_id = UUIDHelpers::generateV4(),
             .parts = std::move(records),
         };
+        CommitRecorder recorder(storage.catalogMetaStore(), node.root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
         PatchCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
         const auto result = commit.run();
         committed = true;
@@ -248,6 +250,9 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
 
         LOG_DEBUG(log, "Committed M-PATCH of {} patch parts with version {} at catalog position {} ({} attempts, {} unknown outcomes)",
             written.size(), version, *result.position, result.attempts, result.unknown_outcomes);
+
+        /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the update (protocol section 8.11).
+        recorder.record({blobset.id()});
 
         /// Acknowledge only after this node applied its own group (design section 5.10, protocol section 3.6).
         tailer.notify();

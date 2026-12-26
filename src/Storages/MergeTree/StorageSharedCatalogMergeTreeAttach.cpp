@@ -48,6 +48,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
@@ -534,6 +535,7 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
 
     FailPointInjection::pauseFailPoint(FailPoints::scmt_op_before_final_commit);
     UInt64 position = 0;
+    CommitRecorder recorder(*meta_store, catalog_node->root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
     if (same_cluster)
     {
         OperationCommitRequest request{
@@ -593,6 +595,9 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
     LOG_INFO(log, "`{} PARTITION FROM` {} committed {} parts at catalog position {} (operation {}, pinned position {}, {})",
         command, source_name, new_parts.size(), position, operation->id(), operation->pinnedPosition(),
         share_objects ? "sharing the objects of the source" : "copying the data");
+
+    /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the new parts (protocol section 8.11).
+    recorder.record({blobset.id()});
 
     /// 6. The statement returns once the working set of this node has the parts.
     if (const auto wait = catalog_tailer.waitForPosition(position, APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
