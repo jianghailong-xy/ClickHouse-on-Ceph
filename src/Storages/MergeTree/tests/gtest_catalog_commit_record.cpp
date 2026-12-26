@@ -206,6 +206,19 @@ TYPED_TEST(CatalogCommitRecord, RecordsAreDeletedWithTheirBlobsets)
     env.zk->removeRecursive(CatalogPaths::blobsetPath(env.root, zombie));
     env.recorder().record({zombie});
 
+    /// A blobset that nothing references any more: the record goes with its objects, before any orphan scan.
+    const UUID merged = env.committedBlobset(/*part_ref=*/ false);
+    env.recorder().record({merged});
+    const String merged_path = CatalogPaths::blobsetPath(env.root, merged);
+    BlobsetListRecord released;
+    released.blobsets = {merged};
+    env.zk->create(CatalogPaths::gcReleasedPath(env.root, "commit-record"), released.serialize(), zkutil::CreateMode::Persistent);
+    EXPECT_FALSE(env.gcRound().latched);
+    EXPECT_FALSE(env.exists(merged_path));
+    EXPECT_FALSE(env.blobExists(merged));
+    EXPECT_FALSE(env.hasRecord(merged));
+    EXPECT_TRUE(env.hasRecord(zombie));
+
     auto settings = env.gc->getSettings();
     settings.orphans.scan_interval_ms = 1;
     settings.orphans.grace_ms = 0;
