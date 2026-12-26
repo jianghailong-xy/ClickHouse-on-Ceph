@@ -1627,11 +1627,15 @@ TEST(CatalogLogTailer, ReadAheadStopsAtAMissingEntry)
             commitOnePart(harness, "gap" + std::to_string(i));
     };
 
-    /// The header of a group is missing, and the log is neither truncated nor purged: this is the tip.
+    /// A group or only its header is missing, and the log is neither truncated nor purged: this is the tip.
+    for (const bool only_header : {false, true})
     {
+        SCOPED_TRACE(only_header);
         SharedKeeperHarness harness;
         fill(harness);
         harness.writer_zk->remove(harness.table_paths.logEntry(5));
+        if (!only_header)
+            harness.writer_zk->remove(harness.table_paths.logEntry(6));
         auto [zk, _] = harness.newSession();
         CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
         for (size_t pass = 0; pass < 2; ++pass)

@@ -4,6 +4,7 @@
 #   2. Insert commit latency under concurrency (1-node and 3-node, async_insert=0), also with a wide part of 101 columns (1-node)
 #   3. GC throughput (removed parts, blobsets, objects)
 #   4. Orphan-scan throughput (scan + recheck/delete, plus >= 100,000-object scan)
+#   5. The time in which a node applies the catalog log entries that another node wrote (2-node)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -18,6 +19,12 @@ REPS=${REPS:-3}
 PERF_RUNS=${PERF_RUNS:-7}
 # The clients of the insert phases.
 INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
+# The numbers of nodes, the engines, and the inserts per repetition with 16 and more clients, of the insert phase.
+INSERT_NODES=${INSERT_NODES:-"1 3"}
+INSERT_ENGINES=${INSERT_ENGINES:-"SharedCatalogMergeTree ReplicatedMergeTree"}
+INSERT_ITERATIONS=${INSERT_ITERATIONS:-400}
+# The inserts of the catch-up phase. Each writes a group of two log entries.
+CATCHUP_INSERTS=${CATCHUP_INSERTS:-5000}
 
 mkdir -p "$WORK" "$OUT"
 
@@ -246,16 +253,17 @@ run_insert_bench()
 
     for nodes in $node_counts; do
         start_cluster "$nodes"
-        local ports_args="--port 19001"
-        if [[ "$nodes" == "3" ]]; then
-            ports_args="--host 127.0.0.1 --port 19001 --host 127.0.0.1 --port 19002 --host 127.0.0.1 --port 19003"
-        fi
-        for engine in "SharedCatalogMergeTree" "ReplicatedMergeTree"; do
+        local ports_args="" remote_addresses=""
+        for i in $(seq 1 "$nodes"); do
+            ports_args+=" --host 127.0.0.1 --port $((19000 + i))"
+            remote_addresses+="${remote_addresses:+,}127.0.0.1:$((19000 + i))"
+        done
+        for engine in $INSERT_ENGINES; do
             for async in 0; do
                 for conc in $INSERT_CONCURRENCY; do
                     local iters=200
                     if [[ "$conc" -ge 16 ]]; then
-                        iters=400
+                        iters=$INSERT_ITERATIONS
                     fi
                     # Without batching, one such insert waited for over 300 `fsync`.
                     [[ "$shape" == "wide" ]] && iters=$((iters / 4))
@@ -266,10 +274,10 @@ run_insert_bench()
                         done
                         if [[ "$engine" == "SharedCatalogMergeTree" ]]; then
                             "$CH" client --port 19001 -q "CREATE TABLE bench_ins ($columns) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'${part_settings:+, $part_settings}"
-                            if [[ "$nodes" == "3" ]]; then
+                            if (( nodes > 1 )); then
                                 local uuid
                                 uuid=$("$CH" client --port 19001 -q "SELECT uuid FROM system.tables WHERE database='default' AND name='bench_ins'")
-                                for i in 2 3; do
+                                for i in $(seq 2 "$nodes"); do
                                     "$CH" client --port $((19000 + i)) -q "CREATE TABLE bench_ins UUID '$uuid' ($columns) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'${part_settings:+, $part_settings}"
                                 done
                             fi
@@ -305,8 +313,8 @@ for i in range($iters):
                         done
 
                         local remote_expr="system.query_log"
-                        if [[ "$nodes" == "3" ]]; then
-                            remote_expr="remote('127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003', system, query_log)"
+                        if (( nodes > 1 )); then
+                            remote_expr="remote('$remote_addresses', system, query_log)"
                         fi
                         "$CH" client --port 19001 -q "
                             SELECT
@@ -339,6 +347,66 @@ for i in range($iters):
         done
         cleanup
     done
+}
+
+# Node 2 detaches the table, node 1 writes `CATCHUP_INSERTS` parts and truncates the table, so that node 2 has no parts to load. Then
+# node 2 attaches it: `ATTACH` returns after the node applied the log. The log is the same for every repetition, because GC does not run.
+# `attach_empty_ms` is the time of the same query for a table with an empty log.
+run_catchup_bench()
+{
+    echo "=== Running Catalog Log Catch-Up Benchmark ==="
+    wait_for_quiet_host
+    local out_tsv="$OUT/catchup.tsv"
+    printf "log_entries\trep\tloadavg_1m\tattach_ms\tattach_empty_ms\tentries_per_sec\tkeeper_tx\tapplied_position\n" > "$out_tsv"
+
+    start_cluster 2
+    local settings="disk = 'scmt_shared_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1, parts_to_delay_insert = 1000000, parts_to_throw_insert = 1000000, max_parts_in_total = 1000000"
+    local table uuid
+    for table in bench_catchup bench_catchup_empty; do
+        "$CH" client --port 19001 -q "CREATE TABLE $table (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS $settings"
+        uuid=$("$CH" client --port 19001 -q "SELECT uuid FROM system.tables WHERE database = 'default' AND name = '$table'")
+        "$CH" client --port 19002 -q "CREATE TABLE $table UUID '$uuid' (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS $settings"
+        "$CH" client --port 19002 -q "DETACH TABLE $table SYNC"
+    done
+
+    "$PYTHON" -c "
+for i in range($CATCHUP_INSERTS):
+    print(f'INSERT INTO bench_catchup (k, v) VALUES ({i}, {i * 7})')
+" > "$WORK/queries.sql"
+    "$CH" benchmark --port 19001 --concurrency 32 --iterations "$CATCHUP_INSERTS" --delay 0 --async_insert 0 \
+        < "$WORK/queries.sql" > "$WORK/bench_catchup.out" 2>&1
+    "$CH" client --port 19001 -q "TRUNCATE TABLE bench_catchup"
+    local position
+    position=$("$CH" client --port 19001 -q "SELECT applied_position FROM system.scmt_catalog WHERE database = 'default' AND table = 'bench_catchup'")
+    if (( position < 2 * CATCHUP_INSERTS )); then
+        echo "Catch-up bench failed: the log ends at $position" >&2
+        exit 1
+    fi
+
+    for rep in $(seq 1 "$REPS"); do
+        wait_for_quiet_host
+        local load1m applied id
+        load1m=$(load_avg_1m)
+        id="catchup-$rep-$(date +%s%N)"
+        "$CH" client --port 19002 --query_id "$id-empty" -q "ATTACH TABLE bench_catchup_empty"
+        "$CH" client --port 19002 --query_id "$id-full" -q "ATTACH TABLE bench_catchup"
+        applied=$("$CH" client --port 19002 -q "SELECT applied_position FROM system.scmt_catalog WHERE database = 'default' AND table = 'bench_catchup'")
+        if [[ "$applied" != "$position" ]]; then
+            echo "Catch-up bench failed: applied $applied instead of $position when ATTACH returned" >&2
+            exit 1
+        fi
+        "$CH" client --port 19002 -q "SYSTEM FLUSH LOGS"
+        "$CH" client --port 19002 -q "
+            WITH
+                maxIf(query_duration_ms, query_id = '$id-full') AS full,
+                maxIf(query_duration_ms, query_id = '$id-empty') AS empty
+            SELECT $position + 1, $rep, $load1m, full, empty, round(1000 * ($position + 1) / full),
+                maxIf(ProfileEvents['ZooKeeperTransactions'], query_id = '$id-full'), $applied
+            FROM system.query_log WHERE type = 'QueryFinish' AND query_id LIKE '$id-%'" >> "$out_tsv"
+        "$CH" client --port 19002 -q "DETACH TABLE bench_catchup SYNC"
+        "$CH" client --port 19002 -q "DETACH TABLE bench_catchup_empty SYNC"
+    done
+    cleanup
 }
 
 drain_gc()
@@ -601,20 +669,22 @@ for d in range(100):
 case "${1:-all}" in
     env) record_env ;;
     perf) run_perf_xmls ;;
-    insert) run_insert_bench narrow "1 3" ;;
+    insert) run_insert_bench narrow "$INSERT_NODES" ;;
     insert_wide) run_insert_bench wide "1" ;;
+    catchup) run_catchup_bench ;;
     gc) run_gc_bench ;;
     orphan) run_orphan_bench ;;
     all)
         record_env
         run_perf_xmls
-        run_insert_bench narrow "1 3"
+        run_insert_bench narrow "$INSERT_NODES"
         run_insert_bench wide "1"
+        run_catchup_bench
         run_gc_bench
         run_orphan_bench
         ;;
     *)
-        echo "Usage: $0 {all|env|perf|insert|insert_wide|gc|orphan}" >&2
+        echo "Usage: $0 {all|env|perf|insert|insert_wide|catchup|gc|orphan}" >&2
         exit 2
         ;;
 esac

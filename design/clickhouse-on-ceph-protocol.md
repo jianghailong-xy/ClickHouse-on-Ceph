@@ -56,6 +56,7 @@ The catalog requires ClickHouse Keeper (design D9). It relies on the following p
 | K11 | An ephemeral node is removed when its session closes or expires. A client can observe the loss of its session before the server expires it, so for a while its old ephemeral nodes still exist. Keeper does not reject a request of a closed session; an ephemeral node created by such a late request is removed only because applying a request registers its session again in the expiry queue with timeout 0, so the session expires again (`session_expiry_queue.addNewSessionOrUpdate` in `KeeperStorageImpl::processOneRequest`). `P0.6` tests this. | `KeeperStorageImpl::processOneRequest` |
 | K12 | A request sent before a connection loss can still be applied after requests of a new session of the same client: there is no order between sessions. | |
 | K13 | The `czxid` of a node is the `zxid` of the request that created it; `zxid`s grow in Raft order within one Keeper history. Used only by `M-DEDUP-CLEAR`, for hygiene. | `preprocess` for `ZooKeeperCreateRequest` |
+| K14 | A multi-read (`OpNum::MultiRead`, feature flag `MULTI_READ`) is answered from **one committed state**: all its reads run under one shared hold of `storage_mutex`, and every committed request, also a whole `multi`, is applied under an exclusive one. Each read has its own result, so a missing node fails only its own read. Without the feature the client sends the reads one by one in the same session: each sees the state of the one before it or a later one, and another session's `multi` can apply between two of them. The tailing of the log relies only on this weaker property (section 10.6). | `KeeperStorageImpl::processLocalRequests`, `KeeperStorageImpl::processOneRequest`; `ZooKeeper::multiRead` in `src/Common/ZooKeeper/ZooKeeper.h` |
 
 Not relied upon: `cversion` (an `int32` that wraps, section 14), `pzxid`, the order of `zxid`s across a Keeper restore,
 the freshness of reads without `sync`, and that Keeper rejects late requests of an expired session. No container nodes
@@ -1761,7 +1762,24 @@ registered since version `u`, and pins only grow.
 Including GC's applied position in `M` keeps `H` at or below what GC can evaluate, and applying the log up to `H` first
 keeps a new GC leader from computing `M < H` after a failover (section 13).
 
-### 10.6 Truncation detection
+### 10.6 Tailing and truncation detection
+
+A node reads the log ahead: one request reads the entries `applied + 1 ... applied + w` (K14). The window `w` is 4 at the tip, doubles
+while every entry is found, up to 512 entries and about 1 MB, and the rest of a group that a read ended in is read with one request.
+The rules are those of an applier that reads one entry after another:
+
+1. Entries are used only up to the first missing one. A later entry of the same answer is not used, even if it exists: after a
+   truncation or a purge deleted a part of the log, or if the answer is not from one state, the entries between are unknown.
+2. A group is applied as a whole, after its header and all its parts were read. The header can come from an earlier request than the
+   parts, but only from the same session: entries never change, and a later read of the session sees the whole group (K1, K9) unless
+   its entries were deleted. The loss of the session drops everything that was read and not applied.
+3. A missing entry where a group should start means the tip, a truncation or a purge. The node sets the `exists` watch on this entry only, and then
+   reads `T/snapshot`, `T/dropped` and `T/log` in the same session.
+4. A missing entry inside a group means a truncation or a purge. The node makes the same check, also after a `sync`, and stops with an
+   error if the log is neither truncated nor purged.
+
+As before, the check of `T/snapshot` and `T/dropped` is not repeated for every entry: an entry that was read exists in the history of the table, and
+applying it is correct even if it was deleted since.
 
 No write. Every node watches `T/snapshot` and reads it after every re-establishment of its session. If
 `applied + 1 < truncated_below`, it stops serving the table, loads the snapshot, and registers again
