@@ -864,12 +864,12 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     auto & tailer = *table->tailer;
     const GcApplyAtLeast apply_at_least = [&](UInt64 position) -> UInt64
     {
-        auto status = syncGcLogToTip(round, paths, table_uuid, tailer);
+        auto status = tailer.syncAndApplyToTip(settings.max_retries);
         if (status == CatalogTailerStatus::Truncated)
         {
             /// This collector was the leader before, and another one truncated the log since.
             tailer.resetFromState(loadPublishedState(round, paths, table_uuid));
-            status = syncGcLogToTip(round, paths, table_uuid, tailer);
+            status = tailer.syncAndApplyToTip(settings.max_retries);
         }
         if (status != CatalogTailerStatus::Running)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
@@ -924,30 +924,6 @@ CatalogState GarbageCollector::loadPublishedState(Round & round, const CatalogTa
     if (pointer.root.empty())
         return {};
     return loadCatalogSnapshot(*tableStorage(round, paths, table_uuid).meta_store, table_uuid, pointer);
-}
-
-CatalogTailerStatus GarbageCollector::syncGcLogToTip(
-    Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, CatalogLogTailer & tailer)
-{
-    if (tailer.status() != CatalogTailerStatus::Running)
-        return tailer.status();
-    return retryUnknown(round, "GC log application", [&]() -> CatalogTailerStatus
-    {
-        auto & zk = *round.zk;
-        zk.sync(paths.log());
-        const auto pointer = CatalogSnapshotPointer::parse(zk.get(paths.snapshot()));
-        if (tailer.nextExpectedSequence() < pointer.truncated_below)
-            tailer.resetFromState(loadPublishedState(round, paths, table_uuid));
-        if (!zk.exists(paths.log()))
-            return CatalogTailerStatus::Purging;
-
-        auto state = tailer.stateSnapshot();
-        const auto entries = listLogEntries(round, paths);
-        applyLogEntries(round, entries, state);
-        if (state.nextExpectedSequence() != tailer.nextExpectedSequence())
-            tailer.resetFromState(std::move(state));
-        return tailer.status();
-    });
 }
 
 void GarbageCollector::publishSnapshot(

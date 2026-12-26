@@ -844,10 +844,9 @@ neighbours free to finish, and the item is not counted as collected.
 A part leaves the pending-removal list only after every one of its blobsets was deleted or was found still referenced. One
 pass over a table selects at most `shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge.
 Selection rotates after the last selected UUID, so permanent failures cannot starve later candidates. The other tables still
-get their turns, and a pass that reached the limit starts the next background round immediately. GC's own applier reads
-whole log groups in batches, with the same order and truncation checks as before. Horizon changes, snapshots, and
-pending-removal bookkeeping stay on the leader thread after the workers joined. The production `CatalogLogTailer` used by
-inserts is unchanged. The protocol model already quantifies over parts and blobsets in its GC actions. An atomic batch is a
+get their turns, and a pass that reached the limit starts the next background round immediately. GC uses the same batched
+`CatalogLogTailer` as inserts, with the same order and truncation checks. Horizon changes, snapshots, and
+pending-removal bookkeeping stay on the leader thread after the workers joined. The protocol model already quantifies over parts and blobsets in its GC actions. An atomic batch is a
 sequence of those actions with no other action in between, so its interleavings cover this pool without assuming one
 collector thread or changing a rule.
 
@@ -1934,8 +1933,8 @@ Status and evidence of each: plan section 7, "Decision record".
   `shared_catalog.gc.collection_threads` defaults to 16. Every batch calls `sync` on its own reading session; the sessions
   belong to the round, are reused by its phases, and close when it ends. GC first removes part records and references in
   batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the blobsets of those parts and
-  deletes each once with the same bound. Workers join between phases. GC's own applier also reads whole log groups in
-  batches, without changing the production `CatalogLogTailer`. A shared stop flag prevents queued or paused workers from
+  deletes each once with the same bound. Workers join between phases. GC uses the same batched `CatalogLogTailer` as
+  inserts. A shared stop flag prevents queued or paused workers from
   deleting after a latch. Ordinary failures are isolated by part or blobset, while round-ending errors stop the whole round.
   `shared_catalog.gc.max_parts_per_table` defaults to 10,000; selection rotates so permanent failures cannot starve later
   candidates, and the next background round starts immediately after a capped pass.

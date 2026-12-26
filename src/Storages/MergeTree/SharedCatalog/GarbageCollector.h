@@ -256,8 +256,6 @@ private:
     const BlobsetStorage & tableStorage(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     /// The state in the latest published snapshot; an empty state if there is none.
     CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
-    /// Applies GC's own log to the tip with the batched reader also used by `purgeLog`.
-    CatalogTailerStatus syncGcLogToTip(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, CatalogLogTailer & tailer);
     /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
     /// older than the last `snapshot_retention`.
     void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, const CatalogState & state);
