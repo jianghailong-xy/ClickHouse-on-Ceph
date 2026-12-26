@@ -74,6 +74,8 @@ struct GarbageCollectorRoundStats
     UInt64 tables_unchanged = 0;
     UInt64 horizons_advanced = 0;
     UInt64 parts_collected = 0;
+    /// A table pass reached `max_parts_per_table` with more candidates left. The next background round starts immediately.
+    bool backlog = false;
     UInt64 blobsets_deleted = 0;
     UInt64 blobsets_still_referenced = 0;
     UInt64 attempts_abandoned = 0;
@@ -135,7 +137,7 @@ using TableStorageResolver = std::function<BlobsetStorage(const String & table_m
 ///     the operation-version `check`, handing the blobsets to step 2 through `R/gc/released/<o>-<k>`, and finally the
 ///     record. Then `M-HORIZON-ADVANCE` through GC's own applier of the table's log, with the pins of the operations that
 ///     are not abandoned (`parseOperationPin`), then step 1 for a bounded set of parts removed
-///     at or below the horizon (`M-GC-COLLECT-PART`, one part per `multi`, independent parts in parallel), step 2
+///     at or below the horizon (`M-GC-COLLECT-PART`, bounded batches of independent parts in parallel), step 2
 ///     (`M-GC-DELETE`, the objects of the journal, the journal, `M-GC-REMOVE-BLOBSET`) once for each of their blobsets,
 ///     and `M-DEDUP-CLEAR` for the partitions of parts covered by a range drop. Then a snapshot, if the log grew enough since the last one
 ///     (`M-SNAPSHOT-PUBLISH`), and the truncation of the log up to it (`M-TRUNCATE`, `M-LOG-DELETE`). A table whose `T/dropped` is `purging`, or `dropped` for longer than
@@ -201,6 +203,9 @@ private:
     /// Issues `ops` after `GC-FENCE`. Returns the error and, on failure, the index in `ops` of the failing operation.
     /// Throws `ABORTED` if the fence failed or a stop was requested, and the Keeper exception of a hardware error.
     Coordination::Error fencedMulti(Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
+    /// The shared flag stops queued workers and every later destructive step of the round.
+    void stopRound(Round & round) const noexcept;
+    void checkRoundRunning(Round & round) const;
     /// Throws `ABORTED` unless the round's fence still holds (read after `sync`).
     void checkFence(Round & round);
     /// Runs `step` again after a Keeper hardware error while the session is alive (the step reads the state again,
@@ -263,20 +268,26 @@ private:
     std::vector<std::pair<UInt64, String>> listLogEntries(Round & round, const CatalogTablePaths & paths);
     void deleteLogEntries(Round & round, const std::vector<String> & entry_paths);
 
+    using ItemErrors = MapWithMemoryTracking<UUID, std::exception_ptr>;
+    struct BlobsetBatchResult
+    {
+        MapWithMemoryTracking<UUID, BlobsetRecord> records;
+        ItemErrors errors;
+    };
+
     /// `M-GC-COLLECT-PART`. `purge`: the table is purged; the record may be detached (version 1).
     void collectPart(Round & round, const CatalogTablePaths & paths, const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets, bool purge);
-    /// The same fenced write for independent parts in one batch, after one `sync` and multi-reads.
-    void collectPartBatch(
-        Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge, bool synced_by_caller = false);
+    /// The same fenced write for independent parts in one batch, after `sync` on this worker's own session. Returns failures by part.
+    ItemErrors collectPartBatch(
+        Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge);
     /// Step 2 for a candidate blobset: returns true if it is gone (deleted now or before), false if still referenced.
     bool deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid);
-    /// Step 2 for a batch of independent blobsets, with the plain `remove` of every `refs` container.
-    MapWithMemoryTracking<UUID, BlobsetRecord> deleteUnreferencedBlobsetObjects(
-        Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids, bool synced_by_caller = false);
+    /// Step 2 for a batch of independent blobsets, with the plain `remove` of every `refs` container and failures isolated by blobset.
+    BlobsetBatchResult deleteUnreferencedBlobsetObjects(Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids);
     /// Deletes the objects of the journal and the journal, then writes the blobset tombstone.
     void deleteBlobsetObjects(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version);
-    /// `M-GC-REMOVE-BLOBSET` for every record, in one fenced `multi` after all object deletions and tombstones finished.
-    void removeBlobsetNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records, bool synced_by_caller = false);
+    /// `M-GC-REMOVE-BLOBSET` for every record, after `sync` on this worker's own session. Returns failures by blobset.
+    ItemErrors removeBlobsetNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records);
     /// Object and journal deletions and tombstones for every record, then one batch of node removals.
     void deleteBlobsetObjectsAndNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records);
     /// Deletes the objects of the journal, the journal, then `M-GC-REMOVE-BLOBSET`. `data` is the record read with
@@ -332,6 +343,7 @@ private:
     /// Parts of dropped tables that completed steps 4 and 5 of the purge. A round limit must not select them again.
     /// Guarded by `round_mutex`.
     MapWithMemoryTracking<UUID, SetWithMemoryTracking<UUID>> collected_purge_parts;
+    MapWithMemoryTracking<UUID, UUID> purge_collection_cursors;
     /// The storages that the rounds of this process used, by the identity of the meta store: the orphan scan covers them.
     /// Guarded by `round_mutex` and `storage_mutex` while collection workers run.
     MapWithMemoryTracking<String, BlobsetStorage> known_storages;

@@ -20,6 +20,9 @@ GC_THREADS=${GC_THREADS:-16}
 GC_MAX_PARTS_PER_TABLE=${GC_MAX_PARTS_PER_TABLE:-10000}
 GC_REMOVE_BATCH=${GC_REMOVE_BATCH:-100}
 GC_INSERT_BATCH=${GC_INSERT_BATCH:-500}
+GC_INTERVAL_MS=${GC_INTERVAL_MS:-0}
+GC_SUSTAINED=${GC_SUSTAINED:-0}
+GC_SUSTAINED_PARTS=${GC_SUSTAINED_PARTS:-22000}
 GC_PROFILE_PERIOD_NS=${GC_PROFILE_PERIOD_NS:-0}
 # The clients of the insert phases.
 INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
@@ -166,7 +169,7 @@ write_node_config()
     <shared_catalog>
         <reader_position_update_interval_ms>100</reader_position_update_interval_ms>
         <gc>
-            <interval_ms>0</interval_ms>
+            <interval_ms>$GC_INTERVAL_MS</interval_ms>
             <drop_delay_sec>0</drop_delay_sec>
             <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
             <collection_threads>$GC_THREADS</collection_threads>
@@ -435,6 +438,99 @@ run_gc_bench()
                 "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_REMOVE_BATCH" >> "$out_tsv"
         done
     done
+
+    if (( GC_PROFILE_PERIOD_NS != 0 )); then
+        "$CH" client --port 19001 -q "SYSTEM FLUSH LOGS"
+        "$CH" client --port 19001 --allow_introspection_functions 1 -q "
+        WITH (SELECT count() FROM system.trace_log WHERE trace_type = 'Real'
+              AND query_id IN (SELECT query_id FROM system.query_log WHERE query = 'SYSTEM SCMT GC')) AS total_samples
+        SELECT total_samples, count() AS samples,
+            round(100.0 * samples / greatest(1, total_samples), 2) AS pct,
+            arrayStringConcat(arrayMap(x -> demangle(addressToSymbol(x)), arraySlice(trace, 1, 16)), ' <- ') AS stack
+        FROM system.trace_log
+        WHERE trace_type = 'Real'
+          AND query_id IN (SELECT query_id FROM system.query_log WHERE query = 'SYSTEM SCMT GC')
+        GROUP BY total_samples, stack
+        ORDER BY samples DESC
+        LIMIT 30
+        FORMAT PrettyCompact
+        " > "$OUT/gc_profile_stacks.txt"
+    fi
+
+    if (( GC_SUSTAINED )); then
+        if (( GC_INTERVAL_MS == 0 || GC_SUSTAINED_PARTS <= 2 * GC_MAX_PARTS_PER_TABLE )); then
+            echo "Sustained GC needs a nonzero interval and more than two full per-table rounds" >&2
+            exit 1
+        fi
+        "$CH" client --port 19001 -q "DROP TABLE IF EXISTS bench_gc SYNC"
+        drain_gc
+        "$CH" client --port 19001 -q "CREATE TABLE bench_gc (p UInt16, k UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1"
+        local inserted=0
+        while (( inserted < GC_SUSTAINED_PARTS )); do
+            local batch=$GC_INSERT_BATCH
+            if (( inserted + batch > GC_SUSTAINED_PARTS )); then
+                batch=$((GC_SUSTAINED_PARTS - inserted))
+            fi
+            "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_gc SELECT $inserted + number, number FROM numbers($batch)"
+            inserted=$((inserted + batch))
+        done
+        "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
+
+        local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
+        printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\n" > "$rounds_tsv"
+        local last_generation=-1 total_parts=0 total_bs=0 total_objs=0
+        local first_parts=0 continued_parts=0 continued_rounds=0 t0=0 previous=0 last=0 max_gap=0
+        local deadline=$((SECONDS + 1800))
+        while (( SECONDS < deadline )); do
+            local row generation rp rbs robj rerr
+            row=$("$CH" client --port 19001 -q "SELECT coalesce(generation,0), coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(errors,0) FROM system.scmt_gc")
+            read -r generation rp rbs robj rerr <<< "$row"
+            if [[ "$generation" == "$last_generation" ]]; then
+                sleep 0.1
+                continue
+            fi
+            last_generation=$generation
+            if (( ${rp:-0} > 0 )); then
+                local now gap=0
+                now=$(date +%s%3N)
+                if (( previous > 0 )); then
+                    gap=$((now - previous))
+                    if (( gap > max_gap )); then
+                        max_gap=$gap
+                    fi
+                    continued_parts=$((continued_parts + rp))
+                    continued_rounds=$((continued_rounds + 1))
+                else
+                    first_parts=$rp
+                    t0=$now
+                fi
+                previous=$now
+                last=$now
+                total_parts=$((total_parts + rp))
+                total_bs=$((total_bs + rbs))
+                total_objs=$((total_objs + robj))
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$now" "$generation" "$rp" "$rbs" "$robj" "${rerr:-0}" >> "$rounds_tsv"
+                if (( total_parts >= GC_SUSTAINED_PARTS )); then
+                    break
+                fi
+            fi
+            sleep 0.1
+        done
+        if (( total_parts != GC_SUSTAINED_PARTS || total_bs != GC_SUSTAINED_PARTS || total_objs != 9 * GC_SUSTAINED_PARTS || continued_rounds < 2 )); then
+            echo "Sustained GC failed: parts=$total_parts blobsets=$total_bs objects=$total_objs continuation_rounds=$continued_rounds" >&2
+            exit 1
+        fi
+        if (( max_gap >= GC_INTERVAL_MS )); then
+            echo "Sustained GC slept $max_gap ms between capped rounds with interval $GC_INTERVAL_MS ms" >&2
+            exit 1
+        fi
+        local duration=$((last - t0))
+        local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
+        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tremove_batch\tinterval_ms\tmax_gap_ms\n" > "$OUT/gc_sustained.tsv"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+            "$continued_parts" "$duration" "$continued_rounds" "$pps" "$first_parts" \
+            "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" >> "$OUT/gc_sustained.tsv"
+    fi
     cleanup
 }
 

@@ -828,19 +828,25 @@ so GC keeps collecting dropped tables, abandoned attempts, and release records a
 after a restart without tables.
 
 Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 16), each with its own Keeper
-session. The first phase removes the records and references of independent parts in batches of at most
+session. These sessions belong to the round and close when it ends, including resignation and shutdown; they never belong
+to global-pool threads. The first phase removes the records and references of independent parts in batches of at most
 `shared_catalog.gc.remove_batch` (default 100). The second runs `M-GC-DELETE`, deletes the objects, journals and commit
-records, and writes the tombstones of the union of their blobsets; the third removes those blobset nodes. One `sync` of the catalog root
-separates the phases after their workers joined, so the multi-reads see all worker sessions' earlier writes. A blobset
+records, and writes the tombstones of the union of their blobsets; the third removes those blobset nodes. Workers join
+between phases, and each batch calls `sync` on the session from which it reads, so K9 covers every worker session. A blobset
 shared by several parts is never deleted concurrently with itself. The steps within one blobset stay in the order above,
-and every Keeper `multi` has `GC-FENCE`. A part leaves the pending-removal list only after every one of its
-blobsets was deleted or was found still referenced. One pass over a table selects at most
-`shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge, and the next round continues the
-backlog. GC's own applier reads whole log groups in batches, with the same order and truncation checks as before.
-Horizon changes, snapshots, and pending-removal bookkeeping stay on the leader thread after the workers joined. The
-production `CatalogLogTailer` used by inserts is unchanged. The protocol model already quantifies over parts and
-blobsets in its GC actions. An atomic batch is a sequence of those actions with no other action in between, so its
-interleavings cover this pool without assuming one collector thread or changing a rule.
+and every Keeper `multi` has `GC-FENCE`. A shared stop flag ends queued work after a latch, a lost fence or session, or a
+round-ending error, and is checked before each blobset's object and metadata removal. An ordinary item failure leaves its
+neighbours free to finish, and the item is not counted as collected.
+
+A part leaves the pending-removal list only after every one of its blobsets was deleted or was found still referenced. One
+pass over a table selects at most `shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge.
+Selection rotates after the last selected UUID, so permanent failures cannot starve later candidates. The other tables still
+get their turns, and a pass that reached the limit starts the next background round immediately. GC's own applier reads
+whole log groups in batches, with the same order and truncation checks as before. Horizon changes, snapshots, and
+pending-removal bookkeeping stay on the leader thread after the workers joined. The production `CatalogLogTailer` used by
+inserts is unchanged. The protocol model already quantifies over parts and blobsets in its GC actions. An atomic batch is a
+sequence of those actions with no other action in between, so its interleavings cover this pool without assuming one
+collector thread or changing a rule.
 
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
@@ -1922,20 +1928,24 @@ Status and evidence of each: plan section 7, "Decision record".
 ### Changes in the `P1.25` follow-up (concurrent garbage collection, 2026-12-26)
 
 - **Independent parts and blobsets are collected concurrently and in batches** (section 5.6):
-  `shared_catalog.gc.collection_threads` defaults to 16, each worker with its own Keeper session. GC first removes part
-  records and references in batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the
-  blobsets of those parts and deletes each once with the same bound. One `sync` of the catalog root separates part
-  collection, blobset transitions with object, journal and commit-record removal, and final blobset-node removal. GC's own applier also reads whole
-  log groups in batches, without changing the production `CatalogLogTailer`. `shared_catalog.gc.max_parts_per_table` defaults to
-  10,000 and bounds both an ordinary pass and a purge of one table; the next round resumes the backlog.
+  `shared_catalog.gc.collection_threads` defaults to 16. Every batch calls `sync` on its own reading session; the sessions
+  belong to the round, are reused by its phases, and close when it ends. GC first removes part records and references in
+  batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the blobsets of those parts and
+  deletes each once with the same bound. Workers join between phases. GC's own applier also reads whole log groups in
+  batches, without changing the production `CatalogLogTailer`. A shared stop flag prevents queued or paused workers from
+  deleting after a latch. Ordinary failures are isolated by part or blobset, while round-ending errors stop the whole round.
+  `shared_catalog.gc.max_parts_per_table` defaults to 10,000; selection rotates so permanent failures cannot starve later
+  candidates, and the next background round starts immediately after a capped pass.
 - **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; `M-GC-DELETE` still removes the `refs`
   container with a plain `remove` (R1); the order of the transition, object, journal and commit-record removals, tombstone,
   and node removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
   were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in
   `GCDelete` / `GCDestroy`; an atomic batch is a sequence of those actions with no interleaving, so it covers the workers
   without a one-collector assumption or a weakened check.
-- The `P1.27` GC harness has `GC_THREADS`, `GC_REMOVE_BATCH` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover another blobset completing
-  while one worker is paused, and bounded rounds through ordinary collection and table purge.
+- The `P1.27` GC harness has `GC_THREADS`, `GC_REMOVE_BATCH` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover independent
+  progress, a `sync` on every worker session, bounded live sessions over many rounds, ordinary and purge round bounds,
+  isolation of invalid part records and permanent journal failures, fair rotation, and stopping other workers after a latch.
+  Negative controls deliberately break each property and make its assertion fail.
 - **Measured rate and sizing:** with 16 workers and batches of 16, the real collector's median was 544.2 parts/s at 2,000 parts on the
   `P1.27` host, 8.7 times the previous full-engine median. It is below 1,000 parts/s, but even the slowest of the nine repetitions covers
   about 327 one-part inserts/s at 1.1 removed parts per insert, above the original 155 inserts/s backlog threshold. Raw measurements and

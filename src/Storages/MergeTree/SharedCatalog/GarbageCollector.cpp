@@ -100,23 +100,48 @@ bool isSessionGone(const Coordination::Exception & e, const ZooKeeperWithFaultIn
 String GarbageCollectorRoundStats::toString() const
 {
     return fmt::format(
-        "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, blobsets deleted {}, "
+        "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, backlog {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
         "tables purged {}, orphan scans finished {}, objects scanned {}, orphan candidates {}, orphaned objects deleted {}, "
         "unattributed objects {}, tombstones expired {}, errors {}",
-        leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, blobsets_deleted, blobsets_still_referenced,
+        leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, backlog, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
         operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
         logs_truncated, log_entries_deleted, tables_purged, orphans.scans_finished, orphans.objects_scanned, orphans.candidates,
         orphans.objects_deleted, orphans.objects_unattributed, orphans.tombstones_expired, errors);
 }
 
+namespace
+{
+
+struct GcWorkerSession
+{
+    ZooKeeperWithFaultInjectionPtr zk;
+    zkutil::ZooKeeperPtr owned_parent;
+
+    ~GcWorkerSession()
+    {
+        if (owned_parent)
+            owned_parent->finalize("GC worker round ended");
+    }
+};
+
+struct GcWorkerSessions
+{
+    VectorWithMemoryTracking<std::unique_ptr<GcWorkerSession>> by_slot;
+};
+
+}
+
 struct GarbageCollector::Round
 {
     bool skip_unchanged_tables = false;
     ZooKeeperWithFaultInjectionPtr zk;
+    /// Shared by every worker Round, destroyed after the last one. No session belongs to a global-pool thread.
+    std::shared_ptr<GcWorkerSessions> worker_sessions = std::make_shared<GcWorkerSessions>();
+    std::shared_ptr<std::atomic<bool>> stop_requested = std::make_shared<std::atomic<bool>>(false);
     Coordination::RequestPtr leader_fence;
     /// `w_gen`: the version of `R/gc_generation` written by this round's `M-GC-GENERATION`.
     int32_t generation_version = -1;
@@ -147,6 +172,8 @@ struct GarbageCollector::TableState
     std::unique_ptr<CatalogLogTailer> tailer;
     /// The range drops (`removal_position/partition`) whose deduplication hashes GC cleared already.
     SetWithMemoryTracking<String> cleared_dedup;
+    /// The next pass starts after this pending-removal UUID, wrapping at the end, so failures cannot starve later candidates.
+    std::optional<UUID> collection_cursor;
     /// This collector deleted the log entries below this position. An entry that an earlier leader left is deleted too.
     UInt64 log_deleted_below = 0;
     /// The last pass over the table left nothing to do: `gc_horizon` is at the end of the log as applied, every removed part
@@ -194,6 +221,8 @@ void GarbageCollector::setWakeCallback(std::function<void()> callback)
 
 void GarbageCollector::resign() noexcept
 {
+    /// Wait for the round-owned worker sessions to close before leaving the leadership.
+    std::lock_guard round_lock(round_mutex);
     try
     {
         auto zk = get_zookeeper();
@@ -218,12 +247,25 @@ Coordination::Requests GarbageCollector::fence(const Round & round) const
     return ops;
 }
 
+void GarbageCollector::stopRound(Round & round) const noexcept
+{
+    round.stop_requested->store(true);
+}
+
+void GarbageCollector::checkRoundRunning(Round & round) const
+{
+    if (stop_requested.load() || round.stop_requested->load())
+    {
+        stopRound(round);
+        throw Exception(ErrorCodes::ABORTED, "The GC round stops");
+    }
+}
+
 Coordination::Error GarbageCollector::fencedMulti(
     Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses_out)
 {
     /// Every step of a round writes through here, and a round may end between any two writes.
-    if (stop_requested.load())
-        throw Exception(ErrorCodes::ABORTED, "The GC round stops before {}: this catalog node shuts down", catalogWriteName(write_id));
+    checkRoundRunning(round);
 
     Coordination::Requests all = fence(round);
     const size_t fence_size = all.size();
@@ -240,10 +282,13 @@ Coordination::Error GarbageCollector::fencedMulti(
 
     const size_t index = zkutil::getFailedOpIndex(code, responses);
     if (index < fence_size)
+    {
+        stopRound(round);
         throw Exception(ErrorCodes::ABORTED,
             "GC-FENCE failed on `{}` ({}) in {}: this process is no longer the GC leader of this round, another round "
             "moved `gc_generation`, or `gc/latch` is set; the round stops",
             all[index]->getPath(), code, catalogWriteName(write_id));
+    }
     failed = index - fence_size;
     return code;
 }
@@ -251,7 +296,11 @@ Coordination::Error GarbageCollector::fencedMulti(
 void GarbageCollector::checkFence(Round & round)
 {
     if (!round.zk || round.zk->expired())
+    {
+        stopRound(round);
         throw Exception(ErrorCodes::ABORTED, "The Keeper session of the GC round is gone; the round stops");
+    }
+    checkRoundRunning(round);
     round.zk->sync(root);
     Coordination::Stat generation_stat;
     const bool fence_holds = round.zk->exists(round.leader_fence->getPath())
@@ -259,7 +308,10 @@ void GarbageCollector::checkFence(Round & round)
         && generation_stat.version == round.generation_version
         && !round.zk->exists(CatalogPaths::gcLatchPath(root));
     if (!fence_holds)
+    {
+        stopRound(round);
         throw Exception(ErrorCodes::ABORTED, "GC-FENCE no longer holds; the round stops");
+    }
 }
 
 template <typename F>
@@ -273,8 +325,13 @@ auto GarbageCollector::retryUnknown(Round & round, const char * what, F && step)
         }
         catch (const Coordination::Exception & e)
         {
-            if (!Coordination::isHardwareError(e.code) || round.zk->expired() || attempt >= settings.max_retries)
+            if (!Coordination::isHardwareError(e.code) || attempt >= settings.max_retries)
                 throw;
+            if (round.zk->expired())
+            {
+                stopRound(round);
+                throw;
+            }
             /// Unknown outcome (protocol section 3.7): the step reads the state after `sync` and issues what is missing.
             LOG_INFO(log, "Unknown outcome of {} (attempt {}), reading the state again: {}", what, attempt + 1, e.message());
         }
@@ -336,6 +393,8 @@ void GarbageCollector::readClock(Round & round)
 
 void GarbageCollector::latch(Round & round, const String & reason, const String & details)
 {
+    /// Queued workers and workers already past their fenced transition stop before any further deletion.
+    stopRound(round);
     const String path = CatalogPaths::gcLatchPath(root);
     LOG_ERROR(log, "GC stops deleting: {} ({}). Creating `{}`; an operator has to resolve the cause and remove it", details, reason, path);
 
@@ -614,6 +673,7 @@ void GarbageCollector::runLedRound(Round & round)
     std::erase_if(tables, [&](const auto & item) { return !present.contains(item.first); });
     std::erase_if(table_storages, [&](const auto & item) { return !present.contains(item.first); });
     std::erase_if(collected_purge_parts, [&](const auto & item) { return !present.contains(item.first); });
+    std::erase_if(purge_collection_cursors, [&](const auto & item) { return !present.contains(item.first); });
 
     checkRegression(round, table_uuids);
     bumpGeneration(round);
@@ -1095,30 +1155,45 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
     auto & zk = *round.zk;
 
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> candidates;
-    for (const auto & [part_uuid, removed] : table.tailer->pendingRemovals())
+    const auto & pending = table.tailer->pendingRemovals();
+    const auto first = table.collection_cursor ? pending.upper_bound(*table.collection_cursor) : pending.begin();
+    auto select = [&](auto begin, auto end)
     {
-        /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
-        if (removed.removal_position > horizon)
-            continue;
-
-        /// A truncated entry is older than this round.
-        Coordination::Stat entry_stat;
-        if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat))
+        for (auto it = begin; it != end; ++it)
         {
-            /// Safety: the group that removed the part must be older than this round. Then a restore of Keeper to a point before the
-            /// removal is before the generation of this round, and the regression checks find it. Otherwise a restore to a point
-            /// inside the round could undo a merge whose sources the round deleted (protocol sections 8.6, 8.11).
-            if (entry_stat.czxid > round.generation_zxid)
+            if (candidates.size() == settings.max_parts_per_table)
+                return false;
+            const auto & [part_uuid, removed] = *it;
+            /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
+            if (removed.removal_position > horizon)
                 continue;
-            /// Hygiene: it must be older than `old_parts_lifetime` in Keeper time.
-            if (round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
-                continue;
-        }
 
-        candidates.emplace(part_uuid, removed.blobsets);
-        if (candidates.size() == settings.max_parts_per_table)
-            break;
-    }
+            /// A truncated entry is older than this round.
+            Coordination::Stat entry_stat;
+            if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat))
+            {
+                /// Safety: the group that removed the part must be older than this round. Then a restore of Keeper to a point before the
+                /// removal is before the generation of this round, and the regression checks find it. Otherwise a restore to a point
+                /// inside the round could undo a merge whose sources the round deleted (protocol sections 8.6, 8.11).
+                if (entry_stat.czxid > round.generation_zxid)
+                    continue;
+                /// Hygiene: it must be older than `old_parts_lifetime` in Keeper time.
+                if (round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
+                    continue;
+            }
+            candidates.emplace(part_uuid, removed.blobsets);
+        }
+        return true;
+    };
+    bool exhausted = select(first, pending.end());
+    if (exhausted && candidates.size() < settings.max_parts_per_table)
+        exhausted = select(pending.begin(), first);
+    if (!exhausted)
+        round.stats.backlog = true;
+    if (candidates.empty())
+        table.collection_cursor.reset();
+    else
+        table.collection_cursor = candidates.rbegin()->first;
 
     const auto collected = collectParts(round, table_uuid, paths, candidates, /*purge=*/ false);
 
@@ -1164,68 +1239,98 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
 
     auto run_jobs = [&](const Jobs & jobs)
     {
+        if (jobs.empty())
+            return Errors{};
+
+        const size_t num_threads = std::min(settings.collection_threads, jobs.size());
         VectorWithMemoryTracking<Round> rounds;
-        rounds.reserve(jobs.size());
-        for (size_t i = 0; i < jobs.size(); ++i)
+        rounds.reserve(num_threads);
+        auto & sessions = round.worker_sessions->by_slot;
+        if (sessions.size() < num_threads)
+            sessions.resize(num_threads);
+        for (size_t slot = 0; slot < num_threads; ++slot)
         {
             rounds.emplace_back(round);
             auto & worker = rounds.back();
-            worker.zk = get_zookeeper();
             worker.stats.latched = false;
             worker.stats.parts_collected = 0;
             worker.stats.blobsets_deleted = 0;
             worker.stats.blobsets_still_referenced = 0;
             worker.stats.objects_deleted = 0;
             worker.stats.errors = 0;
+
+            auto & session = sessions[slot];
+            if (!session || session->zk->expired())
+            {
+                session = std::make_unique<GcWorkerSession>();
+                session->zk = get_zookeeper();
+                const auto parent = round.zk->getKeeper();
+                if (!parent->getArgs().hosts.empty())
+                {
+                    session->owned_parent = parent->startNewSession();
+                    session->zk->setKeeper(session->owned_parent);
+                }
+            }
+            worker.zk = session->zk;
         }
 
-        const size_t num_threads = std::min(settings.collection_threads, jobs.size());
         Errors errors(jobs.size());
-        auto run_one = [&](size_t i)
+        auto run_one = [&](size_t slot, size_t i)
         {
-            if (num_threads > 1)
-            {
-                /// One session per worker thread; `GC-FENCE` still checks the candidate created by the round's session.
-                thread_local zkutil::ZooKeeperPtr worker_parent;
-                thread_local ZooKeeperWithFaultInjectionPtr worker_zk;
-                const auto parent_zk = round.zk->getKeeper();
-                if (!worker_zk || worker_zk->expired() || worker_parent != parent_zk)
-                {
-                    worker_parent = parent_zk;
-                    worker_zk = rounds[i].zk;
-                    if (!parent_zk->getArgs().hosts.empty())
-                        worker_zk->setKeeper(worker_parent->startNewSession());
-                }
-                rounds[i].zk = worker_zk;
-            }
+            auto & worker = rounds[slot];
             auto component_guard = Coordination::setCurrentComponent("SharedCatalog::GarbageCollector");
             try
             {
-                jobs[i](rounds[i]);
+                checkRoundRunning(worker);
+                jobs[i](worker);
             }
             catch (...)
             {
                 errors[i] = std::current_exception();
+                if (purge)
+                    stopRound(worker);
+                else
+                {
+                    try
+                    {
+                        std::rethrow_exception(errors[i]);
+                    }
+                    catch (const Exception & e)
+                    {
+                        const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e);
+                        if (isRoundEnding(e) || (keeper_error && worker.zk->expired()))
+                            stopRound(worker);
+                    }
+                    catch (...)
+                    {
+                        stopRound(worker);
+                    }
+                }
             }
         };
 
-        if (num_threads <= 1)
+        if (num_threads == 1)
         {
-            for (size_t i = 0; i < jobs.size(); ++i)
-                run_one(i);
+            for (size_t i = 0; i < jobs.size() && !round.stop_requested->load(); ++i)
+                run_one(0, i);
         }
         else
         {
             ThreadPool pool(CurrentMetrics::end(), CurrentMetrics::end(), CurrentMetrics::end(), num_threads);
-            for (size_t i = 0; i < jobs.size(); ++i)
-                pool.scheduleOrThrowOnError([&, i] { run_one(i); });
+            for (size_t slot = 0; slot < num_threads; ++slot)
+            {
+                pool.scheduleOrThrowOnError([&, slot]
+                {
+                    for (size_t i = slot; i < jobs.size() && !round.stop_requested->load(); i += num_threads)
+                        run_one(slot, i);
+                });
+            }
             pool.wait();
         }
 
         for (const auto & worker : rounds)
         {
             round.stats.latched = round.stats.latched || worker.stats.latched;
-            round.stats.parts_collected += worker.stats.parts_collected;
             round.stats.blobsets_deleted += worker.stats.blobsets_deleted;
             round.stats.blobsets_still_referenced += worker.stats.blobsets_still_referenced;
             round.stats.objects_deleted += worker.stats.objects_deleted;
@@ -1237,6 +1342,12 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
     std::exception_ptr fatal;
     auto note_error = [&](const std::exception_ptr & error, const String & what)
     {
+        auto end_round = [&]
+        {
+            if (!fatal)
+                fatal = error;
+            stopRound(round);
+        };
         try
         {
             std::rethrow_exception(error);
@@ -1244,10 +1355,9 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         catch (const Exception & e)
         {
             const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e);
-            if (purge || isRoundEnding(e) || (keeper_error && isSessionGone(*keeper_error, *round.zk)))
+            if (purge || isRoundEnding(e) || round.stop_requested->load() || (keeper_error && isSessionGone(*keeper_error, *round.zk)))
             {
-                if (!fatal)
-                    fatal = error;
+                end_round();
                 return;
             }
             ++round.stats.errors;
@@ -1255,8 +1365,7 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         }
         catch (...)
         {
-            if (!fatal)
-                fatal = error;
+            end_round();
         }
     };
 
@@ -1269,27 +1378,37 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         part_batches.back().emplace(part_uuid, blobsets);
     }
 
+    VectorWithMemoryTracking<ItemErrors> part_failures(part_batches.size());
     Jobs part_jobs;
     part_jobs.reserve(part_batches.size());
-    for (const auto & batch : part_batches)
-        part_jobs.emplace_back([this, paths, batch, purge](Round & worker) { collectPartBatch(worker, paths, batch, purge, true); });
+    for (size_t batch_index = 0; batch_index < part_batches.size(); ++batch_index)
+    {
+        part_jobs.emplace_back([this, paths, batch = part_batches[batch_index], batch_index, purge, &part_failures](Round & worker)
+        {
+            part_failures[batch_index] = collectPartBatch(worker, paths, batch, purge);
+        });
+    }
 
-    if (!part_batches.empty())
-        round.zk->sync(root);
     const auto part_errors = run_jobs(part_jobs);
     VectorWithMemoryTracking<UUID> collected_records;
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> parts_by_blobset;
     SetWithMemoryTracking<UUID> blobset_candidates;
-    size_t i = 0;
-    for (const auto & batch : part_batches)
+    for (size_t batch_index = 0; batch_index < part_batches.size(); ++batch_index)
     {
-        if (part_errors[i++])
+        const auto & batch = part_batches[batch_index];
+        if (part_errors[batch_index])
         {
-            note_error(part_errors[i - 1], fmt::format("a batch of {} parts", batch.size()));
+            note_error(part_errors[batch_index], fmt::format("a batch of {} parts", batch.size()));
             continue;
         }
         for (const auto & [part_uuid, blobsets] : batch)
         {
+            const auto failure = part_failures[batch_index].find(part_uuid);
+            if (failure != part_failures[batch_index].end())
+            {
+                note_error(failure->second, fmt::format("part {}", part_uuid));
+                continue;
+            }
             collected_records.push_back(part_uuid);
             for (const auto & blobset_uuid : blobsets)
             {
@@ -1309,59 +1428,83 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         blobset_batches.back().push_back(blobset_uuid);
     }
 
-    VectorWithMemoryTracking<MapWithMemoryTracking<UUID, BlobsetRecord>> blobset_deletions(blobset_batches.size());
+    VectorWithMemoryTracking<BlobsetBatchResult> blobset_results(blobset_batches.size());
     Jobs blobset_jobs;
     blobset_jobs.reserve(blobset_batches.size());
     for (size_t batch_index = 0; batch_index < blobset_batches.size(); ++batch_index)
-        blobset_jobs.emplace_back([this, batch = blobset_batches[batch_index], batch_index, &blobset_deletions](Round & worker)
+    {
+        blobset_jobs.emplace_back([this, batch = blobset_batches[batch_index], batch_index, &blobset_results](Round & worker)
         {
-            blobset_deletions[batch_index] = deleteUnreferencedBlobsetObjects(worker, batch, true);
+            blobset_results[batch_index] = deleteUnreferencedBlobsetObjects(worker, batch);
         });
+    }
 
-    if (!blobset_batches.empty())
-        round.zk->sync(root);
     const auto blobset_errors = run_jobs(blobset_jobs);
     SetWithMemoryTracking<UUID> completed;
     for (const auto & part_uuid : collected_records)
         completed.insert(part_uuid);
-    i = 0;
-    for (const auto & batch : blobset_batches)
+    for (size_t batch_index = 0; batch_index < blobset_batches.size(); ++batch_index)
     {
-        if (!blobset_errors[i++])
-            continue;
-        note_error(blobset_errors[i - 1], fmt::format("a batch of {} blobsets", batch.size()));
+        const auto & batch = blobset_batches[batch_index];
+        if (blobset_errors[batch_index])
+            note_error(blobset_errors[batch_index], fmt::format("a batch of {} blobsets", batch.size()));
         for (const auto & blobset_uuid : batch)
+        {
+            if (blobset_errors[batch_index])
+            {
+                for (const auto & part_uuid : parts_by_blobset.at(blobset_uuid))
+                    completed.erase(part_uuid);
+                continue;
+            }
+            const auto failure = blobset_results[batch_index].errors.find(blobset_uuid);
+            if (failure == blobset_results[batch_index].errors.end())
+                continue;
+            note_error(failure->second, fmt::format("blobset {}", blobset_uuid));
             for (const auto & part_uuid : parts_by_blobset.at(blobset_uuid))
                 completed.erase(part_uuid);
+        }
     }
     if (fatal)
         std::rethrow_exception(fatal);
 
+    VectorWithMemoryTracking<size_t> removal_indices;
+    VectorWithMemoryTracking<ItemErrors> removal_failures(blobset_results.size());
     Jobs remove_jobs;
-    remove_jobs.reserve(blobset_deletions.size());
-    for (size_t batch_index = 0; batch_index < blobset_deletions.size(); ++batch_index)
-        remove_jobs.emplace_back([this, batch_index, &blobset_deletions](Round & worker)
-        {
-            removeBlobsetNodes(worker, blobset_deletions[batch_index], true);
-        });
-
-    if (std::ranges::any_of(blobset_deletions, [](const auto & records) { return !records.empty(); }))
-        round.zk->sync(root);
-    const auto remove_errors = run_jobs(remove_jobs);
-    i = 0;
-    for (const auto & batch : blobset_batches)
+    for (size_t batch_index = 0; batch_index < blobset_results.size(); ++batch_index)
     {
-        if (!remove_errors[i])
-        {
-            round.stats.blobsets_deleted += blobset_deletions[i].size();
-            ++i;
+        if (blobset_results[batch_index].records.empty())
             continue;
-        }
-        note_error(remove_errors[i], fmt::format("a batch of {} blobsets", batch.size()));
-        for (const auto & blobset_uuid : batch)
+        removal_indices.push_back(batch_index);
+        remove_jobs.emplace_back([this, batch_index, &blobset_results, &removal_failures](Round & worker)
+        {
+            removal_failures[batch_index] = removeBlobsetNodes(worker, blobset_results[batch_index].records);
+        });
+    }
+
+    const auto remove_errors = run_jobs(remove_jobs);
+    for (size_t job_index = 0; job_index < removal_indices.size(); ++job_index)
+    {
+        const size_t batch_index = removal_indices[job_index];
+        const auto & records = blobset_results[batch_index].records;
+        if (remove_errors[job_index])
+            note_error(remove_errors[job_index], fmt::format("a batch of {} blobset nodes", records.size()));
+        else
+            round.stats.blobsets_deleted += records.size() - removal_failures[batch_index].size();
+        for (const auto & [blobset_uuid, _] : records)
+        {
+            if (remove_errors[job_index])
+            {
+                for (const auto & part_uuid : parts_by_blobset.at(blobset_uuid))
+                    completed.erase(part_uuid);
+                continue;
+            }
+            const auto failure = removal_failures[batch_index].find(blobset_uuid);
+            if (failure == removal_failures[batch_index].end())
+                continue;
+            note_error(failure->second, fmt::format("blobset node {}", blobset_uuid));
             for (const auto & part_uuid : parts_by_blobset.at(blobset_uuid))
                 completed.erase(part_uuid);
-        ++i;
+        }
     }
     if (fatal)
         std::rethrow_exception(fatal);
@@ -1370,6 +1513,7 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
     for (const auto & part_uuid : collected_records)
         if (completed.contains(part_uuid))
             collected.push_back(part_uuid);
+    round.stats.parts_collected += collected.size();
     return collected;
 }
 
@@ -1423,47 +1567,51 @@ void GarbageCollector::collectPart(
     });
 }
 
-void GarbageCollector::collectPartBatch(
-    Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge, bool synced_by_caller)
+GarbageCollector::ItemErrors GarbageCollector::collectPartBatch(
+    Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge)
 {
-    bool sync_needed = !synced_by_caller;
+    ItemErrors failures;
+    auto remaining = parts;
     retryUnknown(round, "M-GC-COLLECT-PART", [&]
     {
         for (size_t attempt = 0;; ++attempt)
         {
-            if (sync_needed)
-            {
-                round.zk->sync(root);
-                sync_needed = false;
-            }
+            /// K9 applies to the session that performs these reads, not to the leader's session.
+            round.zk->sync(root);
             std::vector<String> record_paths;
             std::vector<String> ref_paths;
             size_t ref_count = 0;
-            record_paths.reserve(parts.size());
-            for (const auto & [part_uuid, blobsets] : parts)
+            record_paths.reserve(remaining.size());
+            for (const auto & [part_uuid, blobsets] : remaining)
             {
                 record_paths.push_back(paths.part(part_uuid));
                 ref_count += blobsets.size();
             }
             ref_paths.reserve(ref_count);
-            for (const auto & [part_uuid, blobsets] : parts)
+            for (const auto & [part_uuid, blobsets] : remaining)
                 for (const auto & blobset_uuid : blobsets)
                     ref_paths.push_back(CatalogPaths::blobsetRefPath(root, blobset_uuid, toString(part_uuid)));
 
             auto records = round.zk->exists(record_paths);
             auto refs = round.zk->exists(ref_paths);
             Coordination::Requests ops;
+            VectorWithMemoryTracking<UUID> operation_parts;
             size_t record_index = 0;
             size_t ref_index = 0;
-            for (const auto & [part_uuid, blobsets] : parts)
+            for (const auto & [part_uuid, blobsets] : remaining)
             {
                 const auto & record = records[record_index++];
                 if (record.error == Coordination::Error::ZOK)
                 {
                     if (!purge && record.stat.version != 0)
-                        throw Exception(ErrorCodes::LOGICAL_ERROR,
-                            "Protocol violation: the record {} of a part removed from the catalog has version {}", paths.part(part_uuid), record.stat.version);
+                    {
+                        failures.insert_or_assign(part_uuid, std::make_exception_ptr(Exception(ErrorCodes::LOGICAL_ERROR,
+                            "Protocol violation: the record {} of a part removed from the catalog has version {}", paths.part(part_uuid), record.stat.version)));
+                        ref_index += blobsets.size();
+                        continue;
+                    }
                     ops.emplace_back(zkutil::makeRemoveRequest(paths.part(part_uuid), record.stat.version));
+                    operation_parts.push_back(part_uuid);
                 }
                 else if (record.error != Coordination::Error::ZNONODE)
                     throw zkutil::KeeperException::fromPath(record.error, paths.part(part_uuid));
@@ -1472,32 +1620,36 @@ void GarbageCollector::collectPartBatch(
                 {
                     const auto & ref = refs[ref_index++];
                     if (ref.error == Coordination::Error::ZOK)
+                    {
                         ops.emplace_back(zkutil::makeRemoveRequest(ref_paths[ref_index - 1], -1));
+                        operation_parts.push_back(part_uuid);
+                    }
                     else if (ref.error != Coordination::Error::ZNONODE)
                         throw zkutil::KeeperException::fromPath(ref.error, ref_paths[ref_index - 1]);
                 }
             }
             if (ops.empty())
-            {
-                round.stats.parts_collected += parts.size();
-                return;
-            }
+                break;
 
             size_t failed = 0;
             const auto code = fencedMulti(round, CatalogWriteId::MGcCollectPart, ops, failed);
-            sync_needed = true;
             if (code == Coordination::Error::ZOK)
-            {
-                round.stats.parts_collected += parts.size();
-                return;
-            }
+                break;
+            /// An earlier attempt of GC applied meanwhile: read again (protocol section 8.6).
             if (code == Coordination::Error::ZNONODE && attempt < settings.max_retries)
                 continue;
             if (code == Coordination::Error::ZBADVERSION)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: {} changed its version while GC collected it", ops[failed]->getPath());
+            {
+                const UUID failed_part = operation_parts.at(failed);
+                failures.insert_or_assign(failed_part, std::make_exception_ptr(zkutil::KeeperException::fromPath(code, ops[failed]->getPath())));
+                remaining.erase(failed_part);
+                continue;
+            }
             throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
         }
     });
+    round.stats.parts_collected += parts.size() - failures.size();
+    return failures;
 }
 
 bool GarbageCollector::deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid)
@@ -1549,11 +1701,28 @@ bool GarbageCollector::deleteUnreferencedBlobset(Round & round, const UUID & blo
     });
 }
 
-MapWithMemoryTracking<UUID, BlobsetRecord> GarbageCollector::deleteUnreferencedBlobsetObjects(
-    Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids, bool synced_by_caller)
+GarbageCollector::BlobsetBatchResult GarbageCollector::deleteUnreferencedBlobsetObjects(
+    Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids)
 {
-    bool sync_needed = !synced_by_caller;
-    MapWithMemoryTracking<UUID, BlobsetRecord> deleting;
+    BlobsetBatchResult result;
+    auto capture_error = [&](const UUID & blobset_uuid)
+    {
+        try
+        {
+            std::rethrow_exception(std::current_exception());
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                stopRound(round);
+        }
+        catch (...)
+        {
+            stopRound(round);
+        }
+        result.errors.insert_or_assign(blobset_uuid, std::current_exception());
+    };
+
     retryUnknown(round, "M-GC-DELETE", [&]
     {
         VectorWithMemoryTracking<UUID> remaining = blobset_uuids;
@@ -1564,11 +1733,8 @@ MapWithMemoryTracking<UUID, BlobsetRecord> GarbageCollector::deleteUnreferencedB
         {
             if (remaining.empty())
                 break;
-            if (sync_needed)
-            {
-                round.zk->sync(root);
-                sync_needed = false;
-            }
+            /// K9 applies to the session that performs these reads, not to the leader's session.
+            round.zk->sync(root);
             std::vector<String> paths;
             paths.reserve(remaining.size());
             for (const auto & uuid : remaining)
@@ -1585,14 +1751,23 @@ MapWithMemoryTracking<UUID, BlobsetRecord> GarbageCollector::deleteUnreferencedB
                 if (response.error != Coordination::Error::ZOK)
                     throw zkutil::KeeperException::fromPath(response.error, paths[i]);
 
-                const auto record = BlobsetRecord::parse(response.data);
-                switch (record.state)
+                std::optional<BlobsetRecord> record;
+                try
+                {
+                    record.emplace(BlobsetRecord::parse(response.data));
+                }
+                catch (...)
+                {
+                    capture_error(remaining[i]);
+                    continue;
+                }
+                switch (record->state)
                 {
                     case BlobsetState::Writing:
                         continue;
                     case BlobsetState::Abandoned:
                     case BlobsetState::Deleting:
-                        deleting.insert_or_assign(remaining[i], record);
+                        result.records.insert_or_assign(remaining[i], *record);
                         continue;
                     case BlobsetState::Committed:
                         break;
@@ -1607,11 +1782,10 @@ MapWithMemoryTracking<UUID, BlobsetRecord> GarbageCollector::deleteUnreferencedB
 
             size_t failed = 0;
             const auto code = fencedMulti(round, CatalogWriteId::MGcDelete, ops, failed);
-            sync_needed = true;
             if (code == Coordination::Error::ZOK)
             {
                 for (const auto & uuid : operation_blobsets)
-                    deleting.insert_or_assign(uuid, BlobsetRecord::parse(BlobsetRecord::withState(committed_data.at(uuid), BlobsetState::Deleting)));
+                    result.records.insert_or_assign(uuid, BlobsetRecord::parse(BlobsetRecord::withState(committed_data.at(uuid), BlobsetState::Deleting)));
                 break;
             }
 
@@ -1623,23 +1797,52 @@ MapWithMemoryTracking<UUID, BlobsetRecord> GarbageCollector::deleteUnreferencedB
                 std::erase(remaining, failed_uuid);
                 continue;
             }
+            std::erase(remaining, failed_uuid);
             if (failed % 2 == 0 && (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
                 && attempt < settings.max_retries)
             {
                 individual.push_back(failed_uuid);
-                std::erase(remaining, failed_uuid);
                 continue;
             }
-            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+            try
+            {
+                throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+            }
+            catch (...)
+            {
+                capture_error(failed_uuid);
+            }
         }
 
         for (const auto & uuid : individual)
-            deleteUnreferencedBlobset(round, uuid);
-        for (const auto & [blobset_uuid, record] : deleting)
-            deleteBlobsetObjects(round, blobset_uuid, record, record.state == BlobsetState::Abandoned ? 1 : 2);
-        return deleting;
+        {
+            try
+            {
+                deleteUnreferencedBlobset(round, uuid);
+            }
+            catch (...)
+            {
+                capture_error(uuid);
+            }
+        }
+        for (auto it = result.records.begin(); it != result.records.end();)
+        {
+            const auto blobset_uuid = it->first;
+            const auto record = it->second;
+            try
+            {
+                checkRoundRunning(round);
+                deleteBlobsetObjects(round, blobset_uuid, record, record.state == BlobsetState::Abandoned ? 1 : 2);
+                ++it;
+            }
+            catch (...)
+            {
+                capture_error(blobset_uuid);
+                it = result.records.erase(it);
+            }
+        }
     });
-    return deleting;
+    return result;
 }
 
 BlobsetStorage GarbageCollector::resolveStorage(Round & round, const String & storage, const String & objects_namespace)
@@ -1656,6 +1859,7 @@ BlobsetStorage GarbageCollector::resolveStorage(Round & round, const String & st
 
 void GarbageCollector::deleteBlobsetObjects(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version)
 {
+    checkRoundRunning(round);
     const bool abandoned = record.state == BlobsetState::Abandoned;
     if (!abandoned && record.state != BlobsetState::Deleting)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Deleting the objects of blobset {} that is neither `deleting` nor `abandoned`", blobset_uuid);
@@ -1675,6 +1879,7 @@ void GarbageCollector::deleteBlobsetObjects(Round & round, const UUID & blobset_
     /// The blobset is `deleting` or `abandoned`, which by R1 has no reference and can never get one: a commit or a
     /// reference to it fails, whichever way this pause ends.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_between_deleting_and_object_delete);
+    checkRoundRunning(round);
 
     /// Every object of the attempt is recorded in its journal before it is written (design section 5.6). Only keys
     /// that name this blobset are deleted: a journal naming another blobset's object fails closed.
@@ -1697,6 +1902,7 @@ void GarbageCollector::deleteBlobsetObjects(Round & round, const UUID & blobset_
     for (size_t begin = 0; begin < blobs.size(); begin += settings.object_delete_batch)
     {
         const size_t end = std::min(blobs.size(), begin + settings.object_delete_batch);
+        checkRoundRunning(round);
         storage.object_storage->removeObjectsIfExist(StoredObjects(blobs.begin() + begin, blobs.begin() + end));
         round.stats.objects_deleted += end - begin;
         fiu_do_on(FailPoints::scmt_gc_after_n_object_deletes,
@@ -1706,12 +1912,17 @@ void GarbageCollector::deleteBlobsetObjects(Round & round, const UUID & blobset_
     }
     for (const auto & manifest : manifests)
     {
+        checkRoundRunning(round);
         storage.meta_store->remove(manifest);
         ++round.stats.objects_deleted;
     }
+    checkRoundRunning(round);
     storage.meta_store->mapRemove(journal_key);
     if (!abandoned)
+    {
+        checkRoundRunning(round);
         CommitRecorder::remove(*storage.meta_store, blobset_uuid);
+    }
 
     fiu_do_on(FailPoints::scmt_gc_between_object_delete_and_remove_blobset,
     {
@@ -1719,27 +1930,26 @@ void GarbageCollector::deleteBlobsetObjects(Round & round, const UUID & blobset_
     });
 
     /// Before the node is gone: the orphan scan takes a blobset without a node and without a tombstone for one that Keeper forgot.
+    checkRoundRunning(round);
     GcMetaState(storage.meta_store, root).writeTombstone(GcMetaState::Kind::Blobset, blobset_uuid);
 
 }
 
-void GarbageCollector::removeBlobsetNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records, bool synced_by_caller)
+GarbageCollector::ItemErrors GarbageCollector::removeBlobsetNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records)
 {
-    if (records.empty())
-        return;
-    bool sync_needed = !synced_by_caller;
+    ItemErrors failures;
+    auto remaining = records;
     retryUnknown(round, "M-GC-REMOVE-BLOBSET", [&]
     {
         for (size_t attempt = 0;; ++attempt)
         {
-            if (sync_needed)
-            {
-                round.zk->sync(root);
-                sync_needed = false;
-            }
+            if (remaining.empty())
+                break;
+            /// K9 applies to the session that performs these reads, not to the leader's session.
+            round.zk->sync(root);
             std::vector<String> paths;
-            paths.reserve(records.size() * 2);
-            for (const auto & [blobset_uuid, record] : records)
+            paths.reserve(remaining.size() * 2);
+            for (const auto & [blobset_uuid, record] : remaining)
             {
                 paths.push_back(CatalogPaths::blobsetPath(root, blobset_uuid));
                 if (record.state == BlobsetState::Abandoned)
@@ -1748,8 +1958,9 @@ void GarbageCollector::removeBlobsetNodes(Round & round, const MapWithMemoryTrac
             auto responses = round.zk->exists(paths);
 
             Coordination::Requests ops;
+            VectorWithMemoryTracking<UUID> operation_blobsets;
             size_t response_index = 0;
-            for (const auto & [blobset_uuid, record] : records)
+            for (const auto & [blobset_uuid, record] : remaining)
             {
                 const bool abandoned = record.state == BlobsetState::Abandoned;
                 const int32_t version = abandoned ? 1 : 2;
@@ -1757,9 +1968,16 @@ void GarbageCollector::removeBlobsetNodes(Round & round, const MapWithMemoryTrac
                 if (response.error == Coordination::Error::ZOK)
                 {
                     if (response.stat.version != version)
-                        throw Exception(ErrorCodes::LOGICAL_ERROR, "Protocol violation: blobset {} changed its version from {} to {} after `{}`",
-                            blobset_uuid, version, response.stat.version, abandoned ? "abandoned" : "deleting");
+                    {
+                        if (abandoned)
+                            ++response_index;
+                        failures.insert_or_assign(blobset_uuid, std::make_exception_ptr(Exception(ErrorCodes::LOGICAL_ERROR,
+                            "Protocol violation: blobset {} changed its version from {} to {} after `{}`",
+                            blobset_uuid, version, response.stat.version, abandoned ? "abandoned" : "deleting")));
+                        continue;
+                    }
                     ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetPath(root, blobset_uuid), version));
+                    operation_blobsets.push_back(blobset_uuid);
                 }
                 else if (response.error != Coordination::Error::ZNONODE)
                     throw zkutil::KeeperException::fromPath(response.error, CatalogPaths::blobsetPath(root, blobset_uuid));
@@ -1768,37 +1986,46 @@ void GarbageCollector::removeBlobsetNodes(Round & round, const MapWithMemoryTrac
                 {
                     const auto & attempt_response = responses[response_index++];
                     if (attempt_response.error == Coordination::Error::ZOK)
+                    {
                         ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(root, record.owner.node, blobset_uuid), -1));
+                        operation_blobsets.push_back(blobset_uuid);
+                    }
                     else if (attempt_response.error != Coordination::Error::ZNONODE)
                         throw zkutil::KeeperException::fromPath(attempt_response.error, CatalogPaths::nodeAttemptPath(root, record.owner.node, blobset_uuid));
                 }
             }
             if (ops.empty())
-                return;
+                break;
 
             size_t failed = 0;
             const auto code = fencedMulti(round, CatalogWriteId::MGcRemoveBlobset, ops, failed);
-            sync_needed = true;
             if (code == Coordination::Error::ZOK)
-                return;
+                break;
             if (code == Coordination::Error::ZNONODE && attempt < settings.max_retries)
                 continue;
-            throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
+            const UUID failed_uuid = operation_blobsets.at(failed);
+            failures.insert_or_assign(failed_uuid, std::make_exception_ptr(zkutil::KeeperException::fromPath(code, ops[failed]->getPath())));
+            remaining.erase(failed_uuid);
         }
     });
+    return failures;
 }
 
 void GarbageCollector::deleteBlobsetObjectsAndNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records)
 {
     for (const auto & [blobset_uuid, record] : records)
         deleteBlobsetObjects(round, blobset_uuid, record, record.state == BlobsetState::Abandoned ? 1 : 2);
-    removeBlobsetNodes(round, records);
+    const auto errors = removeBlobsetNodes(round, records);
+    if (!errors.empty())
+        std::rethrow_exception(errors.begin()->second);
 }
 
 void GarbageCollector::deleteBlobsetObjectsAndNode(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version)
 {
     deleteBlobsetObjects(round, blobset_uuid, record, version);
-    removeBlobsetNodes(round, {{blobset_uuid, record}});
+    const auto errors = removeBlobsetNodes(round, {{blobset_uuid, record}});
+    if (!errors.empty())
+        std::rethrow_exception(errors.begin()->second);
 }
 
 void GarbageCollector::collectOperations(Round & round, const CatalogTablePaths & paths, bool purge)
@@ -2208,6 +2435,7 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
     if (!already_purging)
     {
         collected_purge_parts[table_uuid].clear();
+        purge_collection_cursors.erase(table_uuid);
         /// Step 1, the point of no return: `UNDROP` fails from here on (protocol section 11.4).
         auto record = CatalogDroppedRecord::parse(dropped_data);
         record.state = CatalogTableDropState::Purging;
@@ -2296,17 +2524,29 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
                 remaining.emplace(part_uuid, blobsets);
 
         MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> selected;
-        for (const auto & [part_uuid, blobsets] : remaining)
+        const auto cursor = purge_collection_cursors.find(table_uuid);
+        const auto first = cursor == purge_collection_cursors.end() ? remaining.begin() : remaining.upper_bound(cursor->second);
+        auto select = [&](auto begin, auto end)
         {
-            if (selected.size() == settings.max_parts_per_table)
-                break;
-            selected.emplace(part_uuid, blobsets);
-        }
+            for (auto it = begin; it != end && selected.size() < settings.max_parts_per_table; ++it)
+                selected.emplace(it->first, it->second);
+        };
+        select(first, remaining.end());
+        if (selected.size() < settings.max_parts_per_table)
+            select(remaining.begin(), first);
+        if (selected.empty())
+            purge_collection_cursors.erase(table_uuid);
+        else
+            purge_collection_cursors[table_uuid] = selected.rbegin()->first;
+
         const auto collected = collectParts(round, table_uuid, paths, selected, /*purge=*/ true);
         for (const auto & part_uuid : collected)
             collected_purge_parts[table_uuid].insert(part_uuid);
         if (selected.size() < remaining.size())
+        {
+            round.stats.backlog = true;
             return;
+        }
     }
 
     /// Step 6: the rest of the subtree, including the `readers/*` of lagging nodes, then the snapshots, then `T` with
@@ -2329,6 +2569,7 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
     round.stats.snapshot_objects_deleted += removeAllCatalogSnapshots(*meta_store, table_uuid);
     removeSubtree(round, paths.root);
     collected_purge_parts.erase(table_uuid);
+    purge_collection_cursors.erase(table_uuid);
     ++round.stats.tables_purged;
     LOG_INFO(log, "Purged dropped table {}", table_uuid);
 }

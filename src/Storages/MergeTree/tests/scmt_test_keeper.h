@@ -82,6 +82,7 @@ struct SpySessionControl
     /// All requests of the session (a `multi` is one), and the `multi` requests among them.
     size_t requests = 0;
     size_t multi_requests = 0;
+    size_t sync_requests = 0;
 
     void recordRequest(bool is_multi = false)
     {
@@ -90,10 +91,23 @@ struct SpySessionControl
         multi_requests += is_multi;
     }
 
+    void recordSync()
+    {
+        std::lock_guard lock(mutex);
+        ++requests;
+        ++sync_requests;
+    }
+
     size_t requestCount() const
     {
         std::lock_guard lock(mutex);
         return requests;
+    }
+
+    size_t syncCount() const
+    {
+        std::lock_guard lock(mutex);
+        return sync_requests;
     }
 
     void setDropWatches(bool value)
@@ -461,7 +475,7 @@ public:
 
     void sync(const String & path, Coordination::SyncCallback callback) override
     {
-        control->recordRequest();
+        control->recordSync();
         if (isExpired())
         {
             Coordination::SyncResponse resp;

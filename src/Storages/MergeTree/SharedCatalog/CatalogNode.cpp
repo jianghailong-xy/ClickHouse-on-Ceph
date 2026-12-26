@@ -426,10 +426,15 @@ GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
 void CatalogNode::runBackgroundGarbageCollection()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::GarbageCollector");
+    bool backlog = false;
     try
     {
         if (!zombie.load())
-            recordGcRound(garbage_collector->runRound(/*skip_unchanged_tables=*/ true));
+        {
+            auto stats = garbage_collector->runRound(/*skip_unchanged_tables=*/ true);
+            backlog = stats.backlog && !stats.latched;
+            recordGcRound(stats);
+        }
     }
     catch (...)
     {
@@ -439,7 +444,11 @@ void CatalogNode::runBackgroundGarbageCollection()
         else
             tryLogCurrentException(log, "GC round failed");
     }
-    gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
+    /// Every table had its turn above. Continue a bounded pass immediately instead of sleeping while its backlog grows.
+    if (backlog)
+        gc_task->schedule();
+    else
+        gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
 }
 
 OwnerSelfCleanupStats CatalogNode::runSelfCleanup()

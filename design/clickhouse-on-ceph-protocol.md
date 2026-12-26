@@ -1100,28 +1100,37 @@ Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi`
    `remove T/parts/<u> v1` (a detached part of a table being purged, section 11.4).
 3. For each part `u` in the batch and each `b` in its `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
 
-Existence is read after one `sync` of the catalog root for all part batches. Only GC removes these records (a range drop
+Existence is read after one `sync` of the catalog root **on the session of each batch worker**. Only GC removes these records (a range drop
 makes every other consumer of a covered part fail its fence check) and these references (R2), and it removes each part's
-record and all its references in one `multi`, so after `sync` the multi-reads are exact. The record is never removed with
+record and all its references in one `multi`, so after that session's `sync` the multi-reads are exact. A `sync` by the leader's
+session would not provide K9 freshness to a worker connected to another Keeper node. The record is never removed with
 `TRY_REMOVE` (K8); the references may be, which saves the existence reads.
 
 On failure: 1: stop the round. 2, `ZBADVERSION`: violation (a covered part cannot be detached, because `M-DETACH`
-checks fences). 2 or 3, `ZNONODE`: an earlier attempt of GC applied; re-read and retry.
+checks fences), recorded for that part while the other parts continue. 2 or 3, `ZNONODE`: an earlier attempt of GC applied;
+re-read and retry. A part is counted as collected only after every one of its blobsets also finished or was found still referenced.
 
 Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
 
 **Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 16), each with
-its own Keeper session. Collection has three phases: `M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE`
-and the object, journal and commit-record removals and tombstones for the union of their blobsets, each once; and
-`M-GC-REMOVE-BLOBSET` for those blobsets. One `sync` of the catalog root separates these phases after all workers of the
-previous phase joined, so multi-reads see their writes on every worker session. Deduplication matters because several
-parts can share one blobset. For every part, its step 1 precedes step 2 of each of its blobsets; the order of
-`M-GC-DELETE`, the object, journal and commit-record removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not
-change. Every `multi` still leads with `GC-FENCE`. At most `shared_catalog.gc.max_parts_per_table` parts (default 10,000)
-are selected in one pass over a table, including a purge; the backlog continues in the next round, so one large table does
-not monopolize the round. The model's existential choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every
-interleaving of the individual actions. An atomic batch is one such sequence with no other action in between, so grouping
-independent writes does not add a dependency or weaken a check.
+its own Keeper session. These sessions belong to the round, are shared by its three phases, and close when the round ends,
+including on resignation and shutdown; global-pool threads own none of them. Collection has three phases:
+`M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE` and the object, journal and commit-record removals and
+tombstones for the union of their blobsets, each once; and `M-GC-REMOVE-BLOBSET` for those blobsets. Workers join between
+phases, and every batch calls `sync` on its own reading session before its multi-reads, so K9 applies to every session that
+reads. Deduplication matters because several parts can share one blobset. For every part, its step 1 precedes step 2 of each
+of its blobsets; the order of `M-GC-DELETE`, the object, journal and commit-record removals, the tombstone, and
+`M-GC-REMOVE-BLOBSET` within one blobset does not change. Every `multi` still leads with `GC-FENCE`.
+
+A shared stop flag is set by a latch, a lost fence or session, or a round-ending error. Queued jobs check it before starting,
+and every worker checks it before each blobset's object and metadata removal. An ordinary item failure is recorded against
+that item alone: other parts and blobsets finish their fenced batches and final node removals. At most
+`shared_catalog.gc.max_parts_per_table` parts (default 10,000) are selected in one pass over a table, including a purge.
+Selection rotates after the last selected UUID, so a permanent failure cannot starve later candidates. The other tables still
+get their turns, then the next background round starts immediately if a pass reached its limit. The model's existential
+choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every interleaving of the individual actions. An atomic
+batch is one such sequence with no other action in between, so grouping independent writes does not add a dependency or
+weaken a check.
 
 ### 8.7 `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`: step 2, unreferenced blobsets
 
