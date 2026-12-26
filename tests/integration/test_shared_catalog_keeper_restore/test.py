@@ -2,11 +2,15 @@
 # `design/clickhouse-on-ceph-plan.md`; design section 5.6, protocol sections 8.5, 8.9). What was written after the restore point
 # is unknown to Keeper and must stay in the object storage: GC notices, creates `gc/latch`, and deletes nothing.
 #
+# An insert that was in flight at the restore point, and acknowledged later, is protected by its commit record (section 8.11).
+#
 # The server runs its own Keeper, so that a restore is a copy of its directory while the server is stopped.
 
 import pytest
 
+import helpers.keeper_utils as keeper_utils
 from helpers.cluster import ClickHouseCluster
+from helpers.test_tools import assert_eq_with_retry
 
 cluster = ClickHouseCluster(__file__)
 node = cluster.add_instance("node", main_configs=["configs/config.xml"], stay_alive=True)
@@ -14,6 +18,8 @@ node = cluster.add_instance("node", main_configs=["configs/config.xml"], stay_al
 DATA = "/var/lib/clickhouse"
 COORDINATION = f"{DATA}/coordination"
 BACKUP = f"{DATA}/coordination_backup"
+# Keeper as it was when a test restored it.
+LOST = f"{DATA}/coordination_lost"
 LATCH = "/clickhouse/scmt/gc/latch"
 
 
@@ -38,7 +44,7 @@ def keeper(command):
 def table(started_cluster):
     """A table with one part of 100 rows, and a new Keeper and object storage for every test."""
     node.stop_clickhouse()
-    shell(f"rm -rf {COORDINATION} {BACKUP} {DATA}/blobs/*")
+    shell(f"rm -rf {COORDINATION} {BACKUP} {LOST} {DATA}/blobs/*")
     node.start_clickhouse()
     # The part of the previous test is in no Keeper any more.
     node.query("DROP DATABASE IF EXISTS d SYNC")
@@ -63,17 +69,27 @@ def backup_keeper():
     node.start_clickhouse()
 
 
-def restore_keeper():
+def restore_keeper(source=BACKUP):
     node.stop_clickhouse()
-    shell(f"rm -rf {COORDINATION} && cp -r {BACKUP} {COORDINATION}")
+    shell(f"rm -rf {LOST}.new && cp -r {COORDINATION} {LOST}.new")
+    shell(f"rm -rf {COORDINATION} && cp -r {source} {COORDINATION}")
+    shell(f"rm -rf {LOST} && mv {LOST}.new {LOST}")
     node.start_clickhouse()
 
 
+def backup_running_keeper():
+    """A backup of Keeper's state at this moment, while the server runs: a new snapshot, without the log after it."""
+    index = keeper_utils.send_4lw_cmd(cluster, node, "csnp").strip()
+    snapshot = f"{COORDINATION}/snapshots/snapshot_{index}_*.bin.zstd"
+    node.wait_for_log_line(f"Created persistent snapshot {index}")
+    shell(f"rm -rf {BACKUP} && mkdir -p {BACKUP}/snapshots && cp {COORDINATION}/state {BACKUP}/ && cp {snapshot} {BACKUP}/snapshots/")
+
+
 def objects():
-    """The blobs, manifests and journals of all blobsets."""
+    """The blobs, manifests, journals and commit records of all blobsets."""
     return set(
         shell(
-            f"cd {DATA}/blobs && find . -type f -path '*-*-*-*-*/*' ! -path './scmt/meta/snapshots/*'"
+            f"cd {DATA}/blobs && find . -type f \\( -path '*-*-*-*-*/*' -o -path './scmt/meta/commits/*' \\) ! -path './scmt/meta/snapshots/*'"
         ).split()
     )
 
@@ -118,6 +134,34 @@ def test_restore_point_after_the_last_round():
     keeper(f"rm '{LATCH}'")
     assert gc() == "lost_blobset"
     assert lost <= objects()
+
+
+def test_insert_in_flight_at_the_restore_point():
+    assert gc() == ""
+    node.query("SYSTEM ENABLE FAILPOINT scmt_insert_after_intent")
+    in_flight = node.get_query_request("INSERT INTO d.t SELECT number FROM numbers(100, 100)")
+    node.query("SYSTEM WAIT FAILPOINT scmt_insert_after_intent PAUSE")
+    backup_running_keeper()
+    node.query("SYSTEM NOTIFY FAILPOINT scmt_insert_after_intent")
+    in_flight.get_answer()
+    assert node.query("SELECT count(), sum(k) FROM d.t") == "200\t19900\n"
+    written = objects()
+
+    # The blobset of the insert has a node, which says that its owner is still writing. The owner is dead.
+    restore_keeper()
+    # The session of the process that ran at the backup is in it, with the ephemeral node of the GC leader, until it expires.
+    assert_eq_with_retry(node, "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/scmt/leaders/gc'", "0", retry_count=120)
+    assert node.query("SELECT count() FROM d.t") == "100\n"
+    assert gc() == "lost_commit"
+    assert "restored to a point before the commit" in keeper(f"get '{LATCH}'")
+    assert gc() == "lost_commit"
+    keeper(f"rm '{LATCH}'")
+    assert gc() == "lost_commit"
+    assert objects() == written
+
+    # The rows are complete: the Keeper that knew them reads them.
+    restore_keeper(LOST)
+    assert node.query("SELECT count(), sum(k) FROM d.t") == "200\t19900\n"
 
 
 def objects_known_to_keeper(names):

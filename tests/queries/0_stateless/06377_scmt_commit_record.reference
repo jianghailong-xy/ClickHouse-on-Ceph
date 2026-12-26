@@ -1,0 +1,19 @@
+INSERT: blobsets 1, with a record 1
+INSERT into two partitions: blobsets 1, with a record 1
+lightweight UPDATE: blobsets 1, with a record 1
+ATTACH PARTITION FROM: blobsets 1, with a record 1
+REPLACE PARTITION FROM: blobsets 1, with a record 1
+RESTORE: blobsets 1, with a record 1
+-- the record is not written: the insert is not acknowledged, and its repetition writes the record
+UNKNOWN_STATUS_OF_INSERT
+rows 2, record 0
+rows 2, record 1
+-- the same with two partitions, one of which is dropped: the repetition is a duplicate in one, and a new part in the other
+UNKNOWN_STATUS_OF_INSERT
+rows 4 2, record 0
+rows 4 2 5 1, record 1
+of the new part: 1
+-- GC deletes the records with the blobsets
+0	0
+0	0
+blobsets 0, records 0

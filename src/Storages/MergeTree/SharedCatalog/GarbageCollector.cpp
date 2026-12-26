@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
@@ -118,6 +119,8 @@ struct GarbageCollector::Round
     Coordination::RequestPtr leader_fence;
     /// `w_gen`: the version of `R/gc_generation` written by this round's `M-GC-GENERATION`.
     int32_t generation_version = -1;
+    /// The zxid of that write: what this round may collect was removed from the catalog before it (`collectRemovedParts`).
+    int64_t generation_zxid = 0;
     /// The round's Keeper time (`M-GC-CLOCK`), in milliseconds.
     Int64 clock_ms = 0;
     GarbageCollectorRoundStats stats;
@@ -290,6 +293,7 @@ void GarbageCollector::bumpGeneration(Round & round)
         if (written && generation == *written)
         {
             round.generation_version = stat.version;
+            round.generation_zxid = stat.mzxid;
             round.stats.generation = generation;
             return;
         }
@@ -307,7 +311,9 @@ void GarbageCollector::bumpGeneration(Round & round)
                 "M-GC-GENERATION failed on `{}` ({}): the leadership was lost, the latch is set, or another leader wrote "
                 "`gc_generation`; the round stops",
                 ops[zkutil::getFailedOpIndex(code, responses)]->getPath(), code);
-        round.generation_version = dynamic_cast<const Coordination::SetResponse &>(*responses.at(2)).stat.version;
+        const auto & written_stat = dynamic_cast<const Coordination::SetResponse &>(*responses.at(2)).stat;
+        round.generation_version = written_stat.version;
+        round.generation_zxid = written_stat.mzxid;
         round.stats.generation = generation + 1;
     });
 }
@@ -1071,12 +1077,17 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
         if (removed.removal_position > horizon)
             continue;
 
-        /// Hygiene: the removing group must be older than `old_parts_lifetime` in Keeper time.
-        if (settings.old_parts_lifetime_ms > 0)
+        /// A truncated entry is older than this round.
+        Coordination::Stat entry_stat;
+        if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat))
         {
-            Coordination::Stat entry_stat;
-            if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat)
-                && round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
+            /// Safety: the group that removed the part must be older than this round. Then a restore of Keeper to a point before the
+            /// removal is before the generation of this round, and the regression checks find it. Otherwise a restore to a point
+            /// inside the round could undo a merge whose sources the round deleted (protocol sections 8.6, 8.11).
+            if (entry_stat.czxid > round.generation_zxid)
+                continue;
+            /// Hygiene: it must be older than `old_parts_lifetime` in Keeper time.
+            if (round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
                 continue;
         }
 
@@ -1244,6 +1255,13 @@ void GarbageCollector::deleteBlobsetObjectsAndNode(Round & round, const UUID & b
 
     const auto storage = resolveStorage(round, record.storage, record.objects_namespace);
 
+    /// A commit that applied has a record before it is acknowledged, and its blobset is never abandoned afterwards, unless Keeper was
+    /// restored to a point before the commit (protocol sections 8.8, 8.11).
+    if (abandoned && CommitRecorder::exists(*storage.meta_store, blobset_uuid))
+        latch(round, "lost_commit", fmt::format(
+            "Blobset {} of table {} was abandoned, and the meta store has its commit record: Keeper was restored to a point before the commit",
+            blobset_uuid, record.table));
+
     /// The blobset is `deleting` or `abandoned`, which by R1 has no reference and can never get one: a commit or a
     /// reference to it fails, whichever way this pause ends.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_between_deleting_and_object_delete);
@@ -1282,6 +1300,8 @@ void GarbageCollector::deleteBlobsetObjectsAndNode(Round & round, const UUID & b
         ++round.stats.objects_deleted;
     }
     storage.meta_store->mapRemove(journal_key);
+    if (!abandoned)
+        CommitRecorder::remove(*storage.meta_store, blobset_uuid);
 
     fiu_do_on(FailPoints::scmt_gc_between_object_delete_and_remove_blobset,
     {

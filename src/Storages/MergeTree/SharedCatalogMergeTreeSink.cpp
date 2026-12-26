@@ -16,6 +16,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
+#include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Common/Exception.h>
@@ -349,9 +350,17 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             for (const auto & entry : written)
                 request.parts.push_back(entry.commit_part);
 
+            CommitRecorder recorder(
+                storage.catalogMetaStore(), node.root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
             InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
             const auto result = commit.run();
             committed = true;
+
+            /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the data (protocol section 8.11).
+            auto acknowledged_blobsets = result.duplicated_blobsets;
+            if (result.position)
+                acknowledged_blobsets.push_back(blobset.id());
+            recorder.record(acknowledged_blobsets);
 
             if (!result.position)
             {

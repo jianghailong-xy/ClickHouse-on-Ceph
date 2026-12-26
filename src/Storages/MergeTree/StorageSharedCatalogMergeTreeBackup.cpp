@@ -54,6 +54,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
 
@@ -80,6 +81,7 @@ namespace ErrorCodes
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -817,6 +819,8 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
 
     FailPointInjection::pauseFailPoint(FailPoints::scmt_op_before_final_commit);
     auto & catalog_tailer = storage->getTailer();
+    const UUID blobset = batch.journal->blobset().id();
+    CommitRecorder recorder(storage->catalogMetaStore(), node.root(), makeZooKeeperGetter(), max_retries, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
     AttachCommit commit(std::move(request), *operation, index + 1, makeZooKeeperGetter(), catalog_tailer, max_retries);
     const auto result = commit.run();
     batch.committed = true;
@@ -828,6 +832,9 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
 
     LOG_INFO(log, "Restored batch {} of {} ({} parts) at catalog position {} ({} attempts, {} unknown outcomes)",
         index + 1, batches.size(), part_count, result.position, result.attempts, result.unknown_outcomes);
+
+    /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the parts (protocol section 8.11).
+    recorder.record({blobset});
 
     if (const auto wait = catalog_tailer.waitForPosition(result.position, APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The restored parts are committed to the catalog at position {}, but this node did not apply it (wait result {})",

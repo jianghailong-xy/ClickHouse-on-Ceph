@@ -66,8 +66,9 @@ struct OrphanScanner::Object
             const auto directory = rest.substr(0, directory_end);
             if (directory == "snapshots")
                 object.kind = GcMetaState::Kind::Table;
-            else if (directory != "manifests" && directory != "journals")
+            else if (directory != "manifests" && directory != "journals" && directory != "commits")
                 return {};
+            /// A commit record is always one object, named by the blobset.
             may_be_whole_map = directory != "manifests";
             rest.remove_prefix(directory_end + 1);
         }
@@ -132,7 +133,7 @@ constexpr size_t CANDIDATES_PER_CHUNK = 10'000;
 constexpr auto DONE = "done";
 
 /// What a scan lists, in this order. The blobs are in the object storage of the disk, the rest in the meta store.
-constexpr std::array LISTINGS{"", "manifests", "journals", "snapshots"};
+constexpr std::array LISTINGS{"", "manifests", "journals", "commits", "snapshots"};
 
 String scanId(Int64 finished_ms, UInt64 generation)
 {

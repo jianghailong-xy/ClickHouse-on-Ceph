@@ -198,6 +198,8 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
         {"scmt_insert_between_blobs_and_manifest", FailPointInjection::FailPointType::Once},
         {"scmt_insert_after_manifest_write", FailPointInjection::FailPointType::Once},
         {"scmt_insert_before_ack", FailPointInjection::FailPointType::PauseableOnce},
+        {"scmt_commit_record_before_write", FailPointInjection::FailPointType::PauseableOnce},
+        {"scmt_commit_record_write_error", FailPointInjection::FailPointType::Once},
         {"scmt_insert_dedup_conflict", FailPointInjection::FailPointType::Regular},
         {"scmt_insert_commit_before_resolve", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_m_insert_late", FailPointInjection::FailPointType::PauseableOnce},
