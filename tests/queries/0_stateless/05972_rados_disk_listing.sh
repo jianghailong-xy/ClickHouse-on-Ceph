@@ -109,6 +109,11 @@ echo "logical objects: $(disks "list-objects" | wc -l), raw objects: $(disks "li
 for f in f_empty f_small f_one_stripe f_big f_big.copy; do
     disks "remove $f"
 done
+# `remove` only records the blobs in `.metadata/blobs_to_remove.log`; the next processes that open the disk remove them in
+# the background.
+for _ in {1..60}; do
+    [ -z "$(disks "list-objects --raw" | grep -v '^\.')" ] && break
+done
 echo "after removal: logical $(disks "list-objects" | wc -l), raw $(disks "list-objects --raw" | tr '\n' ' ')"
 
 # Profile events and throttlers of the server's `rados_small_stripes` disk. The select must read the column from RADOS:

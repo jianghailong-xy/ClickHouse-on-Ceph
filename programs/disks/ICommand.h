@@ -122,6 +122,7 @@ DB::CommandPtr makeCommandCopy();
 DB::CommandPtr makeCommandListDisks();
 DB::CommandPtr makeCommandListObjects();
 DB::CommandPtr makeCommandListUnreferencedObjects();
+DB::CommandPtr makeCommandCatalogMetaStore();
 DB::CommandPtr makeCommandList();
 DB::CommandPtr makeCommandChangeDirectory();
 DB::CommandPtr makeCommandLink();

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+
+# The conformance suite of the meta store of `SharedCatalogMergeTree` (design/clickhouse-on-ceph.md section 5.15, plan item P1R.14): the
+# same checks, with the same expected output, on the plain layout (`local_blob_storage`, `s3`) and on the RADOS layout (objects
+# and omaps in the meta pool of a `rados` disk). Each test of the suite puts the settings of its storage in META_STORE_STORAGE
+# and calls `run_catalog_meta_store_conformance`. Every call of `clickhouse disks` is a process of its own, so the concurrent
+# checks are of several clients.
+
+META_STORE_WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_catalog_meta_store"
+
+function meta_store()
+{
+    $CLICKHOUSE_BINARY disks -C "$META_STORE_WORK/config.xml" --disk meta_store --query "catalog-meta-store $*"
+}
+
+function meta_store_config()
+{
+    rm -rf "$META_STORE_WORK"
+    mkdir -p "$META_STORE_WORK/root"
+    cat > "$META_STORE_WORK/config.xml" <<XML
+<clickhouse>
+    <path>$META_STORE_WORK/root/</path>
+    <logger>
+        <console>0</console>
+        <log>$META_STORE_WORK/disks.log</log>
+        <level>information</level>
+    </logger>
+    <storage_configuration>
+        <disks>
+            <meta_store>
+                <type>object_storage</type>
+                <metadata_type>local</metadata_type>
+                <metadata_path>$META_STORE_WORK/metadata/</metadata_path>
+$META_STORE_STORAGE
+            </meta_store>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+XML
+}
+
+function run_catalog_meta_store_conformance()
+{
+    meta_store_config
+    local i
+
+    echo "objects"
+    printf 'first' | meta_store put manifests/a/m
+    printf 'second' | meta_store put manifests/a/m
+    echo "content: $(meta_store get manifests/a/m), size: $(meta_store size manifests/a/m)"
+    printf '' | meta_store put manifests/a/empty
+    echo "empty: '$(meta_store get manifests/a/empty)', size: $(meta_store size manifests/a/empty)"
+    head -c 20000000 /dev/urandom > "$META_STORE_WORK/large"
+    meta_store put manifests/a/large < "$META_STORE_WORK/large"
+    meta_store get manifests/a/large | cmp -s - "$META_STORE_WORK/large" && echo "large: same"
+    meta_store get manifests/a/missing > /dev/null 2>&1 || echo "missing: exit code $?"
+    meta_store remove manifests/a/large
+    meta_store remove manifests/a/large
+
+    echo "exclusive creation"
+    for i in {1..8}; do
+        printf '%s' "$i" | meta_store put manifests/race > "$META_STORE_WORK/race_$i" &
+    done
+    wait
+    echo "winners: $(cat "$META_STORE_WORK"/race_* | grep -c 1), of the content: $(cat "$META_STORE_WORK/race_$(meta_store get manifests/race)")"
+
+    echo "maps"
+    meta_store map-read journals/j
+    for i in {1..8}; do
+        # The entry `shared` is added by all, with the same value.
+        printf 'k%s\tv%s\nshared\tx\n' "$i" "$i" | meta_store map-append journals/j &
+    done
+    wait
+    meta_store map-read journals/j
+    echo "by name"
+    meta_store map-read journals/j --name k3 --name missing --name k7
+    seq -f '%05g' 1 2500 | sed 's/.*/&\tvalue &/' > "$META_STORE_WORK/entries"
+    meta_store map-append journals/large < "$META_STORE_WORK/entries"
+    meta_store map-read journals/large | cmp - "$META_STORE_WORK/entries" && echo "2500 entries: same"
+    # The number of the removed objects depends on the layout.
+    meta_store map-remove journals/j > /dev/null
+    echo "after the removal: $(meta_store map-read journals/j | wc -l), again: $(meta_store map-remove journals/j)"
+    meta_store map-remove journals/large > /dev/null
+
+    echo "monotonic values"
+    echo "missing: '$(meta_store monotonic gc_state/g)'"
+    for i in 9 10 9; do
+        meta_store raise gc_state/g --value "$i"
+        meta_store monotonic gc_state/g
+    done
+    for i in 11 23 18 20 22 15 19 12; do
+        meta_store raise gc_state/g --value "$i" &
+    done
+    wait
+    echo "after concurrent writers: $(meta_store monotonic gc_state/g)"
+
+    echo "listing"
+    for i in a/1 a/b/2 a/b/c/3 ab/4; do
+        printf 'x' | meta_store put "orphans/$i" > /dev/null
+    done
+    meta_store list orphans/a | sort
+    echo "by pages"
+    for i in 1 2 1000; do
+        meta_store list orphans --page-size "$i" | sort | tr '\n' ' '
+        echo
+    done
+    echo "nothing: $(meta_store list orphans/a/1 | wc -l) $(meta_store list missing | wc -l)"
+    echo "removed: $(meta_store remove-directory orphans/a)"
+    meta_store list orphans
+
+    echo "snapshots"
+    for i in t1/10-1/root.bin t1/10-1/all t1/20-2/root.bin t2/10-1/root.bin; do
+        printf 'x' | meta_store put "snapshots/$i" > /dev/null
+    done
+    meta_store list snapshots/t1 | sort
+    meta_store remove snapshots/t1/10-1/all
+    meta_store list snapshots/t1 | sort
+    echo "removed: $(meta_store remove-directory snapshots/t1), left: $(meta_store list snapshots/t1 | wc -l), again: $(meta_store remove-directory snapshots/t1)"
+    meta_store list snapshots/t2
+    meta_store remove-directory snapshots/t2
+
+    meta_store remove-directory manifests
+    meta_store remove-directory orphans
+    meta_store remove-directory gc_state > /dev/null
+    rm -rf "$META_STORE_WORK"
+}

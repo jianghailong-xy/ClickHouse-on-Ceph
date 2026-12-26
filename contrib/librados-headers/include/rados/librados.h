@@ -1,4 +1,4 @@
-/// P1R.3, P1R.5, P1R.6, P1R.7: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
+/// P1R.3, P1R.5, P1R.6, P1R.7, P1R.14: the subset of the librados C API (Ceph, LGPL-2.1, stable `LIBRADOS_*` ABI) that ClickHouse declares,
 /// with the declarations as in `src/include/rados/librados.h` of Ceph v18.2 (Reef, the minimum release).
 /// Only declarations: nothing is linked. The functions are resolved with `dlsym` by `RadosAPI`.
 #pragma once
@@ -18,6 +18,7 @@ typedef void * rados_completion_t;
 typedef void * rados_write_op_t;
 typedef void * rados_read_op_t;
 typedef void * rados_object_list_cursor;
+typedef void * rados_omap_iter_t;
 typedef void (*rados_callback_t)(rados_completion_t cb, void * arg);
 
 /// One entry of `rados_object_list`. The strings are not null-terminated and belong to librados until
@@ -39,6 +40,11 @@ typedef struct
 #define LIBRADOS_OPERATION_NOFLAG 0
 /// Fail with `-ENOSPC` / `-EDQUOT` on a full pool instead of blocking (verified in P1R.4).
 #define LIBRADOS_OPERATION_FULL_TRY 64
+
+/// Comparisons of `rados_write_op_omap_cmp2`. The current value is the left operand: `LIBRADOS_CMPXATTR_OP_LT` succeeds if the
+/// current value is less than the given one, as byte strings, and a missing key compares as an empty value.
+#define LIBRADOS_CMPXATTR_OP_EQ 1
+#define LIBRADOS_CMPXATTR_OP_LT 5
 
 /// Modes of `rados_write_op_create`.
 #define LIBRADOS_CREATE_EXCLUSIVE 1
@@ -96,6 +102,7 @@ typedef int (*rados_write_full_fn)(rados_ioctx_t io, const char * oid, const cha
 typedef int (*rados_read_fn)(rados_ioctx_t io, const char * oid, char * buf, size_t len, uint64_t off);
 typedef int (*rados_remove_fn)(rados_ioctx_t io, const char * oid);
 typedef int (*rados_stat_fn)(rados_ioctx_t io, const char * oid, uint64_t * psize, time_t * pmtime);
+typedef int (*rados_stat2_fn)(rados_ioctx_t io, const char * oid, uint64_t * psize, struct timespec * pmtime);
 typedef int (*rados_getxattr_fn)(rados_ioctx_t io, const char * oid, const char * name, char * buf, size_t len);
 
 typedef rados_write_op_t (*rados_create_write_op_fn)(void);
@@ -105,6 +112,24 @@ typedef void (*rados_write_op_write_full_fn)(rados_write_op_t write_op, const ch
 typedef void (*rados_write_op_setxattr_fn)(rados_write_op_t write_op, const char * name, const char * value, size_t value_len);
 typedef void (*rados_write_op_remove_fn)(rados_write_op_t write_op);
 typedef int (*rados_write_op_operate_fn)(rados_write_op_t write_op, rados_ioctx_t io, const char * oid, time_t * mtime, int flags);
+
+/// Omap (P1R.14, design sections 5.3 and 5.15). `rados_omap_get_next2` returns pointers into the iterator: they are valid until
+/// `rados_omap_get_end`, and the caller must not free them (P1R.4). At the end it returns 0 and a null key.
+typedef void (*rados_write_op_omap_set2_fn)(
+    rados_write_op_t write_op, char const * const * keys, char const * const * vals, const size_t * key_lens, const size_t * val_lens, size_t num);
+typedef void (*rados_write_op_omap_rm_keys2_fn)(rados_write_op_t write_op, char const * const * keys, const size_t * key_lens, size_t keys_len);
+typedef void (*rados_write_op_omap_cmp2_fn)(
+    rados_write_op_t write_op, const char * key, uint8_t comparison_operator, const char * val, size_t key_len, size_t val_len, int * prval);
+typedef rados_read_op_t (*rados_create_read_op_fn)(void);
+typedef void (*rados_release_read_op_fn)(rados_read_op_t read_op);
+typedef int (*rados_read_op_operate_fn)(rados_read_op_t read_op, rados_ioctx_t io, const char * oid, int flags);
+typedef void (*rados_read_op_omap_get_vals2_fn)(
+    rados_read_op_t read_op, const char * start_after, const char * filter_prefix, uint64_t max_return,
+    rados_omap_iter_t * iter, unsigned char * pmore, int * prval);
+typedef void (*rados_read_op_omap_get_vals_by_keys2_fn)(
+    rados_read_op_t read_op, char const * const * keys, size_t num_keys, const size_t * key_lens, rados_omap_iter_t * iter, int * prval);
+typedef int (*rados_omap_get_next2_fn)(rados_omap_iter_t iter, char ** key, char ** val, size_t * key_len, size_t * val_len);
+typedef void (*rados_omap_get_end_fn)(rados_omap_iter_t iter);
 
 /// Listing by PG slices (design section 4.6). `rados_object_list_slice` writes into existing cursors, so the output
 /// cursors must be created first (P1R.4); `rados_object_list` likewise updates the existing cursor `*next` in place.

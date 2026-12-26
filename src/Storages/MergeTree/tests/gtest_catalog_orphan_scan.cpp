@@ -136,7 +136,13 @@ bool aborts(F && f)
 
 }
 
-TEST(CatalogOrphanScan, OverSeveralRounds)
+template <typename Store>
+class CatalogOrphanScan : public MetaStoreTest<Store>
+{
+};
+TYPED_TEST_SUITE(CatalogOrphanScan, MetaStoreTypes, MetaStoreTypeNames);
+
+TYPED_TEST(CatalogOrphanScan, OverSeveralRounds)
 {
     OrphanEnv env;
     const UUID used = env.committedBlobset(/*part_ref=*/ true);
@@ -157,7 +163,9 @@ TEST(CatalogOrphanScan, OverSeveralRounds)
         ASSERT_LT(++rounds, 20u);
         EXPECT_EQ(stats.candidates, 0u);
         stats = env.run(scanner, 1000);
-        EXPECT_LE(stats.objects_scanned, 3u);
+        /// RADOS keeps the size of a page on average only.
+        if (!TypeParam::on_rados)
+            EXPECT_LE(stats.objects_scanned, 3u);
         scanned += stats.objects_scanned;
         /// Another leader in between: the scan starts again.
         if (rounds == 1)
@@ -198,7 +206,38 @@ TEST(CatalogOrphanScan, OverSeveralRounds)
     EXPECT_TRUE(env.journalExists(used));
 }
 
-TEST(CatalogOrphanScan, UnfinishedRecordIsNotUsed)
+class CatalogOrphanScanOnRados : public MetaStoreTest<RadosMetaStore>
+{
+};
+
+/// The listing of a directory on RADOS walks the objects of all directories. They count for `objects_per_round`: otherwise one
+/// round of a scan would walk the whole pool as many times as there are directories.
+TEST_F(CatalogOrphanScanOnRados, ObjectsOfOtherDirectoriesCountForTheRound)
+{
+    OrphanEnv env;
+    const UUID zombie = env.zombieBlobset();
+    constexpr size_t others = 60;
+    for (size_t i = 0; i < others; ++i)
+        env.meta_store->putIfAbsent("other/" + toString(i), "");
+
+    OrphanScannerSettings settings;
+    settings.grace_ms = HOUR;
+    settings.objects_per_round = 10;
+    auto scanner = env.scanner(settings);
+    size_t rounds = 0;
+    OrphanScannerStats stats;
+    while (stats.scans_finished == 0)
+    {
+        ASSERT_LT(++rounds, 200u);
+        stats = env.run(scanner, 1000);
+    }
+    /// At least the listing of `journals` takes several rounds on its own.
+    EXPECT_GE(rounds, 4u);
+    EXPECT_EQ(stats.candidates, 2u);
+    EXPECT_TRUE(env.blobExists(zombie));
+}
+
+TYPED_TEST(CatalogOrphanScan, UnfinishedRecordIsNotUsed)
 {
     OrphanEnv env;
     const UUID zombie = env.zombieBlobset();
@@ -224,7 +263,7 @@ TEST(CatalogOrphanScan, UnfinishedRecordIsNotUsed)
 }
 
 /// Without its tombstone an object is never deleted: after the expiry a late zombie looks like a blobset that Keeper forgot.
-TEST(CatalogOrphanScan, ExpiredTombstone)
+TYPED_TEST(CatalogOrphanScan, ExpiredTombstone)
 {
     OrphanEnv env;
     const UUID zombie = env.zombieBlobset();
@@ -248,14 +287,13 @@ TEST(CatalogOrphanScan, ExpiredTombstone)
 }
 
 /// Two catalogs share a bucket. The scan of one deletes nothing of the other, and does not take it for a loss.
-TEST(CatalogOrphanScan, BlobsetOfAnotherCatalogRoot)
+TYPED_TEST(CatalogOrphanScan, BlobsetOfAnotherCatalogRoot)
 {
     OrphanEnv env;
     const UUID other = env.committedBlobset(/*part_ref=*/ false);
     env.forget(other);
     const String journal = "journals/" + toString(other);
-    for (const auto & key : env.meta_store->listKeys(journal))
-        env.meta_store->remove(key);
+    ASSERT_EQ(env.meta_store->mapRemove(journal), 1u);
     env.meta_store->mapAppend(journal, {{env.blobs.at(other), "/clickhouse/another_root"}});
 
     OrphanScannerSettings settings;
@@ -273,7 +311,7 @@ TEST(CatalogOrphanScan, BlobsetOfAnotherCatalogRoot)
 }
 
 /// `M-GC-ORPHAN-RECHECK`: only a Keeper that was restored has the node again.
-TEST(CatalogOrphanScan, NodeOfACandidateCameBack)
+TYPED_TEST(CatalogOrphanScan, NodeOfACandidateCameBack)
 {
     OrphanEnv env;
     const UUID zombie = env.zombieBlobset();
@@ -291,13 +329,13 @@ TEST(CatalogOrphanScan, NodeOfACandidateCameBack)
 }
 
 /// The latch stops a round that is in the orphan scan already: the recheck has `GC-FENCE`.
-TEST(CatalogOrphanScan, LatchInTheMiddleOfARound)
+TYPED_TEST(CatalogOrphanScan, LatchInTheMiddleOfARound)
 {
     OrphanEnv env;
     TempDirGuard second_dir("scmt_orphans_second");
     const ObjectStoragePtr second_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("second_disk", second_dir.path.string(), false));
     const BlobsetStorage first{env.object_storage, env.meta_store};
-    const BlobsetStorage second{second_storage, createPlainCatalogMetaStore(second_storage, "scmt/")};
+    const BlobsetStorage second{second_storage, createTestMetaStore(second_storage)};
 
     /// The round goes over the disks by identity, so the orphans of the later one are deleted after the scan of the earlier one.
     const bool first_is_earlier = first.meta_store->identity() < second.meta_store->identity();
@@ -341,7 +379,7 @@ TEST(CatalogOrphanScan, LatchInTheMiddleOfARound)
 }
 
 /// An object of a blobset that started while the scan runs is not an orphan.
-TEST(CatalogOrphanScan, BlobsetStartedDuringTheScan)
+TYPED_TEST(CatalogOrphanScan, BlobsetStartedDuringTheScan)
 {
     OrphanEnv env;
     env.committedBlobset(/*part_ref=*/ true);
@@ -364,7 +402,7 @@ TEST(CatalogOrphanScan, BlobsetStartedDuringTheScan)
 
 /// A restore to a point after the last `M-GC-GENERATION`, with no snapshot in the meta store: the leader itself knows how far
 /// it applied the log.
-TEST(CatalogOrphanScan, LogEndsBeforeTheAppliedPosition)
+TYPED_TEST(CatalogOrphanScan, LogEndsBeforeTheAppliedPosition)
 {
     OrphanEnv env;
     auto gc = env.scanningGc();
@@ -380,7 +418,7 @@ TEST(CatalogOrphanScan, LogEndsBeforeTheAppliedPosition)
 
 /// A failed check ends the round even if the latch cannot be created. Otherwise the round would skip the table, raise the
 /// generation above the recorded one, and so hide the restore from the next round.
-TEST(CatalogOrphanScan, LatchCannotBeCreated)
+TYPED_TEST(CatalogOrphanScan, LatchCannotBeCreated)
 {
     OrphanEnv env;
     const UUID zombie = env.zombieBlobset();
@@ -402,7 +440,7 @@ TEST(CatalogOrphanScan, LatchCannotBeCreated)
 
 /// The rounds that cannot read a meta store go on with the other tables and raise the generation. Once the store is back, it is
 /// compared with what Keeper had before them.
-TEST(CatalogOrphanScan, MetaStoreIsUnavailableForSomeRounds)
+TYPED_TEST(CatalogOrphanScan, MetaStoreIsUnavailableForSomeRounds)
 {
     for (const bool generation : {true, false})
     {

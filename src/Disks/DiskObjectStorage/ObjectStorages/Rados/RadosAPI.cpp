@@ -64,6 +64,7 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.read, "rados_read");
     bind(api.remove, "rados_remove");
     bind(api.stat, "rados_stat");
+    bind(api.stat2, "rados_stat2");
     bind(api.getxattr, "rados_getxattr");
 
     bind(api.create_write_op, "rados_create_write_op");
@@ -73,6 +74,17 @@ RadosAPI RadosAPI::fromResolver(SymbolResolver resolve, void * context)
     bind(api.write_op_setxattr, "rados_write_op_setxattr");
     bind(api.write_op_remove, "rados_write_op_remove");
     bind(api.write_op_operate, "rados_write_op_operate");
+
+    bind(api.write_op_omap_set2, "rados_write_op_omap_set2");
+    bind(api.write_op_omap_rm_keys2, "rados_write_op_omap_rm_keys2");
+    bind(api.write_op_omap_cmp2, "rados_write_op_omap_cmp2");
+    bind(api.create_read_op, "rados_create_read_op");
+    bind(api.release_read_op, "rados_release_read_op");
+    bind(api.read_op_operate, "rados_read_op_operate");
+    bind(api.read_op_omap_get_vals2, "rados_read_op_omap_get_vals2");
+    bind(api.read_op_omap_get_vals_by_keys2, "rados_read_op_omap_get_vals_by_keys2");
+    bind(api.omap_get_next2, "rados_omap_get_next2");
+    bind(api.omap_get_end, "rados_omap_get_end");
 
     bind(api.object_list_begin, "rados_object_list_begin");
     bind(api.object_list_end, "rados_object_list_end");

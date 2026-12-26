@@ -86,7 +86,7 @@ struct SnapshotObjects
 {
     TempDirGuard dir{"scmt_snapshots"};
     ObjectStoragePtr object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", dir.path.string(), false));
-    std::shared_ptr<ICatalogMetaStore> store = createPlainCatalogMetaStore(object_storage, "scmt/");
+    std::shared_ptr<ICatalogMetaStore> store = createTestMetaStore(object_storage);
     const UUID table = makeUUID("table");
 
     static CatalogSnapshotPointer pointerTo(const WrittenCatalogSnapshot & written)
@@ -111,6 +111,15 @@ struct SnapshotObjects
         store->remove(key);
         ASSERT_TRUE(store->putIfAbsent(key, bytes));
     }
+
+    void overwrite(const String & key, const CatalogMap & entries) const
+    {
+        store->remove(key);
+        ASSERT_TRUE(store->mapCreate(key, entries, ""));
+    }
+
+    /// Whether the object is a partition in a store with maps.
+    bool isMap(const String & key) const { return store->hasNativeMaps() && !key.ends_with("/root.bin"); }
 };
 
 /// `state` with one more active part in `partition_id`, at `position`.
@@ -126,7 +135,25 @@ CatalogState withPart(const CatalogState & state, const String & seed, const Str
 
 }
 
-TEST(CatalogSnapshotObjects, CarryTheWholeState)
+template <typename Store>
+class CatalogSnapshotObjects : public MetaStoreTest<Store>
+{
+};
+TYPED_TEST_SUITE(CatalogSnapshotObjects, MetaStoreTypes, MetaStoreTypeNames);
+
+template <typename Store>
+class CatalogSnapshotGc : public MetaStoreTest<Store>
+{
+};
+TYPED_TEST_SUITE(CatalogSnapshotGc, MetaStoreTypes, MetaStoreTypeNames);
+
+template <typename Store>
+class CatalogSnapshotCheck : public MetaStoreTest<Store>
+{
+};
+TYPED_TEST_SUITE(CatalogSnapshotCheck, MetaStoreTypes, MetaStoreTypeNames);
+
+TYPED_TEST(CatalogSnapshotObjects, CarryTheWholeState)
 {
     SnapshotObjects objects;
     const auto state = richState();
@@ -152,7 +179,7 @@ TEST(CatalogSnapshotObjects, CarryTheWholeState)
         ErrorCodes::FILE_ALREADY_EXISTS);
 }
 
-TEST(CatalogSnapshotObjects, UnchangedPartitionsAreNotWrittenAgain)
+TYPED_TEST(CatalogSnapshotObjects, UnchangedPartitionsAreNotWrittenAgain)
 {
     SnapshotObjects objects;
     const auto first_state = richState();
@@ -177,7 +204,7 @@ TEST(CatalogSnapshotObjects, UnchangedPartitionsAreNotWrittenAgain)
         EXPECT_EQ(loadCatalogSnapshot(*objects.store, objects.table, SnapshotObjects::pointerTo(written)).toSnapshotData(), state->toSnapshotData());
 }
 
-TEST(CatalogSnapshotObjects, DamagedObjectsFailClosed)
+TYPED_TEST(CatalogSnapshotObjects, DamagedObjectsFailClosed)
 {
     SnapshotObjects objects;
     const auto state = richState();
@@ -189,6 +216,38 @@ TEST(CatalogSnapshotObjects, DamagedObjectsFailClosed)
     const auto keys = objects.keys();
     for (const auto & key : keys)
     {
+        if (objects.isMap(key))
+        {
+            const auto entries = objects.store->mapRead(key, std::nullopt);
+            ASSERT_GE(entries.size(), 2u);
+            for (const auto & [name, value] : entries)
+            {
+                for (size_t i = 0; i < value.size(); i += 1 + value.size() / 40)
+                {
+                    auto damaged = entries;
+                    damaged[name][i] ^= 0x20;
+                    objects.overwrite(key, damaged);
+                    EXPECT_NE(load(pointer), 0) << key << " entry " << name << " byte " << i;
+                }
+                /// Without one entry, with an entry twice, and with one under another name.
+                auto damaged = entries;
+                damaged.erase(name);
+                objects.overwrite(key, damaged);
+                EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA) << key << " without " << name;
+                damaged = entries;
+                damaged["a/" + toString(makeUUID("another"))] = value;
+                objects.overwrite(key, damaged);
+                EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA) << key << " with a copy of " << name;
+                damaged = entries;
+                damaged["x"] = value;
+                objects.overwrite(key, damaged);
+                EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA) << key << " with an unknown entry";
+            }
+            objects.store->remove(key);
+            EXPECT_EQ(load(pointer), ErrorCodes::FILE_DOESNT_EXIST) << key;
+            objects.overwrite(key, entries);
+            continue;
+        }
         const String bytes = *objects.store->get(key);
         /// The list that no checksum of the protocol covers is damaged like any other byte.
         for (size_t i = 0; i < bytes.size(); i += 1 + bytes.size() / 40)
@@ -211,10 +270,20 @@ TEST(CatalogSnapshotObjects, DamagedObjectsFailClosed)
     /// The object of one partition in the place of another one.
     const String first = CatalogSnapshotKeys::partition(objects.table, "100-1", "202611");
     const String second = CatalogSnapshotKeys::partition(objects.table, "100-1", "202612");
-    const String first_bytes = *objects.store->get(first);
-    objects.overwrite(first, *objects.store->get(second));
-    EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA);
-    objects.overwrite(first, first_bytes);
+    if (objects.isMap(first))
+    {
+        const auto first_entries = objects.store->mapRead(first, std::nullopt);
+        objects.overwrite(first, objects.store->mapRead(second, std::nullopt));
+        EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA);
+        objects.overwrite(first, first_entries);
+    }
+    else
+    {
+        const String first_bytes = *objects.store->get(first);
+        objects.overwrite(first, *objects.store->get(second));
+        EXPECT_EQ(load(pointer), ErrorCodes::CORRUPTED_DATA);
+        objects.overwrite(first, first_bytes);
+    }
     ASSERT_EQ(load(pointer), 0);
 
     /// A pointer that does not belong to the objects.
@@ -229,7 +298,7 @@ TEST(CatalogSnapshotObjects, DamagedObjectsFailClosed)
     EXPECT_EQ(errorCodeOf([&] { loadCatalogSnapshot(*objects.store, makeUUID("another table"), pointer); }), ErrorCodes::CORRUPTED_DATA);
 }
 
-TEST(CatalogSnapshotObjects, RetentionDeletesOnlyWhatNoKeptSnapshotUses)
+TYPED_TEST(CatalogSnapshotObjects, RetentionDeletesOnlyWhatNoKeptSnapshotUses)
 {
     SnapshotObjects objects;
     auto state = richState();
@@ -392,7 +461,7 @@ using Sequences = VectorWithMemoryTracking<UInt64>;
 
 }
 
-TEST(CatalogSnapshotGc, PublishesAndTruncatesOnceTheLogGrew)
+TYPED_TEST(CatalogSnapshotGc, PublishesAndTruncatesOnceTheLogGrew)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 4);
     env.add("p1");
@@ -446,7 +515,7 @@ TEST(CatalogSnapshotGc, PublishesAndTruncatesOnceTheLogGrew)
 }
 
 /// Background rounds leave out a table for which they would do nothing. Whatever gives GC work ends that at once.
-TEST(CatalogSnapshotGc, BackgroundRoundsSkipUnchangedTables)
+TYPED_TEST(CatalogSnapshotGc, BackgroundRoundsSkipUnchangedTables)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 100);
     const auto round = [&] { return env.gc->runRound(/*skip_unchanged_tables=*/ true); };
@@ -510,7 +579,7 @@ TEST(CatalogSnapshotGc, BackgroundRoundsSkipUnchangedTables)
 }
 
 /// A table that is left out is still checked against a Keeper restored from an older state, in every round.
-TEST(CatalogSnapshotGc, SkippedTablesAreCheckedForARegression)
+TYPED_TEST(CatalogSnapshotGc, SkippedTablesAreCheckedForARegression)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 100);
     env.add("p1");
@@ -523,7 +592,7 @@ TEST(CatalogSnapshotGc, SkippedTablesAreCheckedForARegression)
     EXPECT_TRUE(round().latched);
 }
 
-TEST(CatalogSnapshotGc, ReadersOperationsAndTheLifetimeOfPartsHoldTheLog)
+TYPED_TEST(CatalogSnapshotGc, ReadersOperationsAndTheLifetimeOfPartsHoldTheLog)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     const auto first = env.add("p1");
@@ -570,7 +639,7 @@ TEST(CatalogSnapshotGc, ReadersOperationsAndTheLifetimeOfPartsHoldTheLog)
 }
 
 /// Protocol section 5.4: the parts that wait for GC are in the snapshot, because the log that removed them is truncated.
-TEST(CatalogSnapshotGc, NextLeaderCollectsThePartsWhoseRemovalWasTruncated)
+TYPED_TEST(CatalogSnapshotGc, NextLeaderCollectsThePartsWhoseRemovalWasTruncated)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     const auto part = env.add("p1");
@@ -600,7 +669,7 @@ TEST(CatalogSnapshotGc, NextLeaderCollectsThePartsWhoseRemovalWasTruncated)
 }
 
 /// An operation pins, or a reader registers, after GC listed them and before `M-TRUNCATE` (protocol section 10.2).
-TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
+TYPED_TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     for (const auto * seed : {"p1", "p2", "p3"})
@@ -623,7 +692,7 @@ TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
 }
 
 /// The outcome of each write is unknown, with and without the write applied, and a copy of it applies later (K12).
-TEST(CatalogSnapshotGc, UnknownOutcomes)
+TYPED_TEST(CatalogSnapshotGc, UnknownOutcomes)
 {
     for (const String write : {"scmt_m_snapshot_publish", "scmt_m_truncate", "scmt_m_log_delete"})
     {
@@ -653,7 +722,7 @@ TEST(CatalogSnapshotGc, UnknownOutcomes)
 }
 
 /// Every `multi` of GC on `T/snapshot` is applied once more after later rounds: none may move the pointer back.
-TEST(CatalogSnapshotGc, CopiesThatApplyMuchLaterChangeNothing)
+TYPED_TEST(CatalogSnapshotGc, CopiesThatApplyMuchLaterChangeNothing)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     VectorWithMemoryTracking<Coordination::Requests> sent;
@@ -688,7 +757,7 @@ TEST(CatalogSnapshotGc, CopiesThatApplyMuchLaterChangeNothing)
 }
 
 /// A leader that loses its candidate right before a write (protocol section 8.2): `GC-FENCE` leads each of the three writes.
-TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
+TYPED_TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
 {
     for (size_t lost_before = 0; lost_before < 3; ++lost_before)
     {
@@ -730,7 +799,7 @@ TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
     }
 }
 
-TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)
+TYPED_TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1, /*retention=*/ 1);
     env.add("p1");
@@ -759,7 +828,7 @@ TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)
 
 /// A snapshot that cannot be read is not replaced, and the log it covers is not truncated further: a damaged object is found
 /// by the first leader that needs it.
-TEST(CatalogSnapshotGc, DamagedSnapshotStopsTheTableOfTheNextLeader)
+TYPED_TEST(CatalogSnapshotGc, DamagedSnapshotStopsTheTableOfTheNextLeader)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     env.add("p1");
@@ -777,7 +846,7 @@ TEST(CatalogSnapshotGc, DamagedSnapshotStopsTheTableOfTheNextLeader)
 }
 
 /// Protocol section 11.6: the header of the drop, whose `czxid` is the bound of `M-DEDUP-CLEAR`, is truncated.
-TEST(CatalogSnapshotGc, DeduplicationHashesOfATruncatedDropAreCleared)
+TYPED_TEST(CatalogSnapshotGc, DeduplicationHashesOfATruncatedDropAreCleared)
 {
     for (const bool table_wide : {false, true})
     {
@@ -825,7 +894,7 @@ TEST(CatalogSnapshotGc, DeduplicationHashesOfATruncatedDropAreCleared)
 }
 
 /// `M-TABLE-PURGE` of a table whose log is truncated, with the round failing at each step: no blobset, object or node is left.
-TEST(CatalogSnapshotGc, PurgeOfATruncatedTableLeavesNothing)
+TYPED_TEST(CatalogSnapshotGc, PurgeOfATruncatedTableLeavesNothing)
 {
     for (const String fault : {"", "scmt_table_purge_after_log_removed", "scmt_table_purge_before_snapshots_removed",
              "scmt_snapshot_between_write_and_publish", "scmt_m_log_delete_before", "scmt_m_log_delete_after", "scmt_m_snapshot_publish_after"})
@@ -866,7 +935,7 @@ TEST(CatalogSnapshotGc, PurgeOfATruncatedTableLeavesNothing)
 }
 
 /// A table dropped before its first snapshot: the purge publishes one, so that a crash after the log is gone loses nothing.
-TEST(CatalogSnapshotGc, PurgeOfATableWithoutASnapshot)
+TYPED_TEST(CatalogSnapshotGc, PurgeOfATableWithoutASnapshot)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1000);
     const auto part = env.add("p1");
@@ -892,7 +961,7 @@ TEST(CatalogSnapshotGc, PurgeOfATableWithoutASnapshot)
 
 /// The node loads a snapshot that is after its own commit, whose response was lost: the log cannot tell whether the commit applied
 /// (protocol section 3.6, step 5). The committer must say so, neither "not applied" nor a second copy of the commit.
-TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
+TYPED_TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
 {
     SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
     env.add("p1");
@@ -1033,10 +1102,12 @@ public:
     CatalogMap mapRead(const String & key, const std::optional<VectorWithMemoryTracking<String>> & keys) override { return store->mapRead(key, keys); }
     size_t mapRemove(const String & key) override { return store->mapRemove(key); }
     VectorWithMemoryTracking<String> listKeys(const String & directory) override { return store->listKeys(directory); }
-    VectorWithMemoryTracking<ListedObject> listPage(const String & directory, const String & start_after, size_t limit) override
+    ListedPage listPage(const String & directory, const String & cursor, size_t limit, bool with_time) override
     {
-        return store->listPage(directory, start_after, limit);
+        return store->listPage(directory, cursor, limit, with_time);
     }
+    bool hasNativeMaps() const override { return store->hasNativeMaps(); }
+    size_t removeDirectory(const String & directory) override { return store->removeDirectory(directory); }
     void removeKeys(const VectorWithMemoryTracking<String> & keys) override { store->removeKeys(keys); }
     String identity() const override { return store->identity(); }
     void raiseMonotonic(const String & key, UInt64 value) override { store->raiseMonotonic(key, value); }
@@ -1097,7 +1168,7 @@ struct CheckEnv : SnapshotEnv
 
 /// The comparisons with the applied state that need its history (the removed parts, the fences, the records that a range drop
 /// leaves) hold for a state that starts at a snapshot, and find the same violations.
-TEST(CatalogSnapshotCheck, StateStartsAtTheSnapshot)
+TYPED_TEST(CatalogSnapshotCheck, StateStartsAtTheSnapshot)
 {
     CheckEnv env;
     const auto replaced = env.add("p1");
@@ -1146,7 +1217,7 @@ TEST(CatalogSnapshotCheck, StateStartsAtTheSnapshot)
 }
 
 /// GC collects what the snapshot still lists as removed.
-TEST(CatalogSnapshotCheck, PartsCollectedAfterTheSnapshot)
+TYPED_TEST(CatalogSnapshotCheck, PartsCollectedAfterTheSnapshot)
 {
     CheckEnv env(/*snapshot_min_log_entries=*/ 4);
     const auto part = env.add("p1", "202611");
@@ -1167,7 +1238,7 @@ TEST(CatalogSnapshotCheck, PartsCollectedAfterTheSnapshot)
 }
 
 /// `M-TRUNCATE` announces the truncation, `M-LOG-DELETE` deletes the entries in batches, and a later leader may do it.
-TEST(CatalogSnapshotCheck, AnnouncedTruncationInProgress)
+TYPED_TEST(CatalogSnapshotCheck, AnnouncedTruncationInProgress)
 {
     CheckEnv env;
     for (const auto * seed : {"p1", "p2", "p3"})
@@ -1202,7 +1273,7 @@ TEST(CatalogSnapshotCheck, AnnouncedTruncationInProgress)
 }
 
 /// A pointer changed through Keeper is a row, not an exception, with the whole log and with a truncated one.
-TEST(CatalogSnapshotCheck, BrokenPointer)
+TYPED_TEST(CatalogSnapshotCheck, BrokenPointer)
 {
     for (const bool truncated : {false, true})
     {
@@ -1250,7 +1321,7 @@ TEST(CatalogSnapshotCheck, BrokenPointer)
 
 /// GC publishes a snapshot and deletes the one that the check is loading. The check starts again, and throws only if the
 /// published snapshot itself cannot be read.
-TEST(CatalogSnapshotCheck, SnapshotReplacedWhileItIsLoaded)
+TYPED_TEST(CatalogSnapshotCheck, SnapshotReplacedWhileItIsLoaded)
 {
     CheckEnv env;
     env.add("p1");

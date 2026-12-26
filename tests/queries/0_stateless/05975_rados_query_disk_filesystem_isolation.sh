@@ -125,8 +125,9 @@ echo "INVALID_CONFIG_PARAMETER: $(contains "$error" "(INVALID_CONFIG_PARAMETER)"
 echo "CANNOT_DLOPEN: $(contains "$error" "CANNOT_DLOPEN")"
 echo "names filesystem_isolation_paths: $(contains "$error" '`filesystem_isolation_paths`')"
 echo "names the library: $(contains "$error" "Cannot load librados.so.2")"
-echo "names ceph_conf: $(contains "$error" "\`ceph_conf\` $CEPH_CONF_DIR/ceph.conf")"
-echo "names the keyring: $(contains "$error" "the keyring $CEPH_CONF_DIR/ceph.client.clickhouse-query.keyring")"
+# The server masks the values of the arguments of `disk(...)` in the message.
+echo "names ceph_conf: $(contains "$error" "; \`ceph_conf\` [HIDDEN]; ")"
+echo "names the keyring: $(contains "$error" "; the keyring [HIDDEN]. ")"
 stop_server
 
 # The paths the exception asks for, as far as they exist here, and the directory of `ceph.conf` and of the keyring.
@@ -139,7 +140,7 @@ echo "with the paths"
 start_server with_paths "$paths"
 error=$(create_table t_hidden_conf "$hidden/ceph.conf")
 echo "INVALID_CONFIG_PARAMETER: $(contains "$error" "(INVALID_CONFIG_PARAMETER)")"
-echo "only ceph_conf: $(contains "$error" "Not visible: \`ceph_conf\` $hidden/ceph.conf. ")"
+echo "only ceph_conf: $(contains "$error" "Not visible: \`ceph_conf\` [HIDDEN]. ")"
 create_table t "$CEPH_CONF_DIR/ceph.conf"
 client -q "INSERT INTO t SELECT number FROM numbers(1000)"
 client -q "SELECT count(), sum(n) FROM t"

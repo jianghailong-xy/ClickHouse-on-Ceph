@@ -2520,6 +2520,13 @@ Keeper memory per part low (design section 6).
   directory that has the object, 16-byte `sipHash128` of the object), the directories of the snapshots before this one that are
   kept, newest first, and the 16-byte `sipHash128` of all bytes before it. A missing object, a wrong checksum, table, partition or
   position, and trailing bytes are errors: a node never loads a part of a snapshot.
+- **RADOS layout of the meta store** (`P1R.14`): a key is one object of the meta pool, in the namespace of the disk. Objects of `putIfAbsent` have the
+  bytes above as their payload. `journals/<b>` is an omap with an entry per object of the blobset (name: its key; value: `R`), instead of
+  chunks. `gc_state/<root>/generation` is an omap with the entry `value`, 20 decimal digits. A partition object of a snapshot is an omap
+  without payload: `h` (format version, `'Q'`, table UUID, partition ID), `a/<part_uuid>` and `d/<part_uuid>` (active and detached parts, as
+  the string of the part node), `r/<part_uuid>` (the format version and a pending removal, encoded as above). The `sipHash128` in the root is that of the partition object as
+  it is encoded above, which the reader makes from the entries; entries that are not exactly as the writer makes them are an error. `snapshots/<table_uuid>` is an omap whose entries, with empty values, are the
+  names of the objects below it.
 - **`R/blobsets/<b>`** (`P1.7`, `P1.9`): format version, one state byte (`'W'` writing, `'C'` committed, `'A'`
   abandoned, `'D'` deleting; redundant with the Keeper data version, as for part records), the owner's node ID as a
   string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the
