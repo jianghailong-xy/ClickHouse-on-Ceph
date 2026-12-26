@@ -27,6 +27,7 @@ namespace DB::SharedCatalog
 
 class CatalogLogTailer;
 class CatalogState;
+enum class CatalogTailerStatus : UInt8;
 
 /// Settings of the GC leader (server configuration `shared_catalog.gc.*`, design sections 5.6, 5.12, 5.16).
 struct GarbageCollectorSettings
@@ -250,6 +251,8 @@ private:
     const BlobsetStorage & tableStorage(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     /// The state in the latest published snapshot; an empty state if there is none.
     CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
+    /// Applies GC's own log to the tip with the batched reader also used by `purgeLog`.
+    CatalogTailerStatus syncGcLogToTip(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, CatalogLogTailer & tailer);
     /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
     /// older than the last `snapshot_retention`.
     void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, const CatalogState & state);
@@ -262,8 +265,20 @@ private:
 
     /// `M-GC-COLLECT-PART`. `purge`: the table is purged; the record may be detached (version 1).
     void collectPart(Round & round, const CatalogTablePaths & paths, const UUID & part_uuid, const VectorWithMemoryTracking<UUID> & blobsets, bool purge);
+    /// The same fenced write for independent parts in one batch, after one `sync` and multi-reads.
+    void collectPartBatch(
+        Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge, bool synced_by_caller = false);
     /// Step 2 for a candidate blobset: returns true if it is gone (deleted now or before), false if still referenced.
     bool deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid);
+    /// Step 2 for a batch of independent blobsets, with the plain `remove` of every `refs` container.
+    MapWithMemoryTracking<UUID, BlobsetRecord> deleteUnreferencedBlobsetObjects(
+        Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids, bool synced_by_caller = false);
+    /// Deletes the objects of the journal and the journal, then writes the blobset tombstone.
+    void deleteBlobsetObjects(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version);
+    /// `M-GC-REMOVE-BLOBSET` for every record, in one fenced `multi` after all object deletions and tombstones finished.
+    void removeBlobsetNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records, bool synced_by_caller = false);
+    /// Object and journal deletions and tombstones for every record, then one batch of node removals.
+    void deleteBlobsetObjectsAndNodes(Round & round, const MapWithMemoryTracking<UUID, BlobsetRecord> & records);
     /// Deletes the objects of the journal, the journal, then `M-GC-REMOVE-BLOBSET`. `data` is the record read with
     /// `version` (2 for `deleting`, 1 for `abandoned`).
     void deleteBlobsetObjectsAndNode(Round & round, const UUID & blobset_uuid, const BlobsetRecord & record, int32_t version);

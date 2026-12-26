@@ -1090,39 +1090,42 @@ reading `r < H` protects no reader (none reads a state before `H`), and it would
 the last group of a table that gets no further commit, such as a `TRUNCATE` of an idle table: `H` never exceeds GC's
 applied position, which is then `r` itself.
 
-Operations, one part per `multi`, many `multi`s in parallel:
+Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi` (default 100), many batches in parallel:
 
 1. `GC-FENCE`.
-2. If `T/parts/<u>` exists: `remove T/parts/<u> v0` (a part covered by a range drop), or `remove T/parts/<u> v1` (a
-   detached part of a table being purged, section 11.4).
-3. For each `b` in the part's `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
+2. For each part `u` in the batch: if `T/parts/<u>` exists, `remove T/parts/<u> v0` (a part covered by a range drop), or
+   `remove T/parts/<u> v1` (a detached part of a table being purged, section 11.4).
+3. For each part `u` in the batch and each `b` in its `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
 
-Existence is read after `sync`. Only GC removes these records (a range drop makes every other consumer of a covered
-part fail its fence check) and these references (R2), and it removes the record and all references of the part in one
-`multi`, so after `sync` the reads are exact. The record is never removed with `TRY_REMOVE` (K8); the references may
-be, which saves the existence reads.
+Existence is read after one `sync` of the catalog root for all part batches. Only GC removes these records (a range drop
+makes every other consumer of a covered part fail its fence check) and these references (R2), and it removes each part's
+record and all its references in one `multi`, so after `sync` the multi-reads are exact. The record is never removed with
+`TRY_REMOVE` (K8); the references may be, which saves the existence reads.
 
 On failure: 1: stop the round. 2, `ZBADVERSION`: violation (a covered part cannot be detached, because `M-DETACH`
 checks fences). 2 or 3, `ZNONODE`: an earlier attempt of GC applied; re-read and retry.
 
 Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
 
-**Concurrent collection.** One round collects independent parts with at most `shared_catalog.gc.collection_threads` workers
-(default 16). It first finishes `M-GC-COLLECT-PART` for a bounded set of parts, then takes the union of their blobsets and
-runs step 2 for each blobset once, with the same worker bound. This deduplication matters because several parts can share
-one blobset. For every part, its step 1 precedes step 2 of each of its blobsets; the order of `M-GC-DELETE`, the object and
-journal removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not change. Every `multi` still leads
-with `GC-FENCE`. At most `shared_catalog.gc.max_parts_per_table` parts (default 10,000) are selected in one pass over a
-table, including a purge; the backlog continues in the next round, so one large table does not monopolize the round.
-The model's existential choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every interleaving of these
-independent actions: it assumes atomic Keeper writes, never one GC worker or one global order between different parts.
+**Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 16), each with
+its own Keeper session. Collection has three phases: `M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE`
+and the object and journal removals and tombstones for the union of their blobsets, each once; and
+`M-GC-REMOVE-BLOBSET` for those blobsets. One `sync` of the catalog root separates these phases after all workers of the
+previous phase joined, so multi-reads see their writes on every worker session. Deduplication matters because several
+parts can share one blobset. For every part, its step 1 precedes step 2 of each of its blobsets; the order of
+`M-GC-DELETE`, the object and journal removals, the tombstone, and `M-GC-REMOVE-BLOBSET` within one blobset does not
+change. Every `multi` still leads with `GC-FENCE`. At most `shared_catalog.gc.max_parts_per_table` parts (default 10,000)
+are selected in one pass over a table, including a purge; the backlog continues in the next round, so one large table does
+not monopolize the round. The model's existential choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every
+interleaving of the individual actions. An atomic batch is one such sequence with no other action in between, so grouping
+independent writes does not add a dependency or weaken a check.
 
 ### 8.7 `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`: step 2, unreferenced blobsets
 
 Candidates: blobsets of collected parts (section 8.6) and blobsets listed in `R/gc/released/*` (released operation
 and backup references, sections 9.5–9.7), read as `committed`.
 
-`M-GC-DELETE`:
+`M-GC-DELETE`, for each blobset `b` in a batch of at most `shared_catalog.gc.remove_batch`:
 
 1. `GC-FENCE`.
 2. `set R/blobsets/<b> v1 {state: deleting}`.
@@ -1131,14 +1134,17 @@ and backup references, sections 9.5–9.7), read as `committed`.
 Operation 3 is a plain `remove`: with `TRY_REMOVE` it would succeed while references exist, and the blobset would be
 deleted while referenced (K8, R1).
 
-On failure: 3, `ZNOTEMPTY`: still referenced; not a candidate any more. 2, `ZBADVERSION`: an earlier attempt applied
-(the state is `deleting`); continue below.
+On failure: 3, `ZNOTEMPTY`: that blobset is still referenced; not a candidate any more. Since the whole batch rolled back,
+remove it from the batch and retry the rest. 2, `ZBADVERSION` or `ZNONODE`: an earlier attempt or another GC action
+changed the state; handle that blobset separately, then retry the rest. Every version check and every plain `remove`
+stays in the batch.
 
 Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal. Then it writes the
 **tombstone** of `b` to the meta store: a durable record that GC ended this blobset, which a restore of Keeper does not
 undo (`tombstones/<root>/blobsets/<b>`). Only then:
 
-`M-GC-REMOVE-BLOBSET` (also for `abandoned` blobsets, section 8.8):
+`M-GC-REMOVE-BLOBSET` (also for `abandoned` blobsets, section 8.8), for every blobset `b` in the batch after all its
+object and journal removals and its tombstone finished:
 
 1. `GC-FENCE`.
 2. `remove R/blobsets/<b> v2` for `deleting`, `remove R/blobsets/<b> v1` for `abandoned`.

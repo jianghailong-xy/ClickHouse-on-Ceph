@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <thread>
@@ -349,6 +350,50 @@ TYPED_TEST(CatalogSnapshotObjects, RetentionDeletesOnlyWhatNoKeptSnapshotUses)
 namespace
 {
 
+class PausingObjectStorage : public LocalObjectStorage
+{
+public:
+    PausingObjectStorage(LocalObjectStorageSettings settings, const UUID & paused_uuid_)
+        : LocalObjectStorage(std::move(settings)), paused_uuid(toString(paused_uuid_))
+    {
+    }
+
+    void removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects = nullptr) override
+    {
+        for (const auto & object : objects)
+        {
+            if (!object.remote_path.contains(paused_uuid))
+                continue;
+            std::unique_lock lock(mutex);
+            paused = true;
+            pause_cv.notify_all();
+            resume_cv.wait(lock, [&] { return resumed; });
+        }
+        LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
+    }
+
+    bool waitPaused()
+    {
+        std::unique_lock lock(mutex);
+        return pause_cv.wait_for(lock, std::chrono::seconds(10), [&] { return paused; });
+    }
+
+    void resume()
+    {
+        std::lock_guard lock(mutex);
+        resumed = true;
+        resume_cv.notify_all();
+    }
+
+private:
+    const String paused_uuid;
+    std::mutex mutex;
+    std::condition_variable pause_cv;
+    std::condition_variable resume_cv;
+    bool paused = false;
+    bool resumed = false;
+};
+
 /// Rounds of the GC leader over a table whose parts have real records, references and objects.
 struct SnapshotEnv : OpEnv
 {
@@ -681,35 +726,37 @@ TYPED_TEST(CatalogSnapshotGc, CollectsIndependentBlobsetsConcurrently)
     const UInt64 tip = env.dropPart(second);
     env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
 
+    const auto paused = std::min(first.manifest_blobset, second.manifest_blobset);
+    const auto other = std::max(first.manifest_blobset, second.manifest_blobset);
+    auto pausing = std::make_shared<PausingObjectStorage>(
+        LocalObjectStorageSettings("test_disk", env.dir.path.string(), false), paused);
     auto settings = env.gc->getSettings();
     settings.collection_threads = 2;
+    settings.remove_batch = 1;
     env.gc->resign();
-    env.gc = env.makeGc(env.gc_registry, settings);
+    env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(),
+        [pausing, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{pausing, meta}; },
+        [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+        settings, getLogger("CatalogSnapshotTest"));
 
-    FailPointGuard pause("scmt_gc_between_deleting_and_object_delete");
     auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
-    FailPointInjection::waitForPause("scmt_gc_between_deleting_and_object_delete");
-
-    const bool first_is_paused = env.blobsetState(first.manifest_blobset).first == static_cast<char>(BlobsetState::Deleting);
-    const auto paused = first_is_paused ? first.manifest_blobset : second.manifest_blobset;
-    const auto other = first_is_paused ? second.manifest_blobset : first.manifest_blobset;
+    ASSERT_TRUE(pausing->waitPaused());
     ASSERT_EQ(env.blobsetState(paused).first, static_cast<char>(BlobsetState::Deleting));
 
-    bool other_gone = false;
+    bool other_deleted = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline)
     {
-        if (!env.exists(CatalogPaths::blobsetPath(env.root, other)))
+        if (env.blobsetState(other).first == static_cast<char>(BlobsetState::Deleting) && !env.blobExists(other))
         {
-            other_gone = true;
+            other_deleted = true;
             break;
         }
         std::this_thread::yield();
     }
-    FailPointInjection::notifyFailPoint("scmt_gc_between_deleting_and_object_delete");
-    FailPointInjection::disableFailPoint("scmt_gc_between_deleting_and_object_delete");
+    pausing->resume();
 
-    ASSERT_TRUE(other_gone) << "The independent blobset did not finish while the other worker was paused";
+    ASSERT_TRUE(other_deleted) << "The independent blobset did not delete its objects while the other worker was paused";
     const auto stats = round.get();
     EXPECT_EQ(stats.errors, 0u);
     EXPECT_EQ(stats.parts_collected, 2u);
