@@ -234,7 +234,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::writeAdoptedPar
     const DataPartPtr & source_part,
     const MergeTreePartition * adopted_partition,
     bool share_objects,
-    const SharedCatalog::Blobset & blobset,
+    const SharedCatalog::BlobsetJournal & journal,
     const UUID & part_uuid,
     const StorageMetadataPtr & metadata_snapshot,
     UInt64 layout_version,
@@ -247,7 +247,6 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::writeAdoptedPar
     const auto & source_storage = assert_cast<const DataPartStorageFromManifest &>(source_part->getDataPartStorage());
 
     const String part_dir = fmt::format("tmp_attach_{}", part_uuid);
-    const BlobsetJournal journal(blobset, meta_store);
     DataPartStorageFromManifest part_storage(
         getRelativeDataPath(), part_dir, manifest_store, journal, part_uuid, object_storage, /*fail_blob_write_after_n_=*/ 1,
         share_objects ? DataPartStorageFromManifest::WriteKind::RestoreInPlace : DataPartStorageFromManifest::WriteKind::RestoreCopy);
@@ -295,11 +294,11 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::writeAdoptedPar
     part_storage.commitTransaction();
 
     info.level = getLevelForAdoptedPart(source_part->storage, info.level);
-    auto part = loadWrittenPart(info, part_uuid, part_dir, blobset.manifestKey(part_uuid), *metadata_snapshot);
+    auto part = loadWrittenPart(info, part_uuid, part_dir, journal.manifestKey(part_uuid), *metadata_snapshot);
     if (part->rows_count != source_part->rows_count)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The new part {} has {} rows, but its source part {} of table {} has {}",
             part_uuid, part->rows_count, source_part->name, source_part->storage.getStorageID().getNameForLogs(), source_part->rows_count);
-    record = makeRecordOfWrittenPart(*part, part_storage, blobset, *metadata_snapshot, layout_version);
+    record = makeRecordOfWrittenPart(*part, part_storage, journal.blobset(), *metadata_snapshot, layout_version);
     return part;
 }
 
@@ -481,6 +480,13 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
     for (const auto & record : source_parts.records)
         source_buckets.emplace(record.part_uuid, record.bucket);
 
+    const BlobsetJournal journal(blobset, meta_store);
+    /// All of them are known now, so the first write to the journal records the keys of all manifests.
+    VectorWithMemoryTracking<UUID> part_uuids;
+    part_uuids.reserve(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i)
+        journal.expectManifest(part_uuids.emplace_back(UUIDHelpers::generateV4()));
+
     MutableDataPartsVector new_parts;
     VectorWithMemoryTracking<CatalogPartRecord> records;
     new_parts.reserve(parts.size());
@@ -492,7 +498,7 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
         const MergeTreePartition * adopted_partition = different_partition_key ? &adopted_partitions.at(part->info.getPartitionId()) : nullptr;
         CatalogPartRecord record;
         new_parts.push_back(writeAdoptedPart(
-            part, adopted_partition, share_objects, blobset, UUIDHelpers::generateV4(), metadata_snapshot, basis->layout_version, query_context, record));
+            part, adopted_partition, share_objects, journal, part_uuids[records.size()], metadata_snapshot, basis->layout_version, query_context, record));
         if (same_buckets)
             record.bucket = source_buckets.at(part->uuid);
         records.push_back(std::move(record));

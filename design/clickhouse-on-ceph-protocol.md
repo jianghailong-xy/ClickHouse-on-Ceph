@@ -982,7 +982,8 @@ most once, and a lost intent that applies later is removed by the self-cleanup o
 
 Then every object of the attempt (blobs `<b>/<random>`, manifests `manifests/<b>/<u>`) is recorded in the journal
 `journals/<b>` of the meta store before it is written (design §5.6). `storage` and `namespace` tell GC where the
-journal and the objects are.
+journal and the objects are. Keys are recorded in blocks, before it is known how many the attempt needs, so the journal may also list
+objects that are never written.
 
 ### 8.3 `M-ABANDON-OWN`: abandonment by the owner
 
@@ -1137,7 +1138,7 @@ This is the only write that removes a blobset node, so a blobset without a node 
 the objects and the tombstone does not matter: the blobset is `deleting` or `abandoned`, which no write undoes. The purge of a table writes the tombstone of the table in the same
 way before it removes the table's snapshots (section 11.4, step 6). Tombstones cost the commit path nothing.
 
-Deleting an object twice, or after a zombie leader did, is harmless (design §5.16).
+Deleting an object twice, or after a zombie leader did, or one that the journal lists and that was never written, is harmless (design §5.16).
 
 `M-GC-RELEASED`, once every blobset listed in `R/gc/released/<id>` is still referenced (`M-GC-DELETE` failed with
 `ZNOTEMPTY`) or deleted completely (`M-GC-REMOVE-BLOBSET` done, or its node is gone), as for parts (section 8.10):

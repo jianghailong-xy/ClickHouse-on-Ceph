@@ -41,7 +41,9 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
         {"blobsets_deleted", nullable_uint64(), "Blobsets whose objects and record were deleted."},
         {"blobsets_still_referenced", nullable_uint64(), "Candidate blobsets that still had a reference."},
         {"attempts_abandoned", nullable_uint64(), "`writing` blobsets of dead owners abandoned by the last round."},
-        {"objects_deleted", nullable_uint64(), "Objects deleted from the object storage."},
+        {"objects_deleted", nullable_uint64(),
+            "Objects deleted from the object storage: every key in the journals of the deleted blobsets. It includes keys that were "
+            "recorded in advance and never written, whose deletion does nothing."},
         {"dedup_hashes_cleared", nullable_uint64(), "Deduplication hashes cleared for range-dropped partitions."},
         {"operations_abandoned", nullable_uint64(), "Multi-step operations of dead owners abandoned by the last round."},
         {"operations_removed", nullable_uint64(), "Abandoned multi-step operations whose cleanup finished."},

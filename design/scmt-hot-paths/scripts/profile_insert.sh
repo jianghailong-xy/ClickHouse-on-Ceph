@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# P1.27: Profile 200 single-client SharedCatalogMergeTree inserts (1 ms Real trace_log).
+# P1.27: Profile SharedCatalogMergeTree inserts with the `Real` profiler.
+# `PERIOD_NS`: the sampling period. 1 ms, which the first profile of P1.27 used, raised p50 from 52 to 245 ms; compare p50 with a run
+# without the profiler (`PERIOD_NS=0`). `CLIENTS`, `ITERATIONS`: of `clickhouse benchmark`.
+# `TAILER_PERIOD_NS`: if set, samples all threads of the server with this period, and prints what the thread of `CatalogLogTailer` does.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 CH=${CH:-"$REPO/build/programs/clickhouse"}
 W=${W:-"$REPO/tmp/p1_27_insert_prof"}
+PERIOD_NS=${PERIOD_NS:-20000000}
+TAILER_PERIOD_NS=${TAILER_PERIOD_NS:-0}
+CLIENTS=${CLIENTS:-1}
+ITERATIONS=${ITERATIONS:-1000}
+NAME=${NAME:-insert_profile}
 OUT=${OUT:-"$REPO/design/scmt-hot-paths/results/2026-12-26-workstation"}
 
 rm -rf "$W" && mkdir -p "$W/etc/config.d" "$W/data" "$W/tmp" "$W/log" "$W/user_files" "$W/format_schemas" "$W/caches" "$W/blobs" "$W/custom_local_disks" "$OUT"
@@ -37,6 +45,8 @@ cat > "$W/etc/config.d/prof.xml" <<EOF
         <raft_configuration><server><id>1</id><hostname>127.0.0.1</hostname><port>19434</port></server></raft_configuration>
     </keeper_server>
     <zookeeper><node><host>127.0.0.1</host><port>19381</port></node></zookeeper>
+    <global_profiler_real_time_period_ns>$TAILER_PERIOD_NS</global_profiler_real_time_period_ns>
+    <global_profiler_cpu_time_period_ns>0</global_profiler_cpu_time_period_ns>
     <macros><shard>1</shard><replica>r1</replica></macros>
     <storage_configuration>
         <disks>
@@ -59,12 +69,12 @@ until "$CH" client --port 19201 -q "SELECT 1" >/dev/null 2>&1; do sleep 0.2; don
 "$CH" client --port 19201 -q "CREATE TABLE prof_scmt (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_local_disk', merges_executor = 'local'"
 
 python3 -c "
-for i in range(200):
+for i in range($ITERATIONS):
     print(f'INSERT INTO prof_scmt VALUES ({i}, {i * 7})')
 " > "$W/queries.sql"
 
-"$CH" benchmark --port 19201 -c 1 -i 200 --delay 0 --query_id_prefix "prof127-" \
-    --async_insert 0 --query_profiler_real_time_period_ns 1000000 --query_profiler_cpu_time_period_ns 0 \
+"$CH" benchmark --port 19201 -c "$CLIENTS" -i "$ITERATIONS" --delay 0 --query_id_prefix "prof127-" \
+    --async_insert 0 --query_profiler_real_time_period_ns "$PERIOD_NS" --query_profiler_cpu_time_period_ns 0 \
     < "$W/queries.sql" > "$W/bench.out" 2>&1
 
 "$CH" client --port 19201 -q "SYSTEM FLUSH LOGS"
@@ -86,7 +96,23 @@ SELECT
 FROM system.query_log
 WHERE query_id LIKE 'prof127-%' AND type = 'QueryFinish'
 FORMAT PrettyCompact
-" | tee "$OUT/insert_profile_summary.txt"
+" | tee "$OUT/${NAME}_summary.txt"
+
+if [[ "$TAILER_PERIOD_NS" != 0 ]]; then
+    "$CH" client --port 19201 --allow_introspection_functions 1 -q "
+    WITH arrayMap(x -> demangle(addressToSymbol(x)), trace) AS frames
+    SELECT
+        count() AS samples,
+        round(100 * samples / sum(samples) OVER (), 1) AS pct,
+        arrayStringConcat(arrayFilter(f -> f != '', arrayMap(f -> extract(f, '((?:ZooKeeper|ZooKeeperWithFaultInjection|CatalogLogTailer|CatalogState|CatalogPartRecord)::[A-Za-z]+)[(]'), frames)), ' <- ') AS stack
+    FROM system.trace_log
+    WHERE trace_type = 'Real' AND arrayExists(f -> f LIKE '%CatalogLogTailer::workerLoop(%', frames)
+    GROUP BY stack
+    ORDER BY samples DESC
+    LIMIT 10
+    FORMAT PrettyCompact
+    " | tee "$OUT/${NAME}_tailer.txt"
+fi
 
 "$CH" client --port 19201 --allow_introspection_functions 1 -q "
 WITH
@@ -102,4 +128,31 @@ GROUP BY total_samples, stack
 ORDER BY samples DESC
 LIMIT 25
 FORMAT PrettyCompact
-" | tee "$OUT/insert_profile_stacks.txt"
+" | tee "$OUT/${NAME}_stacks.txt"
+
+# Where the thread that writes and commits the parts is, as a share of the time in `SharedCatalogMergeTreeSink::consume`.
+"$CH" client --port 19201 --allow_introspection_functions 1 -q "
+WITH
+    arrayStringConcat(arrayMap(x -> demangle(addressToSymbol(x)), trace), '\n') AS stack,
+    (SELECT count() FROM system.query_log WHERE query_id LIKE 'prof127-%' AND type = 'QueryFinish') AS queries,
+    (SELECT sum(query_duration_ms) FROM system.query_log WHERE query_id LIKE 'prof127-%' AND type = 'QueryFinish') AS total_ms
+SELECT
+    multiIf(
+        stack LIKE '%::mapAppend(%', 'journal',
+        stack LIKE '%PartManifestStorePlain::create(%', 'manifest',
+        stack LIKE '%CatalogLogTailer::waitForPosition(%', 'wait for the own log entry (waitForPosition)',
+        stack LIKE '%Blobset::create(%', 'Keeper: M-INTENT',
+        stack LIKE '%InsertCommit::%', 'Keeper: M-INSERT',
+        stack LIKE '%syncWorkingSet%', 'syncWorkingSet',
+        stack LIKE '%LocalObjectStorage::writeObject(%' OR stack LIKE '%ManifestFileWriter::%', 'blobs (open, write, close)',
+        'other') AS step,
+    count() AS samples,
+    round(100 * samples / sum(samples) OVER (), 1) AS pct_of_consume,
+    round(samples * $PERIOD_NS / 1e6 / queries, 2) AS ms_per_insert,
+    round(any(total_ms) / any(queries), 2) AS query_ms
+FROM system.trace_log
+WHERE query_id LIKE 'prof127-%' AND trace_type = 'Real' AND stack LIKE '%SharedCatalogMergeTreeSink::consume(%'
+GROUP BY step, queries
+ORDER BY samples DESC
+FORMAT PrettyCompact
+" | tee "$OUT/${NAME}_breakdown.txt"

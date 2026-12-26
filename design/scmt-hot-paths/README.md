@@ -59,9 +59,88 @@ Measured with `clickhouse benchmark` (`--async_insert 0`, 200–400 distinct sin
 Where the time goes (200 single-client `SharedCatalogMergeTree` inserts with 1 ms `Real` `system.trace_log`, job `bgj_10e3038ad5a0`; raw outputs in [`insert_profile_summary.txt`](results/2026-12-26-workstation/insert_profile_summary.txt) and [`insert_profile_stacks.txt`](results/2026-12-26-workstation/insert_profile_stacks.txt)):
 
 - **Keeper requests**: `400` `ZooKeeperTransactions` (`400` `ZooKeeperMulti` / `ZooKeeperMultiWrite`, `0` `ZooKeeperSync`, `0` `ZooKeeperGet`, `0` `ZooKeeperExists`, `0` `ZooKeeperCreate`) — exactly 2 `multi` writes per insert (`M-INTENT` and `M-INSERT`).
-- **`fsync` (`local_blob_storage` and `CatalogMetaStorePlain`)**: `1,600` `FileSync` calls (`8` per insert: 6 part files, 1 manifest, 1 blobset journal) took `45,766.79 ms` out of `73,655 ms` total query duration (**62.1%**).
-- **Remaining ~37.9% (`27,888 ms`)**: 2 Keeper `multi` commits, `open`/`mkdir`/`link` in `WriteBufferToConditionallyPublishedFile` / `LocalObjectStorage`, `CatalogLogTailer` apply (`syncWorkingSet`, 51 samples in the top-25 stacks), and 1 ms profiler overhead (`p50` rose from 52 ms unprofiled to 245 ms under 1 ms `Real` sampling across all threads).
-- **Scope of comparison**: the 8 `fsync`s belong to `local_blob_storage` and `CatalogMetaStorePlain`, so this comparison with `ReplicatedMergeTree` (0 `fsync`s on local disk) does not predict S3 or Ceph/RADOS.
+- **`fsync` in `CatalogMetaStorePlain`**: `1,600` `FileSync` calls, `8` per insert: 6 records of the blobset journal for the blobs of the part, 1 record for its manifest, and the manifest itself, one after another. `LocalObjectStorage` does not sync the part files here. They took `45,766.79 ms` of `73,655 ms` total query duration (**62.1%**).
+- **The two Keeper `multi`**: about **28%** of the time (`12,731` + `7,919` samples of 1 ms: 17.3% waits in `catalogMulti` and 10.8% in `catalogTryMulti`).
+- **`CatalogLogTailer::waitForPosition`**: about **4%** (`3,059` samples): the insert waits until its own log entry is applied.
+- **The rest, about 6%**: `open`, `mkdir` and `link` of the objects, `syncWorkingSet`, compression.
+- **The profiler distorts this**: `p50` rose from 52 ms to 245 ms, because the `Real` profiler sampled every thread of the query each 1 ms. The next section has profiles with a period of 20 ms.
+- **Scope of comparison**: the 8 `fsync`s belong to `CatalogMetaStorePlain` on `local_blob_storage`, so this comparison with `ReplicatedMergeTree` (0 `fsync`s on local disk) does not predict S3 or Ceph/RADOS. The number of sequential round trips to the storage does: each is a `PUT` on S3 and an omap write on RADOS.
+
+## Batched journal writes {#batched-journal-writes}
+
+The profile above led to a change: `BlobsetJournal` records the keys of new blobs in blocks, with the keys of the manifests in the first block (`design/clickhouse-on-ceph.md`, section 5.6), instead of one by one.
+
+### Size of the blocks {#journal-block-size}
+
+Writes to the journal / recorded keys that are never used, by the number of files of a part (simulated; the write of the key of the manifest, which every part needed before, is left out of the first row):
+
+| Blocks | 6 files | 9 | 28 | 206 | 2,000 | 10,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 (before) | 6 / 0 | 9 / 0 | 28 / 0 | 206 / 0 | 2,000 / 0 | 10,000 / 0 |
+| 8 | 1 / 2 | 2 / 7 | 4 / 4 | 26 / 2 | 250 / 0 | 1,250 / 0 |
+| 64 | 1 / 58 | 1 / 55 | 1 / 36 | 4 / 50 | 32 / 48 | 157 / 48 |
+| 512 | 1 / 506 | 1 / 503 | 1 / 484 | 1 / 306 | 4 / 48 | 20 / 240 |
+| **8, doubled up to 512** | **1 / 2** | **2 / 15** | **3 / 28** | **5 / 42** | **9 / 40** | **25 / 232** |
+| 16, doubled up to 512 | 1 / 10 | 1 / 7 | 2 / 20 | 4 / 34 | 8 / 32 | 24 / 224 |
+| 8, multiplied by 4 up to 512 | 1 / 2 | 2 / 31 | 2 / 12 | 4 / 474 | 7 / 216 | 23 / 408 |
+| 8, doubled up to 4,096 | 1 / 2 | 2 / 15 | 3 / 28 | 5 / 42 | 8 / 40 | 11 / 2,280 |
+
+GC sends a deletion for every recorded key, and small parts are the most frequent, so the first block is 8 and not 16: GC deletes 9 keys for a part with 6 files instead of 17. A block of 512 keys is a journal value of about 50 KB, and fits into one omap operation of the RADOS layout (at most 1,000 entries).
+
+### Before and after {#journal-before-after}
+
+Host and commands as above; `env.txt` of each directory has the binaries: before is commit `069cc65ed150`, after is `d6ab3ca314ed`, both with the same build options. Three rounds, in which the two binaries alternate, with 2 repetitions each, so 6 per row (job `bgj_c65acdfa7d8e`): median (min–max). `ReplicatedMergeTree` does not use the changed code, and shows the noise. Raw rows: [`before`](results/2026-12-26-workstation-journal/before), [`after`](results/2026-12-26-workstation-journal/after).
+
+An insert of one row into two columns writes 6 blobs and a manifest. Writes to the journal per insert: **7 before, 1 after**.
+
+| Nodes | Engine | Clients | Inserts/s before | Inserts/s after | p50 ms before | p50 ms after | p99 ms before | p99 ms after | `fsync` before → after | `fsync` ms (p50) before → after |
+|---:|---|---:|---|---|---|---|---:|---:|---:|---:|
+| 1 | `SharedCatalogMergeTree` | 1 | 18.1 (17.6–18.7) | 39.7 (10.4–45.2) | 52 (51–54) | 23 (20–49) | 78 | 41 | 8 → 2 | 24.4 → 7.0 |
+| 1 | `SharedCatalogMergeTree` | 4 | 58.1 (24.4–59.9) | 107.2 (102.5–114.4) | 63 (60–77) | 34 (31–35) | 92 | 50 | 8 → 2 | 37.9 → 8.9 |
+| 1 | `SharedCatalogMergeTree` | 16 | 129.8 (120.3–138.7) | 142.8 (22.4–146.9) | 116 (111–128) | 108 (100–702) | 162 | 158 | 8 → 2 | 36.9 → 9.1 |
+| 1 | `SharedCatalogMergeTree` | 32 | 120.4 (29.6–137.7) | 146.8 (130.8–162.4) | 260 (223–1002) | 210 (189–237) | 334 | 276 | 8 → 2 | 39.5 → 9.0 |
+| 1 | `ReplicatedMergeTree` | 1 | 84.5 (78.7–93.6) | 86.5 (77.6–91.1) | 10 (9–10) | 10 (9–11) | 17 | 20 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 4 | 287.3 (250.7–296.8) | 303.9 (289.3–327.1) | 10 (10–12) | 9 (8–10) | 24 | 31 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 16 | 930.0 (837.9–975.7) | 954.8 (854.0–1019.4) | 10 (9–12) | 10 (9–12) | 23 | 29 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 32 | 1333.3 (1169.8–1427.7) | 1388.5 (1347.0–1415.4) | 10 (9–13) | 10 (9–11) | 34 | 20 | 0 → 0 | 0.0 → 0.0 |
+| 3 | `SharedCatalogMergeTree` | 1 | 19.6 (19.4–19.8) | 44.3 (43.4–49.5) | 50 (49–50) | 20 (18–21) | 74 | 36 | 8 → 2 | 24.6 → 7.5 |
+| 3 | `SharedCatalogMergeTree` | 4 | 61.0 (36.1–62.1) | 127.7 (121.1–130.4) | 60 (58–72) | 25 (24–28) | 90 | 49 | 8 → 2 | 39.0 → 8.6 |
+| 3 | `SharedCatalogMergeTree` | 16 | 160.3 (51.9–169.8) | 184.9 (95.2–196.9) | 68 (61–150) | 31 (29–44) | 208 | 268 | 8 → 2 | 38.0 → 9.1 |
+| 3 | `SharedCatalogMergeTree` | 32 | 155.8 (47.4–160.4) | 175.3 (51.3–202.2) | 73 (71–295) | 41 (34–216) | 620 | 592 | 8 → 2 | 39.5 → 9.8 |
+| 3 | `ReplicatedMergeTree` | 1 | 84.4 (28.5–93.2) | 86.4 (19.0–91.0) | 9 (9–17) | 10 (9–12) | 26 | 22 | 0 → 0 | 0.0 → 0.0 |
+| 3 | `ReplicatedMergeTree` | 4 | 281.6 (244.4–300.9) | 281.0 (247.4–293.9) | 10 (9–12) | 10 (10–12) | 26 | 31 | 0 → 0 | 0.0 → 0.0 |
+| 3 | `ReplicatedMergeTree` | 16 | 918.9 (800.7–932.3) | 910.9 (898.9–953.8) | 10 (10–12) | 10 (10–11) | 28 | 30 | 0 → 0 | 0.0 → 0.0 |
+| 3 | `ReplicatedMergeTree` | 32 | 1313.0 (1246.3–1351.5) | 1371.1 (1176.8–1383.0) | 11 (11–12) | 10 (9–12) | 28 | 25 | 0 → 0 | 0.0 → 0.0 |
+
+An insert of one row into a wide part with 101 columns writes 305 blobs (three per column and two more) and a manifest. Writes to the journal per insert: **306 before, 6 after**.
+
+| Nodes | Engine | Clients | Inserts/s before | Inserts/s after | p50 ms before | p50 ms after | p99 ms before | p99 ms after | `fsync` before → after | `fsync` ms (p50) before → after |
+|---:|---|---:|---|---|---|---|---:|---:|---:|---:|
+| 1 | `SharedCatalogMergeTree` | 1 | 0.8 (0.5–0.8) | 11.3 (7.7–11.5) | 994 (956–1301) | 86 (81–89) | 6008 | 115 | 307 → 7 | 859.0 → 19.7 |
+| 1 | `SharedCatalogMergeTree` | 4 | 2.1 (1.6–2.4) | 39.4 (38.2–41.5) | 1606 (1596–1676) | 86 (80–88) | 3054 | 108 | 307 → 7 | 1468.2 → 27.6 |
+| 1 | `SharedCatalogMergeTree` | 16 | 7.5 (3.4–7.9) | 93.2 (90.5–99.3) | 1928 (1669–2145) | 146 (136–149) | 2420 | 204 | 307 → 7 | 1570.9 → 30.8 |
+| 1 | `SharedCatalogMergeTree` | 32 | 11.4 (5.4–12.8) | 102.3 (90.5–114.5) | 2286 (1813–4534) | 276 (232–326) | 2562 | 374 | 307 → 7 | 1675.8 → 30.8 |
+| 1 | `ReplicatedMergeTree` | 1 | 21.1 (20.7–21.6) | 21.3 (20.9–22.2) | 45 (44–46) | 45 (42–46) | 60 | 57 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 4 | 72.2 (66.2–75.7) | 72.7 (70.6–80.2) | 40 (38–47) | 39 (36–44) | 56 | 56 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 16 | 235.0 (207.6–256.2) | 246.8 (240.4–262.1) | 44 (37–49) | 39 (35–43) | 62 | 59 | 0 → 0 | 0.0 → 0.0 |
+| 1 | `ReplicatedMergeTree` | 32 | 332.9 (317.7–382.6) | 350.9 (290.3–382.3) | 39 (28–53) | 34 (27–73) | 98 | 94 | 0 → 0 | 0.0 → 0.0 |
+
+### What limits the rate now {#insert-limit-after-batching}
+
+Where the thread that writes and commits a part spends its time, in ms per insert of two columns (`profile_insert.sh`, `Real` profiler with a period of 20 ms, job `bgj_d1d4db43e59e`; `insert_profile_c<clients>_breakdown.txt` in the directories above). The profiler does not distort these: `p50` with it / without it was 52 / 54 ms and 202 / 199 ms before, 21 / 21 ms and 151 / 161 ms after, with 1 and 32 clients.
+
+| Step | 1 client before | 1 client after | 32 clients before | 32 clients after |
+|---|---:|---:|---:|---:|
+| Journal | 24.2 (47%) | 3.9 (18%) | 38.6 (16%) | 4.9 (3%) |
+| Manifest | 3.4 (7%) | 3.5 (17%) | 5.2 (2%) | 5.2 (3%) |
+| Keeper `multi` of `M-INTENT` | 4.7 (9%) | 5.1 (24%) | 9.7 (4%) | 6.5 (4%) |
+| Keeper `multi` of `M-INSERT` | 14.6 (28%) | 4.5 (21%) | 9.6 (4%) | 5.9 (4%) |
+| `CatalogLogTailer::waitForPosition` | 3.2 (6%) | 2.5 (12%) | **173.5 (73%)** | **131.2 (85%)** |
+| Blobs, `syncWorkingSet`, other | 1.6 (3%) | 1.7 (8%) | 2.0 (1%) | 1.5 (1%) |
+
+- **With one client**, the insert is a chain of four round trips of 4 to 5 ms: intent, journal, manifest, commit.
+- **With 16 and more clients, the log tailer of the table limits the rate**, before the change too: an insert returns when the tailer of its node has applied its log entry, and the tailer applies one entry after another, with two sequential reads from Keeper for each: the header, then the parts. Of the samples of its thread, 96% wait for these two reads (`profile_insert.sh` with `TAILER_PERIOD_NS`: [`insert_tailer_c32_tailer.txt`](results/2026-12-26-workstation-journal/after/insert_tailer_c32_tailer.txt)). At 6 to 7 ms per entry, one table gets about 150 inserts/s, however fast its objects are written. That is why the batching doubles the rate with 1 to 4 clients, but adds only 10–22% with 16 and 32. Reading several entries with one request would raise this limit; it is not a part of this change.
+- **A wide part** gains at every number of clients (9 to 19 times the rate), because its 306 sequential writes to the journal were slower than the tailer.
 
 ## GC and orphan-scan throughput {#gc-orphan}
 
@@ -103,7 +182,7 @@ bash design/scmt-hot-paths/scripts/run_benchmarks.sh all
 python3 design/scmt-hot-paths/scripts/summarize.py design/scmt-hot-paths/results/2026-12-26-workstation
 ```
 
-Individual phases: `env`, `perf`, `insert`, `gc`, `orphan`.
+Individual phases: `env`, `perf`, `insert`, `insert_wide`, `gc`, `orphan`. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment.
 
 ## Gaps {#gaps}
 

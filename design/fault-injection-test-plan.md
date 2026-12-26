@@ -56,6 +56,7 @@ sit at every boundary:
 | `scmt_m_intent_after` | A | Intent applied, response lost. | New blobset UUID (3.7); the lost one is `writing` with an `attempts/<b>` node: self-cleanup (8.3) or GC (`M-GC-ABANDON`, 8.8) abandons it; its blobs are none. | sh |
 | `scmt_insert_after_intent` | X, P | Blobset `writing`, no object. | Self-cleanup after restart; zombie variant (P): GC abandons after `owner` is dead, then the resumed writer's commit fails (`I-NO-COMMIT-AFTER-ABANDON`), it gets `definitive`. | int (X, `P1.24`: `test_kill_query_nodes`); sh (P) |
 | `scmt_insert_before_blob_write` | B | Journal entry written, blob not yet. | Journal entry names a missing object; GC's orphan scan and abandon tolerate a missing object. | sh |
+| `scmt_insert_pause_before_blob_write` | P, X | As above; the process is killed there. | The next incarnation or GC abandons the attempt; GC deletes the journal, and the orphan scan finds nothing: `06376_scmt_journal_batching`. | sh |
 | `scmt_insert_after_blob_write` | B, X | Blob written, journal and manifest not. (Journal entry is first, so the object is always listed.) | Abandon deletes the blob listed in the journal. | sh |
 | `scmt_insert_blob_write_fail_after_n` | `ONCE` with a count setting | Object store write of the n-th blob fails (retryable, then permanent). | Retry per object-store policy; permanent: `M-ABANDON-OWN`, error to the client, no part visible. | sh |
 | `scmt_insert_between_blobs_and_manifest` | B, X | All blobs written, manifest not. | As above; blobs unreferenced and journalled. | sh |

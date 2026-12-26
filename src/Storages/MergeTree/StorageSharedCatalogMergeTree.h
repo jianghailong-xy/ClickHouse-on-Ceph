@@ -28,6 +28,7 @@ namespace SharedCatalog
 {
 struct BucketMap;
 class Blobset;
+class BlobsetJournal;
 class BucketMapHolder;
 class CatalogLeaderElection;
 class CatalogNode;
@@ -496,14 +497,14 @@ private:
         const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     /// Work item `P5.4`, in `StorageSharedCatalogMergeTreeAttach.cpp`: `ATTACH` / `REPLACE PARTITION FROM`.
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
-    /// Writes the manifest of `part_uuid` into `blobset`: the new part of this table with the data of `source_part`. With
+    /// Writes the manifest of `part_uuid` into the blobset of `journal`: the new part of this table with the data of `source_part`. With
     /// `share_objects` it refers to the objects of the source part, otherwise the data is copied. `adopted_partition` is the
     /// partition in this table if the partition keys are different.
     MutableDataPartPtr writeAdoptedPart(
         const DataPartPtr & source_part,
         const MergeTreePartition * adopted_partition,
         bool share_objects,
-        const SharedCatalog::Blobset & blobset,
+        const SharedCatalog::BlobsetJournal & journal,
         const UUID & part_uuid,
         const StorageMetadataPtr & metadata_snapshot,
         UInt64 layout_version,

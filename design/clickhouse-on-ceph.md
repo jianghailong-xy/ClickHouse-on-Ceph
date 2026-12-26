@@ -778,9 +778,18 @@ Keeper data version is the state version.
 - **Journal.** Every blob key of the attempt is `<blobset_uuid>/<random>`; manifests are
   `manifests/<blobset_uuid>/<part_uuid>` (section 5.3). Before writing a blob or a manifest, the writer records its
   key in the blobset journal `journals/<blobset_uuid>` in the meta pool: on RADOS, one omap key per object
-  (`rados_write_op_omap_set2`, batched per in-flight window; no read-modify-write, concurrent writers of one attempt
+  (`rados_write_op_omap_set2`; no read-modify-write, concurrent writers of one attempt
   are fine); on S3 and `local_blob_storage`, write-once journal chunks (section 5.15). Every object of an attempt — blobs,
   manifests, the journal — is therefore attributable to its blobset by its key.
+
+  A write to the journal is a round trip to the meta store, so keys are recorded in **blocks**: the first request for a key records 8
+  random blob keys together with the keys of the manifests of all parts of the attempt, and later files take their keys from the block.
+  Each further block is twice as large, up to 512 keys (about 50 KB). A small part needs 1 write, a wide part of 100 columns (306
+  objects) 6, a merge with 10,000 files 25. All parts and threads of an attempt share the blocks. When a write to the journal fails or its
+  outcome is unknown, none of its keys is used. So the journal lists every object that exists, but also keys that were
+  **never used** (fewer than the used ones, apart from the first block). They are harmless: GC deletes what the journal lists, and deleting a
+  missing object is not an error; `objects_deleted` of `system.scmt_gc` counts them; the orphan scan starts from objects that
+  exist, and reads of the journal only its catalog root.
 - **Owner liveness.** Each node has a persistent `nodes/<node_id>` with an incarnation number (incremented at every
   start), a process ID (random, chosen at every start), and a heartbeat (its `mtime`, refreshed every few seconds by
   a versioned `set`). An owner is the node ID, incarnation, and process ID. An attempt's owner is dead if the
@@ -841,7 +850,8 @@ after a restart without tables.
      an orphan only if the tombstone of its blobset exists. If neither the node nor the tombstone exists, and the journal of
      the blobset names this catalog root, then Keeper has forgotten the blobset, and the scan sets the latch. Any other object
      is counted (`orphan_objects_unattributed` in `system.scmt_gc`) and never deleted. Tombstones expire after
-     `tombstone_lifetime` (default 7 days); a zombie that writes even later sets the latch, although nothing is lost.
+     `tombstone_lifetime` (default 7 days); a zombie that writes even later sets the latch, although nothing is lost, or, if it
+     only used keys that it had recorded before GC deleted the journal, leaves objects that are counted as unattributed.
    - **Linearizable checks.** The scanner calls `sync` on its Keeper session after listing each batch and before
      the existence checks, so a blobset created just before the blob was listed is visible.
    - **Two-phase deletion.** Candidates are recorded (`orphans/<root>/<scan_id>` in the meta store), re-checked
@@ -1885,6 +1895,20 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in the batching of the blobset journal (follow-up of `P1.27`, 2026-12-26)
+
+- **The keys of new objects are recorded in blocks** (section 5.6, "Journal"): `BlobsetJournal` wrote one record per blob and one for the
+  manifest, each a synchronous round trip to the meta store, so an insert of two columns waited for 7 of them and a wide part of 100
+  columns for 306. Now the first write has 8 blob keys and the keys of all manifests of the attempt, and the blocks double up
+  to 512 keys. The parts of one insert, lightweight update, `ATTACH` / `REPLACE PARTITION FROM` or batch of a `RESTORE` share a journal.
+- **The invariant did not change**: a key is durable in the journal before its object is written, on every path, because the only
+  source of keys is the journal. New is that the journal can list keys that were never used. The protocol (section 8.2 there) and the model
+  never relied on the contrary: deletion of a missing object was always allowed, and the model has no journal of single objects.
+- **New profile events** `SharedCatalogJournalWrites` and `SharedCatalogJournalKeys`; new failpoint `scmt_insert_pause_before_blob_write`, with which
+  `06376_scmt_journal_batching` kills a process between the two writes.
+- **Measurements** before and after: `design/scmt-hot-paths/README.md`, section "Batched journal writes".
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
 ### Changes in the `P1.25` follow-up (requests of idle tables, 2026-12-26)
 
