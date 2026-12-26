@@ -257,6 +257,8 @@ run_insert_bench()
                     if [[ "$conc" -ge 16 ]]; then
                         iters=400
                     fi
+                    # Without batching, one such insert waited for over 300 `fsync`.
+                    [[ "$shape" == "wide" ]] && iters=$((iters / 4))
                     for rep in $(seq 1 "$REPS"); do
                         wait_for_quiet_host
                         for i in $(seq 1 "$nodes"); do

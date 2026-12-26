@@ -2,12 +2,14 @@
 # P1.27: Profile SharedCatalogMergeTree inserts with the `Real` profiler.
 # `PERIOD_NS`: the sampling period. 1 ms, which the first profile of P1.27 used, raised p50 from 52 to 245 ms; compare p50 with a run
 # without the profiler (`PERIOD_NS=0`). `CLIENTS`, `ITERATIONS`: of `clickhouse benchmark`.
+# `TAILER_PERIOD_NS`: if set, samples all threads of the server with this period, and prints what the thread of `CatalogLogTailer` does.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 CH=${CH:-"$REPO/build/programs/clickhouse"}
 W=${W:-"$REPO/tmp/p1_27_insert_prof"}
 PERIOD_NS=${PERIOD_NS:-20000000}
+TAILER_PERIOD_NS=${TAILER_PERIOD_NS:-0}
 CLIENTS=${CLIENTS:-1}
 ITERATIONS=${ITERATIONS:-1000}
 NAME=${NAME:-insert_profile}
@@ -43,6 +45,8 @@ cat > "$W/etc/config.d/prof.xml" <<EOF
         <raft_configuration><server><id>1</id><hostname>127.0.0.1</hostname><port>19434</port></server></raft_configuration>
     </keeper_server>
     <zookeeper><node><host>127.0.0.1</host><port>19381</port></node></zookeeper>
+    <global_profiler_real_time_period_ns>$TAILER_PERIOD_NS</global_profiler_real_time_period_ns>
+    <global_profiler_cpu_time_period_ns>0</global_profiler_cpu_time_period_ns>
     <macros><shard>1</shard><replica>r1</replica></macros>
     <storage_configuration>
         <disks>
@@ -93,6 +97,22 @@ FROM system.query_log
 WHERE query_id LIKE 'prof127-%' AND type = 'QueryFinish'
 FORMAT PrettyCompact
 " | tee "$OUT/${NAME}_summary.txt"
+
+if [[ "$TAILER_PERIOD_NS" != 0 ]]; then
+    "$CH" client --port 19201 --allow_introspection_functions 1 -q "
+    WITH arrayMap(x -> demangle(addressToSymbol(x)), trace) AS frames
+    SELECT
+        count() AS samples,
+        round(100 * samples / sum(samples) OVER (), 1) AS pct,
+        arrayStringConcat(arrayFilter(f -> f != '', arrayMap(f -> extract(f, '((?:ZooKeeper|ZooKeeperWithFaultInjection|CatalogLogTailer|CatalogState|CatalogPartRecord)::[A-Za-z]+)[(]'), frames)), ' <- ') AS stack
+    FROM system.trace_log
+    WHERE trace_type = 'Real' AND arrayExists(f -> f LIKE '%CatalogLogTailer::workerLoop(%', frames)
+    GROUP BY stack
+    ORDER BY samples DESC
+    LIMIT 10
+    FORMAT PrettyCompact
+    " | tee "$OUT/${NAME}_tailer.txt"
+fi
 
 "$CH" client --port 19201 --allow_introspection_functions 1 -q "
 WITH
