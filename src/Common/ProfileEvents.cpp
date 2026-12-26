@@ -386,6 +386,8 @@
     M(MutationsAppliedOnFlyInAllReadTasks, "Total number of applied mutations on-fly among all read tasks", ValueType::Number) \
     M(PatchesAcquireLockTries, "Total number of tries to acquire lock for executing lightweight updates", ValueType::Number) \
     M(PatchesAcquireLockBadVersionRetries, "Total number of retries while acquiring the lock for lightweight updates caused by a concurrent update committing first", ValueType::Number) \
+    M(SharedCatalogJournalWrites, "Number of writes to the journals of blobsets, in which a SharedCatalogMergeTree table records the keys of new objects before it writes the objects. One write records many keys.", ValueType::Number) \
+    M(SharedCatalogJournalKeys, "Number of keys of objects that a SharedCatalogMergeTree table recorded in the journals of blobsets. Some of them may never be used.", ValueType::Number) \
     M(SharedCatalogLightweightUpdateConflicts, "Number of times a lightweight update of a SharedCatalogMergeTree table was computed again, because another update, a range drop or a mutation of the updated partitions was committed to the catalog after the update took its snapshot.", ValueType::Number) \
     M(PatchesAcquireLockMicroseconds, "Total number of microseconds spent to acquire lock for executing lightweight updates", ValueType::Number) \
     \

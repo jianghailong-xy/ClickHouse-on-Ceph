@@ -35,6 +35,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char scmt_insert_pause_before_blob_write[];
     extern const char scmt_insert_before_blob_write[];
     extern const char scmt_insert_after_blob_write[];
     extern const char scmt_insert_blob_write_fail_after_n[];
@@ -214,6 +215,7 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
     state->part_uuid = part_uuid_;
     state->fail_blob_write_after_n = std::max<UInt64>(1, fail_blob_write_after_n_);
     state->write_kind = write_kind_;
+    state->journal->expectManifest(part_uuid_);
 }
 
 DataPartStorageFromManifest::DataPartStorageFromManifest(
@@ -755,6 +757,8 @@ std::unique_ptr<WriteBufferFromFileBase> DataPartStorageFromManifest::writeFile(
                 blob_index = ++state->blob_writes;
                 target_n = state->fail_blob_write_after_n;
             }
+            /// The key is in the journal, and the object does not exist: a test kills the process here.
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_pause_before_blob_write);
             fiu_do_on(FailPoints::scmt_insert_before_blob_write, { throw Exception(ErrorCodes::ABORTED, "Injected failure before blob write"); });
             if (blob_index == target_n)
             {

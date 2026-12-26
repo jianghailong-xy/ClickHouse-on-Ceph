@@ -154,6 +154,7 @@ namespace DB
     ONCE(scmt_insert_before_intent) \
     PAUSEABLE_ONCE(scmt_insert_after_intent) \
     PAUSEABLE_ONCE(scmt_intent_after_multi) \
+    PAUSEABLE_ONCE(scmt_insert_pause_before_blob_write) \
     ONCE(scmt_insert_before_blob_write) \
     ONCE(scmt_insert_after_blob_write) \
     ONCE(scmt_insert_blob_write_fail_after_n) \

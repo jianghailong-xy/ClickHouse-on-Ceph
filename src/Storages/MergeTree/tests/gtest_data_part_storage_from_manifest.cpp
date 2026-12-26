@@ -8,6 +8,7 @@
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <base/scope_guard.h>
 #include <Common/ZooKeeper/ZooKeeperArgs.h>
 #include <Core/UUID.h>
@@ -22,11 +23,14 @@
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
+#include <thread>
 
 using namespace DB;
 using namespace DB::SharedCatalog;
@@ -391,8 +395,12 @@ TEST_F(ManifestWriterTest, RoundTrip)
     EXPECT_EQ(col.size, 6);
     EXPECT_EQ(proj.size, 10);
     /// The value of each entry is the catalog root, for the orphan scan.
-    CatalogMap expected{{col.blob_key, attempt.catalogRoot()}, {proj.blob_key, attempt.catalogRoot()}, {key, attempt.catalogRoot()}};
-    EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), expected);
+    const auto journal = meta->mapRead(attempt.journalKey(), {});
+    EXPECT_EQ(journal.size(), BlobsetJournal::FIRST_BLOCK_SIZE + 1);
+    for (const auto & name : {col.blob_key, proj.blob_key, key})
+        EXPECT_TRUE(journal.contains(name)) << name;
+    for (const auto & [name, value] : journal)
+        EXPECT_EQ(value, attempt.catalogRoot()) << name;
     DataPartStorageFromManifest reader("table", "all_1_1_0", manifest_store, key, object_storage);
     EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
     EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
@@ -446,13 +454,154 @@ TEST_F(ManifestWriterTest, ReusesBlobsOfAnotherPart)
     EXPECT_EQ(source.getReferencedBlobsets(), VectorWithMemoryTracking<UUID>{source_attempt.id()});
 
     /// Only the written blob and the manifest belong to the blobset of the mutation.
-    CatalogMap journal{{saved.files.at("y.bin").blob_key, attempt.catalogRoot()}, {attempt.manifestKey(part), attempt.catalogRoot()}};
-    EXPECT_EQ(meta->mapRead(attempt.journalKey(), {}), journal);
+    const auto journal = meta->mapRead(attempt.journalKey(), {});
+    EXPECT_TRUE(journal.contains(saved.files.at("y.bin").blob_key));
+    EXPECT_TRUE(journal.contains(attempt.manifestKey(part)));
+    EXPECT_FALSE(journal.contains(saved.files.at("x.bin").blob_key));
 
     DataPartStorageFromManifest reader("table", "all_1_1_0_5", manifest_store, attempt.manifestKey(part), object_storage);
     EXPECT_EQ(readToString(reader.readFile("x.bin", {}, {})), "column");
     EXPECT_EQ(readToString(reader.readFile("y.bin", {}, {})), "new");
     EXPECT_EQ(readToString(reader.getProjection("p.proj")->readFile("x.bin", {}, {})), "projection");
+}
+
+namespace
+{
+/// Counts the writes to the journals, and checks at the start of the write of every other object of a blobset that its key is in the
+/// journal on the disk: wherever a writer stops, the journal names all objects that exist.
+class JournalCheckingObjectStorage final : public LocalObjectStorage
+{
+public:
+    explicit JournalCheckingObjectStorage(const std::filesystem::path & root)
+        : LocalObjectStorage(LocalObjectStorageSettings("checking_disk", root.string(), false))
+        , reader(createPlainCatalogMetaStore(std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("reading_disk", root.string(), false)), "catalog"))
+    {
+    }
+
+    std::unique_ptr<WriteBufferFromFileBase> writeObject(
+        const StoredObject & object, WriteMode mode, std::optional<ObjectAttributes> attributes, size_t buf_size, const WriteSettings & settings) override
+    {
+        /// The objects of the meta store are below its prefix; the key of a blob is `<blobset>/<random>`.
+        String key = object.remote_path;
+        if (const auto meta_pos = key.find("catalog/meta/"); meta_pos != String::npos)
+            key = key.substr(meta_pos + strlen("catalog/meta/"));
+
+        if (key.starts_with("journals/"))
+            ++journal_writes;
+        else
+        {
+            const String blobset = key.starts_with("manifests/") ? key.substr(strlen("manifests/"), 36) : key.substr(0, 36);
+            ++object_writes;
+            if (!reader->mapRead("journals/" + blobset, VectorWithMemoryTracking<String>{key}).contains(key))
+                ++unrecorded_writes;
+        }
+        return LocalObjectStorage::writeObject(object, mode, std::move(attributes), buf_size, settings);
+    }
+
+    std::atomic<size_t> journal_writes = 0;
+    std::atomic<size_t> object_writes = 0;
+    std::atomic<size_t> unrecorded_writes = 0;
+
+private:
+    std::shared_ptr<ICatalogMetaStore> reader;
+};
+}
+
+TEST_F(ManifestWriterTest, JournalWritesOfAPart)
+{
+    /// An insert of a few columns, a wide part with about 100 columns, and a part with thousands of files.
+    for (const auto & [files, max_journal_writes] : {std::pair<size_t, size_t>{6, 1}, {206, 5}, {3000, 11}})
+    {
+        SCOPED_TRACE(files);
+        auto storage = std::make_shared<JournalCheckingObjectStorage>(blobs_root);
+        object_storage = storage;
+        meta = createPlainCatalogMetaStore(storage, "catalog");
+        manifest_store = std::make_shared<PartManifestStorePlain>(meta);
+        part = UUIDHelpers::generateV4();
+
+        const auto attempt = intent();
+        auto output = writer(attempt);
+        output.createDirectories();
+        for (size_t i = 0; i < files; ++i)
+            write(output, fmt::format("c{}.bin", i), "column");
+        write(output, "count.txt", "1");
+        output.commitTransaction();
+
+        EXPECT_EQ(storage->object_writes, files + 1);
+        EXPECT_EQ(storage->unrecorded_writes, 0);
+        EXPECT_LE(storage->journal_writes, max_journal_writes);
+
+        SetWithMemoryTracking<String> blob_keys;
+        for (const auto & [_, ref] : manifest_store->read(attempt.manifestKey(part)).files)
+            blob_keys.insert(ref.blob_key);
+        EXPECT_EQ(blob_keys.size(), files);
+        /// At most as many unused keys as used ones, except for the first block.
+        EXPECT_LE(meta->mapRead(attempt.journalKey(), {}).size(), 2 * files + BlobsetJournal::FIRST_BLOCK_SIZE + 1);
+    }
+}
+
+/// The parts of one attempt (an insert into many partitions) share the journal: a part does not cost a write either.
+TEST_F(ManifestWriterTest, JournalWritesOfManyParts)
+{
+    auto storage = std::make_shared<JournalCheckingObjectStorage>(blobs_root);
+    object_storage = storage;
+    meta = createPlainCatalogMetaStore(storage, "catalog");
+    manifest_store = std::make_shared<PartManifestStorePlain>(meta);
+
+    constexpr size_t parts = 100;
+    constexpr size_t files = 6;
+    const BlobsetJournal journal(intent(), meta);
+    VectorWithMemoryTracking<UUID> part_uuids;
+    for (size_t i = 0; i < parts; ++i)
+        journal.expectManifest(part_uuids.emplace_back(UUIDHelpers::generateV4()));
+    for (const auto & part_uuid : part_uuids)
+    {
+        DataPartStorageFromManifest output("table", "tmp", manifest_store, journal, part_uuid, object_storage);
+        output.createDirectories();
+        for (size_t i = 0; i < files; ++i)
+            write(output, fmt::format("c{}.bin", i), "column");
+        output.commitTransaction();
+    }
+    EXPECT_EQ(storage->object_writes, parts * (files + 1));
+    EXPECT_EQ(storage->unrecorded_writes, 0);
+    EXPECT_LE(storage->journal_writes, 7);
+
+    /// A part that nobody announced has its manifest recorded too.
+    const String unexpected = journal.recordManifest(UUIDHelpers::generateV4());
+    EXPECT_TRUE(meta->mapRead(journal.blobset().journalKey(), {}).contains(unexpected));
+}
+
+/// Several threads write files of the same part.
+TEST_F(ManifestWriterTest, JournalOfConcurrentWriters)
+{
+    auto storage = std::make_shared<JournalCheckingObjectStorage>(blobs_root);
+    meta = createPlainCatalogMetaStore(storage, "catalog");
+    const auto attempt = intent();
+    const BlobsetJournal journal(attempt, meta);
+    constexpr size_t threads = 8;
+    constexpr size_t files = 100;
+    std::vector<std::vector<String>> keys(threads);
+    {
+        std::vector<std::thread> writers;
+        for (auto & keys_of_thread : keys)
+            writers.emplace_back([copy = journal, &keys_of_thread]
+            {
+                for (size_t i = 0; i < files; ++i)
+                    keys_of_thread.push_back(copy.allocateBlob());
+            });
+        for (auto & thread : writers)
+            thread.join();
+    }
+    const auto entries = meta->mapRead(attempt.journalKey(), {});
+    std::set<String> unique;
+    for (const auto & keys_of_thread : keys)
+        for (const auto & key : keys_of_thread)
+        {
+            EXPECT_TRUE(entries.contains(key));
+            EXPECT_TRUE(unique.insert(key).second) << "The key " << key << " was returned twice";
+        }
+    EXPECT_EQ(unique.size(), threads * files);
+    EXPECT_LE(storage->journal_writes, 7);
 }
 
 TEST_F(ManifestWriterTest, SyntheticProjectionOnLoadedManifest)
@@ -517,10 +666,13 @@ TEST_F(ManifestWriterTest, FaultBoundaries)
         auto entries = meta->mapRead(attempt.journalKey(), {});
         auto key = attempt.manifestKey(part);
         auto manifest_written = std::string_view(point) == "scmt_insert_after_manifest_write";
-        EXPECT_EQ(entries.erase(key), manifest_written ? 1 : 0);
+        /// The first write to the journal has the key of the manifest and a block of keys for blobs, of which one is used.
+        EXPECT_EQ(entries.erase(key), 1);
         EXPECT_EQ(manifest_store->exists(key), manifest_written);
-        ASSERT_EQ(entries.size(), 1);
-        EXPECT_EQ(object_storage->exists(StoredObject(entries.begin()->first)), std::string_view(point) != "scmt_insert_before_blob_write");
+        EXPECT_EQ(entries.size(), BlobsetJournal::FIRST_BLOCK_SIZE);
+        EXPECT_EQ(
+            std::ranges::count_if(entries, [&](const auto & entry) { return object_storage->exists(StoredObject(entry.first)); }),
+            std::string_view(point) == "scmt_insert_before_blob_write" ? 0 : 1);
     }
 }
 #endif

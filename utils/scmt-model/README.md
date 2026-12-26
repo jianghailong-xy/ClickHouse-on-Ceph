@@ -517,7 +517,8 @@ point.
   delivered. Requests of the purged instance that are still in flight fail on the new one where they remove or check
   its nodes; an insert whose checks find version 0 or absence (no `ALTER` or range drop happened) could commit into it
   and is purged again with it.
-- The objects of a blobset are implicit: they exist while its node does, and the journal lists all of them. Zombie
+- The objects of a blobset are implicit: they exist while its node does, and the journal lists all of them (it may also list keys
+  that were recorded in advance and never written, which the model does not need: deleting them changes nothing). Zombie
   writers add objects that the journal does not list (`objs`).
 - `M-GC-COLLECT-PART` and `M-GC-DELETE` run for any candidate at any time; the bookkeeping of 8.10 (the
   pending-removal list of the next snapshot) is a liveness rule and is not modelled.

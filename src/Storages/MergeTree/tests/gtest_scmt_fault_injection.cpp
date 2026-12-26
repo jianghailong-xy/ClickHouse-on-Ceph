@@ -191,6 +191,7 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
     const std::pair<const char *, FailPointInjection::FailPointType> expected_named[] = {
         {"scmt_insert_before_intent", FailPointInjection::FailPointType::Once},
         {"scmt_insert_after_intent", FailPointInjection::FailPointType::PauseableOnce},
+        {"scmt_insert_pause_before_blob_write", FailPointInjection::FailPointType::PauseableOnce},
         {"scmt_insert_before_blob_write", FailPointInjection::FailPointType::Once},
         {"scmt_insert_after_blob_write", FailPointInjection::FailPointType::Once},
         {"scmt_insert_blob_write_fail_after_n", FailPointInjection::FailPointType::Once},
@@ -872,10 +873,34 @@ TEST(ScmtFaultInjection, ObjectStorageFaultPaths)
         EXPECT_THROW(storage.commitTransaction(), Exception);
 #endif
         EXPECT_FALSE(meta_store->size(bs.manifestKey(part_uuid)).has_value());
-        /// The journal recorded the blob key and the underlying storage has the persisted object.
+        /// The journal has the key of the persisted object, the others of its block, and the key of the manifest.
         const auto journal_entries = meta_store->mapRead(bs.journalKey(), std::nullopt);
-        ASSERT_EQ(journal_entries.size(), 1u);
-        EXPECT_TRUE(local->exists(StoredObject(journal_entries.begin()->first)));
+        EXPECT_EQ(journal_entries.size(), BlobsetJournal::FIRST_BLOCK_SIZE + 1);
+        EXPECT_TRUE(journal_entries.contains(bs.manifestKey(part_uuid)));
+        EXPECT_EQ(std::ranges::count_if(journal_entries, [&](const auto & entry) { return local->exists(StoredObject(entry.first)); }), 1);
+    }
+
+    /// 2a. A write to the journal fails, before or after it is applied: no key of its block is ever returned, no object is
+    ///     written, and the next write records a new block.
+    for (const char * failpoint : {"scmt_object_storage_write_error", "scmt_object_storage_write_lost_reply"})
+    {
+        SCOPED_TRACE(failpoint);
+        const bool applied = std::string_view(failpoint) == "scmt_object_storage_write_lost_reply";
+        auto bs = Blobset::create(*getter(), root, registry, table_uuid, "insert", "local", "");
+        BlobsetJournal journal(bs, meta_store);
+        const UUID part_uuid = UUIDHelpers::generateV4();
+        DataPartStorageFromManifest storage("data", "part_2a", manifest_store, journal, part_uuid, faulty);
+        FailPointInjection::enableFailPoint(failpoint);
+        EXPECT_EQ(
+            scmt_test::errorCodeOf([&] { storage.writeFile("data.bin", DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, {}); }),
+            ErrorCodes::ABORTED);
+        const auto entries_of_failed_write = meta_store->mapRead(bs.journalKey(), std::nullopt);
+        EXPECT_EQ(entries_of_failed_write.size(), applied ? BlobsetJournal::FIRST_BLOCK_SIZE + 1 : 0);
+        EXPECT_EQ(std::ranges::count_if(entries_of_failed_write, [&](const auto & entry) { return local->exists(StoredObject(entry.first)); }), 0);
+
+        const String key = journal.allocateBlob();
+        EXPECT_FALSE(entries_of_failed_write.contains(key));
+        EXPECT_TRUE(meta_store->mapRead(bs.journalKey(), std::nullopt).contains(key));
     }
 
     /// 3. `scmt_insert_blob_write_fail_after_n` with N=2: 1st blob succeeds, 2nd fails, manifest never sealed.

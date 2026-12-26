@@ -236,6 +236,11 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
         }
         const auto & blobset = *created_blobset;
         const BlobsetJournal journal(blobset, storage.meta_store);
+        /// All of them are known now, so the first write to the journal records the keys of all manifests.
+        VectorWithMemoryTracking<UUID> part_uuids;
+        part_uuids.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i)
+            journal.expectManifest(part_uuids.emplace_back(UUIDHelpers::generateV4()));
 
         /// Pauseable point right after `M-INTENT` (P0.8 section 3.1: zombie writer abandoned by GC before commit).
         FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_after_intent);
@@ -265,7 +270,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             for (size_t i = begin; i < end; ++i)
             {
                 auto & current = pending[i];
-                const UUID part_uuid = UUIDHelpers::generateV4();
+                const UUID part_uuid = part_uuids[i - begin];
                 auto temp_part = writer.writeTempPartToStorage(
                     current.block, metadata_snapshot, context,
                     [&](const String & part_dir) -> MutableDataPartStoragePtr

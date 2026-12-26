@@ -149,6 +149,11 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
     }
     const auto & blobset = *created_blobset;
     const BlobsetJournal journal(blobset, storage.meta_store);
+    /// All of them are known now, so the first write to the journal records the keys of all manifests.
+    VectorWithMemoryTracking<UUID> part_uuids;
+    part_uuids.reserve(rows_by_partition.size());
+    for (size_t i = 0; i < rows_by_partition.size(); ++i)
+        journal.expectManifest(part_uuids.emplace_back(UUIDHelpers::generateV4()));
 
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -174,7 +179,7 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
             auto partition_id = getPartitionIdForPatch(block.partition);
             auto patch_part_index = buildPatchPartIndex(*block.block, version, patch_metadata);
 
-            const UUID part_uuid = UUIDHelpers::generateV4();
+            const UUID part_uuid = part_uuids[records.size()];
             auto temp_part = writer.writeTempPatchPartToStorage(
                 block, patch_metadata.metadata, std::move(partition_id), std::move(patch_part_index), context,
                 [&](const String & part_dir) -> MutableDataPartStoragePtr

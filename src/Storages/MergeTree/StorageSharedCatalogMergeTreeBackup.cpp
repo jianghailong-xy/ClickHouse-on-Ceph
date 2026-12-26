@@ -439,14 +439,17 @@ private:
     struct Batch
     {
         VectorWithMemoryTracking<PartToRestore> parts;
-        std::optional<SharedCatalog::Blobset> blobset;
+        /// Of the blobset of the batch, for all its parts.
+        std::optional<SharedCatalog::BlobsetJournal> journal;
+        /// The UUID of each new part.
+        VectorWithMemoryTracking<UUID> part_uuids;
         VectorWithMemoryTracking<SharedCatalog::CatalogPartRecord> records;
         size_t parts_left = 0;
         bool committed = false;
     };
 
-    SharedCatalog::Blobset getBlobset(Batch & batch);
-    SharedCatalog::CatalogPartRecord writePart(const PartToRestore & source, const SharedCatalog::Blobset & blobset) const;
+    SharedCatalog::BlobsetJournal getJournal(Batch & batch);
+    SharedCatalog::CatalogPartRecord writePart(const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid) const;
     void copyFiles(const String & part_path_in_backup, DataPartStorageFromManifest & storage_of_part) const;
     void referFiles(const SharedCatalog::CatalogPartRecord & source, DataPartStorageFromManifest & storage_of_part) const;
     void commitCompleteBatches();
@@ -543,6 +546,9 @@ StorageSharedCatalogMergeTree::RestoreSession::RestoreSession(
     {
         batch.records.resize(batch.parts.size());
         batch.parts_left = batch.parts.size();
+        batch.part_uuids.reserve(batch.parts.size());
+        for (size_t i = 0; i < batch.parts.size(); ++i)
+            batch.part_uuids.push_back(UUIDHelpers::generateV4());
     }
 
     MultiStepOperation::StartRequest request;
@@ -560,12 +566,12 @@ StorageSharedCatalogMergeTree::RestoreSession::~RestoreSession()
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::RestoreSession::~RestoreSession");
     for (auto & batch : batches)
     {
-        if (!batch.blobset || batch.committed)
+        if (!batch.journal || batch.committed)
             continue;
         try
         {
             /// Returns false if a commit that is not known to have applied did apply: then there is nothing to abandon.
-            SharedCatalog::InsertCommit::abandonOwn(makeZooKeeperGetter(), storage->catalog_node->root(), *batch.blobset, "the restore failed", max_retries, log);
+            SharedCatalog::InsertCommit::abandonOwn(makeZooKeeperGetter(), storage->catalog_node->root(), batch.journal->blobset(), "the restore failed", max_retries, log);
         }
         catch (...)
         {
@@ -576,13 +582,18 @@ StorageSharedCatalogMergeTree::RestoreSession::~RestoreSession()
     operation.reset();
 }
 
-SharedCatalog::Blobset StorageSharedCatalogMergeTree::RestoreSession::getBlobset(Batch & batch)
+SharedCatalog::BlobsetJournal StorageSharedCatalogMergeTree::RestoreSession::getJournal(Batch & batch)
 {
     using namespace SharedCatalog;
     std::lock_guard lock(mutex);
-    if (!batch.blobset)
-        batch.blobset.emplace(storage->createBlobsetOfOperation("restore", query_context, max_retries));
-    return *batch.blobset;
+    if (!batch.journal)
+    {
+        batch.journal.emplace(storage->createBlobsetOfOperation("restore", query_context, max_retries), storage->meta_store);
+        /// The first write to the journal records the keys of all manifests.
+        for (const auto & part_uuid : batch.part_uuids)
+            batch.journal->expectManifest(part_uuid);
+    }
+    return *batch.journal;
 }
 
 void StorageSharedCatalogMergeTree::RestoreSession::checkNotCancelled() const
@@ -652,12 +663,11 @@ void StorageSharedCatalogMergeTree::RestoreSession::referFiles(
                 source.part_uuid, in_place_backup->id, referenced);
 }
 
-SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::writePart(const PartToRestore & source, const SharedCatalog::Blobset & blobset) const
+SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::writePart(
+    const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid) const
 {
     using namespace SharedCatalog;
-    const UUID part_uuid = UUIDHelpers::generateV4();
     const String part_dir = fmt::format("tmp_restore_{}_{}", source.name, part_uuid);
-    const BlobsetJournal journal(blobset, storage->meta_store);
     DataPartStorageFromManifest part_storage(
         storage->getRelativeDataPath(), part_dir, storage->manifest_store, journal, part_uuid, storage->object_storage,
         /*fail_blob_write_after_n_=*/ 1,
@@ -707,14 +717,14 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
             ErrnoException::throwWithErrno(
                 ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR, ENOSPC, "Injected failure to write a file of part {} restored from backup", source.name);
         });
-        part = storage->loadWrittenPart(source.info, part_uuid, part_dir, blobset.manifestKey(part_uuid), *metadata_snapshot);
+        part = storage->loadWrittenPart(source.info, part_uuid, part_dir, journal.manifestKey(part_uuid), *metadata_snapshot);
     }
     catch (...)
     {
         rethrow_with_refusal();
     }
 
-    CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, blobset, *metadata_snapshot, basis.layout_version);
+    CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, journal.blobset(), *metadata_snapshot, basis.layout_version);
     if (source.source)
         record.bucket = source.source->bucket;
     if (reset_level)
@@ -737,7 +747,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::restorePart(size_t index)
     SharedCatalog::CatalogPartRecord record;
     try
     {
-        record = writePart(source, getBlobset(batch));
+        record = writePart(source, getJournal(batch), batch.part_uuids[part_index]);
     }
     catch (Exception & e)
     {
@@ -792,7 +802,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
     AttachCommitRequest request{
         .root = node.root(),
         .paths = *storage->catalog_paths,
-        .blobset = *batch.blobset,
+        .blobset = batch.journal->blobset(),
         .owner_node = node.registry().nodeId(),
         .owner_incarnation = node.registry().incarnation(),
         .basis = basis,
@@ -810,7 +820,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
     AttachCommit commit(std::move(request), *operation, index + 1, makeZooKeeperGetter(), catalog_tailer, max_retries);
     const auto result = commit.run();
     batch.committed = true;
-    batch.blobset.reset();
+    batch.journal.reset();
     FailPointInjection::pauseFailPoint(FailPoints::scmt_op_after_final_commit);
 
     if (index + 1 == batches.size())
