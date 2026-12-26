@@ -52,7 +52,9 @@ def summarize_insert_tsv(path):
         fs_cnt = statistics.median([float(x["file_sync_mean"]) for x in items])
         fs_p50 = median_spread([float(x["file_sync_p50_ms"]) for x in items])
         fs_p99 = median_spread([float(x["file_sync_p99_ms"]) for x in items])
-        rows.append((key, len(items), qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99))
+        # Absent from the results of `P1.27`, and 0 for a binary without the profile event.
+        journal = statistics.median([float(x.get("journal_writes_mean") or 0) for x in items])
+        rows.append((key, len(items), qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99, journal))
     return rows
 
 
@@ -127,18 +129,20 @@ def main():
             print(f"| {idx} | `{qname}` | {n} | {med:.2f} | {lo:.2f}–{hi:.2f} |")
         print()
 
-    ins = os.path.join(rdir, "insert_concurrency.tsv")
-    if os.path.exists(ins):
-        print("## Insert commit latency under concurrency\n")
-        print("| Nodes | Engine | `async_insert` | Clients | Reps | QPS median (min–max) | p50 ms | p99 ms | FileSync count | FileSync p50 ms |")
-        print("|---:|---|---:|---:|---:|---|---:|---:|---:|---:|")
-        for (nodes, eng, async_ins, conc), n, qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99 in summarize_insert_tsv(ins):
+    for name, title in (("insert_concurrency.tsv", "two columns"), ("insert_wide_concurrency.tsv", "101 columns, wide parts")):
+        ins = os.path.join(rdir, name)
+        if not os.path.exists(ins):
+            continue
+        print(f"## Insert commit latency under concurrency ({title})\n")
+        print("| Nodes | Engine | `async_insert` | Clients | Reps | QPS median (min–max) | p50 ms | p99 ms | FileSync count | FileSync p50 ms | Journal writes |")
+        print("|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|")
+        for (nodes, eng, async_ins, conc), n, qps, p50, p95, p99, mx, fs_cnt, fs_p50, fs_p99, journal in summarize_insert_tsv(ins):
             print(
                 f"| {nodes} | `{eng}` | {async_ins} | {conc} | {n} | "
                 f"{qps[0]:.1f} ({qps[1]:.1f}–{qps[2]:.1f}) | "
                 f"{p50[0]:.2f} ({p50[1]:.2f}–{p50[2]:.2f}) | "
                 f"{p99[0]:.2f} ({p99[1]:.2f}–{p99[2]:.2f}) | "
-                f"{fs_cnt:.1f} | {fs_p50[0]:.2f} |"
+                f"{fs_cnt:.1f} | {fs_p50[0]:.2f} | {journal:.1f} |"
             )
         print()
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # P1.27: Hot-path benchmarks for SharedCatalogMergeTree:
 #   1. perf.py execution of tests/performance/scmt_*.xml
-#   2. Insert commit latency under concurrency (1-node and 3-node, async_insert=0)
+#   2. Insert commit latency under concurrency (1-node and 3-node, async_insert=0), also with a wide part of 101 columns (1-node)
 #   3. GC throughput (removed parts, blobsets, objects)
 #   4. Orphan-scan throughput (scan + recheck/delete, plus >= 100,000-object scan)
 set -euo pipefail
@@ -16,6 +16,8 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 REPS=${REPS:-3}
 PERF_RUNS=${PERF_RUNS:-7}
+# The clients of the insert phases.
+INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
 
 mkdir -p "$WORK" "$OUT"
 
@@ -228,14 +230,21 @@ run_perf_xmls()
     cleanup
 }
 
+# `$1`: `narrow` (two columns, a compact part) or `wide` (101 columns, a wide part); `$2`: the numbers of nodes.
 run_insert_bench()
 {
-    echo "=== Running Insert Commit Latency Under Concurrency ==="
+    local shape=$1 node_counts=$2
+    echo "=== Running Insert Commit Latency Under Concurrency ($shape parts) ==="
     wait_for_quiet_host
-    local out_tsv="$OUT/insert_concurrency.tsv"
-    printf "nodes\tengine\tasync_insert\tconcurrency\trep\tloadavg_1m\tqps\trows_per_sec\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tkeeper_tx_mean\tkeeper_multi_mean\tfile_sync_mean\tfile_sync_p50_ms\tfile_sync_p99_ms\tfailed\n" > "$out_tsv"
+    local out_tsv="$OUT/insert_concurrency.tsv" columns="k UInt64, v UInt64" part_settings=""
+    if [[ "$shape" == "wide" ]]; then
+        out_tsv="$OUT/insert_wide_concurrency.tsv"
+        columns="k UInt64, v UInt64$(for i in $(seq 1 99); do echo -n ", c$i UInt64 DEFAULT k + $i"; done)"
+        part_settings="min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_level_for_wide_part = 0"
+    fi
+    printf "nodes\tengine\tasync_insert\tconcurrency\trep\tloadavg_1m\tqps\trows_per_sec\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tkeeper_tx_mean\tkeeper_multi_mean\tfile_sync_mean\tfile_sync_p50_ms\tfile_sync_p99_ms\tfailed\tjournal_writes_mean\tjournal_keys_mean\n" > "$out_tsv"
 
-    for nodes in 1 3; do
+    for nodes in $node_counts; do
         start_cluster "$nodes"
         local ports_args="--port 19001"
         if [[ "$nodes" == "3" ]]; then
@@ -243,7 +252,7 @@ run_insert_bench()
         fi
         for engine in "SharedCatalogMergeTree" "ReplicatedMergeTree"; do
             for async in 0; do
-                for conc in 1 4 16 32; do
+                for conc in $INSERT_CONCURRENCY; do
                     local iters=200
                     if [[ "$conc" -ge 16 ]]; then
                         iters=400
@@ -254,23 +263,23 @@ run_insert_bench()
                             "$CH" client --port $((19000 + i)) -q "DROP TABLE IF EXISTS bench_ins SYNC" >/dev/null
                         done
                         if [[ "$engine" == "SharedCatalogMergeTree" ]]; then
-                            "$CH" client --port 19001 -q "CREATE TABLE bench_ins (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'"
+                            "$CH" client --port 19001 -q "CREATE TABLE bench_ins ($columns) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'${part_settings:+, $part_settings}"
                             if [[ "$nodes" == "3" ]]; then
                                 local uuid
                                 uuid=$("$CH" client --port 19001 -q "SELECT uuid FROM system.tables WHERE database='default' AND name='bench_ins'")
                                 for i in 2 3; do
-                                    "$CH" client --port $((19000 + i)) -q "CREATE TABLE bench_ins UUID '$uuid' (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'"
+                                    "$CH" client --port $((19000 + i)) -q "CREATE TABLE bench_ins UUID '$uuid' ($columns) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_shared_disk', merges_executor = 'local'${part_settings:+, $part_settings}"
                                 done
                             fi
                         else
                             for i in $(seq 1 "$nodes"); do
-                                "$CH" client --port $((19000 + i)) -q "CREATE TABLE bench_ins (k UInt64, v UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/bench_ins_${nodes}_${async}_${conc}_${rep}', 'r${i}') ORDER BY k"
+                                "$CH" client --port $((19000 + i)) -q "CREATE TABLE bench_ins ($columns) ENGINE = ReplicatedMergeTree('/clickhouse/tables/bench_ins_${nodes}_${async}_${conc}_${rep}', 'r${i}') ORDER BY k${part_settings:+ SETTINGS $part_settings}"
                             done
                         fi
 
                         "$PYTHON" -c "
 for i in range($iters):
-    print(f'INSERT INTO bench_ins VALUES ({i}, {i * 7})')
+    print(f'INSERT INTO bench_ins (k, v) VALUES ({i}, {i * 7})')
 " > "$WORK/queries.sql"
 
                         local load1m prefix t0 t1 dur_s
@@ -316,7 +325,9 @@ for i in range($iters):
                                 round(avgIf(ProfileEvents['FileSync'], type = 'QueryFinish'), 2),
                                 round(quantileExactIf(0.5)(ProfileEvents['FileSyncElapsedMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
                                 round(quantileExactIf(0.99)(ProfileEvents['FileSyncElapsedMicroseconds'], type = 'QueryFinish') / 1000.0, 3),
-                                countIf(type != 'QueryFinish')
+                                countIf(type != 'QueryFinish'),
+                                round(avgIf(ProfileEvents['SharedCatalogJournalWrites'], type = 'QueryFinish'), 2),
+                                round(avgIf(ProfileEvents['SharedCatalogJournalKeys'], type = 'QueryFinish'), 2)
                             FROM $remote_expr
                             WHERE query_id LIKE '${prefix}%' AND type != 'QueryStart'
                         " >> "$out_tsv"
@@ -588,18 +599,20 @@ for d in range(100):
 case "${1:-all}" in
     env) record_env ;;
     perf) run_perf_xmls ;;
-    insert) run_insert_bench ;;
+    insert) run_insert_bench narrow "1 3" ;;
+    insert_wide) run_insert_bench wide "1" ;;
     gc) run_gc_bench ;;
     orphan) run_orphan_bench ;;
     all)
         record_env
         run_perf_xmls
-        run_insert_bench
+        run_insert_bench narrow "1 3"
+        run_insert_bench wide "1"
         run_gc_bench
         run_orphan_bench
         ;;
     *)
-        echo "Usage: $0 {all|env|perf|insert|gc|orphan}" >&2
+        echo "Usage: $0 {all|env|perf|insert|insert_wide|gc|orphan}" >&2
         exit 2
         ;;
 esac
