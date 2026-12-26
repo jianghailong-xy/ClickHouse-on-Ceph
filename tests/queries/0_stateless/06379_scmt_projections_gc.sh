@@ -43,12 +43,14 @@ function q()
 
 # A wide part, so that a mutation reuses files. No `_block_number` column: the first mutation would write it, and the later
 # parts would refer to the blobset of that mutation for it.
+# No sparse columns: with random settings the number of defaults is an estimate, and `k` has one, so that two merges of the same
+# rows can write different numbers of files.
 $CLICKHOUSE_CLIENT -q "
     DROP TABLE IF EXISTS scmt_pgc SYNC;
     CREATE TABLE scmt_pgc (k UInt64, a UInt64, v UInt64, PROJECTION by_v (SELECT v, k ORDER BY v))
     ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS ${disk_definition}, merges_executor = 'local', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
-        enable_block_number_column = 0, enable_block_offset_column = 0, max_bytes_to_merge_at_max_space_in_pool = 1,
+        enable_block_number_column = 0, enable_block_offset_column = 0, ratio_of_defaults_for_sparse_serialization = 1, max_bytes_to_merge_at_max_space_in_pool = 1,
         deduplicate_merge_projection_mode = 'rebuild';
 " || exit 1
 
