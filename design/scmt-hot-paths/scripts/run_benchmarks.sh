@@ -91,6 +91,7 @@ write_node_config()
     local idx=$1 tcp_port=$2 http_port=$3 interserver_port=$4 keeper_port=$5 dir="$WORK/node$1"
     local orphan_grace_ms=${6:-3600000}
     local orphan_scan_interval_ms=${7:-86400000}
+    local gc_interval_ms=${8:-0}
     mkdir -p "$WORK/shared_insert_blobs" "$WORK/gc_blobs" "$WORK/orph_blobs"
     mkdir -p "$dir/etc/config.d" "$dir/data" "$dir/tmp" "$dir/log" "$dir/user_files" "$dir/format_schemas" "$dir/caches" "$dir/blobs" "$dir/custom_local_disks"
     sed "s|/var/lib/clickhouse/|$dir/data/|g" "$REPO/programs/server/config.xml" > "$dir/etc/config.xml"
@@ -169,7 +170,7 @@ write_node_config()
     <shared_catalog>
         <reader_position_update_interval_ms>100</reader_position_update_interval_ms>
         <gc>
-            <interval_ms>$GC_INTERVAL_MS</interval_ms>
+            <interval_ms>$gc_interval_ms</interval_ms>
             <drop_delay_sec>0</drop_delay_sec>
             <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
             <collection_threads>$GC_THREADS</collection_threads>
@@ -211,14 +212,14 @@ EOF
 
 start_cluster()
 {
-    local nodes=$1 orphan_grace=${2:-3600000} orphan_scan_interval=${3:-86400000}
+    local nodes=$1 orphan_grace=${2:-3600000} orphan_scan_interval=${3:-86400000} gc_interval_ms=${4:-0}
     cleanup
     rm -rf "$WORK"/node* "$WORK/shared_insert_blobs" "$WORK/gc_blobs" "$WORK/orph_blobs"
     for i in $(seq 1 "$nodes"); do
         local tcp=$((19000 + i))
         local http=$((18123 + i))
         local inter=$((19009 + i))
-        write_node_config "$i" "$tcp" "$http" "$inter" 19181 "$orphan_grace" "$orphan_scan_interval"
+        write_node_config "$i" "$tcp" "$http" "$inter" 19181 "$orphan_grace" "$orphan_scan_interval" "$gc_interval_ms"
         "$CH" server --config-file "$WORK/node$i/etc/config.xml" -- --listen_host=127.0.0.1 > "$WORK/node$i/log/stdout.log" 2>&1 &
         PIDS+=($!)
         wait_for_port "$tcp" "${PIDS[-1]}"
@@ -462,6 +463,7 @@ run_gc_bench()
             echo "Sustained GC needs a nonzero interval and more than two full per-table rounds" >&2
             exit 1
         fi
+        start_cluster 1 3600000 86400000 "$GC_INTERVAL_MS"
         "$CH" client --port 19001 -q "DROP TABLE IF EXISTS bench_gc SYNC"
         drain_gc
         "$CH" client --port 19001 -q "CREATE TABLE bench_gc (p UInt16, k UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1"
