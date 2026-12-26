@@ -47,11 +47,11 @@ struct GarbageCollectorSettings
     /// Attempts per write whose outcome is unknown (protocol section 3.7).
     size_t max_retries = 10;
     /// Keeper operations per `multi` of the removals in batches (`M-LOG-DELETE`, the subtree of a purged table).
-    size_t remove_batch = 16;
+    size_t remove_batch = 100;
     /// Objects per delete request.
     size_t object_delete_batch = 100;
     /// Independent part collections and blobset deletions in flight. Every worker uses the round's `GC-FENCE`.
-    size_t collection_threads = 64;
+    size_t collection_threads = 16;
     /// Parts collected in one pass over a table, including a table purge. A backlog continues in the next round.
     size_t max_parts_per_table = 10'000;
     /// A snapshot of a table is published once its log has this many entries after the previous one (design section 5.8).

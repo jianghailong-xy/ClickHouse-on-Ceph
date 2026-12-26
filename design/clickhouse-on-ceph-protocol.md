@@ -1094,7 +1094,7 @@ reading `r < H` protects no reader (none reads a state before `H`), and it would
 the last group of a table that gets no further commit, such as a `TRUNCATE` of an idle table: `H` never exceeds GC's
 applied position, which is then `r` itself.
 
-Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi` (default 16), many batches in parallel:
+Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi` (default 100), many batches in parallel:
 
 1. `GC-FENCE`.
 2. For each part `u` in the batch: if `T/parts/<u>` exists, `remove T/parts/<u> v0` (a part covered by a range drop), or
@@ -1113,7 +1113,7 @@ re-read and retry. A part is counted as collected only after every one of its bl
 
 Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
 
-**Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 64), each with
+**Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 16), each with
 its own Keeper session. These sessions belong to the round, are shared by its three phases, and close when the round ends,
 including on resignation and shutdown; global-pool threads own none of them. Collection has three phases:
 `M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE` and the object, journal and commit-record removals and
