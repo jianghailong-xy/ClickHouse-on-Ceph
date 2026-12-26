@@ -1,0 +1,18 @@
+-- the number of writes to the journal
+a small part: few writes to the journal, not recorded: 0
+50 parts of one insert: few writes to the journal, not recorded: 0
+a wide part with 101 columns: few writes to the journal, not recorded: 0
+20	0	250
+MergeParts	1
+MutatePart	1
+-- an insert fails, or its process is killed, after the write to the journal and before the write of the object
+Injected failure before blob write
+objects in the storage: 0
+killed: 1 write to the journal, objects in the storage: 0
+-- GC deletes the attempts and the dropped parts, whose journals name objects that do not exist
+blobsets: 1, objects of the killed insert: 0
+objects of other blobsets: 0
+-- the orphan scan finds nothing to delete and nothing that it cannot attribute
+latched=0	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+latched=0	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+49	1225
