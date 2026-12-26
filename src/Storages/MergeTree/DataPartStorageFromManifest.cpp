@@ -413,6 +413,10 @@ UInt64 DataPartStorageFromManifest::calculateTotalSizeOnDisk() const
         total += ref.size;
     for (const auto & [name, contents] : small_files)
         total += contents.size();
+    /// As on a disk, where the projections are subdirectories of the part.
+    for (const auto & [projection_name, projection_file_map] : projection_files)
+        for (const auto & [name, ref] : projection_file_map)
+            total += ref.size;
     return total;
 }
 
@@ -514,7 +518,9 @@ void DataPartStorageFromManifest::setRelativePath(const std::string &)
 
 std::string DataPartStorageFromManifest::getDiskName() const
 {
-    return object_storage->getName();
+    /// The object storage of a disk with a cache knows the name of its own layer, which is the name of the disk, as the name of
+    /// the cache.
+    return object_storage->supportsCache() ? object_storage->getCacheName() : object_storage->getDiskName();
 }
 
 std::string DataPartStorageFromManifest::getDiskType() const

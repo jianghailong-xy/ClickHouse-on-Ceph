@@ -1033,6 +1033,8 @@ TEST(ScmtFaultInjection, PrepareReadPreservesCachingSettingsAndFaults)
     cached_read_settings.filesystem_cache_settings.read_if_exists_otherwise_bypass = false;
 
     DataPartStorageFromManifest reader("data", "part_pr", manifest_store, manifest_key, faulty);
+    /// A disk with a cache has the name of its cache layer.
+    EXPECT_EQ(reader.getDiskName(), cache_name);
     EXPECT_EQ(cache->getUsedCacheSize(), 0u);
     {
         ReadPipeline pipeline;
