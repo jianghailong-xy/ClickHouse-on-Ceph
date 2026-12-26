@@ -82,6 +82,7 @@ record_env()
         lscpu | grep -E "Model name|CPU\(s\):|Thread|Core|Socket"
         free -m
         "$CH" --version
+        echo "binary_git_hash=$("$CH" local -q "SELECT value FROM system.build_options WHERE name = 'GIT_HASH'")"
     } > "$OUT/env.txt"
 }
 
