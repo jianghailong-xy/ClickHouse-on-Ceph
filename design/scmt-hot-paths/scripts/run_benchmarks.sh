@@ -156,6 +156,8 @@ write_node_config()
     </storage_configuration>
     <filesystem_isolation>disabled</filesystem_isolation>
     <max_server_memory_usage>0</max_server_memory_usage>
+    <global_profiler_real_time_period_ns>$GC_PROFILE_PERIOD_NS</global_profiler_real_time_period_ns>
+    <global_profiler_cpu_time_period_ns>0</global_profiler_cpu_time_period_ns>
     <mark_cache_size>536870912</mark_cache_size>
     <merge_tree>
         <old_parts_lifetime>0</old_parts_lifetime>
@@ -513,13 +515,13 @@ run_gc_bench()
         "$CH" client --port 19001 -q "SYSTEM FLUSH LOGS"
         "$CH" client --port 19001 --allow_introspection_functions 1 -q "
         WITH (SELECT count() FROM system.trace_log WHERE trace_type = 'Real'
-              AND query_id IN (SELECT query_id FROM system.query_log WHERE query = 'SYSTEM SCMT GC')) AS total_samples
+              AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)) AS total_samples
         SELECT total_samples, count() AS samples,
             round(100.0 * samples / greatest(1, total_samples), 2) AS pct,
             arrayStringConcat(arrayMap(x -> demangle(addressToSymbol(x)), arraySlice(trace, 1, 16)), ' <- ') AS stack
         FROM system.trace_log
         WHERE trace_type = 'Real'
-          AND query_id IN (SELECT query_id FROM system.query_log WHERE query = 'SYSTEM SCMT GC')
+          AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)
         GROUP BY total_samples, stack
         ORDER BY samples DESC
         LIMIT 30
