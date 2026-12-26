@@ -1,11 +1,13 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/WatchFallback.h>
 
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,7 +51,8 @@ class CatalogLeaderElection
 {
 public:
     /// `candidates_dir` is `R/leaders/gc` or `T/leaders/scheduler`; it must exist.
-    CatalogLeaderElection(String candidates_dir_, NodeOwner owner_, LoggerPtr log_);
+    CatalogLeaderElection(
+        String candidates_dir_, NodeOwner owner_, LoggerPtr log_, UInt64 watch_fallback_ms = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
     ~CatalogLeaderElection();
 
     CatalogLeaderElection(const CatalogLeaderElection &) = delete;
@@ -59,6 +62,17 @@ public:
     /// changed or the candidate vanished), lists the candidates and returns whether the own candidate is the lowest.
     /// When it is not, arms an `exists` watch on its predecessor that calls the wake callback when it changes.
     bool refresh(ZooKeeperWithFaultInjection & zk);
+
+    /// As `refresh`, but without a request while the result of the last complete refresh still holds: in the same session, the
+    /// `exists` watches on the own candidate and on the predecessor did not fire. A leader stays leader while its candidate
+    /// exists (protocol section 11.2), and only the end of the predecessor can make another candidate the leader. Both nodes
+    /// are checked once per `watch_fallback_ms`, in case a watch was lost. A result that no longer holds is no danger, as for
+    /// any leader: `fence` names the own candidate, and every `multi` in the role fails without it. The caller calls
+    /// `invalidate` after such a failure.
+    bool refreshIfChanged(ZooKeeperWithFaultInjection & zk);
+
+    /// The next `refreshIfChanged` does a complete refresh.
+    void invalidate();
 
     /// The path of the own candidate, if there is one.
     std::optional<String> candidatePath() const;
@@ -75,7 +89,7 @@ public:
     /// Forgets the candidate without removing it (its session is gone or going).
     void reset();
 
-    /// The callback of the predecessor watch. Must not block; it may run on the Keeper thread.
+    /// The callback of the watches (`refresh`: on the predecessor; `refreshIfChanged`: on the own candidate too). Must not block; it may run on the Keeper thread.
     void setWakeCallback(std::function<void()> callback);
 
     /// The sequence number of a candidate name, or nullopt for a name that is not `candidate-<digits>`.
@@ -86,8 +100,13 @@ private:
     {
         std::mutex mutex;
         std::function<void()> callback;
+        /// A watch fired, or none is set yet.
+        std::atomic<bool> changed{true};
     };
 
+    bool refreshImpl(ZooKeeperWithFaultInjection & zk, bool watch_own_candidate);
+    /// Whether the result of the last refresh holds, see `refreshIfChanged`.
+    bool isSettled(ZooKeeperWithFaultInjection & zk);
     bool isCurrentSession(const zkutil::ZooKeeperPtr & keeper) const;
     String createCandidate(ZooKeeperWithFaultInjection & zk);
     /// Finds the candidates of this owner among the children; removes all but `keep` (if set) or all but the lowest.
@@ -101,8 +120,14 @@ private:
     std::optional<String> candidate;
     std::weak_ptr<zkutil::ZooKeeper> candidate_session;
     bool leader = false;
+    /// The last refresh found out who leads, with watches on the own candidate and on `predecessor_path` (empty for the leader).
+    bool settled = false;
+    String predecessor_path;
+    WatchFallbackTimer watch_fallback;
 
     std::shared_ptr<WakeHook> wake_hook;
+    /// One object for all watches: setting a watch again on the same node does not add a callback.
+    Coordination::WatchCallbackPtr watch_callback;
 };
 
 }

@@ -15,6 +15,8 @@
          after 30 s, so that a merge which outlives these times shows that its lease and its sources are kept. -->
     <shared_catalog>
         <reader_position_update_interval_ms>1000</reader_position_update_interval_ms>
+        <!-- `test_lost_watches` waits for the check of a node that lost its watches. -->
+        <watch_fallback_interval_ms>5000</watch_fallback_interval_ms>
         <gc>
             <interval_ms>1000</interval_ms>
             <blobset_owner_timeout_ms>30000</blobset_owner_timeout_ms>

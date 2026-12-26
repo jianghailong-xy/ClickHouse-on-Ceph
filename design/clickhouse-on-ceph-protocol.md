@@ -1032,7 +1032,8 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
    root, named by configuration, not by `cluster_id`: a replaced Keeper with a new `cluster_id` must find the old state
    and fail the check. The round does nothing with the tables and the blobsets of a meta store that it could not check. The
    round then raises `R/gc_generation` all the same, so a later round of this leader compares such a meta store with the
-   generation before the first of these rounds.
+   generation before the first of these rounds. The checks of a table that GC has applied before start with one multi-read for
+   many tables: if `T/dropped` does not exist and `T/log` has the last entry that GC applied, the table passes.
 2. If a check fails: `M-GC-LATCH` with the reason; no deletion until an operator decides. The round also ends if `M-GC-LATCH`
    itself fails: a round that went on would raise `R/gc_generation` and hide the finding from the next one.
 3. `M-GC-GENERATION`, then `raiseMonotonic(gc_state, g + 1)` in the meta store. If the meta store already holds a
@@ -1040,6 +1041,12 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
 5. The writes of sections 8.6–8.9, 9.6, 9.7 (for abandoned backups), 10.1, 10.2, 10.5, 11.4, 11.6 (including
    `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`.
+
+A background round leaves out step 5 for a table without changes: the last pass of the same leader left `gc_horizon` at the
+position it applied, no removed part, and the log truncated up to the latest snapshot; and the multi-read of step 1 found no further
+log entry, no child of `T/ops` and no `T/dropped`. Then the pass would write nothing. Leaving a table out deletes nothing and
+moves neither `gc_horizon` nor `truncated_below`, so it can only delay a collection. A round still checks every table in step 1. After
+20 to 60 such rounds, after a change of the leader, and in every round of `SYSTEM SCMT GC` the table gets the complete pass.
 
 `M-GC-LATCH`:
 
@@ -1713,7 +1720,8 @@ No write. Every node watches `T/snapshot` and reads it after every re-establishm
 `applied + 1 < truncated_below`, it stops serving the table, loads the snapshot, and registers again
 (`M-READER-REGISTER`). By I-T1 this happens only to a node whose reader node disappeared (design §5.4). Every node
 also watches `T/dropped` (an `exists` watch while it is absent, a data watch once it exists) and reads it on every
-event of the `T/snapshot` watch. A node that finds `T/dropped` in state `purging`, or `T/snapshot` or `T/log`
+event of the `T/snapshot` watch. Against a lost watch, a node compares the `Stat` of `T/snapshot` and `T/dropped` with what it
+read last, together with the existence of the next log entry and of `T/log`, once per `watch_fallback_interval_ms` (60 s). A node that finds `T/dropped` in state `purging`, or `T/snapshot` or `T/log`
 missing, stops serving the table: it is being purged (section 11.4).
 
 ## 11. Supporting writes
@@ -1771,6 +1779,11 @@ is not expired, and no new leader is elected before that, so leader terms never 
 candidate by its path: another candidate of the same process, one of its new session or one that a late candidate
 create of a closed session left (K11), must not count (the model's mutants `mut_gc_fence_by_owner` and
 `mut_sched_fence_by_owner`). To resign, the leader removes its candidate.
+
+The background rounds of the scheduler do not repeat the election while nothing changed: the candidate also sets an `exists` watch on
+its own node, and keeps the result until one of the two watches fires, the session changes, a `multi` of the role fails, or
+the check against lost watches (section 10.6) finds that one of the two nodes is gone. An outdated result is the case of the paused
+leader above: its `multi`s fail on the check of its candidate.
 
 The P1 interim merge path (design §8.1) commits with `M-MERGE` and `M-PART-DROP` including `SCHED-FENCE`, as every
 `multi` in a leader role (their operation 0): a session blip of the scheduler leader aborts its in-flight interim
@@ -1990,6 +2003,10 @@ current `merge_worker` scheduler leader's candidate):
 3. `create-seq T/merges/queue/assignment- {...}`, possibly several.
 
 On failure: 2, `ZBADVERSION`: another planner assigned after the listing. Nothing is assigned; list the queue and plan again.
+
+A listing that found the queue empty holds for later rounds while the version `y` is the same, because only `M-ASSIGN` adds children.
+The scheduler and the workers therefore do not list an empty queue again until the children watch of `T/merges/queue` fires, the
+session changes, or the check against lost watches finds another version. Operation 2 catches an outdated listing.
 
 If overlapping sources are assigned twice nevertheless (a repeated `M-ASSIGN` after an unknown outcome), `MergeScheduler` cancels
 the later unclaimed duplicate (`M-CANCEL`), and `M-MERGE`'s `remove T/parts/<uuid> v0` ensures at most one commits.

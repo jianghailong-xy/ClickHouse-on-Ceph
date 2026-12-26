@@ -44,6 +44,12 @@ namespace DB::SharedCatalog
 ///         <self_cleanup_interval_ms>60000</self_cleanup_interval_ms>
 ///     </shared_catalog>
 ///
+/// How often a table without work checks that it did not lose a Keeper watch (`WatchFallback.h`; default 60000). A table
+/// without work sends nothing else to Keeper, so the interval sets the requests of idle tables (design section 6):
+///     <shared_catalog>
+///         <watch_fallback_interval_ms>60000</watch_fallback_interval_ms>
+///     </shared_catalog>
+///
 /// The GC leader (work item `P1.15`, design section 5.16): a node with `gc_leader_eligible` (default: true in a server,
 /// false in `clickhouse-local`) is a candidate under `R/leaders/gc`, and the leader runs a GC round every
 /// `gc.interval_ms`, or when `SYSTEM SCMT GC` asks for one:
@@ -117,6 +123,9 @@ public:
     /// attempts of an owner whose heartbeat is older, and the merge scheduler reassigns its claims (work item `P2.3`).
     Int64 ownerTimeoutMs() const { return owner_timeout_ms; }
 
+    /// `shared_catalog.watch_fallback_interval_ms`.
+    UInt64 watchFallbackIntervalMs() const { return watch_fallback_interval_ms; }
+
     /// The node's reader registry (work item `P1.12`): one thread that writes the reader positions of every table on
     /// the node and runs the upkeep of their registrations. Tables add their registration at startup.
     ReaderRegistry & readerRegistry() const { return *reader_registry; }
@@ -155,7 +164,8 @@ private:
         bool gc_leader_eligible,
         bool scheduler_eligible_,
         GarbageCollectorSettings gc_settings,
-        UInt64 self_cleanup_interval_ms_);
+        UInt64 self_cleanup_interval_ms_,
+        UInt64 watch_fallback_interval_ms_);
 
     void heartbeat();
     void runBackgroundGarbageCollection();
@@ -171,6 +181,7 @@ private:
     const bool scheduler_eligible;
     const bool merge_worker;
     const Int64 owner_timeout_ms;
+    const UInt64 watch_fallback_interval_ms;
     NodeRegistry node_registry;
     LoggerPtr log;
     std::atomic<bool> zombie{false};

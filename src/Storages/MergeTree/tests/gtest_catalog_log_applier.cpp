@@ -831,6 +831,88 @@ TEST(CatalogLogTailer, LostWatchRecoveryViaFailPointAndWatchDrop)
     }
 }
 
+/// An applier at the tip of a log without new entries sends one multi-read per fallback interval, and nothing else. The
+/// multi-read finds a change of each watched node whose watch was lost.
+TEST(CatalogLogTailer, FallbackCheckOfAnIdleApplier)
+{
+    constexpr UInt64 interval_ms = 20;
+    const auto start = [interval_ms](SharedKeeperHarness & harness)
+    {
+        harness.bootstrapTable();
+        auto [zk, control] = harness.newSession();
+        auto tailer = std::make_unique<CatalogLogTailer>(
+            harness.table_paths, [session = zk]() { return session; }, CatalogState{}, /*retry_backoff_ms_=*/ 5,
+            CatalogLogTailer::StatusCallback{}, interval_ms);
+        return std::pair(std::move(tailer), control);
+    };
+    const auto wait_for_checks = [](const SpySessionControl & control, size_t checks)
+    {
+        const auto count = [&]
+        {
+            std::lock_guard lock(control.mutex);
+            return control.multi_requests;
+        };
+        const size_t before = count();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (count() < before + checks && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return count() >= before + checks;
+    };
+
+    /// Nothing changes: only the checks.
+    {
+        SharedKeeperHarness harness;
+        auto [tailer, control] = start(harness);
+        tailer->start();
+        ASSERT_EQ(tailer->waitForPosition(0, 5000), CatalogWaitResult::Reached);
+        ASSERT_TRUE(wait_for_checks(*control, 1));
+        size_t other_requests = 0;
+        {
+            std::lock_guard lock(control->mutex);
+            other_requests = control->requests - control->multi_requests;
+        }
+        ASSERT_TRUE(wait_for_checks(*control, 5));
+        tailer->stop();
+        std::lock_guard lock(control->mutex);
+        EXPECT_EQ(control->requests - control->multi_requests, other_requests);
+    }
+
+    /// Without watches: a new entry, a truncation, and a drop.
+    {
+        SharedKeeperHarness harness;
+        auto [tailer, control] = start(harness);
+        control->setDropWatches(true);
+        tailer->start();
+        ASSERT_EQ(tailer->waitForPosition(0, 5000), CatalogWaitResult::Reached);
+        ASSERT_TRUE(wait_for_checks(*control, 2));
+        harness.commitGroup(makeHeader(CatalogLogGroupType::AddParts, "idle_c1"), VectorWithMemoryTracking<CatalogPartRecord>{makePart("idle_1", "1")});
+        ASSERT_EQ(tailer->waitForPosition(2, 5000), CatalogWaitResult::Reached);
+
+        ASSERT_TRUE(wait_for_checks(*control, 2));
+        CatalogSnapshotPointer pointer;
+        pointer.position = 6;
+        pointer.root = "snapshots/t/6/root";
+        pointer.truncated_below = 6;
+        harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+        EXPECT_TRUE(tailer->waitForStatus(CatalogTailerStatus::Truncated, 5000));
+        tailer->stop();
+    }
+    {
+        SharedKeeperHarness harness;
+        auto [tailer, control] = start(harness);
+        control->setDropWatches(true);
+        tailer->start();
+        ASSERT_EQ(tailer->waitForPosition(0, 5000), CatalogWaitResult::Reached);
+        ASSERT_TRUE(wait_for_checks(*control, 2));
+        CatalogDroppedRecord dropped;
+        dropped.state = CatalogTableDropState::Purging;
+        dropped.entry = "query-0000000001";
+        harness.writer_zk->create(harness.table_paths.dropped(), dropped.serialize(), zkutil::CreateMode::Persistent);
+        EXPECT_TRUE(tailer->waitForStatus(CatalogTailerStatus::Purging, 5000));
+        tailer->stop();
+    }
+}
+
 TEST(CatalogLogTailer, SessionExpiryMidGroupViaFailPointAndInjectedKeeperExpiry)
 {
     struct FailPointGuard

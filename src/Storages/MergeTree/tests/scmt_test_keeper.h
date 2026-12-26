@@ -79,6 +79,28 @@ struct SpySessionControl
     VectorWithMemoryTracking<String> get_watched_paths;
     VectorWithMemoryTracking<String> list_paths;
     Coordination::IKeeper::WatchCallbacks registered_watches;
+    /// All requests of the session (a `multi` is one), and the `multi` requests among them.
+    size_t requests = 0;
+    size_t multi_requests = 0;
+
+    void recordRequest(bool is_multi = false)
+    {
+        std::lock_guard lock(mutex);
+        ++requests;
+        multi_requests += is_multi;
+    }
+
+    size_t requestCount() const
+    {
+        std::lock_guard lock(mutex);
+        return requests;
+    }
+
+    void setDropWatches(bool value)
+    {
+        std::lock_guard lock(mutex);
+        drop_watches = value;
+    }
 
     /// Waits until the session has set an `exists` watch on `path`.
     bool waitForExistsWatch(const String & path, std::chrono::milliseconds timeout)
@@ -252,6 +274,7 @@ public:
         const Coordination::ACLs & acls,
         Coordination::CreateCallback callback) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::CreateResponse resp;
@@ -264,6 +287,7 @@ public:
 
     void remove(const String & path, int32_t version, Coordination::RemoveCallback callback) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::RemoveResponse resp;
@@ -276,6 +300,7 @@ public:
 
     void removeRecursive(const String & path, uint32_t limit, Coordination::RemoveRecursiveCallback callback) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::RemoveRecursiveResponse resp;
@@ -288,6 +313,7 @@ public:
 
     void listRecursive(const String & path, uint32_t limit, Coordination::ListRecursiveCallback callback) override
     {
+        control->recordRequest();
         {
             std::lock_guard lock(control->mutex);
             control->list_paths.push_back(path);
@@ -301,6 +327,7 @@ public:
         Coordination::ListWithOptionsCallback callback,
         Coordination::WatchCallbackPtrOrEventPtr watch) override
     {
+        control->recordRequest();
         {
             std::lock_guard lock(control->mutex);
             control->list_paths.push_back(path);
@@ -314,6 +341,7 @@ public:
         Coordination::ExistsCallback callback,
         Coordination::WatchCallbackPtrOrEventPtr watch) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::ExistsResponse resp;
@@ -337,6 +365,7 @@ public:
         Coordination::GetCallback callback,
         Coordination::WatchCallbackPtrOrEventPtr watch) override
     {
+        control->recordRequest();
         if (isExpired() || control->shouldExpirePath(path))
         {
             Coordination::GetResponse resp;
@@ -363,6 +392,7 @@ public:
 
     void set(const String & path, const String & data, int32_t version, Coordination::SetCallback callback) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::SetResponse resp;
@@ -406,21 +436,32 @@ public:
         bool with_stat,
         bool with_data) override
     {
+        control->recordRequest();
         {
             std::lock_guard lock(control->mutex);
             control->list_paths.push_back(path);
         }
-        control->recordWatch(watch);
-        backend->list(path, list_request_type, std::move(callback), std::move(watch), with_stat, with_data);
+        if (isExpired())
+        {
+            Coordination::ListResponse resp;
+            resp.error = Coordination::Error::ZSESSIONEXPIRED;
+            callback(resp);
+            return;
+        }
+        auto forwarded_watch = control->shouldDropWatches() ? Coordination::WatchCallbackPtrOrEventPtr{} : watch;
+        control->recordWatch(forwarded_watch);
+        backend->list(path, list_request_type, std::move(callback), std::move(forwarded_watch), with_stat, with_data);
     }
 
     void check(const String & path, int32_t version, Coordination::CheckCallback callback) override
     {
+        control->recordRequest();
         backend->check(path, version, std::move(callback));
     }
 
     void sync(const String & path, Coordination::SyncCallback callback) override
     {
+        control->recordRequest();
         if (isExpired())
         {
             Coordination::SyncResponse resp;
@@ -443,6 +484,7 @@ public:
 
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
+        control->recordRequest(/*is_multi=*/ true);
         if (isExpired())
         {
             Coordination::MultiResponse resp;

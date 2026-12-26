@@ -3,11 +3,13 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/WatchFallback.h>
 
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <base/types.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -96,20 +98,32 @@ public:
     static Int64 readKeeperClock(ZooKeeperWithFaultInjection & zk, const String & root);
 };
 
-/// Wakes a worker that does not lead the scheduler when the queue changes (an `M-ASSIGN`, `M-REASSIGN` or `M-RELEASE`
-/// of another node), so that it claims new assignments at once instead of after the backoff of an idle background task.
-/// A one-shot children watch on `T/merges/queue`, armed again before every listing of the queue (so that no change after
-/// the listing is missed); arming it repeatedly registers one callback, because the watch callback is always the same
-/// object. Only a wake-up: what the worker claims is decided by
-/// reading the queue.
+/// The watch of a node on `T/merges/queue`, with two uses:
+///  - it wakes a worker that does not lead the scheduler when the queue changes (an `M-ASSIGN` of another node), so that it
+///    claims new assignments at once instead of after the backoff of an idle background task;
+///  - it remembers that the queue was empty (`listedEmpty`, `knownEmpty`): the rounds of a table without assignments do not
+///    list the queue again until the watch fires, the session changes, or the check against a lost watch (`WatchFallback.h`)
+///    finds that the version of the node moved.
+///
+/// A one-shot children watch, armed again before a listing of the queue (so that no change after the listing is missed);
+/// arming it repeatedly registers one callback, because the watch callback is always the same object. It decides nothing: a
+/// worker claims by a versioned `set`, and `M-ASSIGN` checks the version of the queue. Not thread-safe, except the callback.
 class MergeQueueWatch
 {
 public:
-    explicit MergeQueueWatch(std::function<void()> wake);
+    /// `wake` may be empty.
+    explicit MergeQueueWatch(std::function<void()> wake, UInt64 watch_fallback_ms = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
     ~MergeQueueWatch();
 
     /// Sets the watch on `T/merges/queue`; the caller lists the queue afterwards.
     void arm(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
+
+    /// The queue was empty when it was listed after the last `arm`.
+    void listedEmpty(const EmptyMergeQueue & queue) { empty_queue = queue; }
+    /// The empty listing, if the queue did not change since. Without a request, except for the check against a lost watch.
+    std::optional<EmptyMergeQueue> knownEmpty(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
+    /// The next round lists the queue.
+    void invalidate() { empty_queue.reset(); }
 
     /// After it returns, the wake function never runs again (a callback that runs meanwhile finishes first).
     void stop();
@@ -119,9 +133,13 @@ private:
     {
         std::mutex mutex;
         std::function<void()> wake;
+        std::atomic<bool> changed{true};
     };
     std::shared_ptr<Hook> hook;
     Coordination::WatchCallbackPtr callback;
+    std::weak_ptr<zkutil::ZooKeeper> armed_session;
+    std::optional<EmptyMergeQueue> empty_queue;
+    WatchFallbackTimer watch_fallback;
 };
 
 }

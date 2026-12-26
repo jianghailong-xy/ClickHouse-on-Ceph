@@ -168,21 +168,30 @@ CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
     Coordination::EventPtr watch = arm_watches ? wake_event : nullptr;
     fiu_do_on(FailPoints::scmt_catalog_tailer_drop_watch, { watch = nullptr; });
 
+    last_snapshot_node = {};
+    last_dropped_node = {};
+
     String snapshot_data;
-    if (!zk.tryGet(paths.snapshot(), snapshot_data, nullptr, watch))
+    Coordination::Stat snapshot_stat;
+    if (!zk.tryGet(paths.snapshot(), snapshot_data, &snapshot_stat, watch))
     {
         transitionStatus(CatalogTailerStatus::Purging);
         return CatalogTailerStatus::Purging;
     }
 
+    last_snapshot_node = {.exists = true, .czxid = snapshot_stat.czxid, .version = snapshot_stat.version};
     CatalogSnapshotPointer snapshot = CatalogSnapshotPointer::parse(snapshot_data);
 
     std::optional<CatalogDroppedRecord> dropped_record;
     if (zk.exists(paths.dropped(), nullptr, watch))
     {
         String dropped_data;
-        if (zk.tryGet(paths.dropped(), dropped_data, nullptr, watch))
+        Coordination::Stat dropped_stat;
+        if (zk.tryGet(paths.dropped(), dropped_data, &dropped_stat, watch))
+        {
+            last_dropped_node = {.exists = true, .czxid = dropped_stat.czxid, .version = dropped_stat.version};
             dropped_record = CatalogDroppedRecord::parse(dropped_data);
+        }
     }
 
     {
@@ -214,6 +223,9 @@ CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
 
 CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 {
+    if (arm_watches)
+        watched_nodes.reset();
+
     UInt64 next_seq = 0;
     {
         std::lock_guard lock(state_mutex);
@@ -266,7 +278,10 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 
                 /// Re-check `T/snapshot`, `T/dropped`, and `T/log` after observing the missing entry on the same
                 /// session so a concurrent truncation or purge is detected immediately (protocol sections 2 K9, 10.6).
-                return checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                const auto tip_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+                if (arm_watches && tip_status == CatalogTailerStatus::Running)
+                    watched_nodes = WatchedNodes{.next_seq = next_seq, .snapshot = last_snapshot_node, .dropped = last_dropped_node};
+                return tip_status;
             }
 
             CatalogLogHeader header = CatalogLogHeader::parse(header_data);
@@ -384,11 +399,7 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
     }
     catch (const Coordination::Exception & e)
     {
-        if (Coordination::isHardwareError(e.code))
-        {
-            active_zk.reset();
-            need_session_recheck = true;
-        }
+        forgetSession(e);
         throw;
     }
     catch (const Exception & e)
@@ -397,6 +408,61 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
             transitionStatus(CatalogTailerStatus::FailedClosed, e.code(), e.message());
         throw;
     }
+}
+
+void CatalogLogTailer::forgetSession(const Coordination::Exception & e)
+{
+    if (Coordination::isHardwareError(e.code))
+    {
+        active_zk.reset();
+        need_session_recheck = true;
+    }
+}
+
+bool CatalogLogTailer::watchedNodesUnchanged()
+{
+    /// The last step did not finish, or the session is gone (which fires the watches, but may not have yet).
+    if (!watched_nodes || !active_zk || active_zk->expired())
+        return false;
+    {
+        /// Another thread applied the entry that this thread waits for, and the watch on it did not fire.
+        std::lock_guard lock(state_mutex);
+        if (tailer_status != CatalogTailerStatus::Running || state.nextExpectedSequence() != watched_nodes->next_seq)
+            return false;
+    }
+
+    /// `T/log` has no watch: it is only removed after `T/dropped` changed.
+    const std::vector<String> node_paths{paths.logEntry(watched_nodes->next_seq), paths.snapshot(), paths.dropped(), paths.log()};
+    std::vector<NodeState> nodes;
+    auto responses = active_zk->exists(node_paths);
+    for (size_t i = 0; i < node_paths.size(); ++i)
+    {
+        const auto & response = responses[i];
+        if (response.error == Coordination::Error::ZOK)
+            nodes.push_back({.exists = true, .czxid = response.stat.czxid, .version = response.stat.version});
+        else if (response.error == Coordination::Error::ZNONODE)
+            nodes.emplace_back();
+        else
+            throw zkutil::KeeperException::fromPath(response.error, node_paths[i]);
+    }
+    return !nodes[0].exists && nodes[1] == watched_nodes->snapshot && nodes[2] == watched_nodes->dropped && nodes[3].exists;
+}
+
+CatalogTailerStatus CatalogLogTailer::fallbackStep()
+{
+    try
+    {
+        if (watchedNodesUnchanged())
+            return CatalogTailerStatus::Running;
+    }
+    catch (const Coordination::Exception & e)
+    {
+        forgetSession(e);
+        throw;
+    }
+    if (watched_nodes)
+        LOG_DEBUG(log, "The catalog `{}` changed and no watch fired in time, reading it again", paths.root);
+    return stepImpl(/*arm_watches=*/true);
 }
 
 CatalogTailerStatus CatalogLogTailer::pollOnce()
@@ -466,6 +532,8 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
 void CatalogLogTailer::workerLoop()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogLogTailer");
+    /// Whether something woke the thread, or the last step failed. Otherwise only the time of the fallback check passed.
+    bool woken = true;
     while (!stop_requested.load(std::memory_order_relaxed))
     {
         CatalogTailerStatus cur_status = CatalogTailerStatus::Running;
@@ -481,7 +549,7 @@ void CatalogLogTailer::workerLoop()
             std::lock_guard io_lock(io_mutex);
             try
             {
-                cur_status = stepImpl(/*arm_watches=*/true);
+                cur_status = woken ? stepImpl(/*arm_watches=*/true) : fallbackStep();
             }
             catch (const Coordination::Exception & e)
             {
@@ -519,15 +587,21 @@ void CatalogLogTailer::workerLoop()
         {
             if (retry_backoff_ms > 0)
                 wake_event->tryWait(static_cast<long>(retry_backoff_ms));
+            woken = true;
             continue;
         }
 
         /// Wait on the armed `exists` watch (`T/log/entry-<next_seq>`), `T/snapshot` watch, `T/dropped` watch,
         /// `resetFromState`, `notify`, session expiry, `stop`, or bounded lost-watch fallback if configured.
         if (watch_fallback_poll_ms > 0)
-            wake_event->tryWait(static_cast<long>(watch_fallback_poll_ms));
+        {
+            woken = wake_event->tryWait(static_cast<long>(jitteredWatchFallbackMs(watch_fallback_poll_ms)));
+        }
         else
+        {
             wake_event->wait();
+            woken = true;
+        }
     }
     state_cv.notify_all();
 }
