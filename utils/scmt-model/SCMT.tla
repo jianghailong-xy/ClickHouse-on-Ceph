@@ -408,7 +408,8 @@ InsOps(T, c, a, b, parts, l) ==
        \o MapCat(SeqOf(qs), LAMBDA q :
               << Op("cine", <<"dq", T, q>>, 0, [st |-> ""], "dedup") >>
               \o MapCat(SeqOf(hashes(q)), LAMBDA h :
-                     << Op("create", <<"dh", T, q, h>>, 0, [st |-> ""], "dedup") >>))
+                     << Op("create", <<"dh", T, q, h>>, 0,
+                           IF "rec" \in On THEN [st |-> "", b |-> b] ELSE [st |-> ""], "dedup") >>))
        \o (IF "NO_LAYOUT_CHECK" \in Bugs THEN <<>> ELSE LayoutCheck(T, l))
        \o MapCat(recs, LAMBDA r : AddPart(r, {b}))
        \o Group(T, [HD EXCEPT !.type = "ADD_PARTS", !.cid = c], recs)
@@ -719,11 +720,16 @@ Term(h, r, k) == [h EXCEPT !.top[r] = Max({@, k}), !.ovl = @ \/ k < h.top[r]]
 (*          the client wrote objects as a zombie (ZombieWrite)             *)
 (*   rs     part 3: the client's process was restarted during a request,   *)
 (*          which the user then retried (adversary 6)                      *)
+(*   rb     part 3, "rec": the blobsets whose commit records (8.11) the    *)
+(*          client writes before it acknowledges                           *)
+(*   dr     part 3, "rec", history: the rows of other requests that the    *)
+(*          client reports as deduplicated                                 *)
 (***************************************************************************)
-Phases == {"init", "planned", "dbcheck", "wait", "resolve", "decide", "retry", "dedup", "abandon", "clear", "claimed", "done"}
+Phases == {"init", "planned", "dbcheck", "wait", "resolve", "decide", "retry", "dedup", "abandon", "clear", "claimed", "record", "confirm", "done"}
 CInit == [ph |-> "init", rk |-> "none", rq |-> 0, att |-> 0, tries |-> 0,
           ops |-> <<>>, gi |-> 0, bs |-> <<>>, unk |-> FALSE, out |-> "none", nxt |-> "none",
-          prm |-> [x |-> 0], fl |-> {}, li |-> FALSE, zw |-> FALSE, rs |-> FALSE]
+          prm |-> [x |-> 0], fl |-> {}, li |-> FALSE, zw |-> FALSE, rs |-> FALSE,
+          rb |-> {}, dr |-> {}]
 \* A new request of client c keeps its request numbers and attempt numbers
 \* (a restarted process starts its retry with new UUIDs).
 C0(c) == [CInit EXCEPT !.rq = cl[c].rq, !.att = cl[c].att + 1, !.rs = cl[c].rs]
@@ -753,6 +759,17 @@ SetC(c, C2) == /\ Post(c, C2, net)
                /\ UNCHANGED <<log, st, zk, lost>>
 
 Done(C, o) == [C EXCEPT !.ph = "done", !.out = o]
+
+\* Commit records (8.11; "rec"): a request that a user waits for, and that adds
+\* data, is acknowledged only after the record of its blobset is in the meta
+\* store.  C is the client at the point where it would report outcome C.out.
+RecOn == "rec" \in On
+Ack(c, C) ==
+    LET own == IF C.out = "applied" THEN {C.bs} ELSE {}
+        B   == C.rb \cup own
+    IN IF RecOn /\ W[c].t \in {"insert", "update"} /\ C.ph = "done" /\ C.out \in {"applied", "dedup"} /\ B # {}
+       THEN [C EXCEPT !.ph = "record", !.rb = B]
+       ELSE C
 
 \* Reaction to a failure of the guard once no lost copy can apply (3.5).
 GuardReact(c, C) ==
@@ -800,12 +817,12 @@ Applied(c, C) ==
     IF W[c].t = "tmove" /\ "MOVE_SOURCE_FIRST" \in Bugs /\ \E i \in 1..Len(C.ops) : C.ops[i].o = "remove"
     THEN [C EXCEPT !.ph = "retry", !.unk = FALSE, !.rk = "none"]
     ELSE IF IsDrop(c, C) /\ C.bs # <<>> THEN [C EXCEPT !.ph = "abandon", !.nxt = "applied", !.unk = FALSE]
-    ELSE [C EXCEPT !.ph = IF NeedsClear(c) THEN "clear" ELSE "done", !.out = "applied",
-                   !.unk = FALSE, !.rk = "none"]
-AfterAbandon(C) ==
+    ELSE Ack(c, [C EXCEPT !.ph = IF NeedsClear(c) THEN "clear" ELSE "done", !.out = "applied",
+                          !.unk = FALSE, !.rk = "none"])
+AfterAbandon(c, C) ==
     IF C.nxt = "retry" THEN [C EXCEPT !.ph = "retry", !.unk = FALSE, !.rk = "none"]
-    ELSE [C EXCEPT !.ph = "done", !.out = IF C.nxt = "none" THEN "notApplied" ELSE C.nxt,
-                   !.unk = FALSE, !.rk = "none"]
+    ELSE Ack(c, [C EXCEPT !.ph = "done", !.out = IF C.nxt = "none" THEN "notApplied" ELSE C.nxt,
+                          !.unk = FALSE, !.rk = "none"])
 
 \* Steps 3 and 4 of 3.6, after sync: the guard changed, or (part 3) a
 \* re-issue failed on SCHED-FENCE, which precedes the guard.  A blobset that no
@@ -823,20 +840,20 @@ Decide(c, C) ==
         step4 == IF InLog(c) THEN Applied(c, C) ELSE GuardReact(c, [C EXCEPT !.unk = FALSE])
         C2 == [C EXCEPT !.fl = @ \cup {"gone"}]
         has(m, f, x) == m \in DOMAIN zk /\ zk[m].d[f] = x
-    IN CASE IsDrop(c, C) -> IF C.rk = "abandon" THEN AfterAbandon(C) ELSE step4
+    IN CASE IsDrop(c, C) -> IF C.rk = "abandon" THEN AfterAbandon(c, C) ELSE step4
          [] W[c].t = "boot" -> IF has(<<"cid">>, "id", c) THEN Applied(c, C) ELSE Done(C, "noop")
          [] W[c].t = "create" -> IF has(<<"T", T>>, "by", c) THEN Applied(c, C) ELSE Done(C, "noop")
          [] W[c].t = "rebalance" -> IF <<"bmap", T>> \in DOMAIN zk /\ c \in zk[<<"bmap", T>>].d.hist
                                     THEN Applied(c, C) ELSE Done(C, "notApplied")
          [] UsesBlobset(c) /\ n \in DOMAIN zk ->
               (CASE zk[n].d.st \in {"committed", "deleting"} -> Applied(c, C)
-                 [] zk[n].d.st = "abandoned" -> AfterAbandon(C)
+                 [] zk[n].d.st = "abandoned" -> AfterAbandon(c, C)
                  \* 3.6, step 2: the re-issue failed on SCHED-FENCE, so no copy
                  \* can apply any more; an unchanged blobset means not applied,
                  \* and the owner abandons it (as for any definitive failure).
                  [] zk[n].d.st = "writing" /\ "sfence" \in C.fl -> [C EXCEPT !.ph = "abandon", !.nxt = "notApplied"]
                  [] OTHER -> Done(C, "violation"))
-         [] UsesBlobset(c) -> IF InLog(c) THEN Applied(c, C2) ELSE AfterAbandon(C2)
+         [] UsesBlobset(c) -> IF InLog(c) THEN Applied(c, C2) ELSE AfterAbandon(c, C2)
          [] OTHER -> step4
 
 \* Part 3: the response to M-CLAIM (11.5).  ZBADVERSION or ZNONODE on the
@@ -854,7 +871,7 @@ ReactClaim(c, C, res) ==
 React(c, C, res) ==
     IF C.rk = "claim" THEN ReactClaim(c, C, res)
     ELSE IF C.rk = "abandon"
-    THEN IF res.ok THEN AfterAbandon(C)
+    THEN IF res.ok THEN AfterAbandon(c, C)
          ELSE IF res.lb = "guard" THEN [C EXCEPT !.ph = "decide"]   \* a lost commit applied in between
          ELSE Done(C, "violation")                                \* ZNOTEMPTY on refs
     ELSE IF res.ok THEN Applied(c, C)
@@ -1383,8 +1400,21 @@ FilterParts(ps, EX) ==
 
 Dedup(c) ==
     /\ cl[c].ph = "dedup"
-    /\ LET C    == cl[c]
-           T    == TB(c)
+    /\ LET T    == TB(c)
+           \* "rec": the deduplication nodes name the blobsets of the
+           \* duplicates.  One that is still committed needs its record
+           \* before this client reports the duplicate, because its own
+           \* committer may never have written it (mutant DEDUP_NO_RECORD).
+           \* The parts of a deleting or removed one were consumed before the
+           \* current or an earlier GC round began.
+           dups == IF ~RecOn THEN {}
+                   ELSE {n \in DOMAIN zk : n[1] = "dh" /\ n[2] = T
+                                           /\ \E i \in 1..Len(cl[c].prm.parts) : /\ cl[c].prm.parts[i].q = n[3]
+                                                                               /\ n[4] \in cl[c].prm.parts[i].subs}
+           C    == IF dups = {} THEN cl[c]
+                   ELSE [cl[c] EXCEPT !.rb = @ \cup (IF "DEDUP_NO_RECORD" \in Bugs THEN {}
+                                                    ELSE {b \in {zk[n].d.b : n \in dups} : BsSt(b) = "committed"}),
+                                      !.dr = @ \cup {<<n[4], zk[n].d.b[1]>> : n \in dups}]
            EX   == {<<n[3], n[4]>> : n \in {m \in DOMAIN zk : m[1] = "dh" /\ m[2] = T}}
            rest == FilterParts(C.prm.parts, EX)
            a2   == C.att + 1
@@ -1425,6 +1455,30 @@ DedupClear(c) ==
     /\ cl' = [cl EXCEPT ![c].ph = "done"]
     /\ UNCHANGED <<log, st, net, lost>>
 
+\* The commit record (8.11): putIfAbsent commits/<b> for every blobset
+\* of the acknowledgement, after the commit is known to have applied and
+\* before the acknowledgement.
+RecWrite(c) ==
+    /\ cl[c].ph = "record"
+    /\ ms' = [ms EXCEPT !.rec = @ \cup cl[c].rb]
+    /\ cl' = [cl EXCEPT ![c].ph = IF "RECORD_NO_CONFIRM" \in Bugs THEN "done" ELSE "confirm"]
+    /\ UNCHANGED <<log, st, zk, net, lost, gc, rd, op, objs, del, ldel, dead, sc, ks, hv, nd>>
+
+\* The confirmation (8.11): sync, then read the blobsets.  The commit is known
+\* to have applied, so any state but committed or deleting means that
+\* Keeper was restored in between, or that the blobset was removed: GC may
+\* have looked for the record before it was there, and the client reports an
+\* unknown outcome.  The implementation leaves the read out when less than
+\* a second passed since before the commit, in which Keeper cannot have been
+\* restored.  Mutant CONFIRM_ACCEPTS_MISSING: a blobset without a node is
+\* taken for one that was merged and collected.
+RecConfirm(c) ==
+    /\ cl[c].ph = "confirm"
+    /\ LET ok == {"committed", "deleting"} \cup (IF "CONFIRM_ACCEPTS_MISSING" \in Bugs THEN {"none"} ELSE {})
+       IN cl' = [cl EXCEPT ![c].ph = "done",
+                           ![c].out = IF \A b \in cl[c].rb : BsSt(b) \in ok THEN @ ELSE "unknown"]
+    /\ UNCHANGED <<log, st, zk, net, lost, gc, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
 -----------------------------------------------------------------------------
 (***************************************************************************)
 (* GC (protocol specification 8, 9.6, 9.7, 10, part 3: 8.5, 11.1, 11.4,    *)
@@ -1464,7 +1518,8 @@ TR0 == [ph |-> "idle", w |-> 0, S |-> 0, T |-> 0]
 OR0(n) == [ph |-> "idle", L |-> {}, C |-> {}, n |-> n]
 GC0 == [pos |-> [t \in Tables |-> 0], H |-> [t \in Tables |-> 0], hz |-> [t \in Tables |-> HZ0],
         tr |-> [t \in Tables |-> TR0], col |-> {}, orph |-> OR0(0), viol |-> {}, fl |-> {},
-        wg |-> 0, rd |-> "idle", nr |-> 0, pg |-> [t \in Tables |-> -1], pl |-> [t \in Tables |-> <<>>]]
+        wg |-> 0, rd |-> "idle", nr |-> 0, pg |-> [t \in Tables |-> -1], pl |-> [t \in Tables |-> <<>>],
+        bp |-> [t \in Tables |-> 0], ck |-> {}]
 GCRun(g) == GCOn /\ gc[g].viol = {} /\ (Elect => sc[g].ld) /\ (Rounds => gc[g].rd = "round")
 Viol(g, why) == [gc EXCEPT ![g].viol = @ \cup {why}]
 LR == log[RT]       \* the log passed to multis that append to no log (it only stamps czxid)
@@ -1490,7 +1545,7 @@ FenceFail(res) == ~res.ok /\ res.lb = "gcfence"
 \* A failed GC-FENCE ends the round: the process lost its leadership, a newer
 \* round bumped the generation, the latch is set, or Keeper was restored.
 Fenced(g) == [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
-                                         !.orph = OR0(@.n), !.fl = @ \cup {"fenced"}]]
+                                         !.orph = OR0(@.n), !.ck = {}, !.fl = @ \cup {"fenced"}]]
 \* A successful fenced write records the leader term it ran in (InvLeaderTerms).
 TermGC(g) == IF Elect THEN [Term(hv, "gc", sc[g].k) EXCEPT !.gcw = @ \cup {g}] ELSE hv
 
@@ -1536,6 +1591,10 @@ Collectable(g, t, u) ==
     /\ u \in DOMAIN st[t].rem /\ u \notin gc[g].col
     /\ st[t].rem[u].r <= gc[g].pos[t]
     /\ st[t].rem[u].r <= gc[g].H[t] \/ "COLLECT_IGNORES_HORIZON" \in Bugs
+    \* "rec": only parts removed before the round's M-GC-GENERATION (8.6), so
+    \* that a restore to a point before the removal is before the last bump of
+    \* the generation and the regression check finds it.
+    /\ RecOn /\ "COLLECT_SAME_ROUND" \notin Bugs => st[t].rem[u].r <= gc[g].bp[t]
 PurgeParts(t) == IF Purging(t) /\ ~HasLog(t) THEN DOMAIN st[t].act \cup DOMAIN st[t].det \cup DOMAIN st[t].rem ELSE {}
 \* Step 4 of M-TABLE-PURGE follows step 3: GC listed the operations of the
 \* table (PurgeOpsList) and each of them is abandoned or gone.
@@ -1590,10 +1649,12 @@ GCDelete(g, b) ==
 \* a restore of Keeper does not undo.  Only the orphan scan reads it.
 \* Mutant TOMBSTONE_AFTER_REMOVE: GC writes it after the removal and can
 \* stop in between.
+\* The commit record of the blobset goes with its objects (8.11).
 TombWrite(b) ==
-    IF "orphan" \notin On THEN UNCHANGED ms
-    ELSE \/ ms' = [ms EXCEPT !.tomb = @ \cup {b}]
-         \/ "TOMBSTONE_AFTER_REMOVE" \in Bugs /\ UNCHANGED ms
+    LET m == IF RecOn THEN [ms EXCEPT !.rec = @ \ {b}] ELSE ms IN
+    IF "orphan" \notin On THEN ms' = m
+    ELSE \/ ms' = [m EXCEPT !.tomb = @ \cup {b}]
+         \/ "TOMBSTONE_AFTER_REMOVE" \in Bugs /\ ms' = m
 
 \* The objects of a deleting or abandoned blobset (those listed in its
 \* journal, and any that a zombie wrote before) are deleted, then
@@ -1602,6 +1663,7 @@ TombWrite(b) ==
 \* fenced write, so a failed fence does not undo their deletion.
 GCDestroy(g, b) ==
     /\ GCRun(g) /\ BsSt(b) \in {"deleting", "abandoned"}
+    /\ RecOn /\ BsSt(b) = "abandoned" /\ "RECORD_NOT_CHECKED" \notin Bugs => b \in gc[g].ck
     /\ LET ab  == BsSt(b) = "abandoned"
            res == Multi(GCFence(g) \o << Op("remove", <<"bs", b>>, IF ab THEN 1 ELSE 2, "", "blobset") >>
                                    \o (IF ab THEN << Op("remove", <<"att", b>>, -1, "", "attempt") >> ELSE <<>>),
@@ -1640,6 +1702,22 @@ GCAbandon(g, b) ==
 CandOps(g) == IF Elect THEN CandCheck(g, "lead") ELSE <<>>
 LatchOps(g, why) == CandOps(g) \o << Op("create", <<"latch">>, 0, [why |-> why], "latch") >>
 
+\* Before GC deletes the first object of an abandoned blobset, it looks for
+\* the commit record (8.8; mutant RECORD_NOT_CHECKED: it does not).  An
+\* abandoned blobset never committed, unless Keeper was restored to a point
+\* before its commit: with a record, M-GC-LATCH, and nothing is deleted.  The
+\* check and the deletion are two steps.
+GCRecordCheck(g, b) ==
+    /\ RecOn /\ GCRun(g) /\ BsSt(b) = "abandoned" /\ b \notin gc[g].ck
+    /\ LET rl == Multi(LatchOps(g, "lost commit"), zk, LR)
+       IN IF b \in ms.rec
+          THEN /\ zk' = rl.zk
+               /\ gc' = [Fenced(g) EXCEPT ![g].fl = gc[g].fl \cup {"latched", "lostcommit"}]
+               /\ hv' = IF rl.ok THEN TermGC(g) ELSE hv
+          ELSE /\ gc' = [gc EXCEPT ![g].ck = @ \cup {b}]
+               /\ UNCHANGED <<zk, hv>>
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
+
 \* The orphan scan (8.9): list objects, sync, and look for the blobset node
 \* of each.  An object whose blobset has no node is an orphan only if the
 \* blobset has a tombstone: GC itself ended it.  Without one, Keeper forgot
@@ -1652,7 +1730,7 @@ LatchOps(g, why) == CandOps(g) \o << Op("create", <<"latch">>, 0, [why |-> why],
 \* Mutant ORPHAN_CHECK_BEFORE_LIST: the existence check is not ordered
 \* after the listing, as if the nodes were read before the objects were
 \* listed.
-Listed == NodeBs \cup objs
+Listed == NodeBs \cup objs \cup ms.rec
 
 GCOrphanList(g) ==
     /\ GCRun(g) /\ "orphan" \in On /\ gc[g].orph.ph = "idle" /\ gc[g].orph.n < Lim.scan
@@ -1684,10 +1762,11 @@ GCOrphanDelete(g, b) ==
                /\ del' = del \cup {b}
                /\ gc' = [gc EXCEPT ![g].orph = IF rest = {} THEN OR0(gc[g].orph.n) ELSE [@ EXCEPT !.C = rest],
                                    ![g].fl = @ \cup {"orphan"} \cup (IF ks.ph = "restored" THEN {"orphanrst"} ELSE {})]
+               /\ ms' = [ms EXCEPT !.rec = @ \ {b}]
                /\ hv' = TermGC(g)
           ELSE /\ gc' = IF FenceFail(res) THEN Fenced(g) ELSE Viol(g, "orphan")
-               /\ UNCHANGED <<objs, del, hv>>
-    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, ldel, dead, sc, ms, ks, nd>>
+               /\ UNCHANGED <<objs, del, ms, hv>>
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, ldel, dead, sc, ks, nd>>
 
 \* M-SNAPSHOT-PUBLISH (10.1): GC applies the log to its tip, writes and
 \* validates the snapshot objects (always loadable in the model), then
@@ -1884,14 +1963,15 @@ GCRoundStart(g) ==
                /\ UNCHANGED ms
           ELSE /\ zk' = clk.zk
                /\ ms' = [ms EXCEPT !.gen = gv + 1, !.cid = IF @ = "" THEN zk[<<"cid">>].d.id ELSE @]
-               /\ gc' = [gc EXCEPT ![g].nr = @ + 1, ![g].rd = "round", ![g].wg = wg]
+               /\ gc' = [gc EXCEPT ![g].nr = @ + 1, ![g].rd = "round", ![g].wg = wg,
+                                   ![g].bp = IF RecOn THEN [t \in Tables |-> Tip(t)] ELSE @]
                /\ hv' = TermGC(g)
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ks, nd>>
 
 GCRoundEnd(g) ==
     /\ Rounds /\ gc[g].rd = "round"
     /\ gc' = [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
-                                         !.orph = OR0(@.n)]]
+                                         !.orph = OR0(@.n), !.ck = {}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* M-NODE-REMOVE (11.1) by GC after a long absence (any time here, as owner
@@ -2008,7 +2088,7 @@ GCNext(g) ==
           \/ GCLogDelete(g, t) \/ PurgeRead(g, t) \/ PurgePoint(g, t) \/ PurgeLog(g, t) \/ PurgeOpsList(g, t)
           \/ PurgeRest(g, t)
           \/ \E u \in DOMAIN st[t].rem \cup PurgeParts(t) : GCCollect(g, t, u)
-    \/ \E b \in NodeBs : GCDelete(g, b) \/ GCDestroy(g, b) \/ GCAbandon(g, b)
+    \/ \E b \in NodeBs : GCDelete(g, b) \/ GCDestroy(g, b) \/ GCAbandon(g, b) \/ GCRecordCheck(g, b)
     \/ \E b \in gc[g].orph.C : GCOrphanDelete(g, b)
     \/ \E o \in Ops : \/ GCOpAbandon(g, o, "op") \/ GCOpAbandon(g, o, "rop") \/ GCOpAbandon(g, o, "cop")
                       \/ GCOpCleanup(g, o, "op") \/ GCOpCleanup(g, o, "rop") \/ GCOpCleanup(g, o, "cop")
@@ -3142,9 +3222,19 @@ ZombieWrite(c) ==
 (*   inr   a GC round was in progress at the restore                       *)
 (*   bir   a GC round was in progress at the backup (the restore point     *)
 (*         lies inside a round)                                            *)
+(*   car   "rec": the pairs <<row, blobset>> of the lost history: the      *)
+(*         blobsets that held a row at the restore, their objects not     *)
+(*         deleted (an update counts as the row <<"upd", client>>)         *)
 (***************************************************************************)
 KS0 == [ph |-> "none", zk |-> EmptyFcn, log |-> EmptyFcn, st |-> EmptyFcn, ldel |-> EmptyFcn, gen |-> 0,
-        new |-> {}, dec |-> {}, d0 |-> {}, inr |-> FALSE, bir |-> FALSE]
+        new |-> {}, dec |-> {}, d0 |-> {}, inr |-> FALSE, bir |-> FALSE, car |-> {}]
+\* <<row, blobset>>: the active parts, and the blobsets of the committed
+\* inserts, whose parts may be merged already.
+InsRows(c) == UNION {{<<h, c>> : h \in cl[c].prm.parts[i].subs} : i \in 1..Len(cl[c].prm.parts)}
+Carriers ==
+    UNION {UNION {{<<r, b>> : r \in DOMAIN st[t].act[u].rows \cup (IF st[t].act[u].patch THEN {<<"upd", u[1]>>} ELSE {}),
+                              b \in st[t].act[u].bss} : u \in DOMAIN st[t].act} : t \in Tables}
+    \cup UNION {{<<r, cl[c].bs>> : r \in InsRows(c)} : c \in {x \in Clients : W[x].t = "insert" /\ InLog(x)}}
 KBackup ==
     /\ "kbackup" \in On /\ ks.ph = "none"
     /\ ks' = [ks EXCEPT !.ph = "taken", !.zk = zk, !.log = log, !.st = st, !.ldel = ldel, !.gen = zk[<<"gen">>].d.g,
@@ -3177,6 +3267,7 @@ KRestore ==
                                                           /\ ks.zk[<<"bs", b>>].d.st = "committed")},
                               !.dec = {b \in NodeBs : BsSt(b) \in {"deleting", "abandoned"}},
                               !.d0 = del,
+                              !.car = IF RecOn THEN {x \in Carriers : x[2] \notin del} ELSE {},
                               !.inr = \E g \in GCs : gc[g].rd = "round"]
     /\ UNCHANGED <<lost, gc, rd, op, del, dead, sc, ms, hv, nd>>
 
@@ -3220,7 +3311,7 @@ TablesNodes ==
 
 HV0 == [top |-> [r \in {"gc"} \cup {SR(t) : t \in Tables} |-> -1], ovl |-> FALSE, gcw |-> {}, adone |-> {},
         dc |-> {}, lbad |-> {}, purged |-> {}]
-MS0 == [cid |-> "", gen |-> -1, snap |-> [t \in Tables |-> 0], tomb |-> {}]
+MS0 == [cid |-> "", gen |-> -1, snap |-> [t \in Tables |-> 0], tomb |-> {}, rec |-> {}]
 
 Init ==
     /\ log = [t \in Tables |-> IF t \in Fresh THEN <<>> ELSE << [HD EXCEPT !.type = "CREATE_TABLE", !.cid = "create"] >>]
@@ -3246,7 +3337,7 @@ Next ==
     \/ /\ \E c \in Clients : \/ Start(c) \/ MergeSend(c) \/ Resolve(c) \/ Retry(c) \/ Dedup(c) \/ AttachDbCheck(c)
                              \/ DedupClear(c) \/ ConnLoss(c) \/ WorkerCommit(c) \/ WorkerRelease(c)
        /\ UNCHANGED p2vars /\ UNCHANGED p3vars
-    \/ \E c \in Clients : LostIntent(c) \/ SelfClean(c) \/ ZombieWrite(c)
+    \/ \E c \in Clients : LostIntent(c) \/ SelfClean(c) \/ ZombieWrite(c) \/ RecWrite(c) \/ RecConfirm(c)
     \/ \E k \in DOMAIN net : Deliver(k)
     \/ \E g \in GCs : GCNext(g)
     \/ \E x \in Readers : RdNext(x)
@@ -3588,6 +3679,26 @@ InvLeaderTerms == ~hv.ovl
 \* and that data is recoverable from the object storage).
 InvRestoreSafe == ks.ph = "restored" => (del \ ks.d0) \cap ks.new = {}
 
+\* "rec" (8.11): no deletion after a Keeper restore loses acknowledged data: a
+\* row that a user was told is written, or is there already, is still in the
+\* object storage: in a blobset that held it at the restore, or in a part of
+\* the restored catalog.  This is weaker than InvRestoreSafe, which also
+\* covers commits that were never acknowledged: those have no record.
+AckedRows(c) ==
+    IF cl[c].ph # "done" THEN {}
+    ELSE (IF cl[c].out = "applied" /\ W[c].t = "insert" THEN InsRows(c) ELSE {})
+         \cup (IF cl[c].out = "applied" /\ W[c].t = "update" THEN {<<"upd", c>>} ELSE {})
+         \cup (IF cl[c].out \in {"applied", "dedup"} THEN cl[c].dr ELSE {})
+InvAckedKept ==
+    ks.ph = "restored" =>
+        \A c \in Clients : \A r \in AckedRows(c) :
+            LET B == {x[2] : x \in {y \in ks.car : y[1] = r}}
+            IN \/ B = {} \/ ~(B \subseteq del)
+               \/ \E x \in Carriers : x[1] = r /\ x[2] \notin del
+
+\* GC finds a commit record on an abandoned blobset only after a restore.
+InvLostCommitOnlyAfterRestore == ks.ph # "restored" => \A g \in GCs : "lostcommit" \notin gc[g].fl
+
 \* The orphan scan reports a lost blobset only after a Keeper restore: in
 \* every other history, a blobset without a node has a tombstone (8.9).
 InvLostOnlyAfterRestore == ks.ph # "restored" => \A g \in GCs : "lostbs" \notin gc[g].fl
@@ -3803,6 +3914,8 @@ WitRestoreLatched == ~(ks.ph = "restored" /\ <<"latch">> \in DOMAIN zk /\ \E g \
 WitLostBlobset == \A g \in GCs : "lostbs" \notin gc[g].fl
 \* The orphan scan deleted the objects of a zombie after a Keeper restore.
 WitOrphanAfterRestore == \A g \in GCs : "orphanrst" \notin gc[g].fl
+WitLostCommitLatched == \A g \in GCs : "lostcommit" \notin gc[g].fl
+WitAckAfterRestore == ~(ks.ph = "restored" /\ \E c \in Clients : cl[c].ph = "confirm" /\ cl[c].rb \cap ks.new # {})
 WitRestoreInRound == ~(ks.ph = "restored" /\ ks.inr)
 WitBackupInRound == ~(ks.ph = "restored" /\ ks.bir)
 \* A table was purged completely; a blobset it shared with another table

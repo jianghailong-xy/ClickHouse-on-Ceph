@@ -82,6 +82,9 @@ RESTORE = [i for i in ALL if i not in RESTORE_EXCLUDED]
 # With "zombie", a committer can learn from the lost history that GC abandoned its blobset, and then read it as writing
 # in the restored Keeper: it reports a violation to its user (an exception), and writes nothing.
 RESTORE_ZOMBIE = [i for i in RESTORE if i != "InvNoViolation"]
+# With commit records ("rec"), a commit that nobody was told about can be lost by a restore to a point where its blobset was
+# writing: InvAckedKept states what is kept, the acknowledged data.
+RESTORE_RECORD = ["InvAckedKept"] + [i for i in RESTORE_ZOMBIE if i != "InvRestoreSafe"] + ["InvLostCommitOnlyAfterRestore"]
 
 # name: dict(parts, clients, bugs, lost, retries, maxlog, expect, invariants, about, readers, ops, on, lim)
 # expect: "pass" (no violation), or the name of the invariant TLC must report as violated.
@@ -441,11 +444,38 @@ cfg("restore_b_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "node, before and after the restore; no blobset that the lost history committed was writing at the restore point",
     lost=0, on=["gc", "zombie", "rounds", "orphan", "snap", "kbackup", "kB", "kNoOpen"], lim=dict(gr=2, scan=1),
     invariants=RESTORE_ZOMBIE)
+RECORD_ON = ["gc", "zombie", "rounds", "snap", "kbackup", "kB", "rec"]
 cfg("restore_b_open", ["q1"], {"i1": INS("q1", "a")},
-    "open item of protocol specification 14: a blobset was writing at the restore point, after the last "
-    "M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, GC declares its "
-    "owner dead, abandons it, and deletes its objects", lost=0,
-    on=["gc", "zombie", "rounds", "snap", "kbackup", "kB"], lim=dict(gr=2), invariants=RESTORE_ZOMBIE, expect="InvRestoreSafe")
+    "a blobset was writing at the restore point, after the last M-GC-GENERATION, and the lost history committed it: it is "
+    "writing again in the restored Keeper, and GC declares its owner dead and abandons it; the commit record (8.11) keeps the "
+    "objects of an acknowledged commit, whether it was acknowledged before or after the restore, and the orphan scan, which also "
+    "lists the records, keeps them too", lost=0,
+    on=RECORD_ON + ["orphan"], lim=dict(gr=2, scan=1), invariants=RESTORE_RECORD)
+cfg("restore_b_open_orphan", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the same with a second insert, which can commit before the backup, in the lost history, or after the restore, and the one "
+    "round that was in progress at the restore", lost=0,
+    on=RECORD_ON + ["orphan"], lim=dict(gr=1, scan=1), invariants=RESTORE_RECORD)
+cfg("restore_b_open_dedup", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "a", "b")},
+    "the same with an insert that is deduplicated, in whole or in part, against another one whose committer may never have "
+    "written its record: it writes the record itself before it reports the duplicate", lost=0,
+    on=RECORD_ON, lim=dict(gr=2), invariants=RESTORE_RECORD)
+cfg("restore_b_open_merge", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
+    "the same with a merge, which writes no record: its blobset can be abandoned after the restore, and then its sources are in "
+    "the restored catalog with their objects, because a round collects only what was removed before it began", lost=0,
+    on=RECORD_ON, lim=dict(gr=1), invariants=[i for i in RESTORE_RECORD if i != "InvNoDeleteReadable"])
+# Not part of the rows' safety, and older than the commit records: the round keeps its horizon in memory.
+cfg("restore_b_stale_horizon", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
+    "open item of protocol specification 14: a round in progress goes on in the restored Keeper with the horizon that it "
+    "advanced before the restore, and deletes the sources of a merge above the restored gc_horizon: the rows are in the merged "
+    "part, but a reader that is pinned below the merge gets the retryable exception of a missing blob", lost=0,
+    on=RECORD_ON, lim=dict(gr=1), invariants=["InvNoDeleteReadable"], expect="InvNoDeleteReadable")
+cfg("restore_b_open_update", ["q1"], {"i1": INS("q1", "a"), "u1": UPD("q1")},
+    "the same with a lightweight update, which commits a patch part", lost=0,
+    on=RECORD_ON, lim=dict(gr=2), invariants=RESTORE_RECORD)
+cfg("commit_record", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "a", "b")},
+    "commit records without a restore: lost responses, owners declared dead, zombie writers, and the orphan scan; GC never "
+    "finds a record on an abandoned blobset", on=["gc", "zombie", "rounds", "orphan", "rec"], lim=dict(gr=1, scan=1),
+    invariants=ALL + ["InvLostCommitOnlyAfterRestore"])
 cfg("restore_quiet", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "Keeper restored from a backup taken after the last M-GC-GENERATION, at a point that the snapshot check "
     "detects: no round in progress, a snapshot beyond the restore point in the meta store, no request in progress",
@@ -627,6 +657,19 @@ mutant3("mut_orphan_no_tombstone_idle", "restore_b_idle", "ORPHAN_NO_TOMBSTONE",
 mutant3("mut_tombstone_after_remove", "gc_zombie", "TOMBSTONE_AFTER_REMOVE", "InvLostOnlyAfterRestore",
         "GC removes the blobset node before it writes the tombstone and stops in between: the orphan scan takes the "
         "objects of a zombie for those of a blobset that Keeper forgot")
+mutant3("mut_record_not_checked", "restore_b_open", "RECORD_NOT_CHECKED", "InvAckedKept",
+        "GC deletes the objects of an abandoned blobset without looking for its commit record")
+mutant3("mut_record_no_confirm", "restore_b_open", "RECORD_NO_CONFIRM", "InvAckedKept",
+        "the writer acknowledges once the record is written: Keeper was restored between the commit and the record, and GC looked "
+        "for the record before it was there")
+mutant3("mut_record_confirm_missing", "restore_b_open", "CONFIRM_ACCEPTS_MISSING", "InvAckedKept",
+        "the confirmation takes a blobset without a node for one that was merged and collected: GC of the restored Keeper "
+        "abandoned and removed it")
+mutant3("mut_record_dedup", "restore_b_open_dedup", "DEDUP_NO_RECORD", "InvAckedKept",
+        "a deduplicated insert is acknowledged without the record of the insert that it repeats")
+mutant3("mut_collect_same_round", "restore_b_open_merge", "COLLECT_SAME_ROUND", "InvAckedKept",
+        "a round collects the sources of a merge that committed after the round began: a restore to a point inside the round, "
+        "before the merge, abandons the blobset of the merge, whose sources have no objects any more")
 mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
         "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
         "old term applies late, after the process's candidate of a new session (or a late candidate create of its "
@@ -749,6 +792,10 @@ witness("w_restore_in_round", "restore_a", "WitRestoreInRound", "Keeper is resto
 witness("w_backup_in_round", "restore_a", "WitBackupInRound", "the restore point lies inside a GC round")
 witness("w_backup_in_round_latched", "restore_latched", "WitBackupInRound",
         "the restore point lies inside a GC round (the runbook latch)")
+witness("w_restore_lost_commit", "restore_b_open", "WitLostCommitLatched",
+        "GC finds the commit record of an abandoned blobset after the restore and latches")
+witness("w_restore_ack_after", "restore_b_open", "WitAckAfterRestore",
+        "a writer whose commit is in the lost history writes its record after the restore")
 witness("w_restore_quiet_latched", "restore_quiet", "WitRestoreLatched", "the snapshot check latches GC")
 witness("w_two_readers", "readers2", "WitTwoReaders", "both readers serve at once")
 witness("w_readers2_hz_race", "readers2", "WitHzRace", "M-HORIZON-ADVANCE fails on a registration in between")
