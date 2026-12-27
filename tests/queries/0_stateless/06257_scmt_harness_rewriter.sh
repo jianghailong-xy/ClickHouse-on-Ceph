@@ -178,6 +178,15 @@ with open(direct_mixed_sh, "w", encoding="utf-8") as f:
     f.write(f'#!/usr/bin/env bash\n${CH_LOC} -q "SELECT 1"\n${CH_CLI} -q "SELECT 2"\n')
 assert SharedEngineReplacer._is_clickhouse_local_only_script(direct_mixed_sh) is False
 
+# An `.expect` test that starts only `clickhouse-local` has no server either.
+local_expect = os.path.join(work_dir, "local_only_test.expect")
+with open(local_expect, "w", encoding="utf-8") as f:
+    f.write(f'spawn clickhouse-local --query "CREATE TABLE t (n UInt64) {ENG}={MT} ORDER BY n"\n')
+assert SharedEngineReplacer._is_clickhouse_local_only_script(local_expect) is True
+with open(local_expect, "a", encoding="utf-8") as f:
+    f.write("spawn bash -c \"$CLICKHOUSE_CLIENT_BINARY\"\n")
+assert SharedEngineReplacer._is_clickhouse_local_only_script(local_expect) is False
+
 no_ddl_sql = os.path.join(work_dir, "no_ddl.sql")
 with open(no_ddl_sql, "w", encoding="utf-8") as f:
     f.write(

@@ -884,7 +884,11 @@ class SharedEngineReplacer:
 
     @staticmethod
     def _is_clickhouse_local_only_script(file_path: Optional[str]) -> bool:
-        if not file_path or not file_path.endswith(".sh") or not os.path.exists(file_path):
+        if (
+            not file_path
+            or not file_path.endswith((".sh", ".expect"))
+            or not os.path.exists(file_path)
+        ):
             return False
 
         server_markers = (
@@ -913,7 +917,7 @@ class SharedEngineReplacer:
             visited.add(cur)
             with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
                 text = f.read()
-            if "CLICKHOUSE_LOCAL" in text:
+            if "CLICKHOUSE_LOCAL" in text or "clickhouse-local" in text:
                 has_local = True
             if any(marker in text for marker in server_markers):
                 return False
