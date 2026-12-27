@@ -3,7 +3,8 @@
 #
 # Owner: ClickHouse on Ceph (`P1.23`). Closed out by `P5.7`: every entry was run with `--scmt-allowlist-mode=off`, and
 # its reason was compared with the failure. Count and phase/feature breakdown are printed at startup by
-# `tests/clickhouse-test`. The groups of the entries and what of them a user can see: design section 13, entry of `P5.7`.
+# `tests/clickhouse-test`. The owner accepted the groups of the `non-goal` entries as limits (2026-12-27): design section 1
+# names them; section 13, entry of `P5.7`, has the counts. An entry whose reason says NOT an accepted limit is a defect.
 #
 # Every entry MUST follow the strict format (enforced fail-closed by `load_scmt_allowlist`):
 #   <test_name>  # [<phase> | <feature>] <reason>
@@ -178,7 +179,7 @@
 01700_system_zookeeper_path_in  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01701_clear_projection_and_part_remove  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 01705_normalize_create_alter_function_names  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-01709_inactive_parts_to_throw_insert  # [non-goal | inactive-parts-limit] inactive_parts_to_throw_insert checks local filesystem directories rather than catalog-managed parts
+01709_inactive_parts_to_throw_insert  # [non-goal | removed-parts-leave-no-part] no inactive part stays in the table, so the limits on inactive parts do not fire
 01710_projection_fetch_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01710_projection_part_check  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01713_table_ttl_old_syntax_zookeeper  # [non-goal | deprecated-syntax] test checks the deprecated syntax of MergeTree itself, or what is refused only with it; SharedCatalogMergeTree has only the extended syntax
@@ -463,7 +464,7 @@
 03237_insert_sparse_columns  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 03248_max_parts_to_move  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 03254_prewarm_mark_cache_rmt  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-03254_trivial_merge_selector  # [non-goal | merge-selector-timing] background trivial merge progression under default SharedCatalogMergeTree settings exceeds 180s expectation
+03254_trivial_merge_selector  # [non-goal | part-naming] the test waits for the part all_1_10_1; block numbers are positions of the catalog log here
 03255_merge_mutation_start_entry_in_the_part_log  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03255_parallel_replicas_join_algo_and_analyzer_4  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 03257_reverse_sorting_key_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -1053,7 +1054,7 @@
 05228_mutation_table_database_virtual_columns_replicated  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 05228_table_disk_drop_keeps_mutations_until_parts_removed  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05229_fetch_entry_for_local_part_missing_in_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05229_max_table_size_rows_multiple_parts  # [non-goal | atomic-insert] the parts of one INSERT are committed together, so MergeTree checks that run between them do not apply
+05229_max_table_size_rows_multiple_parts  # [non-goal | atomic-insert] NOT an accepted limit: max_table_size_rows is checked only when the INSERT starts, so one INSERT can pass it (follow-up task)
 05229_replace_partition_covers_outdated_parts  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 05230_merge_entry_for_local_part_missing_in_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05231_ast_json_storage_argumentless_function_dialect  # [non-goal | deprecated-syntax] test checks the deprecated syntax of MergeTree itself, or what is refused only with it; SharedCatalogMergeTree has only the extended syntax
@@ -1326,7 +1327,7 @@
 05839_system_tables_owner_table  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05840_on_cluster_partition_value_without_initiator_user  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
 05840_prewhere_subcolumn_sizes_of_parts_in_parallel  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
-05840_query_condition_cache_full_definition_attach_on_cluster  # [non-goal | attach-without-catalog] ATTACH TABLE with explicit UUID of a just-dropped table reuses the pre-GC catalog entry with mismatched randomized metadata (design section 5.2)
+05840_query_condition_cache_full_definition_attach_on_cluster  # [non-goal | attach-without-catalog] ATTACH TABLE with the UUID of a dropped table is refused: its catalog is not live (design section 5.2)
 05842_check_part_use_direct_io  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05842_part_move_to_shard_source_part_mutated  # [non-goal | replicated-mergetree-internals] MOVE PART TO SHARD moves parts between the replicas of ReplicatedMergeTree
 05843_columns_cache_killed_rename_mutation  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
@@ -1389,7 +1390,7 @@
 05962_attach_partition_from_more_granular_partition_key  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05962_pr_plan_based_subquery_compatibility  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05963_attach_partition_from_more_granular_partition_key_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05979_primary_index_server_owned_free  # [P4 | lazy-primary-index] server-owned lazy primary index unloading across buckets awaits P4.5
+05979_primary_index_server_owned_free  # [non-goal | manifest-part-storage] the part of an INSERT is loaded from its manifest, so the writer's primary index is not kept to be unloaded
 05980_iceberg_insert_snapshot_interval_refreshable_mv  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
 05981_replicated_database_rmt_explicit_arguments_full_definition  # [non-goal | replicated-mergetree-internals] test asserts the explicit arguments of ReplicatedMergeTree in a Replicated database
 05982_streaming_parses_as_definer  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
