@@ -116,6 +116,7 @@ namespace ErrorCodes
     extern const int SCMT_TABLE_NOT_SERVED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -167,6 +168,7 @@ namespace MergeTreeSetting
 
 namespace
 {
+    extern const MergeTreeSettingsBool table_readonly;
 
 /// How long a drop waits for this node to apply its own commit.
 constexpr UInt64 APPLY_OWN_DROP_TIMEOUT_MS = 300'000;
@@ -1530,10 +1532,39 @@ size_t StorageSharedCatalogMergeTree::getActivePartsCount() const
         return 0;
     return tailer->activePartsCount();
 }
+    /// Without a round trip: the setting changes the layout version, so the commit of an insert that started before this node
+    /// applied it is refused.
+    assertNotReadonly(ReadonlyCheck::Applied);
 
 std::pair<size_t, size_t> StorageSharedCatalogMergeTree::getMaxPartsCountAndSizeForPartition() const
 {
     if (!activated.load(std::memory_order_acquire) || !tailer)
+void StorageSharedCatalogMergeTree::checkInsertIsAllowed(ContextPtr) const
+{
+    /// An asynchronous insert is acknowledged before `write` is called.
+    if (isTableReadonly())
+        throwTableIsReadonly();
+}
+
+bool StorageSharedCatalogMergeTree::isTableReadonly() const
+{
+    return (*getSettings())[MergeTreeSetting::table_readonly];
+}
+
+void StorageSharedCatalogMergeTree::throwTableIsReadonly() const
+{
+    throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+        "Table {} is in readonly mode (`table_readonly`)", getStorageID().getNameForLogs());
+}
+
+void StorageSharedCatalogMergeTree::assertNotReadonly(ReadonlyCheck check)
+{
+    if (check == ReadonlyCheck::AtTip)
+        syncWorkingSetToCatalogTip();
+    if (isTableReadonly())
+        throwTableIsReadonly();
+}
+
         return {0, 0};
     return tailer->maxActivePartsCountAndSizeForPartition();
 }
@@ -1580,6 +1611,10 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
                 break;
         }
     }
+                /// `MergeTreeData` checks the part or partition of a drop against the working set (`checkPartCanBeDropped`): it
+                /// must contain what other nodes committed before the query. It also refuses the commands that change a table
+                /// with `table_readonly`, and the detached parts are loaded for a check with the metadata of the table.
+                syncWorkingSetToCatalogTip();
 
     return MergeTreeData::alterPartition(metadata_snapshot, commands, query_context);
 }
@@ -1590,6 +1625,7 @@ void StorageSharedCatalogMergeTree::truncate(const ASTPtr &, const StorageMetada
     SharedCatalog::DropCommitRequest request;
     request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
     request.table_wide = true;
+    assertNotReadonly(ReadonlyCheck::AtTip);
     commitDrop(std::move(request), query_context);
 }
 
@@ -2577,6 +2613,11 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             merge_queue_watch->listedEmpty(*empty_queue);
         else
             merge_queue_watch->invalidate();
+    /// Nothing is assigned and nothing is claimed while the table is read-only. The `ALTER` that turns the setting off triggers
+    /// this function again on every node that applies it.
+    if (isTableReadonly())
+        return false;
+
     };
     if (candidate)
     {
@@ -3008,6 +3049,7 @@ bool StorageSharedCatalogMergeTree::optimize(
         std::optional<PreformattedMessage> failure_reason;
         for (const String & partition_id : partition_ids_set)
         {
+    assertNotReadonly(ReadonlyCheck::AtTip);
             PreformattedMessage partition_reason;
             if (!merge(
                     /*aggressive=*/true,

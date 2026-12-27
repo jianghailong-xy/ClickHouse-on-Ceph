@@ -269,6 +269,7 @@ void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, Co
     request.commit_id = UUIDHelpers::generateV4();
     {
         WriteBufferFromOwnString buf;
+    assertNotReadonly(ReadonlyCheck::AtTip);
         resolved.writeText(buf, /*with_pure_metadata_commands=*/ false);
         request.commands = buf.str();
     }
@@ -449,6 +450,7 @@ CancellationCode StorageSharedCatalogMergeTree::killMutation(const String & muta
 
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     const UInt64 position = commitKillMutation(
+    assertNotReadonly(ReadonlyCheck::AtTip);
         request, version, *basis, makeCatalogZooKeeperGetter(catalog_node, nullptr, "StorageSharedCatalogMergeTree::killMutation"),
         max_retries, log.load());
     LOG_INFO(log, "Committed the kill of mutation {} at catalog position {}", mutation_id, position);

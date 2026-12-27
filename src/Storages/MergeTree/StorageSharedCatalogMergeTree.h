@@ -165,6 +165,7 @@ public:
     std::string getPostfixForTempPartName() const override;
 
     /// A snapshot of the working set at a pinned catalog position (work item `P1.13`): see the class comment. The
+    void checkInsertIsAllowed(ContextPtr context) const override;
     /// snapshot holds the pin until the query ends.
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
@@ -718,6 +719,25 @@ private:
     mutable std::mutex catalog_metadata_mutex;
     /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
     String catalog_definition;
+    /// Throws if the setting `table_readonly` is on (work item `P5.7`, design section 9.2). The setting is a part of the metadata
+    /// in the catalog, so it is that of the last applied position: `AtTip` applies the log to its tip first, so a statement
+    /// that starts after the `ALTER` finished is refused on every node. Statements that already run may finish, as documented.
+    enum class ReadonlyCheck : UInt8
+    {
+        Applied,
+        AtTip,
+    };
+    void assertNotReadonly(ReadonlyCheck check);
+
+    /// The sets of the subqueries of a mutation, shared by its tasks that run at the same time on this node. The tasks hold them:
+    /// the sets are freed with the last one (as `StorageMergeTree::getPreparedSetsCache`).
+    PreparedSetsCachePtr getPreparedSetsCache(Int64 mutation_version);
+    std::mutex mutation_prepared_sets_cache_mutex;
+    MapWithMemoryTracking<Int64, std::weak_ptr<PreparedSetsCache>> mutation_prepared_sets_cache TSA_GUARDED_BY(mutation_prepared_sets_cache_mutex);
+
+    bool isTableReadonly() const;
+    [[noreturn]] void throwTableIsReadonly() const;
+
     /// The metadata of `catalog_definition`; empty until metadata is taken from the catalog.
     StorageMetadataPtr catalog_metadata;
     /// The layout version of every metadata version the table used since it was loaded.
