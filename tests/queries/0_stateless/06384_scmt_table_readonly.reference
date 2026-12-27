@@ -1,5 +1,8 @@
-paused
-node 2	10
+-- refused on a node that did not apply the ALTER, and nothing changed
+truncate: refused, rows	10
+drop partition: refused, rows	10
+mutation: refused, rows	10
+insert: refused, rows	10
 -- refused
 insert: TABLE_IS_PERMANENTLY_READ_ONLY
 async insert: TABLE_IS_PERMANENTLY_READ_ONLY

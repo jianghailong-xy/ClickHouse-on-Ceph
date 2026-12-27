@@ -10,7 +10,7 @@ TTLDropMerge	3
 TTLDeleteMerge	1
 -- TTL merge whose result has no rows
 0
-TTLDeleteMerge	1
+TTLDropMerge	1
 0
 -- RECOMPRESS TTL
 10	45

@@ -50,7 +50,15 @@ keeper_identity=""
 env -u CLICKHOUSE_KEEPER_IDENTITY ${CLICKHOUSE_BINARY} keeper-client --host "$keeper_host" --port "$keeper_port" -q "ls '/clickhouse'" 2>&1 | grep -q "Not authenticated" && keeper_identity="clickhouse:withauth"
 identity_xml=""
 [ -n "$keeper_identity" ] && identity_xml="<identity>${keeper_identity}</identity>"
-cat > "$node_dir/config.xml" <<XML
+mkfifo "$node_dir/resume"
+
+# The statement is the first one of the second node after an ALTER that it did not apply. Each statement needs a node of its own:
+# the refused one before it has read the log. With the failpoint, the node does not apply in the background what comes after `ready`.
+# The nodes have different identifiers, so none waits for the session of the one before.
+function refused_on_second_node()
+{
+    q "ALTER TABLE scmt_readonly MODIFY SETTING table_readonly = 0"
+    cat > "$node_dir/config.xml" <<XML
 <clickhouse>
     <zookeeper>
         <node>
@@ -60,38 +68,41 @@ cat > "$node_dir/config.xml" <<XML
         ${identity_xml}
     </zookeeper>
     <shared_catalog>
-        <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2</node_id>
+        <node_id>${CLICKHOUSE_TEST_UNIQUE_NAME}-node2-${1// /-}</node_id>
     </shared_catalog>
     <custom_local_disks_base_directory>${CLICKHOUSE_DISKS_FILES}</custom_local_disks_base_directory>
 </clickhouse>
 XML
-
-mkfifo "$node_dir/resume"
-cat > "$node_dir/node2.sql" <<SQL
+    cat > "$node_dir/node2.sql" <<SQL
 CREATE DATABASE d ENGINE = Atomic;
 ATTACH TABLE d.scmt_readonly UUID '${uuid}' ${node2_definition};
 SYSTEM SYNC REPLICA d.scmt_readonly;
 SYSTEM ENABLE FAILPOINT scmt_catalog_tailer_pause_background_apply;
-SYSTEM WAIT FAILPOINT scmt_catalog_tailer_pause_background_apply PAUSE;
-SELECT 'paused';
+SELECT 'ready';
 SELECT * FROM file('$node_dir/resume', 'LineAsString', 'line String') FORMAT Null;
--- This node did not apply the ALTER: the commit of the insert is refused, the other statements read the tip of the log first.
-INSERT INTO d.scmt_readonly VALUES (1000); -- { serverError ABORTED, TABLE_IS_PERMANENTLY_READ_ONLY }
-ALTER TABLE d.scmt_readonly DROP PARTITION 0; -- { serverError TABLE_IS_PERMANENTLY_READ_ONLY }
-TRUNCATE TABLE d.scmt_readonly; -- { serverError TABLE_IS_PERMANENTLY_READ_ONLY }
-ALTER TABLE d.scmt_readonly DELETE WHERE k = 1; -- { serverError TABLE_IS_PERMANENTLY_READ_ONLY }
-SELECT 'node 2', count() FROM d.scmt_readonly;
+$2
+SELECT 'rows', count() FROM d.scmt_readonly;
 SYSTEM DISABLE FAILPOINT scmt_catalog_tailer_pause_background_apply;
 SQL
-${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_dir/data" --async_insert=0 \
-    --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 \
-    --queries-file "$node_dir/node2.sql" > "$node_dir/node2.out" 2>&1 &
-node2_pid=$!
-until grep -q paused "$node_dir/node2.out" || ! kill -0 "$node2_pid" 2>/dev/null; do sleep 0.1; done
-q "ALTER TABLE scmt_readonly MODIFY SETTING table_readonly = 1"
-kill -0 "$node2_pid" 2>/dev/null && echo x > "$node_dir/resume"
-wait "$node2_pid"
-cat "$node_dir/node2.out"
+    rm -rf "$node_dir/data"
+    # A statement that is not refused waits for the application of its commit, which the failpoint stops: the test fails by the time limit.
+    timeout -s KILL 60 ${CLICKHOUSE_BINARY} local --ignore-error --config-file "$node_dir/config.xml" --path "$node_dir/data" --async_insert=0 \
+        --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 \
+        --queries-file "$node_dir/node2.sql" > "$node_dir/node2.out" 2>&1 &
+    local node2_pid=$!
+    until grep -q ready "$node_dir/node2.out" || ! kill -0 "$node2_pid" 2>/dev/null; do sleep 0.1; done
+    q "ALTER TABLE scmt_readonly MODIFY SETTING table_readonly = 1"
+    kill -0 "$node2_pid" 2>/dev/null && echo x > "$node_dir/resume"
+    wait "$node2_pid"
+    echo "$1: $(grep -o -m1 -E "$3" "$node_dir/node2.out" | head -1 | sed 's/.*/refused/'), $(grep '^rows' "$node_dir/node2.out")"
+}
+
+echo "-- refused on a node that did not apply the ALTER, and nothing changed"
+refused_on_second_node "truncate" "TRUNCATE TABLE d.scmt_readonly;" TABLE_IS_PERMANENTLY_READ_ONLY
+refused_on_second_node "drop partition" "ALTER TABLE d.scmt_readonly DROP PARTITION 0;" TABLE_IS_PERMANENTLY_READ_ONLY
+refused_on_second_node "mutation" "ALTER TABLE d.scmt_readonly DELETE WHERE k = 1 SETTINGS mutations_sync = 0;" TABLE_IS_PERMANENTLY_READ_ONLY
+# The insert checks only what the node applied. Its commit compares the layout version, which the ALTER changed.
+refused_on_second_node "insert" "INSERT INTO d.scmt_readonly VALUES (1000);" "ABORTED|TABLE_IS_PERMANENTLY_READ_ONLY"
 
 function refused()
 {

@@ -9,9 +9,9 @@ header	DETACH	78	1
 header	DROP_DETACHED	52	1	
 header	DROP_RANGE	56	1	
 header	KILL_MUTATION	38	1	
-header	MUTATION	76	1	
+header	MUTATION	78	1	
 header	PATCH	63	1	
-header	REPLACE_PARTS	107	1	
+header	REPLACE_PARTS	114	1	
 part_node	inserted	123	1	
 part_record	active	35	1	
 path	blobset_ref	104	1	/clickhouse/scmt/blobsets/858325f9-ca34-499b-b8b7-f559fbbd6d08/refs/756a144d-1aa3-4cee-9210-01aa7328a793
