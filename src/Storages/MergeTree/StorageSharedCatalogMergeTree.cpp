@@ -1331,7 +1331,8 @@ SharedCatalog::ReaderQueryPinPtr StorageSharedCatalogMergeTree::acquireQueryPin(
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
     auto pin = reader_registration->acquireQueryPin();
 
-    /// A query that outlives a session loss by `session_loss_query_grace` reads a state GC may collect: cancel it.
+    /// A query that outlives a session loss by `session_loss_query_grace`, or the registration itself (`DROP`, `DETACH`), reads
+    /// a state GC may collect: cancel it.
     if (auto process_list_element = query_context->getProcessListElementSafe())
     {
         std::weak_ptr<QueryStatus> weak_element = process_list_element;
@@ -1341,8 +1342,8 @@ SharedCatalog::ReaderQueryPinPtr StorageSharedCatalogMergeTree::acquireQueryPin(
             if (!element)
                 return;
             auto reason = std::make_exception_ptr(Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
-                "The query on table {} was cancelled: the Keeper session of the node's reader registration was lost and "
-                "`session_loss_query_grace` expired; retry the query", table));
+                "The query on table {} was cancelled: the table was dropped, detached or shut down on this node, or the Keeper session of "
+                "the node's reader registration was lost and `session_loss_query_grace` expired; retry the query", table));
             element->cancelQuery(CancelReason::CANCELLED_BY_ERROR, reason);
         });
     }

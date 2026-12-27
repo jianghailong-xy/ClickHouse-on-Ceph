@@ -1704,7 +1704,9 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   `max_merge_attempts`: as in `MergeTree`, it is tried until it succeeds or is killed, and `system.mutations` shows its
   last exception on every node. It does not keep the partition from being merged.
 - **Waiting.** `mutations_sync` of 1 and 2 mean the same, because the parts are shared: the query waits until no active
-  part is older than the mutation. It raises an exception when the mutation is killed or an attempt fails.
+  part in the partitions of the mutation is older than it, and until the earlier mutations are done too, also those of other
+  partitions, so that the next query sees the result of all of them (`P5.7`). It raises an exception when the mutation is killed,
+  or an attempt of it or of an earlier one fails.
 - **`system.mutations`.** Pending mutations come from the applied state, their progress and failures from the queue of
   assignments. Finished and killed ones are kept in memory, the last 100 of each table; a restarted node has them again
   from the log and from the snapshot (section 5.8). `finished_mutations_to_keep` selects how many of them are shown, and a `TRUNCATE`
@@ -1924,6 +1926,8 @@ Status and evidence of each: plan section 7, "Decision record".
 - **The partitions of a mutation** (section 9.1; protocol section 5.3): a mutation touches the partitions that its commands name or that its
   predicates can match, not every part of the table. The committer decides by the value of the partition key and the applying node adds the partitions the committer had
   not seen, so no part is missed.
+  A mutation can so be done before an earlier one; `mutations_sync` and `alter_sync` wait for both, as in
+  `MergeTree` and `ReplicatedMergeTree`, where mutations finish in their order (`06387_scmt_mutations_sync_order`).
 - **`table_readonly`** (section 9.2) is accepted. Statements whose commit does not check the layout version read the log to its tip first.
 - **Parts without rows** are removed by a new assignment, `DROP_EMPTY_PARTS`, after `empty_parts_lifetime`; whole-part TTL drops are the assignment
   `DROP_EXPIRED_PARTS`. Both remove parts through `M-PART-DROP` with its unchanged checks. The assignment format is version 3.

@@ -386,10 +386,24 @@ void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String
             process_list_element = query_context->getProcessListElement();
     }
 
+    /// A mutation that skips the partitions of an earlier one can finish before it. The query waits for the earlier ones too: in
+    /// `MergeTree` and `ReplicatedMergeTree` the mutations finish in their order, so a query after a synchronous mutation sees the
+    /// result of all of them.
     auto & catalog_tailer = getTailer();
+    bool is_done = false;
     while (true)
     {
-        const auto mutation_status = catalog_tailer.waitForMutation(version, MUTATION_WAIT_RECHECK_MS);
+        auto mutation_status = CatalogMutationStatus::Pending;
+        if (!is_done)
+        {
+            mutation_status = catalog_tailer.waitForMutation(version, MUTATION_WAIT_RECHECK_MS);
+            is_done = mutation_status == CatalogMutationStatus::Done;
+        }
+        if (is_done)
+        {
+            mutation_status = catalog_tailer.waitForEarlierMutations(version, MUTATION_WAIT_RECHECK_MS)
+                ? CatalogMutationStatus::Done : CatalogMutationStatus::Pending;
+        }
 
         if (shutting_down.load(std::memory_order_acquire))
             throw Exception(ErrorCodes::UNFINISHED,
@@ -414,7 +428,7 @@ void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String
 
         if (const auto tailer_status = catalog_tailer.status(); tailer_status != CatalogTailerStatus::Running)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                "The catalog of table {} is not applied (status {}): it is unknown whether mutation {} is finished",
+                "The catalog of table {} is not applied (status {}): it is unknown whether mutation {} and the earlier ones are finished",
                 getStorageID().getNameForLogs(), static_cast<int>(tailer_status), mutation_id);
 
         if (process_list_element)
@@ -423,7 +437,7 @@ void StorageSharedCatalogMergeTree::waitForMutation(UInt64 version, const String
         auto statuses = getMutationsStatus();
         for (auto & status : statuses)
         {
-            if (status.id != mutation_id)
+            if (status.is_done || MergeTreeMutationEntry::parseFileName(status.id) > version)
                 continue;
             /// An aborted attempt (a server that stops, a lost lease, another mutation of the batch killed) and the reassignment
             /// from a dead worker, which has no error code, say nothing about the mutation: it is executed again.

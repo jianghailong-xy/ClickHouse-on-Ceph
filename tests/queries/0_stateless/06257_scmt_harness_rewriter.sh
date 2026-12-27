@@ -81,6 +81,8 @@ for legacy, clauses in (
     (f"{MT}(d, (k, d), 8192)", f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k, d) SETTINGS index_granularity = 8192"),
     (f"{MT}(d, intHash32(k), (k, intHash32(k)), 1)",
      f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k, intHash32(k)) SAMPLE BY intHash32(k) SETTINGS index_granularity = 1"),
+    (f"{MT}(d, intHash32(k) AS s, (k AS x, s), 1)",
+     f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k AS x, s) SAMPLE BY (intHash32(k) AS s) SETTINGS index_granularity = 1"),
     (f"{REP}Summing{MT}('/p', 'r', d, k, 8192, (a, b))",
      f"SharedCatalogSumming{MT}((a, b)) PARTITION BY toYYYYMM(d) ORDER BY k SETTINGS index_granularity = 8192"),
     (f"{MT}(d, k, 8192) SETTINGS min_bytes_for_wide_part = 0",

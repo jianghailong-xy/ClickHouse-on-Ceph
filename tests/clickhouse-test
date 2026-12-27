@@ -680,9 +680,11 @@ class SharedEngineReplacer:
             return None
         variant_args = args[i + 1 :]
         call = f"({', '.join(variant_args)})" if variant_args else ""
-        call += f" PARTITION BY toYYYYMM({args[0]}) ORDER BY {args[i - 1]}"
+        # A clause ends before `AS`: an expression with an alias needs parentheses.
+        order_by, sample_by = (f"({arg})" if re.search(r"\bAS\s+\w+$", arg, re.IGNORECASE) else arg for arg in (args[i - 1], args[1]))
+        call += f" PARTITION BY toYYYYMM({args[0]}) ORDER BY {order_by}"
         if i == 3:
-            call += f" SAMPLE BY {args[1]}"
+            call += f" SAMPLE BY {sample_by}"
         return call, f"index_granularity = {args[i]}"
 
     @staticmethod
