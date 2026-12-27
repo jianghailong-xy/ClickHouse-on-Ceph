@@ -1359,10 +1359,11 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
     const auto collected = collectParts(round, table_uuid, paths, candidates, /*purge=*/ false);
 
     /// The partitions of parts covered by a range drop, per removing group (`M-DEDUP-CLEAR`, protocol section 11.6).
+    /// Reuse the selection snapshot instead of copying the whole pending-removal map again for every part.
     MapWithMemoryTracking<UInt64, SetWithMemoryTracking<String>> drops;
     for (const auto & part_uuid : collected)
     {
-        const auto removed = table.tailer->pendingRemovals().at(part_uuid);
+        const auto removed = pending.at(part_uuid);
         if (removed.covered_by_range_drop)
             drops[removed.removal_position].insert(removed.partition_id);
     }
