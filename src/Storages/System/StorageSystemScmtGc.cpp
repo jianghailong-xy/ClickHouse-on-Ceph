@@ -43,6 +43,11 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
         {"object_deletion_ms", nullable_uint64(), "Wall milliseconds spent on `M-GC-DELETE`, object and journal deletion, and tombstones."},
         {"node_removal_ms", nullable_uint64(), "Wall milliseconds spent removing blobset nodes after their tombstones."},
         {"snapshot_truncation_ms", nullable_uint64(), "Wall milliseconds spent publishing snapshots and truncating and deleting log entries."},
+        {"preparation_ms", nullable_uint64(), "Wall milliseconds spent on regression checks, generation, and clock preparation."},
+        {"horizon_ms", nullable_uint64(), "Wall milliseconds spent on operations, log application, and horizon confirmation per table."},
+        {"global_cleanup_ms", nullable_uint64(), "Wall milliseconds spent on attempts, backups, and release records."},
+        {"orphan_scan_ms", nullable_uint64(), "Wall milliseconds spent on the orphan scan."},
+        {"round_ms", nullable_uint64(), "Wall milliseconds of the whole GC round."},
         {"blobsets_deleted", nullable_uint64(), "Blobsets whose objects and record were deleted."},
         {"blobsets_still_referenced", nullable_uint64(), "Candidate blobsets that still had a reference."},
         {"attempts_abandoned", nullable_uint64(), "`writing` blobsets of dead owners abandoned by the last round."},
@@ -109,6 +114,11 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
     res_columns[i++]->insert(stats.object_deletion_ms);
     res_columns[i++]->insert(stats.node_removal_ms);
     res_columns[i++]->insert(stats.snapshot_truncation_ms);
+    res_columns[i++]->insert(stats.preparation_ms);
+    res_columns[i++]->insert(stats.horizon_ms);
+    res_columns[i++]->insert(stats.global_cleanup_ms);
+    res_columns[i++]->insert(stats.orphan_scan_ms);
+    res_columns[i++]->insert(stats.round_ms);
     res_columns[i++]->insert(stats.blobsets_deleted);
     res_columns[i++]->insert(stats.blobsets_still_referenced);
     res_columns[i++]->insert(stats.attempts_abandoned);

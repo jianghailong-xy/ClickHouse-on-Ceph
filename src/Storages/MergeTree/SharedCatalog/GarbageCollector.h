@@ -84,6 +84,11 @@ struct GarbageCollectorRoundStats
     UInt64 object_deletion_ms = 0;
     UInt64 node_removal_ms = 0;
     UInt64 snapshot_truncation_ms = 0;
+    UInt64 preparation_ms = 0;
+    UInt64 horizon_ms = 0;
+    UInt64 global_cleanup_ms = 0;
+    UInt64 orphan_scan_ms = 0;
+    UInt64 round_ms = 0;
     UInt64 blobsets_deleted = 0;
     UInt64 blobsets_still_referenced = 0;
     UInt64 attempts_abandoned = 0;

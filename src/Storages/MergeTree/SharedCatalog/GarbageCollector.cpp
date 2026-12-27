@@ -103,14 +103,16 @@ String GarbageCollectorRoundStats::toString() const
 {
     return fmt::format(
         "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, backlog {}, "
-        "selection ms {}, collect ms {}, object deletion ms {}, node removal ms {}, snapshot/truncation ms {}, blobsets deleted {}, "
+        "selection ms {}, collect ms {}, object deletion ms {}, node removal ms {}, snapshot/truncation ms {}, "
+        "preparation ms {}, horizon ms {}, global cleanup ms {}, orphan scan ms {}, round ms {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
         "tables purged {}, orphan scans finished {}, objects scanned {}, orphan candidates {}, orphaned objects deleted {}, "
         "unattributed objects {}, tombstones expired {}, errors {}",
         leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, backlog,
-        selection_ms, collect_ms, object_deletion_ms, node_removal_ms, snapshot_truncation_ms, blobsets_deleted, blobsets_still_referenced,
+        selection_ms, collect_ms, object_deletion_ms, node_removal_ms, snapshot_truncation_ms,
+        preparation_ms, horizon_ms, global_cleanup_ms, orphan_scan_ms, round_ms, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
         operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
         logs_truncated, log_entries_deleted, tables_purged, orphans.scans_finished, orphans.objects_scanned, orphans.candidates,
@@ -668,6 +670,7 @@ void GarbageCollector::probeTables(Round & round, const VectorWithMemoryTracking
 
 GarbageCollectorRoundStats GarbageCollector::runRound(bool skip_unchanged_tables)
 {
+    Stopwatch round_stopwatch;
     std::lock_guard round_lock(round_mutex);
 
     Round round;
@@ -700,6 +703,7 @@ GarbageCollectorRoundStats GarbageCollector::runRound(bool skip_unchanged_tables
             throw;
         last_generation.reset();
     }
+    round.stats.round_ms += round_stopwatch.elapsedMilliseconds();
     LOG_INFO(log, "GC round done: {}", round.stats.toString());
     return round.stats;
 }
@@ -730,6 +734,7 @@ void GarbageCollector::runLedRound(Round & round)
     std::erase_if(collected_purge_parts, [&](const auto & item) { return !present.contains(item.first); });
     std::erase_if(purge_collection_cursors, [&](const auto & item) { return !present.contains(item.first); });
 
+    Stopwatch preparation_stopwatch;
     checkRegression(round, table_uuids);
     bumpGeneration(round);
     last_generation = round.stats.generation;
@@ -758,6 +763,7 @@ void GarbageCollector::runLedRound(Round & round)
     /// generation, loses its candidate meanwhile, and continues; every later write of the round fails on `GC-FENCE`.
     FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_zombie_leader);
     readClock(round);
+    round.stats.preparation_ms += preparation_stopwatch.elapsedMilliseconds();
 
     for (const auto & table_uuid : table_uuids)
     {
@@ -783,10 +789,14 @@ void GarbageCollector::runLedRound(Round & round)
             checkFence(round);
         }
     }
+    Stopwatch cleanup_stopwatch;
     collectAttempts(round);
     collectBackups(round);
     collectReleased(round);
+    round.stats.global_cleanup_ms += cleanup_stopwatch.elapsedMilliseconds();
+    Stopwatch orphan_stopwatch;
     scanForOrphans(round);
+    round.stats.orphan_scan_ms += orphan_stopwatch.elapsedMilliseconds();
 }
 
 bool GarbageCollector::canSkip(const Round & round, const UUID & table_uuid)
@@ -934,6 +944,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
 void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid)
 {
     auto & zk = *round.zk;
+    Stopwatch horizon_stopwatch;
 
     auto & table = tables[table_uuid];
     if (!table)
@@ -1024,6 +1035,7 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
         LOG_DEBUG(log, "Advanced gc_horizon of table {} from {} to {}", table_uuid, horizon.old_horizon, horizon.new_horizon);
     }
 
+    round.stats.horizon_ms += horizon_stopwatch.elapsedMilliseconds();
     /// Every worker captures this version by value after the last `PASS-MOVE` before its pool starts. The next moves of this
     /// table happen only after all its workers have joined.
     round.table_passes.erase(table_uuid);

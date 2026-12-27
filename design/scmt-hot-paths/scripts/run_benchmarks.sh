@@ -595,17 +595,19 @@ run_gc_bench()
         "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
 
         local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
-        printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$rounds_tsv"
+        printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\tpreparation_ms\thorizon_ms\tglobal_cleanup_ms\torphan_scan_ms\tround_ms\n" > "$rounds_tsv"
         local last_generation=-1 total_parts=0 total_bs=0 total_objs=0 load1m=0
         local first_parts=0 continued_parts=0 continued_rounds=0 t0=0 previous=0 last=0 max_gap=0
         local continued_selection=0 continued_collect=0 continued_object=0 continued_nodes=0 continued_snapshot=0
+        local continued_preparation=0 continued_horizon=0 continued_global=0 continued_orphan=0 continued_round=0
         local deadline=$((SECONDS + 1800))
         while (( SECONDS < deadline )); do
-            local row generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot
-            row=$("$CH" client --port 19001 -q "SELECT coalesce(generation,0), coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(errors,0), coalesce(selection_ms,0), coalesce(collect_ms,0), coalesce(object_deletion_ms,0), coalesce(node_removal_ms,0), coalesce(snapshot_truncation_ms,0) FROM system.scmt_gc")
-            read -r generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot <<< "$row"
+            local row generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot rprep rhorizon rglobal rorphan rround
+            row=$("$CH" client --port 19001 -q "SELECT coalesce(generation,0), coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(errors,0), coalesce(selection_ms,0), coalesce(collect_ms,0), coalesce(object_deletion_ms,0), coalesce(node_removal_ms,0), coalesce(snapshot_truncation_ms,0), coalesce(preparation_ms,0), coalesce(horizon_ms,0), coalesce(global_cleanup_ms,0), coalesce(orphan_scan_ms,0), coalesce(round_ms,0) FROM system.scmt_gc")
+            read -r generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot rprep rhorizon rglobal rorphan rround <<< "$row"
             rp=${rp:-0}; rbs=${rbs:-0}; robj=${robj:-0}; rerr=${rerr:-0}
             rsel=${rsel:-0}; rcollect=${rcollect:-0}; robject=${robject:-0}; rnode=${rnode:-0}; rsnapshot=${rsnapshot:-0}
+            rprep=${rprep:-0}; rhorizon=${rhorizon:-0}; rglobal=${rglobal:-0}; rorphan=${rorphan:-0}; rround=${rround:-0}
             if [[ "$generation" == "$last_generation" ]]; then
                 sleep 0.1
                 continue
@@ -627,6 +629,11 @@ run_gc_bench()
                     continued_object=$((continued_object + robject))
                     continued_nodes=$((continued_nodes + rnode))
                     continued_snapshot=$((continued_snapshot + rsnapshot))
+                    continued_preparation=$((continued_preparation + rprep))
+                    continued_horizon=$((continued_horizon + rhorizon))
+                    continued_global=$((continued_global + rglobal))
+                    continued_orphan=$((continued_orphan + rorphan))
+                    continued_round=$((continued_round + rround))
                 else
                     first_parts=$rp
                     t0=$now
@@ -636,9 +643,9 @@ run_gc_bench()
                 total_parts=$((total_parts + rp))
                 total_bs=$((total_bs + rbs))
                 total_objs=$((total_objs + robj))
-                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
                     "$now" "$generation" "$rp" "$rbs" "$robj" "$rerr" "$load1m" \
-                    "$rsel" "$rcollect" "$robject" "$rnode" "$rsnapshot" >> "$rounds_tsv"
+                    "$rsel" "$rcollect" "$robject" "$rnode" "$rsnapshot" "$rprep" "$rhorizon" "$rglobal" "$rorphan" "$rround" >> "$rounds_tsv"
                 if (( total_parts >= GC_SUSTAINED_PARTS )); then
                     break
                 fi
@@ -651,11 +658,12 @@ run_gc_bench()
         fi
         local duration=$((last - t0))
         local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
-        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tinsert_clients\tremove_batch\tinterval_ms\tmax_gap_ms\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$OUT/gc_sustained.tsv"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tinsert_clients\tremove_batch\tinterval_ms\tmax_gap_ms\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\tpreparation_ms\thorizon_ms\tglobal_cleanup_ms\torphan_scan_ms\tround_ms\n" > "$OUT/gc_sustained.tsv"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
             "$continued_parts" "$duration" "$continued_rounds" "$pps" "$first_parts" \
             "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_INSERT_CLIENTS" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" "$load1m" \
-            "$continued_selection" "$continued_collect" "$continued_object" "$continued_nodes" "$continued_snapshot" >> "$OUT/gc_sustained.tsv"
+            "$continued_selection" "$continued_collect" "$continued_object" "$continued_nodes" "$continued_snapshot" \
+            "$continued_preparation" "$continued_horizon" "$continued_global" "$continued_orphan" "$continued_round" >> "$OUT/gc_sustained.tsv"
     fi
     cleanup
 }
