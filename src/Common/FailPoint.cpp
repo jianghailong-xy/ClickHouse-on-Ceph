@@ -111,6 +111,8 @@ namespace DB
     ONCE(scmt_m_reader_update_after) \
     ONCE(scmt_m_reader_unregister_before) \
     ONCE(scmt_m_reader_unregister_after) \
+    ONCE(scmt_m_gc_pass_before) \
+    ONCE(scmt_m_gc_pass_after) \
     ONCE(scmt_m_horizon_advance_before) \
     ONCE(scmt_m_horizon_advance_after) \
     ONCE(scmt_m_node_start_before) \

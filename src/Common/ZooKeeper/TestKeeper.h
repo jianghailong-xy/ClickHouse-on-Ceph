@@ -142,6 +142,18 @@ public:
 
     using Container = std::map<std::string, Node>;
 
+    /// All nodes with their versions and zxids, as in a snapshot of a real Keeper.
+    struct Backup
+    {
+        Container container;
+        int64_t zxid = 0;
+    };
+
+    /// For tests of what a client does when Keeper is restored from a backup: the sessions stay alive, and the clock of the
+    /// zxids goes back too. The watches do not fire.
+    Backup makeBackup();
+    void restoreBackup(const Backup & backup);
+
     /// The callbacks of a path's list requests with children stats or data, and their children filter: `ALL` if they differ.
     struct ListWithDataWatch
     {
@@ -162,6 +174,8 @@ private:
         clock::time_point time;
     };
 
+    /// Guards `container` and `zxid`, which otherwise only the processing thread uses, against `makeBackup` and `restoreBackup`.
+    std::mutex container_mutex;
     Container container;
 
     zkutil::ZooKeeperArgs args;

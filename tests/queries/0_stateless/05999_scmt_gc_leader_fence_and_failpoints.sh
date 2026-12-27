@@ -199,7 +199,8 @@ blobset_state "$paused_blobset"
 echo "-- a failure at each step of a round, or an unknown outcome of each GC write: the next rounds complete"
 p=10
 for failpoint in \
-    scmt_m_gc_generation_after scmt_m_gc_clock_after scmt_gc_before_horizon_advance scmt_m_horizon_advance_after \
+    scmt_m_gc_generation_after scmt_m_gc_clock_after scmt_m_gc_pass_before scmt_m_gc_pass_after \
+    scmt_gc_before_horizon_advance scmt_m_horizon_advance_after \
     scmt_m_gc_collect_part_before scmt_m_gc_collect_part_after scmt_m_gc_delete_after scmt_gc_after_n_object_deletes \
     scmt_gc_between_object_delete_and_remove_blobset scmt_m_gc_remove_blobset_after
 do

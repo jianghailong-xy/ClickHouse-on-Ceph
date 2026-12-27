@@ -1028,7 +1028,10 @@ void TestKeeper::processingThread()
     {
         while (!expired)
         {
-            clearExpiredTTLNodes();
+            {
+                std::lock_guard lock(container_mutex);
+                clearExpiredTTLNodes();
+            }
 
             RequestInfo info;
 
@@ -1041,10 +1044,13 @@ void TestKeeper::processingThread()
                     break;
                 }
 
-                ++zxid;
-
                 info.request->addRootPath(args.chroot);
-                auto [response, _] = info.request->process(container, zxid);
+                ResponsePtr response;
+                {
+                    std::lock_guard lock(container_mutex);
+                    ++zxid;
+                    response = info.request->process(container, zxid).first;
+                }
 
                 if (info.watch)
                 {
@@ -1099,6 +1105,19 @@ void TestKeeper::processingThread()
         tryLogCurrentException(__PRETTY_FUNCTION__);
         finalize(__PRETTY_FUNCTION__);
     }
+}
+
+TestKeeper::Backup TestKeeper::makeBackup()
+{
+    std::lock_guard lock(container_mutex);
+    return {.container = container, .zxid = zxid};
+}
+
+void TestKeeper::restoreBackup(const Backup & backup)
+{
+    std::lock_guard lock(container_mutex);
+    container = backup.container;
+    zxid = backup.zxid;
 }
 
 void TestKeeper::clearExpiredTTLNodes()

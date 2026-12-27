@@ -159,6 +159,8 @@ Recurring sequences of operations, used by name in the operation lists:
   `i = 1 .. k`. No other operation of the `multi` creates anything under `T/log`.
 - **`GC-FENCE`**: `check R/leaders/gc/<c>`, `check R/gc_generation v<w_gen>` (`w_gen` is the version written by the
   current round's `M-GC-GENERATION`), `check-absent R/gc/latch`.
+- **`PASS-CHECK`**: `check T/readers v<x>`, and **`PASS-MOVE`**: `set T/readers v<x>`, which makes the version `x + 1`. `x` is the
+  version that GC's current pass over the table `T` read first or wrote last (section 8.5). Only GC writes `T/readers`.
 - **`SCHED-FENCE`**: `check T/leaders/scheduler/<c>`.
 
 An **owner** (of a blobset, an operation, an assignment) is the triple node ID, incarnation, and process ID: the
@@ -253,8 +255,8 @@ copy impossible (by re-issuing the write, or by a change of the guarded node).
 | `M-OP-RELEASE`, `M-OP-FINISH`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH`, `M-GC-OP-CLEANUP` | removals; the release record (section 8.7) is created only once | Read what still exists and re-issue for that. |
 | `M-READER-REGISTER` | see section 10.3 | |
 | `M-READER-UPDATE`, `M-READER-UNREGISTER` | values only grow; a removal | Re-issue. |
-| `M-HORIZON-ADVANCE` | `gc_horizon`'s version | See section 10.5. |
-| `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | `snapshot`'s version | Read the pointer: our values mean applied; otherwise recompute. |
+| `M-GC-PASS`, `M-HORIZON-ADVANCE`, `M-TRUNCATE` | the version of `T/readers` (`PASS-MOVE`) | Read it after `sync`: `x + 1` means applied, `x` means not applied. Any other value ends the round. |
+| `M-SNAPSHOT-PUBLISH` | `snapshot`'s version | Read the pointer: our values mean applied; otherwise recompute. |
 | GC transitions (`M-GC-ABANDON`, `M-GC-DELETE`, `M-GC-OP-ABANDON`) | the version of the blobset or record | Read the state: the target state means applied. |
 | GC removals (`M-GC-COLLECT-PART`, `M-GC-REMOVE-BLOBSET`, `M-GC-RELEASED`, `M-LOG-DELETE`, `M-DEDUP-CLEANUP`, `M-DEDUP-CLEAR`, `M-GC-ORPHAN-RECHECK`) | removals and checks | Read what still exists and re-issue for that. |
 | `M-GC-GENERATION` | `gc_generation`'s version | Read it: value `g + 1` means applied, and its version is `w_gen` (only the GC leader writes it). |
@@ -379,6 +381,7 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/patch_fences/<q>` | persistent | — | patch fence version, ≥ 1 once it exists | `M-PATCH`, `M-DETACH` | `M-PATCH`, `M-DETACH` | `M-TABLE-PURGE` only |
 | `T/dedup/<q>` | persistent | — | — | `M-INSERT` (`create-if-absent`) | never | `M-DEDUP-CLEANUP` (when empty), `M-TABLE-PURGE` |
 | `T/dedup/<q>/<hash>` | persistent | `blobset`, `part` | — | `M-INSERT` | never | `M-DEDUP-CLEANUP`, `M-DEDUP-CLEAR`, `M-TABLE-PURGE` |
+| `T/readers` | persistent | — | marks the passes of GC over the table (section 8.5) | `M-TABLE-CREATE` | `M-GC-PASS`, `M-HORIZON-ADVANCE`, `M-TRUNCATE` | `M-TABLE-PURGE` |
 | `T/readers/<r>` | ephemeral | `node`, `incarnation`, `pinned`, `applied`, `bucket_map_epoch` | — | `M-READER-REGISTER` | `M-READER-UPDATE` | session end, `M-READER-UNREGISTER`, `M-TABLE-PURGE` |
 | `T/attachments` | persistent | — | serializes attachment registration and removal with the last-user drop | `M-TABLE-CREATE` | `M-TABLE-CREATE`, `M-TABLE-DROP` (same value) | `M-TABLE-PURGE` |
 | `T/attachments/<owner>` | persistent | `catalog_format` | — | `M-TABLE-CREATE` (attach) | never | `M-TABLE-DROP`, `M-TABLE-PURGE` |
@@ -604,6 +607,9 @@ the restore commit and of in-place backups checks.
   record (section 8.11).
 - **I-GC.** Every `multi` of the GC leader, except `M-GC-LATCH` and `M-GC-GENERATION` (which check what they can),
   includes `GC-FENCE`.
+- **I-PASS.** Every `multi` that GC sends because of something it read of a live table before (the horizon, the readers and operations,
+  `truncated_below`, the log it applied) includes `PASS-CHECK` or `PASS-MOVE`. So Keeper applies it only in the history in which GC
+  read it, also after a restore of Keeper that `GC-FENCE` does not notice.
 
 ## 7. Commits (design §5.5, §9)
 
@@ -1071,7 +1077,8 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
    round does nothing with its tables and blobsets, and goes on with the others.
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
 5. The writes of sections 8.6–8.9, 9.6, 9.7 (for abandoned backups), 10.1, 10.2, 10.5, 11.4, 11.6 (including
-   `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`.
+   `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`, and those of the pass over a
+   table also `PASS-CHECK` or `PASS-MOVE` (below).
 
 A background round leaves out step 5 for a table without changes: the last pass of the same leader left `gc_horizon` at the
 position it applied, no removed part, and the log truncated up to the latest snapshot; and the multi-read of step 1 found no further
@@ -1079,12 +1086,43 @@ log entry, no child of `T/ops` and no `T/dropped`. Then the pass would write not
 moves neither `gc_horizon` nor `truncated_below`, so it can only delay a collection. A round still checks every table in step 1. After
 20 to 60 such rounds, after a change of the leader, and in every round of `SYSTEM SCMT GC` the table gets the complete pass.
 
+**The pass over a table.** `GC-FENCE` does not notice a restore of Keeper to a point inside the round, after its `M-GC-GENERATION`. What the
+round read of a table before the restore may then be wrong: `T/gc_horizon` can be lower again, a reader can register below the
+horizon that the round remembers, and the log can lack entries that GC applied. So the round marks its pass over every table, with
+the version `x` of `T/readers`:
+
+1. GC reads `T/readers` before anything else of the table. Then it reads `T/dropped`, and applies the log.
+2. `M-GC-PASS` before GC lists the readers and the operations (sections 10.2 and 10.5).
+3. With the readers, GC reads the last log entry that it applied. Its `czxid` and `ctime` must be those of the entry that it applied: then the whole log up
+   to it is the same. If not, or if the entry does not exist, the log was replaced: `M-GC-LATCH` with the reason `log_entry`, and GC forgets what
+   it applied. This also finds a restore before the round, after which new commits made the log as long as before, so that step 1 of the round finds
+   nothing. GC collects, publishes and truncates nothing of the table before this check succeeded in the pass.
+4. `M-HORIZON-ADVANCE` and `M-TRUNCATE` have `PASS-MOVE`. Every other `multi` until the end of the pass has `PASS-CHECK` after `GC-FENCE`.
+
+A restore to a point before the last `PASS-MOVE` of the pass gives `T/readers` a lower version, which only GC raises, so the next `multi`
+of the pass fails, and the round ends like after a failed `GC-FENCE`. After a restore to a later point, Keeper has what the pass wrote and found out until then.
+
+The version of `T/gc_horizon` cannot take this role: registrations and operation pins raise it too, and in the restored
+Keeper they can raise it to the very version that the round knows (`mut_collect_checks_horizon` in the model). A mark for the whole
+round, such as another write of `R/gc_generation`, would make batches over several tables depend on each other. `PASS-CHECK` can be repeated for every
+table in one `multi`, and passes over different tables can run at the same time.
+
+`M-GC-PASS`, with the version `u` of `T/gc_horizon`, or `w` of `T/snapshot`:
+
+1. `GC-FENCE`.
+2. `PASS-MOVE`.
+3. `check T/gc_horizon v<u>`, or `check T/snapshot v<w>`.
+
+On failure: 1, 2: stop the round. 3, `ZBADVERSION`: a registration, a pin or a publication in between; read the node again. It takes the place of the
+`sync` before the list, because it is a write of the same session. Operation 3 is why a registration after the restore cannot go unnoticed: a restored
+Keeper that has this `multi` has at least the version `u`, and one that does not have it fails the next `PASS-MOVE`.
+
 `M-GC-LATCH`:
 
 1. `check R/leaders/gc/<c>`.
 2. `create R/gc/latch {reason, details}`.
 
-It is written by a failed regression check, by a scan with too many candidates, by a scan that finds a blobset that
+It is written by a failed regression check, by a pass that finds that the log was replaced, by a scan with too many candidates, by a scan that finds a blobset that
 Keeper forgot (section 8.9), and by step 3 when it finds the commit record of an `abandoned` blobset (section 8.11). The round ends with it.
 
 `ZNODEEXISTS`: already latched. Only an operator removes the latch (`remove R/gc/latch`). While it exists, every
@@ -1114,7 +1152,7 @@ Candidates: parts removed from the catalog (section 3.1), from GC's applied stat
 whose removal position `r` is at or before `H` (`r ≤ H`, I-H2), and whose removing group is older than
 `old_parts_lifetime` in Keeper time (hygiene) and older than `M-GC-GENERATION` of the round (safety, section 8.11: the `czxid` of the group's header
 is not above the `mzxid` of that write; a header that was truncated is older). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
-after `sync`; any value it holds is safe (I-H1).
+in its pass over the table; any value it holds is safe (I-H1), as long as it holds it: `PASS-CHECK`.
 
 "Removed below `H`" in design §5.9 means exactly this: removed by a group that ends at or before `H`. The strict
 reading `r < H` protects no reader (none reads a state before `H`), and it would never collect the parts removed by
@@ -1123,7 +1161,7 @@ applied position, which is then `r` itself.
 
 Operations, one part per `multi`, many `multi`s in parallel:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, and `PASS-CHECK` (not in `M-TABLE-PURGE`, which has no horizon condition).
 2. If `T/parts/<u>` exists: `remove T/parts/<u> v0` (a part covered by a range drop), or `remove T/parts/<u> v1` (a
    detached part of a table being purged, section 11.4).
 3. For each `b` in the part's `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
@@ -1269,6 +1307,8 @@ restore to a point before its commit is older than a `gc_generation` bump, and t
 **GC.** Before the first object of an `abandoned` blobset is deleted (section 8.8), GC looks for `commits/<b>`. If it exists: `M-GC-LATCH` with the reason
 `lost_commit`, and nothing is deleted. For a `deleting` blobset (section 8.7) GC deletes the record together with the journal. The orphan scan lists
 `commits/` like the other objects of blobsets (section 8.9), for records that were written after that.
+
+A round that was in progress at the restore and goes on is stopped at the table it is working on (`PASS-CHECK`, section 8.5).
 
 **Merges and mutations** write no record. After a restore their blobset may be abandoned and deleted, and the restored catalog has the sources. Their
 objects still exist, because a round collects only what was removed before it began (section 8.6), and the next round finds the restore.
@@ -1622,7 +1662,7 @@ directory named by `S2` and the generation of the GC round, so no two attempts w
 
 Operations:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, `PASS-CHECK` (the purge of section 11.4 publishes without it).
 2. `set T/snapshot v<w> {position: S2, root, checksum, truncated_below: T}` (`T` unchanged).
 
 On failure: 2, `ZBADVERSION`: a registration or truncation in between. Re-read, retry; the snapshot objects stay valid.
@@ -1634,7 +1674,7 @@ object: a snapshot refers only to its own objects and to those that the snapshot
 
 ### 10.2 `M-TRUNCATE`, `M-LOG-DELETE`
 
-GC reads `T/snapshot` (version `w`), calls `sync`, lists `T/readers/*` and `T/ops/*` with their data, and computes
+GC reads `T/snapshot` (version `w`) after `sync`, sends `M-GC-PASS` with `w` if `S > T`, lists `T/readers/*` and `T/ops/*` with their data, and computes
 `T' = min(S, the minimum applied position over readers, the minimum pinned position over pinning operations that are
 not abandoned)`. It requires `T' ≥ T`; otherwise nothing is written. Registration (`M-READER-REGISTER`) and pinning
 (`M-OP-PIN`) do a same-value `set` of `T/snapshot`, so a reader or operation that registers after GC read version `w`
@@ -1643,14 +1683,14 @@ entries that removed parts which still wait for `old_parts_lifetime` (section 8.
 
 `M-TRUNCATE`:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, `PASS-MOVE`.
 2. `set T/snapshot v<w> {position: S, root, checksum, truncated_below: T'}`.
 
-On failure: 2, `ZBADVERSION`: a registration or publication in between; recompute.
+On failure: 1: stop the round. 2, `ZBADVERSION`: a registration or publication in between; recompute.
 
 After success, `M-LOG-DELETE`, in batches:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, `PASS-CHECK` (not in `M-TABLE-PURGE`).
 2. `remove T/log/entry-<seq>` for every `seq` of the batch, all below `T'`.
 
 With `TRY_REMOVE` where available; otherwise, after a `ZNONODE`, the entries already removed are left out of the
@@ -1770,20 +1810,20 @@ node shuts down):
 
 ### 10.5 `M-HORIZON-ADVANCE`
 
-GC reads `T/gc_horizon` (`H`, version `u`), applies the log of `T` at least to `H`, calls `sync`, lists `T/readers/*`
-and `T/ops/*` with their data, and computes
+GC reads `T/gc_horizon` (`H`, version `u`), applies the log of `T` at least to `H`, sends `M-GC-PASS` with `u` (section 8.5), lists `T/readers/*`
+and `T/ops/*` with their data, checks the last log entry it applied, and computes
 `M = min({pinned of every reader} ∪ {pinned of every pinning operation that is not abandoned} ∪ {GC's applied
 position})`. `M < H` is a violation and stops GC (design §5.9).
 
 Operations, if `M > H`:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, `PASS-MOVE`.
 2. `set T/gc_horizon v<u> {position: M}`.
 
 Only after the `set` succeeded does GC collect below `M` (section 8.6).
 
-On failure: 2, `ZBADVERSION`: a registration in between; recompute. Unknown outcome: re-read after `sync`; the value
-`M` means applied, because only GC writes new values. A late application is safe: it succeeds only if nothing
+On failure: 1: stop the round. 2, `ZBADVERSION`: a registration in between; recompute. Unknown outcome: the version of
+`T/readers`, read after `sync`, tells whether it applied (section 3.7). A late application is safe: it succeeds only if nothing
 registered since version `u`, and pins only grow.
 
 Including GC's applied position in `M` keeps `H` at or below what GC can evaluate, and applying the log up to `H` first
@@ -2239,6 +2279,7 @@ Every Keeper write or check stated in design §5.4–§5.9 and §9, and where th
 | §5.6 | GC steps 1, 2, 3, 4 | `M-GC-COLLECT-PART`; `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`; `M-GC-ABANDON`; `M-GC-ORPHAN-RECHECK` |
 | §5.6 | `sync` before orphan checks; tombstones; two-phase deletion; latch | 8.7, 8.9, `M-GC-LATCH` |
 | §5.6 | `cluster_id`, `gc_generation`, snapshot-position check | 8.5, `M-GC-GENERATION` |
+| §5.6 | a round that goes on in a restored Keeper | 8.5, `M-GC-PASS`, I-PASS |
 | §5.7 | pin through the horizon protocol | `M-OP-PIN` |
 | §5.7 | references in batches, `CREATE_IF_NOT_EXISTS` on retry, no source check | `M-OP-REF` |
 | §5.7 | final commit of `ATTACH` / `REPLACE PARTITION FROM`; references and record removed last | `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`, `M-OP-RELEASE`, `M-OP-FINISH` |
@@ -2249,7 +2290,7 @@ Every Keeper write or check stated in design §5.4–§5.9 and §9, and where th
 | §5.8 | starting node registers with `gc_horizon` and `snapshot` in one `multi` | `M-READER-REGISTER` |
 | §5.8 | serving gate | 10.3 |
 | §5.9 | reader node content | 4.2, `M-READER-UPDATE` |
-| §5.9 | advancing the horizon | `M-HORIZON-ADVANCE` |
+| §5.9 | advancing the horizon | `M-GC-PASS`, `M-HORIZON-ADVANCE` |
 | §5.9 | registering a reader or an operation | `M-READER-REGISTER`, `M-OP-PIN` |
 | §5.9 | pins only rise | `M-READER-UPDATE` |
 | §5.9 | session loss: re-registration | `M-READER-REGISTER` |
@@ -2293,8 +2334,8 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `5 + |Q| + 3k + Σ|B_s|`, up to `|Q|` more | one part of one blobset: 10 |
 | `M-ATTACH-COPY`, `M-RESTORE-ATTACH` of a restore | as an insert of the same parts, plus the guard, the `check` of the backup, and one reference per source blobset | |
 | `M-READER-UPDATE` | 1 per table | batched by `P0.7` |
-| `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 4 each | |
-| `M-GC-COLLECT-PART` | `4 + |blobsets|` at most | 5–6 |
+| `M-GC-PASS`, `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 5 each | |
+| `M-GC-COLLECT-PART` | `5 + |blobsets|` at most | 6–7 |
 | `M-GC-DELETE`, `M-GC-ABANDON` | 5 | |
 | `M-GC-REMOVE-BLOBSET` | 4 or 5 | |
 | `M-NODE-HEARTBEAT` | 1 | |
@@ -2437,11 +2478,26 @@ For the model (`P0.2`–`P0.4`):
 
   The PUT overlaps with work that the insert waits for anyway: its node applies the log entry and loads the new part. So the upper bound of
   the cost is the PUT itself (about 1.4 ms for a write of 64 bytes to RADOS without RGW), and it would show if that wait became shorter.
-- Open, found by the model of the commit records (`restore_b_stale_horizon`): a GC round that is in progress when Keeper is restored to
-  a point inside the same round goes on, because `GC-FENCE` passes, with the horizon that it holds in memory. If the restored `T/gc_horizon` is
-  older, the round deletes the sources of merges above it. No row is lost, because the restored catalog has the merged parts. But a reader
-  or an operation that registers at a position between the two horizons can meet a missing blob, which is a retryable exception (design §5.6).
-  In practice GC loses its Keeper session at the restore, and the round ends.
+- Found by the model of the commit records, closed on 2026-12-27: a GC round that is in progress when Keeper is restored to a point inside the same
+  round goes on, because `GC-FENCE` passes, with what it remembers of the table. The pass over a table (section 8.5) stops it. The
+  model had one case, `restore_b_stale_horizon`: the round deletes by the horizon it remembers, above the restored `T/gc_horizon`. The work on
+  it found that the same cause has more effects, each with a configuration that passes and a mutant that fails:
+  - Checking the version of `T/gc_horizon` in `M-GC-COLLECT-PART` is not enough, because registrations bring it back
+    (`restore_b_horizon_op`, `mut_collect_checks_horizon`).
+  - `M-HORIZON-ADVANCE` can use a list of readers from before the restore (`restore_b_horizon_reader`, `mut_horizon_no_pass`).
+  - `M-TRUNCATE` and `M-LOG-DELETE` can do the same with `truncated_below` (`restore_b_trunc`, `mut_trunc_no_pass`, `mut_trunc_keeps_pass`,
+    `mut_log_delete_no_pass_check`).
+  - GC can delete a part that is active in the restored catalog, because it applied its removal in the lost history. This needs new commits
+    after the restore that make the log as long as before, and GC processes that keep running (`restore_b_lost_removal`, `mut_pass_no_log_check`).
+    Unlike the other cases it loses rows.
+
+  Cost: one more operation in the `multi`s of a pass and no further request per part. Per pass over a table `M-GC-PASS` takes the place of the
+  `sync` before a list. The last log entry is read in the request that reads the readers' data; only for a table without readers is it a request of its own.
+- Open, found with it: the same cause in two places that the pass over a table does not cover.
+  - `M-TABLE-PURGE`: a restore to a point before its step 1 makes the table `dropped` again, and `UNDROP TABLE` can bring it back. A purge that
+    goes on passes `GC-FENCE`, and removes what the live table has. The model does not show it, because its purge reads `T/dropped` in every step.
+  - A server that keeps running while Keeper is restored has the entries of the lost history in its applied state. Only GC compares its last
+    applied entry with the log. The model does not have a node that keeps serving such a state.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.

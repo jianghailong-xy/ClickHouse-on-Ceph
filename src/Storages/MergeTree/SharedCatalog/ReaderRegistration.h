@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -30,6 +31,7 @@ namespace DB::SharedCatalog
 ///  - `M-READER-UPDATE` (10.4, 10.4.1): `ReaderRegistry::flush` (batched, change-filtered, jittered interval) and
 ///    `ReaderRegistry::flushUrgent` (the immediate write of rule 4);
 ///  - `M-READER-UNREGISTER` (10.4): `ReaderRegistration::unregister`;
+///  - `M-GC-PASS` (10.5): `GcTablePass::begin`;
 ///  - `M-HORIZON-ADVANCE` (10.5): `advanceGcHorizon`, the primitive the GC leader (`P1.15`) calls with its `GC-FENCE`.
 
 /// The content of `T/gc_horizon` (protocol section 4.2): the position `H` below which GC may collect. Only GC writes a
@@ -476,6 +478,51 @@ private:
 /// closed (an exception); a reader that vanished between the listing and the read is left out.
 MapWithMemoryTracking<String, CatalogReaderRecord> listReaders(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths);
 
+/// The pass of a GC round over one table (protocol sections 3.4 and 8.5): the version of `T/readers`, whose data only GC writes.
+/// Every `multi` of the pass that acts on what the round read of the table before checks this version, and `M-GC-PASS`,
+/// `M-HORIZON-ADVANCE` and `M-TRUNCATE` raise it. So once Keeper is restored to a point before one of them, what the round
+/// remembers of the table can no longer be used. The version of `T/gc_horizon` would not do: registrations and operation pins
+/// raise it as well, and in the restored Keeper they bring it back to the one that the round knows.
+class GcTablePass
+{
+public:
+    /// `fence_ops_`: the caller's `GC-FENCE`. `version_`: the version of `T/readers`, read before anything else of the table.
+    GcTablePass(const CatalogTablePaths & paths_, Coordination::Requests fence_ops_, int32_t version_);
+    /// Reads the version.
+    GcTablePass(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths_, Coordination::Requests fence_ops_);
+
+    /// `GC-FENCE`, then `PASS-CHECK`: `check T/readers`.
+    Coordination::Requests check() const;
+    /// `GC-FENCE`, then `PASS-MOVE`: `set T/readers`. After a success `moved` must be called.
+    Coordination::Requests move() const;
+    void moved() { ++version; }
+    /// The number of operations of `check` and `move`.
+    size_t size() const { return fence_ops.size() + 1; }
+
+    /// `M-GC-PASS`: `move`, and `check` of the node `path` at `guard_version`, before the readers and operations are listed. It
+    /// is a write, so what is read next on this session is at least as new, without a `sync`. Returns false if the node
+    /// has another version. A restore of Keeper to a point after this write leaves the version of the node at or above
+    /// `guard_version`, so no later write in the restored Keeper brings it back to it.
+    bool begin(ZooKeeperWithFaultInjection & zk, const String & path, int32_t guard_version);
+
+    /// After an unknown outcome of a `multi` with `move` (protocol section 3.7): whether it applied. Throws `ABORTED` if the
+    /// version is neither the one before nor the one after it.
+    bool resolveMove(ZooKeeperWithFaultInjection & zk);
+
+    /// Throws `ABORTED`: the version was moved by something else than this pass.
+    [[noreturn]] void throwLost(CatalogWriteId write_id) const;
+
+    /// Whether, after a `begin` of this pass, the log was found to be the one that GC applied (`advanceGcHorizon`).
+    bool isLogConfirmed() const { return log_confirmed; }
+    void confirmLog() { log_confirmed = true; }
+
+private:
+    const String readers_path;
+    const Coordination::Requests fence_ops;
+    int32_t version;
+    bool log_confirmed = false;
+};
+
 /// The outcome of one `M-HORIZON-ADVANCE` round.
 struct HorizonAdvanceResult
 {
@@ -490,6 +537,9 @@ struct HorizonAdvanceResult
         /// The response was lost and the session too: GC must not collect below `new_horizon` until a later round
         /// confirms it.
         Unknown = 3,
+        /// The last log entry that GC applied is not in Keeper, or another entry is in its place: Keeper was restored from
+        /// an older state. What GC applied must not be used.
+        LogLost = 4,
     };
 
     Status status = Status::Unchanged;
@@ -499,6 +549,8 @@ struct HorizonAdvanceResult
 
 /// Applies the log of the table at least up to the given position and returns GC's applied position.
 using GcApplyAtLeast = std::function<UInt64(UInt64 position)>;
+/// The log entry at the position that `GcApplyAtLeast` returned, or nullopt if GC applied none.
+using GcLastAppliedEntry = std::function<std::optional<CatalogLogEntryIdentity>()>;
 /// Returns the pinned position of a pinning operation `ops/<op_id>` that is not abandoned, or nullopt for an
 /// abandoned one (protocol section 9.1; the record format comes with `P1.20`).
 using OpPinParser = std::function<std::optional<UInt64>(const String & op_id, const String & data)>;
@@ -510,15 +562,17 @@ UInt64 computeGcHorizon(
     UInt64 gc_applied);
 
 /// `M-HORIZON-ADVANCE` (protocol section 10.5): read `gc_horizon` (`H`, version `u`), apply the log at least to `H`,
-/// `sync`, list readers and operations, compute `M`; `M < H` throws `LOGICAL_ERROR` (GC stops); if `M > H`, one `multi`
-/// of `fence_ops` (the caller's `GC-FENCE`) and `set gc_horizon` with expected version `u` to `M`. Operations without `op_pin_parser` fail
-/// closed (`NOT_IMPLEMENTED`), because their pins cannot be evaluated.
+/// `M-GC-PASS`, list readers and operations, and read the last log entry that GC applied; compute `M`; `M < H` throws
+/// `LOGICAL_ERROR` (GC stops); if `M > H`, one `multi` of `PASS-MOVE` and `set gc_horizon` with expected version `u` to `M`.
+/// Operations without `op_pin_parser` fail closed (`NOT_IMPLEMENTED`), because their pins cannot be evaluated.
+/// Only after a call that confirmed the log (`GcTablePass::isLogConfirmed`) may GC act on what it applied.
 HorizonAdvanceResult advanceGcHorizon(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
+    GcTablePass & pass,
     const GcApplyAtLeast & apply_at_least,
-    const Coordination::Requests & fence_ops = {},
-    const OpPinParser & op_pin_parser = {});
+    const GcLastAppliedEntry & last_applied_entry,
+    const OpPinParser & op_pin_parser);
 
 /// The outcome of one `M-TRUNCATE` attempt.
 struct LogTruncationResult
@@ -545,14 +599,14 @@ struct LogTruncationResult
 /// Returns a position at most `bound` that the truncation may reach: what GC needs of the log for itself.
 using TruncationLimiter = std::function<UInt64(UInt64 bound)>;
 
-/// `M-TRUNCATE` (protocol section 10.2): reads `T/snapshot` (`S`, `T`, version `w`), `sync`, lists readers and operations;
+/// `M-TRUNCATE` (protocol section 10.2): reads `T/snapshot` (`S`, `T`, version `w`), `M-GC-PASS`, lists readers and operations;
 /// `T' = min(S, applied of every reader, pinned of every operation that is not abandoned)`, lowered by `limit`; if `T' > T`,
-/// one `multi` of `fence_ops` (the caller's `GC-FENCE`) and `set T/snapshot v<w> {S, truncated_below: T'}`.
+/// one `multi` of `PASS-MOVE` and `set T/snapshot v<w> {S, truncated_below: T'}`.
 LogTruncationResult truncateCatalogLog(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
+    GcTablePass & pass,
     const TruncationLimiter & limit,
-    const Coordination::Requests & fence_ops,
     const OpPinParser & op_pin_parser,
     LoggerPtr log);
 

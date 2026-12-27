@@ -185,7 +185,7 @@ TEST(ScmtFaultInjection, CatalogWriteIdAndFailPointCoverage)
     APPLY_FOR_SCMT_PROTOCOL_WRITES(CHECK_WRITE_FP)
 #undef CHECK_WRITE_FP
 
-    EXPECT_EQ(write_count, 65u);
+    EXPECT_EQ(write_count, 66u);
 
     /// Verify key named P0.8 failpoints (sections 3.1-3.5, Class L, object storage) are registered with expected types.
     const std::pair<const char *, FailPointInjection::FailPointType> expected_named[] = {

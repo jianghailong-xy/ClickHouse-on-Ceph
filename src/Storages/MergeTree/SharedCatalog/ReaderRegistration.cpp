@@ -17,6 +17,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int CORRUPTED_DATA;
     extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
@@ -1474,29 +1475,48 @@ void ReaderRegistry::workerLoop()
 
 /// GC horizon
 
-MapWithMemoryTracking<String, CatalogReaderRecord> listReaders(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
+namespace
 {
-    zk.sync(paths.readers());
+
+/// `listReaders` without the `sync`. `log_entry`: also reads the `Stat` of this node, in the same request as the records; nullopt
+/// if it does not exist.
+MapWithMemoryTracking<String, CatalogReaderRecord> readReaders(
+    ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths, const String & log_entry, std::optional<Coordination::Stat> & log_entry_stat)
+{
     const Strings children = zk.getChildren(paths.readers());
-    std::vector<String> child_paths;
-    child_paths.reserve(children.size());
+    std::vector<String> node_paths;
+    node_paths.reserve(children.size() + 1);
     for (const auto & child : children)
-        child_paths.push_back(paths.reader(child));
+        node_paths.push_back(paths.reader(child));
+    if (!log_entry.empty())
+        node_paths.push_back(log_entry);
 
     MapWithMemoryTracking<String, CatalogReaderRecord> result;
-    if (child_paths.empty())
+    if (node_paths.empty())
         return result;
-    auto responses = zk.tryGet(child_paths);
-    for (size_t i = 0; i < children.size(); ++i)
+    auto responses = zk.tryGet(node_paths);
+    for (size_t i = 0; i < node_paths.size(); ++i)
     {
         const auto & response = responses[i];
         if (response.error == Coordination::Error::ZNONODE)
             continue;
         if (response.error != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(response.error, child_paths[i]);
-        result.emplace(children[i], CatalogReaderRecord::parse(response.data));
+            throw zkutil::KeeperException::fromPath(response.error, node_paths[i]);
+        if (i < children.size())
+            result.emplace(children[i], CatalogReaderRecord::parse(response.data));
+        else
+            log_entry_stat = response.stat;
     }
     return result;
+}
+
+}
+
+MapWithMemoryTracking<String, CatalogReaderRecord> listReaders(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths)
+{
+    zk.sync(paths.readers());
+    std::optional<Coordination::Stat> unused;
+    return readReaders(zk, paths, {}, unused);
 }
 
 namespace
@@ -1540,11 +1560,103 @@ UInt64 computeGcHorizon(
     return result;
 }
 
+GcTablePass::GcTablePass(const CatalogTablePaths & paths_, Coordination::Requests fence_ops_, int32_t version_)
+    : readers_path(paths_.readers())
+    , fence_ops(std::move(fence_ops_))
+    , version(version_)
+{
+}
+
+GcTablePass::GcTablePass(ZooKeeperWithFaultInjection & zk, const CatalogTablePaths & paths_, Coordination::Requests fence_ops_)
+    : GcTablePass(paths_, std::move(fence_ops_), [&]
+    {
+        zk.sync(paths_.readers());
+        Coordination::Stat stat;
+        zk.get(paths_.readers(), &stat);
+        return stat.version;
+    }())
+{
+}
+
+Coordination::Requests GcTablePass::check() const
+{
+    Coordination::Requests ops = fence_ops;
+    ops.emplace_back(zkutil::makeCheckRequest(readers_path, version));
+    return ops;
+}
+
+Coordination::Requests GcTablePass::move() const
+{
+    Coordination::Requests ops = fence_ops;
+    ops.emplace_back(zkutil::makeSetRequest(readers_path, "", version));
+    return ops;
+}
+
+void GcTablePass::throwLost(CatalogWriteId write_id) const
+{
+    throw Exception(ErrorCodes::ABORTED,
+        "PASS-CHECK failed on `{}` in {}: the version is not {}, so Keeper was restored from an older state or another GC round "
+        "passes over the table; the round stops",
+        readers_path, catalogWriteName(write_id), version);
+}
+
+bool GcTablePass::resolveMove(ZooKeeperWithFaultInjection & zk)
+{
+    zk.sync(readers_path);
+    Coordination::Stat stat;
+    zk.get(readers_path, &stat);
+    if (stat.version == version + 1)
+    {
+        moved();
+        return true;
+    }
+    if (stat.version != version)
+        throwLost(CatalogWriteId::MGcPass);
+    return false;
+}
+
+bool GcTablePass::begin(ZooKeeperWithFaultInjection & zk, const String & path, int32_t guard_version)
+{
+    constexpr size_t max_attempts = 10;
+    for (size_t attempt = 1;; ++attempt)
+    {
+        Coordination::Requests ops = move();
+        ops.emplace_back(zkutil::makeCheckRequest(path, guard_version));
+        Coordination::Responses responses;
+        Coordination::Error code = Coordination::Error::ZOK;
+        try
+        {
+            code = catalogTryMulti(CatalogWriteId::MGcPass, zk, ops, responses);
+        }
+        catch (const zkutil::KeeperException & e)
+        {
+            if (!Coordination::isHardwareError(e.code) || zk.expired() || attempt >= max_attempts)
+                throw;
+            if (resolveMove(zk))
+                return true;
+            continue;
+        }
+        if (code == Coordination::Error::ZOK)
+        {
+            moved();
+            return true;
+        }
+
+        const size_t failed = zkutil::getFailedOpIndex(code, responses);
+        if (failed == size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
+            return false;
+        if (failed == size() - 1)
+            throwLost(CatalogWriteId::MGcPass);
+        throw zkutil::KeeperException::fromPath(responses[failed]->error, ops[failed]->getPath());
+    }
+}
+
 HorizonAdvanceResult advanceGcHorizon(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
+    GcTablePass & pass,
     const GcApplyAtLeast & apply_at_least,
-    const Coordination::Requests & fence_ops,
+    const GcLastAppliedEntry & last_applied_entry,
     const OpPinParser & op_pin_parser)
 {
     HorizonAdvanceResult result;
@@ -1562,7 +1674,24 @@ HorizonAdvanceResult advanceGcHorizon(
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "GC of `{}` applied the log only to {}, below gc_horizon {}", paths.root, gc_applied, horizon.position);
 
-    const auto readers = listReaders(zk, paths);
+    if (!pass.begin(zk, paths.gcHorizon(), horizon_stat.version))
+    {
+        result.status = HorizonAdvanceResult::Status::Conflict;
+        return result;
+    }
+
+    /// The entry is read after `M-GC-PASS`, so it is the one that every later write of the pass finds in the log.
+    const auto applied_entry = last_applied_entry();
+    std::optional<Coordination::Stat> entry_stat;
+    const auto readers = readReaders(zk, paths, applied_entry ? paths.logEntry(applied_entry->position) : String{}, entry_stat);
+    if (applied_entry
+        && (!entry_stat
+            || *applied_entry != CatalogLogEntryIdentity{.position = applied_entry->position, .czxid = entry_stat->czxid, .ctime = entry_stat->ctime}))
+    {
+        result.status = HorizonAdvanceResult::Status::LogLost;
+        return result;
+    }
+    pass.confirmLog();
 
     const auto op_pins = listOperationPins(zk, paths, op_pin_parser);
 
@@ -1581,7 +1710,7 @@ HorizonAdvanceResult advanceGcHorizon(
         return result;
     }
 
-    Coordination::Requests ops = fence_ops;
+    Coordination::Requests ops = pass.move();
     ops.emplace_back(zkutil::makeSetRequest(paths.gcHorizon(), CatalogGcHorizonRecord{new_horizon}.serialize(), horizon_stat.version));
 
     Coordination::Responses responses;
@@ -1598,8 +1727,8 @@ HorizonAdvanceResult advanceGcHorizon(
     {
         if (!Coordination::isHardwareError(e.code))
             throw;
-        /// Unknown outcome: re-read after `sync`; the value `M` means applied, because only GC writes new values. With
-        /// the session gone the request may still apply late, which is safe, but GC must not collect below `M` now.
+        /// Unknown outcome: the version of the pass, read after `sync`, says whether it applied. With the session gone the request
+        /// may still apply late, which is safe, but GC must not collect below `M` now.
         if (zk.expired())
         {
             result.status = HorizonAdvanceResult::Status::Unknown;
@@ -1607,9 +1736,7 @@ HorizonAdvanceResult advanceGcHorizon(
         }
         try
         {
-            zk.sync(paths.gcHorizon());
-            const auto reread = CatalogGcHorizonRecord::parse(zk.get(paths.gcHorizon()));
-            result.status = reread.position == new_horizon ? HorizonAdvanceResult::Status::Advanced : HorizonAdvanceResult::Status::Conflict;
+            result.status = pass.resolveMove(zk) ? HorizonAdvanceResult::Status::Advanced : HorizonAdvanceResult::Status::Conflict;
         }
         catch (const zkutil::KeeperException & reread_error)
         {
@@ -1622,12 +1749,15 @@ HorizonAdvanceResult advanceGcHorizon(
 
     if (code == Coordination::Error::ZOK)
     {
+        pass.moved();
         result.status = HorizonAdvanceResult::Status::Advanced;
         return result;
     }
 
     const size_t failed = zkutil::getFailedOpIndex(code, responses);
-    if (failed == fence_ops.size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
+    if (failed == pass.size() - 1)
+        pass.throwLost(CatalogWriteId::MHorizonAdvance);
+    if (failed == pass.size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
     {
         result.status = HorizonAdvanceResult::Status::Conflict;
         return result;
@@ -1639,8 +1769,8 @@ HorizonAdvanceResult advanceGcHorizon(
 LogTruncationResult truncateCatalogLog(
     ZooKeeperWithFaultInjection & zk,
     const CatalogTablePaths & paths,
+    GcTablePass & pass,
     const TruncationLimiter & limit,
-    const Coordination::Requests & fence_ops,
     const OpPinParser & op_pin_parser,
     LoggerPtr log)
 {
@@ -1655,8 +1785,15 @@ LogTruncationResult truncateCatalogLog(
     if (pointer.position <= pointer.truncated_below)
         return result;
 
+    if (!pass.begin(zk, paths.snapshot(), snapshot_stat.version))
+    {
+        result.status = LogTruncationResult::Status::Conflict;
+        return result;
+    }
+
     UInt64 bound = pointer.position;
-    for (const auto & [_, record] : listReaders(zk, paths))
+    std::optional<Coordination::Stat> unused;
+    for (const auto & [_, record] : readReaders(zk, paths, {}, unused))
         bound = std::min(bound, record.positions.applied);
     for (const auto pin : listOperationPins(zk, paths, op_pin_parser))
         bound = std::min(bound, pin);
@@ -1671,11 +1808,12 @@ LogTruncationResult truncateCatalogLog(
         return result;
 
     pointer.truncated_below = bound;
-    Coordination::Requests ops = fence_ops;
+    Coordination::Requests ops = pass.move();
     ops.emplace_back(zkutil::makeSetRequest(paths.snapshot(), pointer.serialize(), snapshot_stat.version));
 
     /// `scmt_m_truncate_late` (fault-injection test plan, section 3.2): Keeper applies a lost copy of the `multi` after this one.
     bool send_late_copy = false;
+    bool move_resolved = false;
     fiu_do_on(FailPoints::scmt_m_truncate_late, { send_late_copy = true; });
 
     Coordination::Responses responses;
@@ -1688,19 +1826,19 @@ LogTruncationResult truncateCatalogLog(
     {
         if (!Coordination::isHardwareError(e.code))
             throw;
-        /// Unknown outcome (protocol section 3.7): our values in the pointer mean applied. With the session gone nothing is
+        /// Unknown outcome (protocol section 3.7): the version of the pass says whether it applied. With the session gone nothing is
         /// deleted now: the next round reads what the pointer says.
         result.status = LogTruncationResult::Status::Unknown;
         if (zk.expired())
             return result;
         try
         {
-            zk.sync(paths.snapshot());
-            if (CatalogSnapshotPointer::parse(zk.get(paths.snapshot())) != pointer)
+            if (!pass.resolveMove(zk))
             {
                 result.status = LogTruncationResult::Status::Conflict;
                 return result;
             }
+            move_resolved = true;
         }
         catch (const zkutil::KeeperException & reread_error)
         {
@@ -1713,8 +1851,10 @@ LogTruncationResult truncateCatalogLog(
     if (code != Coordination::Error::ZOK)
     {
         const size_t failed = zkutil::getFailedOpIndex(code, responses);
+        if (failed == pass.size() - 1)
+            pass.throwLost(CatalogWriteId::MTruncate);
         /// A registration, an operation pin or a publication in between: recompute.
-        if (failed == fence_ops.size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
+        if (failed == pass.size() && responses[failed]->error == Coordination::Error::ZBADVERSION)
         {
             result.status = LogTruncationResult::Status::Conflict;
             return result;
@@ -1722,6 +1862,8 @@ LogTruncationResult truncateCatalogLog(
         throw zkutil::KeeperException::fromPath(responses[failed]->error, ops[failed]->getPath());
     }
 
+    if (!move_resolved)
+        pass.moved();
     if (send_late_copy)
         sendLateCopy(CatalogWriteId::MTruncate, zk, ops, UUIDHelpers::Nil, log);
     result.status = LogTruncationResult::Status::Truncated;

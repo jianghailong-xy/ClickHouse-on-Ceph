@@ -7,8 +7,10 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <functional>
 #include <future>
+#include <thread>
 
 /// Snapshots of the catalog and log truncation (work item `P1.17`; design section 5.8; protocol sections 5.4, 10.1, 10.2,
 /// 11.4 and 11.6): the objects, and the rounds of the GC leader that publish, truncate and purge.
@@ -732,7 +734,7 @@ TYPED_TEST(CatalogSnapshotGc, CopiesThatApplyMuchLaterChangeNothing)
         /// Without the fence: that of the same leader holds in every round but the first check of the generation.
         Coordination::Requests writes;
         for (const auto & request : requests)
-            if (request->getPath() == env.paths.snapshot())
+            if (dynamic_cast<const Coordination::SetRequest *>(request.get()) && request->getPath() == env.paths.snapshot())
                 writes.push_back(request);
         if (!writes.empty())
             sent.push_back(std::move(writes));
@@ -798,6 +800,417 @@ TYPED_TEST(CatalogSnapshotGc, FormerLeaderWritesNothing)
         EXPECT_EQ(env.entries(), (Sequences{4}));
         EXPECT_EQ(env.published().toSnapshotData(), env.reference.toSnapshotData());
     }
+}
+
+namespace
+{
+
+/// Keeper is restored from a backup, with the sessions alive, at one step of a round of the GC leader, which goes on
+/// (protocol sections 3.4, 8.5 and 8.11). The backup is made after the last `M-GC-GENERATION`: neither `GC-FENCE` nor the
+/// regression checks notice the restore.
+struct RestoreEnv : SnapshotEnv
+{
+    using SnapshotEnv::SnapshotEnv;
+
+    std::optional<Coordination::TestKeeper::Backup> backup;
+
+    void makeBackup() { backup.emplace(harness.backend->makeBackup()); }
+    void restoreBackup() const
+    {
+        harness.backend->restoreBackup(*backup);
+        /// A restore takes longer than the resolution of `ctime`: nothing is created in the restored Keeper in the same millisecond
+        /// as in the lost history.
+        const auto now_ms = [] { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1); };
+        const auto restored_at = now_ms();
+        while (now_ms() == restored_at)
+            std::this_thread::yield();
+    }
+
+    /// Calls `action` once, right before GC sends the next `multi` that sets the data of `path`.
+    void beforeSet(const String & path, std::function<void()> action) const
+    {
+        beforeRequest([path](const Coordination::Request & request)
+        {
+            return dynamic_cast<const Coordination::SetRequest *>(&request) && request.getPath() == path;
+        }, std::move(action));
+    }
+
+    /// The same for the next `multi` that removes `path` or a node below it.
+    void beforeRemove(const String & path, std::function<void()> action) const
+    {
+        beforeRequest([path](const Coordination::Request & request)
+        {
+            return dynamic_cast<const Coordination::RemoveRequest *>(&request)
+                && (request.getPath() == path || request.getPath().starts_with(path + "/"));
+        }, std::move(action));
+    }
+
+    /// The second step of a registration (`M-READER-REGISTER`) and of an operation pin (`M-OP-PIN`): the same value again.
+    void setSameValue(const String & path) const { zk->set(path, zk->get(path)); }
+
+    bool hasPart(const CatalogPartRecord & part) const
+    {
+        return exists(paths.part(part.part_uuid)) && blobsetState(part.manifest_blobset).first == 'C' && blobExists(part.manifest_blobset);
+    }
+
+private:
+    void beforeRequest(std::function<bool(const Coordination::Request &)> matches, std::function<void()> action) const
+    {
+        harness.writer_control->on_multi = [control = harness.writer_control, is_expected = std::move(matches), callback = std::move(action)](
+            std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+        {
+            if (std::ranges::any_of(requests, [&](const auto & request) { return is_expected(*request); }))
+            {
+                /// This callback is a copy, so it can remove or replace the original.
+                control->on_multi = {};
+                callback();
+            }
+            return std::nullopt;
+        };
+    }
+};
+
+}
+
+/// The round advanced the horizon in the lost history. In the restored Keeper it is lower, and a node registers with an applied
+/// state that still has the part. The registration brings the version of `T/gc_horizon` back to the one after the advance.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheHorizonAndTheCollection)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto part = env.add("p1");
+    env.add("p2");
+    ASSERT_EQ(env.dropPart(part), 5u);
+
+    bool restored = false;
+    env.beforeSet(env.paths.gcHorizon(), [&]
+    {
+        env.makeBackup();
+        env.beforeRemove(env.paths.part(part.part_uuid), [&]
+        {
+            const auto advanced = env.horizon();
+            ASSERT_EQ(advanced.first, 5u);
+            env.restoreBackup();
+            env.setReader(/*applied=*/ 4, /*pinned=*/ 4);
+            env.setSameValue(env.paths.gcHorizon());
+            ASSERT_EQ(env.horizon(), std::make_pair(UInt64(0), advanced.second));
+            restored = true;
+        });
+    });
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(env.hasPart(part));
+
+    /// The next rounds act on what the restored Keeper has.
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 0u);
+    EXPECT_EQ(env.horizon().first, 4u);
+    EXPECT_TRUE(env.hasPart(part));
+    env.setReader(/*applied=*/ 5, /*pinned=*/ 5);
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_FALSE(env.exists(env.paths.part(part.part_uuid)));
+    EXPECT_FALSE(env.blobExists(part.manifest_blobset));
+}
+
+/// GC listed the readers in the lost history, and a node registers in the restored Keeper before `M-HORIZON-ADVANCE`.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheListAndTheHorizon)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto part = env.add("p1");
+    env.add("p2");
+    ASSERT_EQ(env.dropPart(part), 5u);
+
+    bool restored = false;
+    env.beforeSet(CatalogPaths::gcClockPath(env.root), [&]
+    {
+        env.makeBackup();
+        /// GC reads the version after this registration, which the backup does not have.
+        env.setSameValue(env.paths.gcHorizon());
+        env.beforeSet(env.paths.gcHorizon(), [&]
+        {
+            const auto read = env.horizon();
+            env.restoreBackup();
+            env.setReader(/*applied=*/ 4, /*pinned=*/ 4);
+            env.setSameValue(env.paths.gcHorizon());
+            ASSERT_EQ(env.horizon(), read);
+            restored = true;
+        });
+    });
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(env.horizon().first, 0u);
+    EXPECT_TRUE(env.hasPart(part));
+
+    const auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(env.horizon().first, 4u);
+    EXPECT_TRUE(env.hasPart(part));
+}
+
+/// The round raised `truncated_below` in the lost history: in the restored Keeper the entries below it are still announced as
+/// present, and a node that registers there reads them. The oldest query of a reader keeps the horizon at 2, so this
+/// registration is a valid one.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheTruncationAndTheLogDelete)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1);
+    env.add("p1");
+    env.add("p2");
+    env.setReader(/*applied=*/ 4, /*pinned=*/ 2);
+
+    bool restored = false;
+    /// The first `set` of the pointer publishes the snapshot, the second one truncates.
+    env.beforeSet(env.paths.snapshot(), [&]
+    {
+        env.beforeSet(env.paths.snapshot(), [&]
+        {
+            env.makeBackup();
+            env.beforeRemove(env.paths.log(), [&]
+            {
+                ASSERT_EQ(env.pointer().truncated_below, 4u);
+                env.restoreBackup();
+                env.setReader(/*applied=*/ 2, /*pinned=*/ 2);
+                restored = true;
+            });
+        });
+    });
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(env.pointer().position, 4u);
+    EXPECT_EQ(env.pointer().truncated_below, 0u);
+    EXPECT_EQ(env.horizon().first, 2u);
+    EXPECT_EQ(env.entries(), (Sequences{0, 1, 2, 3, 4}));
+
+    EXPECT_EQ(env.gcRound().errors, 0u);
+    EXPECT_EQ(env.pointer().truncated_below, 2u);
+    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4}));
+}
+
+/// GC listed the readers in the lost history, after the reader applied more of the log, and `M-TRUNCATE` comes after the restore: the
+/// reader still needs the entries that GC is about to truncate. The backup is made after the horizon step, so `M-GC-PASS` of the
+/// truncation alone tells the two histories apart. A registration brings the version of `T/snapshot` back to the one that GC read.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheListAndTheTruncation)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1);
+    env.add("p1");
+    env.add("p2");
+    env.setReader(/*applied=*/ 2, /*pinned=*/ 2);
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    ASSERT_EQ(env.entries(), (Sequences{2, 3, 4}));
+    env.add("p3");
+
+    const auto pointer_version = [&]
+    {
+        Coordination::Stat stat;
+        env.zk->get(env.paths.snapshot(), &stat);
+        return stat.version;
+    };
+    bool restored = false;
+    /// The first `set` of the pointer publishes the snapshot, the second one truncates.
+    env.beforeSet(env.paths.snapshot(), [&]
+    {
+        env.makeBackup();
+        env.setReader(/*applied=*/ 6, /*pinned=*/ 6);
+        env.beforeSet(env.paths.snapshot(), [&]
+        {
+            const auto read = pointer_version();
+            env.restoreBackup();
+            env.setSameValue(env.paths.snapshot());
+            ASSERT_EQ(pointer_version(), read);
+            restored = true;
+        });
+    });
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(env.pointer().position, 4u);
+    EXPECT_EQ(env.pointer().truncated_below, 2u);
+    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
+
+    EXPECT_EQ(env.gcRound().errors, 0u);
+    EXPECT_EQ(env.pointer().position, 6u);
+    EXPECT_EQ(env.pointer().truncated_below, 2u);
+    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
+}
+
+/// GC applied `DROP PART` of one part, the restore undid it, and `DROP PART` of another part took its position in the log, before the
+/// next round of the same leader. GC must not collect the first part, which is active.
+TYPED_TEST(CatalogSnapshotGc, RestoreThatReplacesTheEntriesGcApplied)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto active = env.add("p1");
+    const auto dropped = env.add("p2");
+    ASSERT_EQ(env.gcRound().errors, 0u);
+
+    Coordination::Stat lost;
+    env.beforeSet(CatalogPaths::gcClockPath(env.root), [&]
+    {
+        env.makeBackup();
+        ASSERT_EQ(env.dropPart(active), 5u);
+        env.zk->get(env.paths.logEntry(5), &lost);
+    });
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    /// It was removed after the round began.
+    EXPECT_EQ(stats.parts_collected, 0u);
+    ASSERT_TRUE(env.backup);
+
+    env.restoreBackup();
+    env.dropPart(dropped);
+    ASSERT_EQ(env.entries(), (Sequences{0, 1, 2, 3, 4, 5}));
+    /// The restored Keeper counts its zxids from the backup: the `czxid` alone does not tell the two entries apart.
+    Coordination::Stat replacement;
+    env.zk->get(env.paths.logEntry(5), &replacement);
+    ASSERT_EQ(replacement.czxid, lost.czxid);
+    stats = env.gcRound();
+    EXPECT_TRUE(stats.latched);
+    EXPECT_EQ(stats.parts_collected, 0u);
+    EXPECT_TRUE(env.hasPart(active));
+    EXPECT_TRUE(env.hasPart(dropped));
+
+    /// The operator removes the latch: GC starts from the log that Keeper has.
+    env.zk->tryRemove(CatalogPaths::gcLatchPath(env.root));
+    stats = env.gcRound();
+    EXPECT_FALSE(stats.latched);
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_TRUE(env.hasPart(active));
+    EXPECT_FALSE(env.exists(env.paths.part(dropped.part_uuid)));
+}
+
+/// The restored log is shorter than the one that GC applied in the same round, before `M-GC-PASS`.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheLogAndThePass)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto part = env.add("p1");
+    bool restored = false;
+    env.beforeSet(CatalogPaths::gcClockPath(env.root), [&]
+    {
+        env.makeBackup();
+        ASSERT_EQ(env.dropPart(part), 3u);
+        env.beforeSet(env.paths.readers(), [&]
+        {
+            env.restoreBackup();
+            restored = true;
+        });
+    });
+    const auto stats = env.gcRound();
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(stats.latched);
+    EXPECT_NE(env.zk->get(CatalogPaths::gcLatchPath(env.root)).find("reason: log_entry"), String::npos);
+    EXPECT_EQ(env.horizon().first, 0u);
+    EXPECT_TRUE(env.hasPart(part));
+}
+
+/// A new leader starts from the published snapshot, and the log has no entry after it: the leader compares the entry at the position
+/// of the snapshot.
+TYPED_TEST(CatalogSnapshotGc, RestoreThatReplacesTheEntryOfTheLoadedSnapshot)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1);
+    const auto part = env.add("p1");
+    env.add("p2");
+    ASSERT_EQ(env.gcRound().errors, 0u);
+    ASSERT_EQ(env.entries(), (Sequences{4}));
+    env.gc->resign();
+    auto stats = env.other_gc->runRound();
+    EXPECT_TRUE(stats.leader);
+    EXPECT_FALSE(stats.latched);
+    EXPECT_EQ(stats.errors, 0u);
+
+    /// Another node with the same content.
+    const String entry = env.paths.logEntry(4);
+    const String data = env.zk->get(entry);
+    env.zk->remove(entry);
+    env.zk->create(entry, data, zkutil::CreateMode::Persistent);
+    stats = env.other_gc->runRound();
+    EXPECT_TRUE(stats.latched);
+    EXPECT_TRUE(env.hasPart(part));
+}
+
+/// The response of `M-GC-PASS` is lost, with and without the write applied: the round goes on with the version that it finds.
+TYPED_TEST(CatalogSnapshotGc, UnknownOutcomeOfThePass)
+{
+    const auto version = [](const SnapshotEnv & env)
+    {
+        Coordination::Stat stat;
+        env.zk->get(env.paths.readers(), &stat);
+        return stat.version;
+    };
+    for (const String failpoint : {"", "scmt_m_gc_pass_before", "scmt_m_gc_pass_after"})
+    {
+        SCOPED_TRACE(failpoint);
+        SnapshotEnv env(/*snapshot_min_log_entries=*/ 1000);
+        const auto part = env.add("p1");
+        env.dropPart(part);
+        std::optional<FailPointGuard> fault;
+        if (!failpoint.empty())
+            fault.emplace(failpoint);
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.parts_collected, 1u);
+        EXPECT_EQ(env.horizon().first, 3u);
+        /// `M-GC-PASS` and `M-HORIZON-ADVANCE`, each once.
+        EXPECT_EQ(version(env), 2);
+    }
+}
+
+/// I-PASS: every write of a round that touches the table has `PASS-CHECK` or `PASS-MOVE`.
+TYPED_TEST(CatalogSnapshotGc, EveryWriteOfThePassChecksIt)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
+    const auto part = env.add("p1");
+    env.add("p2");
+    env.dropPart(part);
+
+    size_t writes = 0;
+    size_t with_pass = 0;
+    env.harness.writer_control->on_multi = [&](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        const auto is_write = [](const auto & request)
+        {
+            return dynamic_cast<const Coordination::SetRequest *>(request.get()) || dynamic_cast<const Coordination::RemoveRequest *>(request.get())
+                || dynamic_cast<const Coordination::CreateRequest *>(request.get());
+        };
+        if (std::ranges::any_of(requests, [&](const auto & request) { return is_write(request) && request->getPath().starts_with(env.paths.root + "/"); }))
+        {
+            ++writes;
+            with_pass += std::ranges::any_of(requests, [&](const auto & request) { return request->getPath() == env.paths.readers(); });
+        }
+        return std::nullopt;
+    };
+    const auto stats = env.gcRound();
+    env.harness.writer_control->on_multi = {};
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_EQ(stats.snapshots_published, 1u);
+    EXPECT_EQ(stats.logs_truncated, 1u);
+    /// `M-GC-PASS` twice, `M-HORIZON-ADVANCE`, `M-GC-COLLECT-PART`, `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE`, `M-LOG-DELETE`.
+    EXPECT_EQ(writes, 7u);
+    EXPECT_EQ(with_pass, writes);
+}
+
+/// The requests to Keeper of the collection of one part with one blobset.
+TYPED_TEST(CatalogSnapshotGc, RequestsPerCollectedPart)
+{
+    const auto requests_of_round = [](size_t count)
+    {
+        SnapshotEnv env(/*snapshot_min_log_entries=*/ 1000);
+        auto header = makeHeader(CatalogLogGroupType::ReplaceParts, "drop-all");
+        header.replace_kind = CatalogReplaceKind::DropPart;
+        for (size_t i = 0; i < count; ++i)
+            header.source_parts.push_back(env.add("p" + toString(i)).part_uuid);
+        EXPECT_EQ(env.gcRound().errors, 0u);
+        env.commit(header);
+
+        const size_t before = env.harness.writer_control->requestCount();
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.parts_collected, count);
+        EXPECT_EQ(stats.blobsets_deleted, count);
+        return env.harness.writer_control->requestCount() - before;
+    };
+    /// `M-GC-COLLECT-PART`: `sync`, two reads and the `multi`; the removing entry; and step 2 for the blobset.
+    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 8 * 13u);
 }
 
 TYPED_TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)

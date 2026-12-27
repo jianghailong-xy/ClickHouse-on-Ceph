@@ -2042,6 +2042,23 @@ Status and evidence of each: plan section 7, "Decision record".
   refresh (2) and the name of the engine in a text (1). None fails on projections.
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
+### GC rounds that go on in a restored Keeper (follow-up of `P1.16`, 2026-12-27)
+
+- **A GC round no longer acts on what it read of a table before a restore of Keeper** (section 5.9; protocol sections 3.4, 8.5, 10.2 and 10.5). The
+  generation does not show a restore to a point inside the round. The round went on with the horizon, the list of readers and the `truncated_below`
+  that it remembered, and could delete objects that a reader of the restored catalog needs.
+- **New: the pass over a table.** GC raises the version of the existing node `T/readers`, which nothing else writes, before it lists the readers and
+  whenever it moves `gc_horizon` or `truncated_below`; every other `multi` of the pass checks it. A failed check ends the round. The version of
+  `T/gc_horizon` would not do, because registrations raise it too.
+- **GC checks that Keeper still has the last log entry that it applied**, by the `czxid` and the `ctime`. A restore followed by enough new commits replaced
+  the log without a sign, and GC could then collect a part that is active again. Now it latches with the reason `log_entry`.
+- **Cost**: one more operation per `multi`, no further request per collected part, and at most one more request per pass over a table.
+- **No new node and no change of a format.** A GC process of an earlier build does not raise the version; it is as unprotected as before.
+- **Model**: `restore_b_stale_horizon` passes, with `restore_b_horizon_reader`, `_horizon_op`, `_trunc` and `_lost_removal`; eight mutants fail.
+- **Verification**: gtests `CatalogSnapshotGc.Restore*`, which restore a Keeper in the middle of a round. New failpoints
+  `scmt_m_gc_pass_before` and `scmt_m_gc_pass_after`.
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was weakened.**
+
 ### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
 
 - **`CatalogLogTailer` reads several log entries with one request** (section 5.4; protocol section 10.6), instead of two requests for every
@@ -2068,7 +2085,7 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Not kept**: commits that were never acknowledged. The runbook rule (`P6.3`: the latch before a restored Keeper serves requests) stays as a
   second protection.
 - **Model**: `restore_b_open` passes, with `restore_b_open_orphan`, `_dedup`, `_merge`, `_update` and `commit_record`; five mutants fail. It also found
-  a gap that is older than this change and loses no rows (`restore_b_stale_horizon`; protocol section 14).
+  a gap that is older than this change (`restore_b_stale_horizon`), which the next change closes.
 - **Verification**: `test_shared_catalog_keeper_restore::test_insert_in_flight_at_the_restore_point`, `06377_scmt_commit_record`, gtests
   `CatalogCommitRecord`. New failpoints `scmt_commit_record_before_write` and `scmt_commit_record_write_error`.
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was weakened.**
@@ -3364,7 +3381,7 @@ Status and evidence of each: plan section 7, "Decision record".
 
 - Single catalog write wrapper `SharedCatalog/CatalogWriteId.h` and `SharedCatalog/CatalogKeeper.{h,cpp}` (`catalogTryMulti`,
   `catalogMulti`, `catalogTryCreate`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES`
-  enumerates all 65 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 130 `ONCE` failpoints
+  enumerates all 66 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 132 `ONCE` failpoints
   (`scmt_m_<name>_before` throwing `ZCONNECTIONLOSS` before the Keeper call, Class B, and `scmt_m_<name>_after` throwing
   `ZOPERATIONTIMEOUT` after `ZOK`, Class A) in `src/Common/FailPoint.cpp`. Every existing catalog write site routes through
   `CatalogKeeper`: `M-BOOTSTRAP` (`CatalogNode::bootstrap`), `M-TABLE-CREATE` (`StorageSharedCatalogMergeTree::createCatalogIfNotExists`),
@@ -3415,7 +3432,7 @@ Status and evidence of each: plan section 7, "Decision record".
 
   | `P0.8` section / row | Status in `P1.21` | Test or owning follow-up |
   |---|---|---|
-  | §1 Wrapper (`scmt_m_*_before`/`_after` for all 65 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
+  | §1 Wrapper (`scmt_m_*_before`/`_after` for all 66 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Covered | `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; `P1.24`: `06370`, `test_shared_catalog::test_kill_query_nodes`; `P1.17`: `CatalogSnapshotGc.CommitOvertakenByASnapshotHasAnUnknownOutcome` |

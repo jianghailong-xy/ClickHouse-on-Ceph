@@ -23,6 +23,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <base/scope_guard.h>
 
 #include <algorithm>
 
@@ -135,6 +136,8 @@ struct GarbageCollector::Round
     SetWithMemoryTracking<String> recorded_generation;
     /// The tables whose storage could not be checked, or does not have the generation of the round.
     SetWithMemoryTracking<UUID> skipped_tables;
+    /// The pass over the current table.
+    std::optional<GcTablePass> pass;
     /// `probeTables`: `T/dropped` does not exist and `T/log` has the last entry that GC applied.
     SetWithMemoryTracking<UUID> tables_with_known_log_end;
     /// `probeTables`: of those, the tables whose log has no further entry and which have no operation.
@@ -144,6 +147,8 @@ struct GarbageCollector::Round
 struct GarbageCollector::TableState
 {
     std::unique_ptr<CatalogLogTailer> tailer;
+    /// The log entry at the position of the snapshot that the tailer started from.
+    std::optional<CatalogLogEntryIdentity> snapshot_entry;
     /// The range drops (`removal_position/partition`) whose deduplication hashes GC cleared already.
     SetWithMemoryTracking<String> cleared_dedup;
     /// This collector deleted the log entries below this position. An entry that an earlier leader left is deleted too.
@@ -210,6 +215,11 @@ void GarbageCollector::resign() noexcept
 
 Coordination::Requests GarbageCollector::fence(const Round & round) const
 {
+    return round.pass ? round.pass->check() : leaderFence(round);
+}
+
+Coordination::Requests GarbageCollector::leaderFence(const Round & round) const
+{
     Coordination::Requests ops;
     ops.emplace_back(round.leader_fence);
     ops.emplace_back(zkutil::makeCheckRequest(CatalogPaths::gcGenerationPath(root), round.generation_version));
@@ -241,7 +251,8 @@ Coordination::Error GarbageCollector::fencedMulti(
     if (index < fence_size)
         throw Exception(ErrorCodes::ABORTED,
             "GC-FENCE failed on `{}` ({}) in {}: this process is no longer the GC leader of this round, another round "
-            "moved `gc_generation`, or `gc/latch` is set; the round stops",
+            "moved `gc_generation`, `gc/latch` is set, or Keeper was restored from an older state during the pass over the "
+            "table; the round stops",
             all[index]->getPath(), code, catalogWriteName(write_id));
     failed = index - fence_size;
     return code;
@@ -781,27 +792,42 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
     auto & zk = *round.zk;
 
-    String dropped_data;
-    Coordination::Stat dropped_stat;
-    if (zk.tryGet(paths.dropped(), dropped_data, &dropped_stat))
+    /// `T/readers` before anything else of the table (protocol section 8.5): without `MULTI_READ` the requests are sent in this order.
+    const std::vector<String> node_paths{paths.readers(), paths.dropped(), paths.gcHorizon(), paths.log()};
+    auto nodes = zk.tryGet(node_paths);
+    for (size_t i = 0; i < node_paths.size(); ++i)
+        if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(nodes[i].error, node_paths[i]);
+    const auto exists = [&](size_t i) { return nodes[i].error == Coordination::Error::ZOK; };
+
+    if (exists(1))
     {
-        const auto dropped = CatalogDroppedRecord::parse(dropped_data);
+        const auto dropped = CatalogDroppedRecord::parse(nodes[1].data);
         if (dropped.state == CatalogTableDropState::Purging)
         {
-            purgeTable(round, table_uuid, dropped_data, dropped_stat.version, /*already_purging=*/ true);
+            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat.version, /*already_purging=*/ true);
             return;
         }
         /// The age of the drop in Keeper time (protocol section 11.4).
-        if (dropped.state == CatalogTableDropState::Dropped && round.clock_ms - dropped_stat.mtime >= settings.drop_delay_ms)
+        if (dropped.state == CatalogTableDropState::Dropped && round.clock_ms - nodes[1].stat.mtime >= settings.drop_delay_ms)
         {
-            purgeTable(round, table_uuid, dropped_data, dropped_stat.version, /*already_purging=*/ false);
+            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat.version, /*already_purging=*/ false);
             return;
         }
     }
 
     /// A table being purged by an earlier leader may have lost parts of its subtree already.
-    if (!zk.exists(paths.gcHorizon()) || !zk.exists(paths.log()))
+    if (!exists(0) || !exists(2) || !exists(3))
         return;
+
+    round.pass.emplace(paths, leaderFence(round), nodes[0].stat.version);
+    SCOPE_EXIT({ round.pass.reset(); });
+    passOverTable(round, paths, table_uuid);
+}
+
+void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid)
+{
+    auto & zk = *round.zk;
 
     auto & table = tables[table_uuid];
     if (!table)
@@ -809,7 +835,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         auto created = std::make_unique<TableState>();
         /// A new leader continues from the latest snapshot, whose pending-removal list has the parts that its predecessors
         /// did not collect (protocol section 5.4).
-        auto initial_state = loadPublishedState(round, paths, table_uuid);
+        auto initial_state = loadPublishedState(round, paths, table_uuid, &created->snapshot_entry);
         CatalogLogTailer::FaultInjectingZooKeeperGetter getter = get_zookeeper;
         created->tailer = std::make_unique<CatalogLogTailer>(paths, getter, std::move(initial_state));
         table = std::move(created);
@@ -826,13 +852,19 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         if (status == CatalogTailerStatus::Truncated)
         {
             /// This collector was the leader before, and another one truncated the log since.
-            tailer.resetFromState(loadPublishedState(round, paths, table_uuid));
+            tailer.resetFromState(loadPublishedState(round, paths, table_uuid, &table->snapshot_entry));
             status = tailer.syncAndApplyToTip(settings.max_retries);
         }
         if (status != CatalogTailerStatus::Running)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                 "GC's applier of table {} stopped (status {}) below gc_horizon {}", table_uuid, static_cast<int>(status), position);
         return tailer.appliedPosition().value_or(0);
+    };
+
+    const GcLastAppliedEntry last_applied_entry = [&]
+    {
+        auto entry = tailer.lastAppliedEntry();
+        return entry ? entry : table->snapshot_entry;
     };
 
     /// `M-HORIZON-ADVANCE` (protocol section 10.5). After a conflict (a registration in between) recompute; whatever
@@ -842,7 +874,7 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     {
         try
         {
-            horizon = advanceGcHorizon(zk, paths, apply_at_least, fence(round), parseOperationPin);
+            horizon = advanceGcHorizon(zk, paths, *round.pass, apply_at_least, last_applied_entry, parseOperationPin);
         }
         catch (const Exception & e)
         {
@@ -857,6 +889,18 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         if (horizon.status != HorizonAdvanceResult::Status::Conflict)
             break;
     }
+    if (horizon.status == HorizonAdvanceResult::Status::LogLost)
+    {
+        const auto position = tailer.appliedPosition().value_or(0);
+        /// After an operator removed the latch, GC starts from what Keeper has.
+        tables.erase(table_uuid);
+        latch(round, "log_entry", fmt::format(
+            "The entry at position {} of the log of table {} is not the one that GC applied: Keeper was restored from an older state",
+            position, table_uuid));
+    }
+    /// Registrations came in between every time: nothing says yet that what GC applied is what Keeper has.
+    if (!round.pass->isLogConfirmed())
+        return;
     UInt64 collect_below = horizon.old_horizon;
     if (horizon.status == HorizonAdvanceResult::Status::Advanced || horizon.status == HorizonAdvanceResult::Status::Unchanged)
         collect_below = horizon.new_horizon;
@@ -876,11 +920,28 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
     table->rounds_to_skip = ROUNDS_BETWEEN_COMPLETE_PASSES / 2 + thread_local_rng() % (ROUNDS_BETWEEN_COMPLETE_PASSES + 1);
 }
 
-CatalogState GarbageCollector::loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid)
+CatalogState GarbageCollector::loadPublishedState(
+    Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, std::optional<CatalogLogEntryIdentity> * entry)
 {
+    if (entry)
+        entry->reset();
     const auto pointer = CatalogSnapshotPointer::parse(round.zk->get(paths.snapshot()));
     if (pointer.root.empty())
         return {};
+
+    if (entry)
+    {
+        /// The entry at the position of a snapshot is never truncated (protocol section 10.2). The pointer is read again after it:
+        /// then the entry is of the log that the snapshot was made from.
+        const std::vector<String> node_paths{paths.logEntry(pointer.position), paths.snapshot()};
+        auto nodes = round.zk->tryGet(node_paths);
+        for (size_t i = 0; i < node_paths.size(); ++i)
+            if (nodes[i].error != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(nodes[i].error, node_paths[i]);
+        if (const auto again = CatalogSnapshotPointer::parse(nodes[1].data); again.position != pointer.position || again.root != pointer.root)
+            throw Exception(ErrorCodes::ABORTED, "The snapshot of `{}` changed while GC read it; the round stops", paths.root);
+        *entry = CatalogLogEntryIdentity{.position = pointer.position, .czxid = nodes[0].stat.czxid, .ctime = nodes[0].stat.ctime};
+    }
     return loadCatalogSnapshot(*tableStorage(round, paths, table_uuid).meta_store, table_uuid, pointer);
 }
 
@@ -1000,7 +1061,7 @@ bool GarbageCollector::snapshotAndTruncate(Round & round, const UUID & table_uui
     {
         if (stop_requested.load())
             throw Exception(ErrorCodes::ABORTED, "The GC round stops before M-TRUNCATE: this catalog node shuts down");
-        truncation = truncateCatalogLog(zk, paths, limit, fence(round), parseOperationPin, log);
+        truncation = truncateCatalogLog(zk, paths, *round.pass, limit, parseOperationPin, log);
         if (truncation.status != LogTruncationResult::Status::Conflict)
             break;
     }
@@ -1892,7 +1953,7 @@ CatalogState GarbageCollector::purgeLog(Round & round, const CatalogTablePaths &
     /// removed, so that the snapshot and the records under `T/parts` describe every part once the log is gone. The entries that a
     /// round removed before it stopped are at or below the position of the published snapshot.
     zk.sync(paths.snapshot());
-    auto state = loadPublishedState(round, paths, table_uuid);
+    auto state = loadPublishedState(round, paths, table_uuid, /*entry=*/ nullptr);
     for (size_t pass = 0;; ++pass)
     {
         zk.sync(paths.log());

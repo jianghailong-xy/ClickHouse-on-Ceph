@@ -21,6 +21,8 @@ D+
 -- a failure at each step of a round, or an unknown outcome of each GC write: the next rounds complete
 scmt_m_gc_generation_after: fired 1, records and blobset: 3 -0
 scmt_m_gc_clock_after: fired 1, records and blobset: 3 -0
+scmt_m_gc_pass_before: fired 1, records and blobset: 3 -0
+scmt_m_gc_pass_after: fired 1, records and blobset: 3 -0
 scmt_gc_before_horizon_advance: fired 1, records and blobset: 3 -0
 scmt_m_horizon_advance_after: fired 1, records and blobset: 3 -0
 scmt_m_gc_collect_part_before: fired 1, records and blobset: 3 -0
