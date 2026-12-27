@@ -106,7 +106,9 @@ constexpr std::string_view IMMUTABLE_SETTINGS[] = {
 constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
     "async_insert",
     "blobset_owner_timeout",
+    "count_affected_rows_in_mutations",
     "delay_merges_after_startup_seconds",
+    "empty_parts_lifetime",
     "finished_mutations_to_keep",
     "inactive_parts_to_delay_insert",
     "inactive_parts_to_throw_insert",
@@ -147,6 +149,8 @@ constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
     "orphan_grace",
     "parts_to_delay_insert",
     "parts_to_throw_insert",
+    "remove_empty_parts",
+    "remove_unused_patch_parts",
     "replicated_deduplication_window",
     "replicated_deduplication_window_for_async_inserts",
     "replicated_deduplication_window_seconds",
@@ -274,10 +278,6 @@ std::optional<SharedCatalog::AlterPlan> StorageSharedCatalogMergeTree::planAlter
         return std::nullopt;
     try
     {
-        return planAlterOfMetadata(commands, state, metadata_snapshot, query_context);
-    }
-    catch (...)
-    {
         /// As `StorageMergeTree::alter`: a read-only table accepts only an `ALTER` of nothing but settings, which can turn
         /// `table_readonly` off.
         const bool only_settings = std::ranges::all_of(commands, [](const AlterCommand & command)
@@ -286,6 +286,10 @@ std::optional<SharedCatalog::AlterPlan> StorageSharedCatalogMergeTree::planAlter
         });
         if (!only_settings)
             assertNotReadonly(ReadonlyCheck::Applied);
+        return planAlterOfMetadata(commands, state, metadata_snapshot, query_context);
+    }
+    catch (...)
+    {
         /// The checks read the metadata and the settings of the table several times: a concurrent `ALTER` can be applied in
         /// between, and the error says nothing about either metadata.
         if (installed_metadata_version.load(std::memory_order_acquire) != state.metadataVersion())

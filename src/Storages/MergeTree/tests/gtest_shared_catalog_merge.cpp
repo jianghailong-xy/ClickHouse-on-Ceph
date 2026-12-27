@@ -282,7 +282,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     /// and a table-wide pending mutation at header_seq = 13 (version = 26), plus parts after each.
     CatalogLogHeader mut_p3 = scmt_test::makeHeader(CatalogLogGroupType::Mutation, "mut-p3");
     mut_p3.mutation_commands = "DELETE WHERE k = 0";
-    mut_p3.partition_filter = "3";
+    mut_p3.mutation_scope = {.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {"3"}};
     mut_p3.checked_metadata_version = state.metadataVersion();
     mut_p3.new_mutation_fence_version = 1;
     state.applyGroup(10, mut_p3, {});
@@ -298,7 +298,6 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
 
     CatalogLogHeader mut_all = scmt_test::makeHeader(CatalogLogGroupType::Mutation, "mut-all");
     mut_all.mutation_commands = "DELETE WHERE k = 1";
-    mut_all.partition_filter = "";
     mut_all.checked_metadata_version = state.metadataVersion();
     mut_all.new_mutation_fence_version = 2;
     state.applyGroup(13, mut_all, {}); /// version 26

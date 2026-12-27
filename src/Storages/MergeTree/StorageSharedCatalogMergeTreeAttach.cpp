@@ -218,6 +218,7 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::makeRecordOfWrit
     record.rows = part.rows_count;
     record.bytes = part.getBytesOnDisk();
     SharedCatalogPartsCollector::fillCatalogTTLFields(record, part, metadata);
+    SharedCatalogPartsCollector::fillCatalogExistingRows(record, part);
     for (const auto & [projection_name, _] : part.getProjectionParts())
         record.projections.push_back(projection_name);
     record.storage_type = CatalogPartStorageType::PlainObject;

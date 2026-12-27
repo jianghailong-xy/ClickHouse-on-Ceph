@@ -65,13 +65,18 @@ struct CatalogPendingMutation
 {
     UInt64 version = 0;
     String commands;
-    /// Empty when the mutation applies to all partitions of the table.
-    String partition_filter;
+    /// The partitions it applies to, sorted: those in the scope of its group that have an active regular part with a lower data
+    /// version when the group is applied. A part that joins the catalog later has a higher version, so no other partition can
+    /// need the mutation.
+    VectorWithMemoryTracking<String> partition_ids;
     bool is_conversion = false;
     UInt64 layout_version = 0;
     /// The wall time of the group that created it, as the issuer's clock had it: for `system.mutations` only.
     UInt64 create_time_sec = 0;
+    /// The rows the commands affected in the parts mutated so far, by the number of the command: for `system.mutations` only.
+    MapWithMemoryTracking<UInt64, UInt64> affected_rows;
 
+    bool appliesToPartition(const String & partition_id) const;
     bool operator==(const CatalogPendingMutation &) const = default;
 };
 
@@ -83,6 +88,8 @@ struct CatalogFinishedMutation
     UInt64 finish_time_sec = 0;
     /// Finished by a `KILL_MUTATION` group, not by the last part reaching its version.
     bool is_killed = false;
+    /// The table was truncated since. `system.mutations` does not show it, and a query that waits for it still learns its end.
+    bool is_hidden = false;
 
     bool operator==(const CatalogFinishedMutation &) const = default;
 };
@@ -257,6 +264,8 @@ private:
         const CatalogLogHeader & header,
         std::span<const CatalogPartRecord> part_nodes) const;
 
+    /// The value of `CatalogPendingMutation::partition_ids` for a mutation with this scope that is applied to the current state.
+    VectorWithMemoryTracking<String> resolveMutationScope(const CatalogMutationScope & scope, UInt64 basis, UInt64 version) const;
     bool isMutationStillPending(const CatalogPendingMutation & mutation) const;
     void pruneCompletedMutations(UInt64 finish_time_sec);
     /// Moves a mutation that is no longer pending to `finished_mutations`.

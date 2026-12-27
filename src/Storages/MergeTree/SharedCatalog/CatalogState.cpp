@@ -185,6 +185,9 @@ void hashPartRecord(SipHash & hash, const CatalogPartRecord & part)
         hashString(hash, part.ttl_infos);
         hashString(hash, part.default_codec);
     }
+    /// Hashed only when present, as above.
+    if (part.existing_rows)
+        hash.update(*part.existing_rows);
     hash.update(static_cast<UInt64>(part.projections.size()));
     for (const auto & projection : part.projections)
         hashString(hash, projection);
@@ -415,6 +418,11 @@ void CatalogState::markPartCollected(const UUID & part_uuid)
     pending_removals.erase(part_uuid);
 }
 
+bool CatalogPendingMutation::appliesToPartition(const String & partition_id) const
+{
+    return std::ranges::binary_search(partition_ids, partition_id);
+}
+
 CatalogCommitBasis CatalogState::commitBasis() const
 {
     if (!applied_position.has_value())
@@ -438,12 +446,47 @@ bool CatalogState::isMutationStillPending(const CatalogPendingMutation & mutatio
     {
         if (part.kind != CatalogPartKind::Regular)
             continue;
-        if (!mutation.partition_filter.empty() && part.partition_id != mutation.partition_filter)
-            continue;
-        if (part.data_version < mutation.version)
+        if (part.data_version < mutation.version && mutation.appliesToPartition(part.partition_id))
             return true;
     }
     return false;
+}
+
+VectorWithMemoryTracking<String> CatalogState::resolveMutationScope(const CatalogMutationScope & scope, UInt64 basis, UInt64 version) const
+{
+    struct PartitionInfo
+    {
+        bool has_older_part = false;
+        bool has_part_of_basis = false;
+    };
+    MapWithMemoryTracking<String, PartitionInfo> partitions;
+    for (const auto & [_, part] : active_parts)
+    {
+        if (part.kind != CatalogPartKind::Regular)
+            continue;
+        auto & info = partitions[part.partition_id];
+        info.has_older_part |= part.data_version < version;
+        info.has_part_of_basis |= part.min_block <= 2 * basis;
+    }
+
+    const auto is_in_scope = [&](const String & partition_id, const PartitionInfo & info)
+    {
+        if (scope.kind == CatalogMutationScopeKind::WholeTable)
+            return true;
+        if (std::ranges::contains(scope.partition_ids, partition_id))
+            return true;
+        /// The committer listed the partitions by their values, so new parts in a partition that it saw change nothing. A partition
+        /// without a part of the basis may be one that it did not see.
+        return scope.kind == CatalogMutationScopeKind::PartitionsAtBasis && !info.has_part_of_basis;
+    };
+
+    VectorWithMemoryTracking<String> result;
+    for (const auto & [partition_id, info] : partitions)
+    {
+        if (info.has_older_part && is_in_scope(partition_id, info))
+            result.push_back(partition_id);
+    }
+    return result;
 }
 
 void CatalogState::pruneCompletedMutations(UInt64 finish_time_sec)
@@ -914,7 +957,21 @@ void CatalogState::applyGroup(
                 staged_known_uuids.insert(resolved.part_uuid);
                 staged_new_parts.emplace(resolved.part_uuid, std::move(resolved));
             }
+            /// A mutation that was killed meanwhile is not pending: its count stays as it was then.
+            MapWithMemoryTracking<UInt64, MapWithMemoryTracking<UInt64, UInt64>> staged_affected_rows;
+            for (const auto & affected : header.affected_rows)
+            {
+                const auto mutation = pending_mutations.find(affected.mutation_version);
+                if (mutation == pending_mutations.end())
+                    continue;
+                auto it = staged_affected_rows.find(affected.mutation_version);
+                if (it == staged_affected_rows.end())
+                    it = staged_affected_rows.emplace(affected.mutation_version, mutation->second.affected_rows).first;
+                it->second[affected.command_index] += affected.rows;
+            }
 
+            for (auto & [version, affected_rows] : staged_affected_rows)
+                pending_mutations.at(version).affected_rows = std::move(affected_rows);
             for (const auto & src_uuid : header.source_parts)
                 active_parts.erase(src_uuid);
             for (auto it = staged_removals.begin(); it != staged_removals.end();)
@@ -990,6 +1047,12 @@ void CatalogState::applyGroup(
             active_parts.merge(staged_new_parts);
             known_part_uuids.merge(staged_known_uuids);
             pruneCompletedMutations(header.wall_time_sec);
+            /// `TRUNCATE` clears the history, as in `MergeTree`.
+            if (header.table_wide_drop)
+            {
+                for (auto & [_, finished] : finished_mutations)
+                    finished.is_hidden = true;
+            }
             applied_position = end_sequence;
             return;
         }
@@ -999,10 +1062,11 @@ void CatalogState::applyGroup(
             CatalogPendingMutation candidate{
                 .version = 2 * header_sequence,
                 .commands = header.mutation_commands,
-                .partition_filter = header.partition_filter,
+                .partition_ids = resolveMutationScope(header.mutation_scope, header.basis, 2 * header_sequence),
                 .is_conversion = false,
                 .layout_version = layout_version,
                 .create_time_sec = header.wall_time_sec,
+                .affected_rows = {},
             };
             if (isMutationStillPending(candidate))
                 staged_mutations.emplace(candidate.version, std::move(candidate));
@@ -1031,10 +1095,11 @@ void CatalogState::applyGroup(
                 CatalogPendingMutation conversion{
                     .version = 2 * header_sequence,
                     .commands = header.conversion_commands,
-                    .partition_filter = {},
+                    .partition_ids = resolveMutationScope({}, header.basis, 2 * header_sequence),
                     .is_conversion = true,
                     .layout_version = header.new_layout_version,
                     .create_time_sec = header.wall_time_sec,
+                    .affected_rows = {},
                 };
                 if (isMutationStillPending(conversion))
                     staged_mutations.emplace(conversion.version, std::move(conversion));
@@ -1228,10 +1293,18 @@ UInt128 CatalogState::checksum() const
     {
         hash.update(mutation.version);
         hashString(hash, mutation.commands);
-        hashString(hash, mutation.partition_filter);
+        hash.update(static_cast<UInt64>(mutation.partition_ids.size()));
+        for (const auto & partition_id : mutation.partition_ids)
+            hashString(hash, partition_id);
         hash.update(static_cast<UInt8>(mutation.is_conversion ? 1 : 0));
         hash.update(mutation.layout_version);
         hash.update(mutation.create_time_sec);
+        hash.update(static_cast<UInt64>(mutation.affected_rows.size()));
+        for (const auto & [command_index, rows] : mutation.affected_rows)
+        {
+            hash.update(command_index);
+            hash.update(rows);
+        }
     }
 
     return hash.get128();

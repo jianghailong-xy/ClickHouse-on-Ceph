@@ -28,9 +28,14 @@ enum class MergeAssignmentType : UInt8
     Merge,
     /// Mutates one part (work item `P2.6`).
     Mutate,
+    /// A TTL merge, of any TTL merge type.
     Ttl,
     /// Removes patch parts that are applied to every part of their base partition (work item `P2.8`); writes no data.
     DropPatches,
+    /// Removes parts without rows (`remove_empty_parts`, work item `P5.7`); writes no data.
+    DropEmptyParts,
+    /// Removes parts in which the rows TTL of every row has expired, without reading them (work item `P5.2`); writes no data.
+    DropExpiredParts,
 };
 
 std::string_view toString(MergeAssignmentType type);
@@ -115,12 +120,14 @@ struct MergeAssignment
 
     /// Whether it changes the base partition `id`, or merges or drops patch parts of it (work item `P2.8`).
     bool isInPartition(const String & id) const { return partition_id == id || base_partition_id == id; }
-    /// A whole-part TTL drop (work item `P5.2`): a `TTL` assignment of merge type `TTLDrop`.
-    bool dropsExpiredParts() const { return type == MergeAssignmentType::Ttl && merge_type == MergeType::TTLDrop; }
+    bool dropsExpiredParts() const { return type == MergeAssignmentType::DropExpiredParts; }
     /// A whole-part TTL drop, or a drop of patch parts that nothing needs any more (work item `P2.8`). The claim has no
     /// blobset (`M-CLAIM` without `M-INTENT`, protocol section 11.5), and the commit is `M-PART-DROP` with the removal of
     /// the assignment (protocol section 7.3).
-    bool writesNoData() const { return dropsExpiredParts() || type == MergeAssignmentType::DropPatches; }
+    bool writesNoData() const
+    {
+        return dropsExpiredParts() || type == MergeAssignmentType::DropPatches || type == MergeAssignmentType::DropEmptyParts;
+    }
     bool isOwnedBy(const NodeOwner & process) const;
 };
 

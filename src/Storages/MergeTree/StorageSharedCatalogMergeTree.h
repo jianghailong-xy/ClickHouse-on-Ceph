@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
@@ -21,6 +22,8 @@ namespace DB
 {
 
 class DataPartStorageFromManifest;
+class PreparedSetsCache;
+using PreparedSetsCachePtr = std::shared_ptr<PreparedSetsCache>;
 class ZooKeeperMetadataTransaction;
 using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
 
@@ -162,10 +165,10 @@ public:
         size_t num_streams) override;
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
+    void checkInsertIsAllowed(ContextPtr context) const override;
     std::string getPostfixForTempPartName() const override;
 
     /// A snapshot of the working set at a pinned catalog position (work item `P1.13`): see the class comment. The
-    void checkInsertIsAllowed(ContextPtr context) const override;
     /// snapshot holds the pin until the query ends.
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
@@ -567,6 +570,11 @@ private:
     std::optional<SharedCatalog::MergeAssignment> selectObsoletePatches(
         const SharedCatalog::CatalogState & state, const SharedCatalog::MergeQueueUsage & usage) const;
 
+    /// The parts without rows of one partition that are older than `empty_parts_lifetime` (work item `P5.7`), as an assignment
+    /// that drops them; nullopt if there are none, or if `remove_empty_parts` is off. `MergeTree` does this in `clearEmptyParts`.
+    std::optional<SharedCatalog::MergeAssignment> selectEmptyParts(
+        const SharedCatalog::CatalogState & state, const SharedCatalog::MergeQueueUsage & usage) const;
+
     /// Chooses one active part not in `excluded` with a pending mutation above its data version (work item `P2.6`), and the
     /// version to mutate it to: several pending mutations are executed at once by the rules of `MergeTree`. The result has
     /// no basis yet. Called under `currently_merging_mutex`.
@@ -587,6 +595,8 @@ private:
         struct Entry
         {
             MutationCommandsConstPtr commands;
+            /// `CatalogPendingMutation::partition_ids`.
+            std::shared_ptr<const VectorWithMemoryTracking<String>> partition_ids;
             UInt64 create_time_sec = 0;
         };
         MapWithMemoryTracking<UInt64, Entry> by_version;
@@ -603,6 +613,9 @@ private:
     /// pending in the state. Called under `working_set_mutex`.
     PendingMutationsPtr useMetadataOfState(const SharedCatalog::CatalogState & state);
     MutationCommandsConstPtr parseMutationCommands(const SharedCatalog::CatalogPendingMutation & mutation) const;
+    /// The partitions that the commands of a mutation with this basis apply to (protocol section 7.8). Requires resolved partitions.
+    SharedCatalog::CatalogMutationScope getMutationScope(
+        const MutationCommands & commands, const SharedCatalog::CatalogState & basis, const ContextPtr & query_context);
 
     /// One attempt of a lightweight update at the applied position. Returns why it has to be computed again, or an empty
     /// string if it was committed or changes no rows.
@@ -706,19 +719,6 @@ private:
     /// committed before it, on any node, and `DROP PART` must find a part another node committed.
     void syncWorkingSetToCatalogTip();
 
-    /// A Keeper connection for a catalog write outside of a query: with fault injection of the table, and replaced by
-    /// the current session of the server when a fault drops it.
-    std::function<ZooKeeperWithFaultInjectionPtr()> makeCatalogZooKeeperGetter(
-        const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const;
-
-    /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
-    [[noreturn]] void throwNotImplemented(const char * operation) const;
-
-    /// The metadata of the catalog in use (work item `P2.7`). Changed under `working_set_mutex` and this mutex, by
-    /// `installCatalogMetadata`.
-    mutable std::mutex catalog_metadata_mutex;
-    /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
-    String catalog_definition;
     /// Throws if the setting `table_readonly` is on (work item `P5.7`, design section 9.2). The setting is a part of the metadata
     /// in the catalog, so it is that of the last applied position: `AtTip` applies the log to its tip first, so a statement
     /// that starts after the `ALTER` finished is refused on every node. Statements that already run may finish, as documented.
@@ -738,6 +738,19 @@ private:
     bool isTableReadonly() const;
     [[noreturn]] void throwTableIsReadonly() const;
 
+    /// A Keeper connection for a catalog write outside of a query: with fault injection of the table, and replaced by
+    /// the current session of the server when a fault drops it.
+    std::function<ZooKeeperWithFaultInjectionPtr()> makeCatalogZooKeeperGetter(
+        const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ContextPtr & query_context, const char * name) const;
+
+    /// Throws `NOT_IMPLEMENTED`: the operation needs the shared catalog, which later work items add.
+    [[noreturn]] void throwNotImplemented(const char * operation) const;
+
+    /// The metadata of the catalog in use (work item `P2.7`). Changed under `working_set_mutex` and this mutex, by
+    /// `installCatalogMetadata`.
+    mutable std::mutex catalog_metadata_mutex;
+    /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
+    String catalog_definition;
     /// The metadata of `catalog_definition`; empty until metadata is taken from the catalog.
     StorageMetadataPtr catalog_metadata;
     /// The layout version of every metadata version the table used since it was loaded.

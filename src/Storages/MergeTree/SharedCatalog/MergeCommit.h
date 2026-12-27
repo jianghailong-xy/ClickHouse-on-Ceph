@@ -39,6 +39,8 @@ struct MergeCommitRequest
     String base_partition_id;
     CatalogPartRecord result_part;
     CatalogReplaceKind replace_kind = CatalogReplaceKind::Merge;
+    /// Of a mutation: the counted rows, for `system.mutations`.
+    VectorWithMemoryTracking<CatalogAffectedRows> affected_rows = {};
     std::optional<String> scheduler_candidate_path;
     std::optional<String> assignment_name;
 };

@@ -103,10 +103,18 @@ void writeMutation(const CatalogPendingMutation & mutation, WriteBuffer & out)
 {
     writeVarUInt(mutation.version, out);
     writeStringBinary(mutation.commands, out);
-    writeStringBinary(mutation.partition_filter, out);
+    writeVarUInt(mutation.partition_ids.size(), out);
+    for (const auto & partition_id : mutation.partition_ids)
+        writeStringBinary(partition_id, out);
     writeChar(mutation.is_conversion ? 1 : 0, out);
     writeVarUInt(mutation.layout_version, out);
     writeVarUInt(mutation.create_time_sec, out);
+    writeVarUInt(mutation.affected_rows.size(), out);
+    for (const auto & [command_index, rows] : mutation.affected_rows)
+    {
+        writeVarUInt(command_index, out);
+        writeVarUInt(rows, out);
+    }
 }
 
 CatalogPendingMutation readMutation(ReadBuffer & in)
@@ -114,10 +122,18 @@ CatalogPendingMutation readMutation(ReadBuffer & in)
     CatalogPendingMutation mutation;
     mutation.version = readUInt(in);
     mutation.commands = readText(in);
-    mutation.partition_filter = readText(in);
+    for (UInt64 partitions = readUInt(in); partitions > 0; --partitions)
+        mutation.partition_ids.push_back(readText(in));
+    if (!std::ranges::is_sorted(mutation.partition_ids))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The partitions of the mutation {} of a snapshot are not sorted", mutation.version);
     mutation.is_conversion = readFlag(in);
     mutation.layout_version = readUInt(in);
     mutation.create_time_sec = readUInt(in);
+    for (UInt64 commands = readUInt(in); commands > 0; --commands)
+    {
+        const UInt64 command_index = readUInt(in);
+        mutation.affected_rows[command_index] = readUInt(in);
+    }
     return mutation;
 }
 
@@ -409,6 +425,7 @@ String CatalogSnapshotRoot::serialize(const UUID & table_uuid) const
         writeMutation(finished.mutation, out);
         writeVarUInt(finished.finish_time_sec, out);
         writeChar(finished.is_killed ? 1 : 0, out);
+        writeChar(finished.is_hidden ? 1 : 0, out);
     }
 
     writeVarUInt(partitions.size(), out);
@@ -470,6 +487,7 @@ CatalogSnapshotRoot CatalogSnapshotRoot::parse(std::string_view bytes, const UUI
             finished.mutation = readMutation(in);
             finished.finish_time_sec = readUInt(in);
             finished.is_killed = readFlag(in);
+            finished.is_hidden = readFlag(in);
             const UInt64 version = finished.mutation.version;
             if (!data.finished_mutations.emplace(version, std::move(finished)).second)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "A snapshot has the finished mutation {} twice", version);
