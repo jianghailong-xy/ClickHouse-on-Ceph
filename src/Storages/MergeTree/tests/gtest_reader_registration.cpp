@@ -73,6 +73,13 @@ struct ReferenceLog
     {
         return at.at(pointer.position);
     }
+
+    void restore(UInt64 position)
+    {
+        state = at.at(position);
+        for (auto it = at.upper_bound(position); it != at.end();)
+            it = at.erase(it);
+    }
 };
 
 CatalogGcHorizonRecord readHorizon(SharedKeeperHarness & harness, Coordination::Stat * stat = nullptr)
@@ -102,6 +109,16 @@ ZooKeeperWithFaultInjectionPtr wrap(const zkutil::ZooKeeperPtr & zk)
     return std::make_shared<ZooKeeperWithFaultInjection>(zk);
 }
 
+std::optional<CatalogLogEntryIdentity> entryIdentity(SharedKeeperHarness & harness, std::optional<UInt64> position)
+{
+    if (!position)
+        return std::nullopt;
+    Coordination::Stat stat;
+    if (!harness.writer_zk->exists(harness.table_paths.logEntry(*position), &stat))
+        return std::nullopt;
+    return CatalogLogEntryIdentity{.position = *position, .czxid = stat.czxid, .ctime = stat.ctime};
+}
+
 /// One node's view of the table: a Keeper session that the test can replace, a tailer, and the registration wired to
 /// the tailer's status (as the storage of `P1.8` / `P1.13` does).
 struct TableNode
@@ -127,6 +144,7 @@ struct TableNode
     {
         std::tie(zk, control) = harness.newSession();
         auto slot = registration_slot;
+        const auto initial_entry = entryIdentity(harness, initial_state.position());
         tailer = std::make_unique<CatalogLogTailer>(
             harness.table_paths,
             CatalogLogTailer::RawZooKeeperGetter([this] { return session(); }),
@@ -136,7 +154,9 @@ struct TableNode
             {
                 if (auto registered = slot->lock())
                     registered->onTailerStatus(status);
-            });
+            },
+            DEFAULT_WATCH_FALLBACK_INTERVAL_MS,
+            initial_entry);
         registration = std::make_shared<ReaderRegistration>(
             harness.table_paths,
             node_id,
@@ -162,6 +182,12 @@ struct TableNode
     ~TableNode()
     {
         tailer->stop();
+    }
+
+    void resetState(CatalogState state)
+    {
+        const auto entry = entryIdentity(harness, state.position());
+        tailer->resetFromState(std::move(state), entry);
     }
 
     zkutil::ZooKeeperPtr session()
@@ -301,7 +327,7 @@ TEST(ReaderRegistration, HorizonAdvanceBetweenReadAndMultiFailsRegistration)
     const UInt64 tip = reference.add(harness, "b3");
 
     TableNode node(harness, &reference, "n1");
-    node.tailer->resetFromState(reference.at.at(2));
+    node.resetState(reference.at.at(2));
 
     /// The bucket-map epoch is read between the reads and the `multi`; the hook runs a GC round there once.
     bool advanced = false;
@@ -327,7 +353,7 @@ TEST(ReaderRegistration, HorizonAdvanceBetweenReadAndMultiFailsRegistration)
 
     /// The same with a truncation in between: the `snapshot` set fails.
     TableNode other(harness, &reference, "n2");
-    other.tailer->resetFromState(reference.at.at(tip));
+    other.resetState(reference.at.at(tip));
     bool truncated = false;
     other.epoch_hook = [&]() -> UInt64
     {
@@ -355,7 +381,7 @@ TEST(ReaderRegistration, RegistrationAfterGcListingMakesHorizonAdvanceFail)
     const UInt64 tip = reference.add(harness, "c2");
 
     TableNode late(harness, &reference, "late");
-    late.tailer->resetFromState(reference.at.at(0));
+    late.resetState(reference.at.at(0));
 
     FailPointGuard guard("scmt_gc_after_listing_readers");
     auto gc_zk = wrap(harness.writer_zk);
@@ -403,7 +429,7 @@ TEST(ReaderRegistration, StartingNodeOlderThanHorizonReloadsSnapshotAndGates)
     const UInt64 snapshot_position = reference.add(harness, "d3");   /// 6
 
     TableNode node(harness, &reference, "n1");
-    node.tailer->resetFromState(reference.at.at(2));
+    node.resetState(reference.at.at(2));
 
     FailPointGuard guard("scmt_node_start_before_snapshot_read");
     auto attempt = std::async(std::launch::async, [&] { return node.registration->tryRegisterOnce(); });
@@ -503,7 +529,7 @@ TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)
     {
         /// Applied, response lost, session alive: `sync`, read, adopt.
         TableNode node(harness, &reference, "after");
-        node.tailer->resetFromState(reference.at.at(tip));
+        node.resetState(reference.at.at(tip));
         FailPointGuard guard("scmt_m_reader_register_after");
         ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
         EXPECT_EQ(node.registration->stats().adopted_after_unknown_outcome, 1u);
@@ -515,7 +541,7 @@ TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)
     {
         /// Not applied, session alive: retry with the same ID.
         TableNode node(harness, &reference, "before");
-        node.tailer->resetFromState(reference.at.at(tip));
+        node.resetState(reference.at.at(tip));
         FailPointGuard guard("scmt_m_reader_register_before");
         ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::RetrySameId);
         EXPECT_EQ(countReaders(harness), 0u);
@@ -530,7 +556,7 @@ TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)
         /// A lost `multi` applies late, after the retry was decided: the retry with the same ID finds the node
         /// (`ZNODEEXISTS`) and adopts the values the late `multi` wrote.
         TableNode node(harness, &reference, "late");
-        node.tailer->resetFromState(reference.at.at(tip));
+        node.resetState(reference.at.at(tip));
         {
             FailPointGuard guard("scmt_m_reader_register_before");
             ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::RetrySameId);
@@ -552,7 +578,7 @@ TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)
         /// Applied, and the session is lost with the response: register in a new session with a new ID. The node the
         /// lost `multi` created belongs to the lost session and disappears with it (the test plays the server).
         TableNode node(harness, &reference, "lost");
-        node.tailer->resetFromState(reference.at.at(tip));
+        node.resetState(reference.at.at(tip));
         {
             std::lock_guard lock(node.control->mutex);
             node.control->expire_after_next_multi = true;
@@ -573,7 +599,7 @@ TEST(ReaderRegistration, UnknownOutcomeAdoptsOrRetriesWithTheSameId)
         /// A Keeper fault before the `multi` (`ZooKeeperWithFaultInjection` drops the session on its first operation):
         /// nothing applied, the attempt fails and the next one succeeds.
         TableNode node(harness, &reference, "faulty");
-        node.tailer->resetFromState(reference.at.at(tip));
+        node.resetState(reference.at.at(tip));
         std::atomic<int> calls = 0;
         auto faulty = std::make_shared<ReaderRegistration>(
             harness.table_paths, "faulty", 1,
@@ -612,7 +638,7 @@ TEST(ReaderRegistration, ConcurrentRegistrationsWithJitterAndGcRounds)
     for (size_t i = 0; i < node_count; ++i)
     {
         nodes.push_back(std::make_unique<TableNode>(harness, &reference, "n" + std::to_string(i), CatalogState{}, settings));
-        nodes.back()->tailer->resetFromState(reference.at.at(2 * (i % 4) + 2 > tip ? tip : 2 * (i % 4) + 2));
+        nodes.back()->resetState(reference.at.at(2 * (i % 4) + 2 > tip ? tip : 2 * (i % 4) + 2));
     }
 
     std::atomic<bool> done = false;
@@ -708,7 +734,7 @@ TEST(ReaderRegistry, BatchedChangeFilteredPositionUpdates)
             std::lock_guard lock(table->session_mutex);
             table->zk = shared_session;
         }
-        table->tailer->resetFromState(reference.at.at(2));
+        table->resetState(reference.at.at(2));
         ASSERT_EQ(table->registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
         ASSERT_EQ(table->tailer->pollOnce(), CatalogTailerStatus::Running);
         ASSERT_TRUE(table->registration->checkServingGate());
@@ -938,6 +964,209 @@ TEST(ReaderRegistration, SessionLossRefusesQueriesCancelsAfterGraceAndReregister
     EXPECT_TRUE(doomed->isCancelled());
     EXPECT_EQ(quick.registration->stats().cancelled_pins, 1u);
     EXPECT_EQ(quick.registration->phase(), ReaderPhase::Serving);
+}
+
+/// A running node keeps its applied state when Keeper is restored, even though its client session stays alive and no
+/// watch fires (`TestKeeper::restoreBackup`). The next tailer pass rejects that state before it can serve a query or
+/// supply operation sources; registration loads the published snapshot and only then serves the restored history.
+TEST(ReaderRegistration, KeeperRestoreFailsClosedAndReloadsReadersAndOperationOwners)
+{
+    for (const bool replace_entry : {false, true})
+    {
+        SCOPED_TRACE(replace_entry);
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const String suffix = replace_entry ? "replaced" : "shorter";
+        const String kept_seed = "restore-kept-" + suffix;
+        const String lost_seed = "restore-lost-" + suffix;
+        const String replacement_seed = "restore-replacement-" + suffix;
+        const UInt64 snapshot_position = reference.add(harness, kept_seed);
+
+        CatalogSnapshotPointer pointer;
+        pointer.position = snapshot_position;
+        pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+        harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+        TableNode node(harness, &reference, "running");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        const auto backup = harness.backend->makeBackup();
+
+        const UInt64 lost_position = reference.add(harness, lost_seed);
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.tailer->appliedPosition(), lost_position);
+        ASSERT_NE(node.tailer->stateSnapshot().findActivePart(makeUUID(lost_seed)), nullptr);
+
+        harness.backend->restoreBackup(backup);
+        reference.restore(snapshot_position);
+        if (replace_entry)
+        {
+            /// Keeper restores its zxid clock too. Make `ctime` different when the replacement gets the same `czxid`.
+            const auto now_ms = [] { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1); };
+            const auto restored_at = now_ms();
+            while (now_ms() == restored_at)
+                std::this_thread::yield();
+            ASSERT_EQ(reference.add(harness, replacement_seed), lost_position);
+        }
+
+        EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::LogLost);
+        EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        EXPECT_FALSE(node.registration->checkServingGate());
+        EXPECT_EQ(errorCodeOf([&] { node.registration->acquireQueryPin(); }), ErrorCodes::SCMT_TABLE_NOT_SERVED);
+        EXPECT_EQ(node.tailer->waitForPosition(lost_position, 0), CatalogWaitResult::LogLost);
+
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        EXPECT_EQ(node.registration->registeredPositions()->applied, snapshot_position);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        if (replace_entry)
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+
+        const auto state = node.tailer->stateSnapshot();
+        EXPECT_NE(state.findActivePart(makeUUID(kept_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(lost_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(replacement_seed)) != nullptr, replace_entry);
+        EXPECT_EQ(countReaders(harness), 1u);
+
+        /// Detection is in the tailer's existing reads; starting a query adds no Keeper request.
+        const size_t requests_before = node.control->requestCount();
+        auto query_pin = node.registration->acquireQueryPin();
+        EXPECT_EQ(node.control->requestCount(), requests_before);
+    }
+}
+
+/// Registration itself validates a reused state on its own session. No tailer pass occurs between the restore and this
+/// call, so the old implementation registered and served the lost position while its status was still `Running`.
+TEST(ReaderRegistration, RegistrationChecksLogIdentityBeforeAnyTailerPass)
+{
+    for (const bool replace_entry : {false, true})
+    {
+        SCOPED_TRACE(replace_entry);
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const String suffix = replace_entry ? "replaced" : "shorter";
+        const String kept_seed = "registration-kept-" + suffix;
+        const String lost_seed = "registration-lost-" + suffix;
+        const String replacement_seed = "registration-replacement-" + suffix;
+        const UInt64 snapshot_position = reference.add(harness, kept_seed);
+
+        CatalogSnapshotPointer pointer;
+        pointer.position = snapshot_position;
+        pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+        harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+        TableNode node(harness, &reference, "registration-first");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        const auto backup = harness.backend->makeBackup();
+
+        const UInt64 lost_position = reference.add(harness, lost_seed);
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.tailer->appliedPosition(), lost_position);
+
+        harness.backend->restoreBackup(backup);
+        reference.restore(snapshot_position);
+        if (replace_entry)
+        {
+            const auto now_ms = [] { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1); };
+            const auto restored_at = now_ms();
+            while (now_ms() == restored_at)
+                std::this_thread::yield();
+            ASSERT_EQ(reference.add(harness, replacement_seed), lost_position);
+        }
+        const String old_id = node.registration->readerId();
+        node.loseSession(old_id);
+        node.registration->checkSession();
+        ASSERT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        ASSERT_EQ(node.tailer->status(), CatalogTailerStatus::Running);
+
+        /// This is the first action after the restore that touches Keeper; in particular, no `pollOnce` happened.
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        if (replace_entry)
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+
+        const auto state = node.tailer->stateSnapshot();
+        EXPECT_NE(state.findActivePart(makeUUID(kept_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(lost_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(replacement_seed)) != nullptr, replace_entry);
+        EXPECT_EQ(countReaders(harness), 1u);
+    }
+
+    /// A missing entry can also be legal truncation. Registration reloads the published snapshot instead of throwing
+    /// or trusting an unverifiable state.
+    {
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const UInt64 snapshot_position = reference.add(harness, "registration-truncated");
+        TableNode node(harness, &reference, "truncated");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        publishAndTruncate(harness, snapshot_position, snapshot_position + 1);
+        node.loseSession(node.registration->readerId());
+        node.registration->checkSession();
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        EXPECT_TRUE(node.registration->checkServingGate());
+    }
+}
+
+/// `LogLost` arrives after the registration reads and before its `multi`: the callback observes the already-`Lost`
+/// phase, then `installRegistration` would leave `Gated` forever unless the gate forwards the current tailer status.
+TEST(ReaderRegistration, TailerFailureDuringRegistrationDoesNotLeaveGated)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 snapshot_position = reference.add(harness, "gated-kept");
+    CatalogSnapshotPointer pointer;
+    pointer.position = snapshot_position;
+    pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+    harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+    TableNode node(harness, &reference, "gated-race");
+    ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+    ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    const String old_id = node.registration->readerId();
+    const auto backup = harness.backend->makeBackup();
+    reference.add(harness, "gated-lost");
+    ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+    node.loseSession(old_id);
+    node.registration->checkSession();
+    ASSERT_EQ(node.registration->phase(), ReaderPhase::Lost);
+
+    bool injected = false;
+    node.epoch_hook = [&]() -> UInt64
+    {
+        if (!injected)
+        {
+            injected = true;
+            harness.backend->restoreBackup(backup);
+            harness.writer_zk->tryRemove(harness.table_paths.reader(old_id));
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::LogLost);
+            EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        }
+        return 0;
+    };
+
+    ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    ASSERT_TRUE(injected);
+    EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+
+    /// The next upkeep can register again immediately; the old code stayed `Gated` and made no attempt.
+    node.registration->runUpkeep();
+    EXPECT_EQ(node.registration->phase(), ReaderPhase::Serving);
+    EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+    EXPECT_EQ(node.tailer->stateSnapshot().findActivePart(makeUUID("gated-lost")), nullptr);
 }
 
 /// Keeper stays unreachable after the session is lost, so that asking for a new session does not return: queries are refused

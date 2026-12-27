@@ -697,6 +697,13 @@ pointer (versioned `set`) **before** deleting any log node below it (section 5.8
 the node stops serving the table and reloads from the snapshot. Because log retention also respects the applied
 positions in `readers/*` (section 5.8), this happens only to a node whose reader node vanished (session loss).
 
+**Lost-history detection.** Every read-ahead request also reads the last entry the node applied, when known, in the same
+multi-read. Its `czxid` and `ctime` identify that entry and the whole prefix. If Keeper has no such entry or has another one,
+Keeper was restored: the tailer reports `log_lost` before applying anything from the new history. Readers stop serving and
+reload the published snapshot before registering again; operation owners cannot select sources from the old state. A snapshot
+loader keeps the identity of the entry at its position when available, and a reconnect rejects an applied state with no identity.
+The lost-watch fallback includes the same identity in its existing multi-read. This costs no request per query or per part.
+
 **Applying.** A node applies whole groups only. The node's **applied position** is the sequence number of the last
 node of the last applied group. Every node applies the same groups in the same order, so all views are prefixes of
 one history.
@@ -1020,6 +1027,12 @@ does not affect a multi-hour operation.
    - The source parts are taken from the state at the pin or later. As upstream `assertNoPatchesForParts` does, the
      operation is refused while a source partition has patch parts not yet applied to the source parts; patch parts
      themselves are never copied, referenced, or backed up as parts.
+   - The owner remembers the `czxid` and `ctime` of the last entry of that source state. `M-OP-REF`, backup conversion
+     and activation, and the same-cluster final commit check that entry with `CheckStat` in their existing `multi`
+     (`SOURCE-CHECK`, protocol section 9.2). If Keeper was restored, the write fails atomically and the operation stops
+     for a retry. This is needed because these operations do not consume their source parts, and a restored operation
+     record can have the same version the owner remembers. Merges and mutations keep their existing source-part,
+     fence, metadata and layout checks, which are sufficient when those checks pass.
    - When the operation fails or is cancelled while its owner is alive (a refused validation, a failed final commit,
      `KILL QUERY`), the owner sets it `abandoned` itself; GC then cleans it up as below.
 4. **Zombie owner.** If the owner is declared dead, GC sets the operation `abandoned` (changing its version), then
@@ -1071,6 +1084,10 @@ validated snapshot plus the log after it.
   `snapshot` pointer and are serialized: either GC's truncation sees the new reader, or the registration fails and the
   node starts over from the new snapshot. Once registered, the log above `S` cannot be truncated. Detection
   (section 5.4) remains as a second line of defense.
+- **Running node after a new session.** A registration may reuse the applied position instead of loading `S` only when its
+  last applied entry has the same identity in Keeper and the position is not truncated. `log_lost` always forces the snapshot
+  reload, and the new reader node passes the serving gate before a query starts. An operation owner follows the same rule
+  before taking sources.
 - **Serving gate.** The node loads snapshot `S`, applies the log, and starts serving the table only when its applied
   position is at least its pinned position. Parts removed between `S` and `H` may already have been collected, but
   the node never reads them: by the time it serves, it has applied their removal.
@@ -1925,7 +1942,8 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   whose outcome is unknown; Keeper restored from an older snapshot; node restart during an attempt; a GC round that
   listed `readers/*` before a reader registered; a zombie owner of a multi-step operation; a node whose reader node
   vanished while it keeps tailing the log; a mutation committed between a lightweight update's `P` and `Q`; an
-  operation whose owner's Keeper session blipped; a starting node whose snapshot is older than `gc_horizon`; GC
+  operation whose owner's Keeper session blipped; a starting node whose snapshot is older than `gc_horizon`; a reader or
+  operation owner that keeps its applied log in memory while Keeper is restored under it; GC
   truncating the log concurrently with a node registration; a zombie GC or scheduler leader after a session loss.
 - **Fault injection.** `ZooKeeperWithFaultInjection` on all catalog paths; failpoints between blob writes,
   manifest write, and commit; Keeper session expiry during commit (the `multi` may have succeeded: commits are
@@ -1986,6 +2004,24 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Nodes that keep running across a Keeper restore (follow-up of `P1.16`, 2026-12-27)
+
+- **Readers no longer re-register an applied state from a log that Keeper lost** (sections 5.4 and 5.8; protocol sections 10.3
+  and 10.6). The tailer compares the `czxid` and `ctime` of its last applied entry in the same multi-read that reads ahead,
+  enters `log_lost` on a mismatch, and forces a published-snapshot reload and a new serving gate. Snapshot loads preserve the
+  entry identity where available, and the lost-watch fallback checks it too.
+- **Operation owners check the source history in their existing writes** (section 5.7; protocol sections 9.2–9.4 and 9.7).
+  `SOURCE-CHECK` is a `CheckStat` of the entry whose state supplied the sources, in every reference batch, backup conversion
+  and activation, and same-cluster final attach/replace commit. A restore makes that `multi` fail atomically. Existing merge
+  and mutation source-part and fence checks stay unchanged.
+- **Cost:** one read in an existing tailer multi-read and one operation in an existing operation `multi`; no Keeper round trip
+  per query or per part.
+- **Model:** `restore_live_reader` and `restore_live_op` keep memory across `KRestore` and pass; the mutants without the check
+  violate `InvNoLostState`. The previous simplification that excluded a running node from the restore model is removed.
+- **Verification:** gtests with `TestKeeper::restoreBackup` cover a shorter and a replaced log, reader reload and query gating,
+  and an owner's later reference and final commit; each has a deliberately broken negative control.
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was weakened.**
 
 ### Engine variants and the last engine gaps (`P5.7`, 2026-12-27)
 

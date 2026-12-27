@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
@@ -118,12 +119,13 @@ struct MultiStepOperationSettings
 ///    truncation exactly as a reader's registration is (design section 5.9). The caller applies the log up to `P`
 ///    before it takes the source parts (`checkSourcePosition`).
 ///  - `reference` (`M-OP-REF`): references the source blobsets, each once, in batches, each `multi` with the
-///    operation-version `check`, the batch record `T_s/ops/<o>/batches/<k>` and the references `op-<o>`. A `multi`
+///    operation-version `check`, the source-log `CheckStat`, the batch record `T_s/ops/<o>/batches/<k>` and the
+///    references `op-<o>`. A `multi`
 ///    with an unknown outcome is re-issued with `CREATE_IF_NOT_EXISTS` for the batch record and the references. There
 ///    is no check of the source parts: the pin keeps them from being collected (R3 for operations), and a `ZNONODE` on
 ///    a reference is a protocol violation (`LOGICAL_ERROR`, fail closed).
 ///  - The final commit is the caller's (`M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` of `P5.4`): it puts
-///    `commitGuard` first into its `multi` and reports the result with `commitApplied`; or `markDone` (`M-OP-DONE`)
+///    `commitGuard` first and `sourceLogGuard` second into its `multi` and reports the result with `commitApplied`; or `markDone` (`M-OP-DONE`)
 ///    ends an operation whose result was committed elsewhere.
 ///  - An in-place backup (`P5.5`) calls `convertToBackup` and `activateBackup` instead (protocol section 9.7).
 ///  - A restore (`P5.5`) starts with `start` (`M-OP-START`) in its target table and commits batches (`batchGuard`).
@@ -217,7 +219,12 @@ public:
     void checkSourcePosition(UInt64 applied_position) const;
 
     /// `M-OP-REF` (protocol section 9.3) for the blobsets not referenced yet. Returns how many it referenced.
-    size_t reference(const VectorWithMemoryTracking<UUID> & blobsets);
+    /// `source_entry` identifies the applied log entry from which the sources were selected. Every write that can use
+    /// those sources checks it in the same `multi`, so a Keeper restore cannot make the owner write from a lost history.
+    size_t reference(
+        const VectorWithMemoryTracking<UUID> & blobsets, std::optional<CatalogLogEntryIdentity> source_entry = std::nullopt);
+    /// The `CheckStat` of `source_entry`, for the caller's final commit; nullopt if no source identity was supplied.
+    std::optional<Coordination::RequestPtr> sourceLogGuard() const;
 
     /// The guard of a final commit (protocol section 9.4, operation 1): `set T_s/ops/<o> v<w> {state: committed}`.
     Coordination::RequestPtr commitGuard() const;
@@ -318,6 +325,7 @@ private:
     SetWithMemoryTracking<UUID> referenced;
     MapWithMemoryTracking<UInt64, VectorWithMemoryTracking<UUID>> batches;
     UInt64 next_batch = 0;
+    std::optional<CatalogLogEntryIdentity> source_log_entry;
 };
 
 }

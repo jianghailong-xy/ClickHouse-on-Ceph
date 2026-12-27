@@ -54,11 +54,12 @@ struct OperationCommitResult
 /// The final commit of `ATTACH` / `REPLACE PARTITION FROM` on one Keeper cluster (work item `P5.4`; protocol
 /// section 9.4): `M-OP-COMMIT-ATTACH` or `M-OP-COMMIT-REPLACE`. The operations:
 ///  1. `set T_s/ops/<o> v<w> {state: committed}`, the guard;
-///  2. `COMMIT-BLOBSET(b')`;
-///  3. `LAYOUT-CHECK` on `T_t`;
-///  4. `FENCE-CHECK(Q_t)` (`ATTACH`) or `FENCE-BUMP(Q_t)` (`REPLACE`);
-///  5. per part `ADD-PART(u, blobsets)`;
-///  6. `GROUP(ATTACH {source table, op}; u, ...)` or `GROUP(DROP_RANGE {partitions, fences, source table, op}; u, ...)`.
+///  2. `CheckStat` of the source log entry from which the parts were selected;
+///  3. `COMMIT-BLOBSET(b')`;
+///  4. `LAYOUT-CHECK` on `T_t`;
+///  5. `FENCE-CHECK(Q_t)` (`ATTACH`) or `FENCE-BUMP(Q_t)` (`REPLACE`);
+///  6. per part `ADD-PART(u, blobsets)`;
+///  7. `GROUP(ATTACH {source table, op}; u, ...)` or `GROUP(DROP_RANGE {partitions, fences, source table, op}; u, ...)`.
 ///
 /// A fence conflict is retried on a new basis of the target; the operation's references stay. A new layout is definitive: the
 /// manifests were written with the metadata of the old one (`I-LAYOUT`). An unknown outcome is resolved by the guard, and by the
@@ -81,6 +82,7 @@ private:
     enum class OpKind : UInt8
     {
         OperationGuard,
+        SourceLogCheck,
         CommitBlobset,
         RemoveAttempt,
         LayoutCheck,

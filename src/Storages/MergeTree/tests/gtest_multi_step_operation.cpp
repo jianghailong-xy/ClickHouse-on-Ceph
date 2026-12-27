@@ -196,6 +196,43 @@ TEST(MultiStepOperation, PinReferenceCommitReleaseFinish)
     EXPECT_FALSE(env.blobExists(extra));
 }
 
+TEST(MultiStepOperation, KeeperRestoreRejectsLaterReferencesAndFinalCommit)
+{
+    OpEnv env;
+    auto op = env.pin(/*applied=*/ 0);
+    const auto backup = env.harness.backend->makeBackup();
+
+    const UInt64 source_position = env.appendGroups(1);
+    const UUID first = env.committedBlobset(/*part_ref=*/ true);
+    const UUID later = env.committedBlobset(/*part_ref=*/ true);
+    Coordination::Stat source_stat;
+    env.zk->get(env.paths.logEntry(source_position), &source_stat);
+    const CatalogLogEntryIdentity source{
+        .position = source_position, .czxid = source_stat.czxid, .ctime = source_stat.ctime};
+    ASSERT_EQ(op->reference({first}, source), 1u);
+    ASSERT_TRUE(env.opRef(first, op->id()));
+
+    /// The backup has the operation record at the same version, but neither the selected log entry nor its references.
+    env.harness.backend->restoreBackup(backup);
+    ASSERT_EQ(env.record(op->id()).state, OperationState::Running);
+    ASSERT_EQ(op->version(), 0);
+    EXPECT_EQ(errorCodeOf([&] { op->reference({later}); }), ErrorCodes::ABORTED);
+    EXPECT_TRUE(env.children(env.paths.opBatches(op->id())).empty());
+    EXPECT_FALSE(env.opRef(later, op->id()));
+
+    /// The final commit has the same source guard after its operation guard. Its failure rolls the guard back too.
+    Coordination::Requests commit{op->commitGuard()};
+    auto source_guard = op->sourceLogGuard();
+    ASSERT_TRUE(source_guard);
+    commit.emplace_back(std::move(*source_guard));
+    Coordination::Responses responses;
+    EXPECT_EQ(env.zk->tryMulti(commit, responses), Coordination::Error::ZNONODE);
+    ASSERT_EQ(responses.size(), 2u);
+    EXPECT_EQ(responses[1]->error, Coordination::Error::ZNONODE);
+    EXPECT_EQ(env.record(op->id()).state, OperationState::Running);
+    EXPECT_EQ(op->state(), OperationState::Running);
+}
+
 /// The pin holds `gc_horizon` back (`M-HORIZON-ADVANCE` evaluates it through `parseOperationPin`), and a pin is
 /// serialized with a horizon advance that listed the operations before it (I-H1).
 TEST(MultiStepOperation, PinHoldsTheHorizonAndSerializesWithAdvance)

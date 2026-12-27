@@ -34,6 +34,9 @@ enum class CatalogTailerStatus : UInt8
     Purging = 2,
     /// Stopped fail-closed due to an unsupported format version or corrupted catalog record (protocol section 4.3).
     FailedClosed = 3,
+    /// The last applied log entry is absent or has another identity in Keeper: the applied state belongs to a lost
+    /// history. Serving and operation source selection stop until the published snapshot is loaded (protocol section 10.6).
+    LogLost = 4,
 };
 
 /// Outcome of waiting for the applier to reach a catalog log position.
@@ -45,6 +48,7 @@ enum class CatalogWaitResult : UInt8
     FailedClosed = 3,
     Stopped = 4,
     Timeout = 5,
+    LogLost = 6,
 };
 
 /// One log entry of one Keeper history. After Keeper was restored from an older state the entry with the same sequence number is
@@ -70,6 +74,10 @@ struct CatalogLogEntryIdentity
 ///  - Watches `T/snapshot` and checks it on start, on every watch wake, after observing a missing entry, and
 ///    after every Keeper session re-establishment; transitions to `Truncated` when `applied + 1 < truncated_below`
 ///    (`0 < truncated_below` before entry 0 is applied).
+///  - Includes the last applied entry in log reads and lost-watch fallback checks. If its `czxid` or `ctime` differs,
+///    or if it is absent, transitions to `LogLost` before applying another entry: the whole applied state is from a
+///    lost history and must be replaced from the published snapshot. An applied state without an entry identity is
+///    also rejected on a session re-establishment.
 ///  - Watches `T/dropped` (`exists` watch while absent, data watch once present), re-reads it on every
 ///    `T/snapshot` watch event, and transitions to `Purging` when `T/dropped` is `Purging` or `T/snapshot` /
 ///    `T/log` is missing.
@@ -93,7 +101,8 @@ public:
         CatalogState initial_state = {},
         UInt64 retry_backoff_ms_ = 50,
         StatusCallback status_callback_ = {},
-        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
+        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS,
+        std::optional<CatalogLogEntryIdentity> initial_entry_ = {});
 
     CatalogLogTailer(
         CatalogTablePaths paths_,
@@ -101,7 +110,8 @@ public:
         CatalogState initial_state = {},
         UInt64 retry_backoff_ms_ = 50,
         StatusCallback status_callback_ = {},
-        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS);
+        UInt64 watch_fallback_poll_ms_ = DEFAULT_WATCH_FALLBACK_INTERVAL_MS,
+        std::optional<CatalogLogEntryIdentity> initial_entry_ = {});
 
     ~CatalogLogTailer();
 
@@ -129,9 +139,10 @@ public:
     CatalogTailerStatus syncAndApplyToTip(size_t max_retries = 10);
 
     /// Replaces the applied state after loading a snapshot at `new_state.position()` and resumes `Running`
-    /// status so tailing continues from `new_state.nextExpectedSequence()`. If that skips log entries, the outcome of every
+    /// status so tailing continues from `new_state.nextExpectedSequence()`. `new_last_applied_entry` is the identity
+    /// of the log entry at the snapshot position when it is available. If that skips log entries, the outcome of every
     /// registered commit that was not applied yet can no longer be learned from the log, unless its group follows.
-    void resetFromState(CatalogState new_state);
+    void resetFromState(CatalogState new_state, std::optional<CatalogLogEntryIdentity> new_last_applied_entry = {});
 
     /// Waits until `appliedPosition() >= target_position` or the tailer leaves `Running` / stops / times out.
     CatalogWaitResult waitForPosition(UInt64 target_position, std::optional<UInt64> timeout_ms = std::nullopt) const;
@@ -171,6 +182,9 @@ public:
     VectorWithMemoryTracking<CatalogPartRecord> takeRemovedParts(const UUID & commit_id);
 
     CatalogState stateSnapshot() const;
+    /// The applied state and the identity of its last log entry, copied under one lock so they cannot come from
+    /// different histories when a restore is detected and a snapshot is reloaded concurrently.
+    std::pair<CatalogState, std::optional<CatalogLogEntryIdentity>> stateSnapshotAndLastAppliedEntry() const;
     /// The pending and the remembered finished mutations, read together, without copying the parts (work item `P2.6`).
     struct Mutations
     {
@@ -201,7 +215,8 @@ public:
     size_t activePartsCount() const;
     std::pair<size_t, size_t> maxActivePartsCountAndSizeForPartition() const;
     std::optional<UInt64> appliedPosition() const;
-    /// The entry at `appliedPosition`, or nullopt if this tailer read no entry of the applied state: that came from a snapshot.
+    /// The entry at `appliedPosition`, or the identity supplied when its snapshot was loaded. Nullopt if this tailer
+    /// has no log entry identity for the applied state.
     std::optional<CatalogLogEntryIdentity> lastAppliedEntry() const;
     /// The metadata version of the applied state, 0 before the first `ALTER_METADATA` group.
     UInt64 metadataVersion() const;
@@ -248,9 +263,10 @@ private:
     };
 
     CatalogTailerStatus stepImpl(bool arm_watches);
-    /// Reads the log entries that follow `entries`, the first of which is `next_seq`, with one request: `missing_entries`, the rest
-    /// of a group, and `read_ahead_entries` more. Adds those before the first missing entry, and returns whether one was missing.
-    bool readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries);
+    /// Reads the log entries that follow `entries`, the first of which is `next_seq`, with one request. The request also
+    /// checks the identity of the last applied entry when it is known. Adds the entries before the first missing one;
+    /// returns whether one was missing, or nullopt if the identity/lifecycle checks stopped the tailer.
+    std::optional<bool> readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries);
     /// Applies the complete groups at the front of `entries`, removes them, and moves `next_seq` behind them. Returns the group that
     /// is left, if any.
     std::optional<IncompleteGroup> applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<ReadEntry> & entries);

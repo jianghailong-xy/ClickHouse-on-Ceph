@@ -82,16 +82,18 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
         op_kinds.push_back(kind);
     };
 
-    /// 1. The guard.
+    /// 1. The guard. 2. The source log is still the one from which the parts were selected.
     add(operation.commitGuard(), OpKind::OperationGuard);
+    if (auto guard = operation.sourceLogGuard())
+        add(std::move(*guard), OpKind::SourceLogCheck);
 
-    /// 2. `COMMIT-BLOBSET(b')`.
+    /// 3. `COMMIT-BLOBSET(b')`.
     const auto & blobset = request.blobset;
     add(zkutil::makeSetRequest(CatalogPaths::blobsetPath(request.root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0),
         OpKind::CommitBlobset);
     add(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(request.root, request.owner_node, blobset.id()), -1), OpKind::RemoveAttempt);
 
-    /// 3. `LAYOUT-CHECK`.
+    /// 4. `LAYOUT-CHECK`.
     add(zkutil::makeCheckRequest(request.paths.layoutVersion(), static_cast<int32_t>(request.basis.layout_version)), OpKind::LayoutCheck);
 
     SetWithMemoryTracking<String> partition_set;
@@ -107,7 +109,7 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     }
     const VectorWithMemoryTracking<String> partitions(partition_set.begin(), partition_set.end());
 
-    /// 4. `FENCE-CHECK` or `FENCE-BUMP`.
+    /// 5. `FENCE-CHECK` or `FENCE-BUMP`.
     Coordination::Requests fence_ops;
     if (request.replace)
     {
@@ -122,7 +124,7 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
             add(std::move(op), OpKind::RangeFenceCheck);
     }
 
-    /// 5. `ADD-PART`.
+    /// 6. `ADD-PART`.
     for (const auto & part : request.parts)
     {
         CatalogPartStateRecord state_record;
@@ -292,6 +294,11 @@ OperationCommitResult OperationCommit::commit()
                     outcome_unknown = true;
                     continue;
                 }
+                break;
+            case OpKind::SourceLogCheck:
+                if (code == Coordination::Error::ZBADVERSION || is_missing)
+                    return failDefinitively(ErrorCodes::ABORTED,
+                        "The source catalog log was replaced by a Keeper restore; the operation stops and the command can be retried");
                 break;
             case OpKind::CommitBlobset:
                 if (code == Coordination::Error::ZBADVERSION || is_missing)

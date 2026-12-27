@@ -54,7 +54,8 @@ CatalogLogTailer::CatalogLogTailer(
     CatalogState initial_state,
     UInt64 retry_backoff_ms_,
     StatusCallback status_callback_,
-    UInt64 watch_fallback_poll_ms_)
+    UInt64 watch_fallback_poll_ms_,
+    std::optional<CatalogLogEntryIdentity> initial_entry_)
     : paths(std::move(paths_))
     , get_zookeeper(std::move(get_zookeeper_))
     , retry_backoff_ms(retry_backoff_ms_)
@@ -64,6 +65,7 @@ CatalogLogTailer::CatalogLogTailer(
     , wake_event(std::make_shared<Poco::Event>())
     , read_ahead_entries(MIN_READ_AHEAD_ENTRIES)
     , state(std::move(initial_state))
+    , last_applied_entry(std::move(initial_entry_))
 {
 }
 
@@ -73,7 +75,8 @@ CatalogLogTailer::CatalogLogTailer(
     CatalogState initial_state,
     UInt64 retry_backoff_ms_,
     StatusCallback status_callback_,
-    UInt64 watch_fallback_poll_ms_)
+    UInt64 watch_fallback_poll_ms_,
+    std::optional<CatalogLogEntryIdentity> initial_entry_)
     : CatalogLogTailer(
         std::move(paths_),
         [raw_getter = std::move(get_zookeeper_)]() -> ZooKeeperWithFaultInjectionPtr
@@ -86,7 +89,8 @@ CatalogLogTailer::CatalogLogTailer(
         std::move(initial_state),
         retry_backoff_ms_,
         std::move(status_callback_),
-        watch_fallback_poll_ms_)
+        watch_fallback_poll_ms_,
+        std::move(initial_entry_))
 {
 }
 
@@ -238,29 +242,57 @@ CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
     return CatalogTailerStatus::Running;
 }
 
-bool CatalogLogTailer::readAhead(
+std::optional<bool> CatalogLogTailer::readAhead(
     ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries)
 {
+    const auto applied_entry = lastAppliedEntry();
+    const size_t identity_reads = applied_entry ? 1 : 0;
     const UInt64 first_seq = next_seq + entries.size();
     /// The rest of a group is read with one request, however long it is.
     const UInt64 count = missing_entries + read_ahead_entries;
     std::vector<std::string> entry_paths;
-    entry_paths.reserve(count);
+    entry_paths.reserve(count + identity_reads);
+    if (applied_entry)
+        entry_paths.push_back(paths.logEntry(applied_entry->position));
     for (UInt64 i = 0; i < count; ++i)
         entry_paths.push_back(paths.logEntry(first_seq + i));
 
     auto responses = zk.tryGet(entry_paths);
+    if (applied_entry)
+    {
+        const auto & response = responses[0];
+        if (response.error != Coordination::Error::ZOK && response.error != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(response.error, entry_paths.front());
+        const CatalogLogEntryIdentity current{
+            .position = applied_entry->position, .czxid = response.stat.czxid, .ctime = response.stat.ctime};
+        if (response.error == Coordination::Error::ZNONODE || current != *applied_entry)
+        {
+            if (response.error == Coordination::Error::ZNONODE)
+            {
+                const auto lifecycle = checkSnapshotAndLifecycle(zk, next_seq, /*arm_watches=*/false);
+                if (lifecycle != CatalogTailerStatus::Running)
+                    return std::nullopt;
+            }
+            LOG_WARNING(log,
+                "The catalog log entry at position {} of `{}` is not the last entry this node applied: Keeper was restored "
+                "from an older state; the applied state is not served and must be replaced from the published snapshot",
+                applied_entry->position, paths.root);
+            transitionStatus(CatalogTailerStatus::LogLost);
+            return std::nullopt;
+        }
+    }
+
     UInt64 found = 0;
     size_t found_bytes = 0;
     for (; found < count; ++found)
     {
-        auto & response = responses[found];
+        auto & response = responses[found + identity_reads];
         /// The entries after a missing one are not used, even if they were found. `MULTI_READ` answers from one state, but without this
         /// feature the client sends the reads one by one, and an entry can be committed between two of them (protocol section 2, K14).
         if (response.error == Coordination::Error::ZNONODE)
             break;
         if (response.error != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(response.error, entry_paths[found]);
+            throw zkutil::KeeperException::fromPath(response.error, entry_paths[found + identity_reads]);
         found_bytes += response.data.size();
         entries.push_back({.data = std::move(response.data), .czxid = response.stat.czxid, .ctime = response.stat.ctime});
     }
@@ -404,6 +436,22 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
         if (health != CatalogTailerStatus::Running)
             return health;
 
+        if (is_reestablished)
+        {
+            bool unverified_state = false;
+            {
+                std::lock_guard lock(state_mutex);
+                unverified_state = state.hasPosition() && !last_applied_entry;
+            }
+            if (unverified_state)
+            {
+                LOG_WARNING(log, "The applied state of `{}` has no log entry identity to check after a Keeper session "
+                    "re-establishment; it is not served and must be replaced from the published snapshot", paths.root);
+                transitionStatus(CatalogTailerStatus::LogLost);
+                return CatalogTailerStatus::LogLost;
+            }
+        }
+
         /// Log entries that were read and not applied yet, `entries.front()` is `next_seq`. The entries of a step only come from its
         /// session: an exception, such as the loss of the session, drops them.
         DequeWithMemoryTracking<ReadEntry> entries;
@@ -414,7 +462,10 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
             if (arm_watches && stop_requested.load(std::memory_order_relaxed))
                 return status();
 
-            const bool found_gap = readAhead(*zk, next_seq, incomplete_group ? incomplete_group->missing_entries : 0, entries);
+            const auto read_result = readAhead(*zk, next_seq, incomplete_group ? incomplete_group->missing_entries : 0, entries);
+            if (!read_result)
+                return status();
+            const bool found_gap = *read_result;
 
             if (entries.size() > 1)
             {
@@ -495,6 +546,7 @@ bool CatalogLogTailer::watchedNodesUnchanged()
     /// The last step did not finish, or the session is gone (which fires the watches, but may not have yet).
     if (!watched_nodes || !active_zk || active_zk->expired())
         return false;
+    const auto applied_entry = lastAppliedEntry();
     {
         /// Another thread applied the entry that this thread waits for, and the watch on it did not fire.
         std::lock_guard lock(state_mutex);
@@ -502,11 +554,14 @@ bool CatalogLogTailer::watchedNodesUnchanged()
             return false;
     }
 
-    /// `T/log` has no watch: it is only removed after `T/dropped` changed.
-    const std::vector<String> node_paths{paths.logEntry(watched_nodes->next_seq), paths.snapshot(), paths.dropped(), paths.log()};
+    /// `T/log` has no watch: it is only removed after `T/dropped` changed. The last applied entry detects a restored
+    /// log even when the watched nodes and the next sequence number look unchanged.
+    std::vector<String> node_paths{paths.logEntry(watched_nodes->next_seq), paths.snapshot(), paths.dropped(), paths.log()};
+    if (applied_entry)
+        node_paths.push_back(paths.logEntry(applied_entry->position));
     std::vector<NodeState> nodes;
     auto responses = active_zk->exists(node_paths);
-    for (size_t i = 0; i < node_paths.size(); ++i)
+    for (size_t i = 0; i < 4; ++i)
     {
         const auto & response = responses[i];
         if (response.error == Coordination::Error::ZOK)
@@ -515,6 +570,18 @@ bool CatalogLogTailer::watchedNodesUnchanged()
             nodes.emplace_back();
         else
             throw zkutil::KeeperException::fromPath(response.error, node_paths[i]);
+    }
+    if (applied_entry)
+    {
+        const auto & response = responses[4];
+        if (response.error == Coordination::Error::ZNONODE)
+            return false;
+        if (response.error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(response.error, node_paths[4]);
+        const CatalogLogEntryIdentity current{
+            .position = applied_entry->position, .czxid = response.stat.czxid, .ctime = response.stat.ctime};
+        if (*applied_entry != current)
+            return false;
     }
     return !nodes[0].exists && nodes[1] == watched_nodes->snapshot && nodes[2] == watched_nodes->dropped && nodes[3].exists;
 }
@@ -577,7 +644,7 @@ CatalogTailerStatus CatalogLogTailer::syncAndApplyToTip(size_t max_retries)
     }
 }
 
-void CatalogLogTailer::resetFromState(CatalogState new_state)
+void CatalogLogTailer::resetFromState(CatalogState new_state, std::optional<CatalogLogEntryIdentity> new_last_applied_entry)
 {
     std::lock_guard io_lock(io_mutex);
     {
@@ -589,7 +656,7 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
                     overtaken_commits.insert(commit_id);
         }
         state = std::move(new_state);
-        last_applied_entry.reset();
+        last_applied_entry = std::move(new_last_applied_entry);
         tailer_status = CatalogTailerStatus::Running;
         fatal_error_code = 0;
         fatal_error_message.clear();
@@ -684,14 +751,16 @@ CatalogWaitResult CatalogLogTailer::waitForPosition(UInt64 target_position, std:
 
     auto classify = [&]() -> std::optional<CatalogWaitResult>
     {
-        if (state.hasPosition() && *state.position() >= target_position)
-            return CatalogWaitResult::Reached;
         if (tailer_status == CatalogTailerStatus::Truncated)
             return CatalogWaitResult::Truncated;
+        if (tailer_status == CatalogTailerStatus::LogLost)
+            return CatalogWaitResult::LogLost;
         if (tailer_status == CatalogTailerStatus::Purging)
             return CatalogWaitResult::Purging;
         if (tailer_status == CatalogTailerStatus::FailedClosed)
             return CatalogWaitResult::FailedClosed;
+        if (state.hasPosition() && *state.position() >= target_position)
+            return CatalogWaitResult::Reached;
         if (stop_requested.load(std::memory_order_relaxed) || !started)
             return CatalogWaitResult::Stopped;
         return std::nullopt;
@@ -865,6 +934,12 @@ CatalogState CatalogLogTailer::stateSnapshot() const
 {
     std::lock_guard lock(state_mutex);
     return state;
+}
+
+std::pair<CatalogState, std::optional<CatalogLogEntryIdentity>> CatalogLogTailer::stateSnapshotAndLastAppliedEntry() const
+{
+    std::lock_guard lock(state_mutex);
+    return {state, last_applied_entry};
 }
 
 std::optional<CatalogLogEntryIdentity> CatalogLogTailer::lastAppliedEntry() const

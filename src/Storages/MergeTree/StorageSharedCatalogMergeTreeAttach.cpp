@@ -389,7 +389,7 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
     if (const auto wait = source_tailer.waitForPosition(operation->pinnedPosition(), APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "This node did not apply the catalog of table {} up to the position {} of the operation (wait result {})",
             source_name, operation->pinnedPosition(), static_cast<int>(wait));
-    const CatalogState source_state = source_tailer.stateSnapshot();
+    const auto [source_state, source_entry] = source_tailer.stateSnapshotAndLastAppliedEntry();
     operation->checkSourcePosition(source_state.position().value());
     if (const UInt64 layout = source->layoutVersionOf(*source_metadata); layout != source_state.layoutVersion())
         throw Exception(ErrorCodes::ABORTED, "An `ALTER` changed the layout of table {} (layout version {}, now {}) at the start of `{} PARTITION FROM`; retry the statement",
@@ -446,8 +446,12 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
                 getPartitionOfAdoptedParts(partition_parts, *source, source_metadata, *this, metadata_snapshot, query_context));
     }
 
-    /// 2. Reference their blobsets, so that the objects stay when the parts are removed from the source.
-    operation->reference(source_parts.blobsets);
+    /// 2. Reference their blobsets, so that the objects stay when the parts are removed from the source. The identity
+    /// captured with `source_state` guards this and the final commit against a Keeper restore after source selection.
+    if (!source_entry)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The source catalog of table {} has no verified log entry identity; retry the statement", source_name);
+    operation->reference(source_parts.blobsets, source_entry);
 
     bool same_cluster = catalog_node == source->catalog_node;
     fiu_do_on(FailPoints::scmt_attach_from_another_cluster, { same_cluster = false; });

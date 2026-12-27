@@ -55,7 +55,7 @@ The catalog requires ClickHouse Keeper (design D9). It relies on the following p
 | K10 | `ctime` and `mtime` are the wall clock of the Keeper server that received the request, taken on receipt; not the leader's clock. | `KeeperRequestDispatcher::putRequest` |
 | K11 | An ephemeral node is removed when its session closes or expires. A client can observe the loss of its session before the server expires it, so for a while its old ephemeral nodes still exist. Keeper does not reject a request of a closed session; an ephemeral node created by such a late request is removed only because applying a request registers its session again in the expiry queue with timeout 0, so the session expires again (`session_expiry_queue.addNewSessionOrUpdate` in `KeeperStorageImpl::processOneRequest`). `P0.6` tests this. | `KeeperStorageImpl::processOneRequest` |
 | K12 | A request sent before a connection loss can still be applied after requests of a new session of the same client: there is no order between sessions. | |
-| K13 | The `czxid` of a node is the `zxid` of the request that created it; `zxid`s grow in Raft order within one Keeper history. Used only by `M-DEDUP-CLEAR`, for hygiene. | `preprocess` for `ZooKeeperCreateRequest` |
+| K13 | The `czxid` of a node is the `zxid` of the request that created it; `zxid`s grow in Raft order within one Keeper history. Together with `ctime`, it identifies a catalog log entry and its prefix (sections 8.5, 9.3 and 10.6). The order of `czxid` itself is used only by `M-DEDUP-CLEAR`, for hygiene. | `preprocess` for `ZooKeeperCreateRequest` |
 | K14 | A multi-read (`OpNum::MultiRead`, feature flag `MULTI_READ`) is answered from **one committed state**: all its reads run under one shared hold of `storage_mutex`, and every committed request, also a whole `multi`, is applied under an exclusive one. Each read has its own result, so a missing node fails only its own read. Without the feature the client sends the reads one by one in the same session: each sees the state of the one before it or a later one, and another session's `multi` can apply between two of them. The tailing of the log relies only on this weaker property (section 10.6). | `KeeperStorageImpl::processLocalRequests`, `KeeperStorageImpl::processOneRequest`; `ZooKeeper::multiRead` in `src/Common/ZooKeeper/ZooKeeper.h` |
 
 Not relied upon: `cversion` (an `int32` that wraps, section 14), `pzxid`, the order of `zxid`s across a Keeper restore,
@@ -69,7 +69,8 @@ Keeper does not advertise them, and never uses the fallback of `zkutil::addCheck
 (`M-BOOTSTRAP`), which every table and `SYSTEM SCMT GC` need. Since the session can later move to a Keeper with other
 flags, every `multi` is checked again before it is sent: a request that needs a missing feature fails with
 `SUPPORT_IS_DISABLED`, which names the feature. Sent, it would make Keeper drop the session, an unknown outcome that no
-retry resolves. `TRY_REMOVE` and `REMOVE_RECURSIVE` are used where available
+retry resolves. `SOURCE-CHECK` (section 9.2) needs `CHECK_STAT`; a write that uses it fails with `SUPPORT_IS_DISABLED`
+if the connected Keeper does not advertise it. `TRY_REMOVE` and `REMOVE_RECURSIVE` are used where available
 to make cleanup cheaper; nothing depends on them. Because of K8, `TRY_REMOVE` is allowed only for removing a leaf
 with any version where "already gone" is the wanted outcome (a reference `refs/<id>`, a log entry, a deduplication
 hash). It is never used for a `remove` with an expected version, nor for a `refs` container: there it would let a
@@ -610,6 +611,9 @@ the restore commit and of in-place backups checks.
 - **I-PASS.** Every `multi` that GC sends because of something it read of a live table before (the horizon, the readers and operations,
   `truncated_below`, the log it applied) includes `PASS-CHECK` or `PASS-MOVE`. So Keeper applies it only in the history in which GC
   read it, also after a restore of Keeper that `GC-FENCE` does not notice.
+- **I-LIVE.** A reader starts no `SELECT`, and an operation owner selects no sources and sends no write that uses them,
+  from an applied state whose last log entry is absent or has another `czxid` or `ctime` in Keeper. The reader reloads
+  the published snapshot and registers again; the operation stops and can be retried (`InvNoLostState` in the model).
 
 ## 7. Commits (design §5.5, §9)
 
@@ -1375,8 +1379,9 @@ detectable (I-OP).
 ### 9.2 `M-OP-PIN`
 
 Inputs, read after `sync`: `H` and version `u` from `T_s/gc_horizon`; `truncated_below` (`T`) and version `w_s` from
-`T_s/snapshot`; `A`, the issuer's applied position of `T_s`. If `A + 1 < T`, the issuer first loads the snapshot of
-`T_s` (so `A ≥ T`). `P = max(A, H)`.
+`T_s/snapshot`; `A`, the issuer's applied position of `T_s`. The issuer uses its own state only if its last applied log
+entry has the same `czxid` and `ctime` in Keeper (section 10.6). If `A + 1 < T`, the entry differs or is absent, or the
+state has no identity after a session re-establishment, the issuer first loads the snapshot of `T_s` (so `A ≥ T`). `P = max(A, H)`.
 
 Operations:
 
@@ -1401,6 +1406,21 @@ version of a source part of that partition; otherwise the command raises the exc
 `MergeTreeData::assertNoPatchesForParts`, and the operation ends with `M-OP-ABANDON-OWN`. Patch parts themselves are
 not taken.
 
+The owner remembers the identity `E = (p, czxid, ctime)` of the last entry of the log whose state supplied the sources.
+Every later `multi` that references, converts or commits those sources has **`SOURCE-CHECK(E)`** immediately after its
+operation-record guard: `CheckStat T_s/log/entry-<p> {czxid, ctime}`, with every other stat field unrestricted. `ZNONODE`
+or `ZBADVERSION` means Keeper was restored and the operation stops with a retryable `ABORTED`; it does not create a
+reference or commit. The check adds one operation to the existing `multi`, no round trip. `M-OP-RELEASE`, `M-OP-FINISH`
+and `M-OP-ABANDON-OWN` do not have it, so cleanup can finish. A source state loaded from a snapshot carries the identity
+of the entry at the snapshot position when it is available; if reconnect finds no identity, the owner reloads instead of
+selecting sources.
+
+A merge or mutation that already chose its sources is protected by its own commit checks: consuming each source part at
+version 0 fails if the restored catalog does not have that active part, and fence, metadata and layout checks reject a
+changed basis. If those checks pass, the sources are still active in the restored history and the commit is safe. These
+checks are not weakened. A multi-step attach or backup does not consume its source parts, and a restored operation record
+can coincidentally have the version the owner remembers; that is why it needs `SOURCE-CHECK`.
+
 ### 9.3 `M-OP-REF`: reference batch
 
 Inputs: batch number `k`; `B_k`, at most `max_parts_per_commit` blobsets of source parts that the operation has not
@@ -1409,15 +1429,17 @@ referenced yet.
 Operations:
 
 1. `check T_s/ops/<o> v<w>`.
-2. `create T_s/ops/<o>/batches/<k> {blobsets: B_k}`.
-3. For each `b` in `B_k`: `create R/blobsets/<b>/refs/op-<o> {}`.
+2. `SOURCE-CHECK(E)`.
+3. `create T_s/ops/<o>/batches/<k> {blobsets: B_k}`.
+4. For each `b` in `B_k`: `create R/blobsets/<b>/refs/op-<o> {}`.
 
-After an unknown outcome the retry uses `create-if-absent` for operations 2 and 3 (design §5.7).
+After an unknown outcome the retry uses `create-if-absent` for operations 3 and 4 (design §5.7).
 
-On failure: 1: the operation was abandoned; stop. 3, `ZNONODE` while operation 1 passed: violation of R3 for
+On failure: 1: the operation was abandoned; stop. 2: Keeper was restored; stop with `ABORTED`. 4, `ZNONODE` while operations
+1 and 2 passed: violation of R3 for
 operations, and the operation aborts with an exception (fail closed). By design §5.7 it cannot happen: a source part is
 visible at `P`, so its removal position is above `P ≥ H`; the pin keeps the horizon at most `P`, so the part is not
-collected; by R2 its references exist; by R1 `refs` exists. 3, `ZNODEEXISTS` on a plain `create`: the operation
+collected; by R2 its references exist; by R1 `refs` exists. 4, `ZNODEEXISTS` on a plain `create`: the operation
 referenced `b` twice: violation.
 
 ### 9.4 `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`: final commit
@@ -1443,26 +1465,29 @@ files into `b'`, and `B_s` is empty.
 `M-OP-COMMIT-ATTACH` (`ATTACH PARTITION ... FROM`):
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
-2. `COMMIT-BLOBSET(b')`.
-3. `LAYOUT-CHECK` on `T_t`.
-4. `FENCE-CHECK(Q_t)` on `T_t`.
-5. For each new part `u` made from source part `s`: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
-6. `GROUP(ATTACH {source table, op: o}; u, ...)` in `T_t`.
+2. `SOURCE-CHECK(E)`.
+3. `COMMIT-BLOBSET(b')`.
+4. `LAYOUT-CHECK` on `T_t`.
+5. `FENCE-CHECK(Q_t)` on `T_t`.
+6. For each new part `u` made from source part `s`: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
+7. `GROUP(ATTACH {source table, op: o}; u, ...)` in `T_t`.
 
 `M-OP-COMMIT-REPLACE` (`REPLACE PARTITION ... FROM`):
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
-2. `COMMIT-BLOBSET(b')`.
-3. `LAYOUT-CHECK` on `T_t`.
-4. `FENCE-BUMP(Q_t)` on `T_t`.
-5. For each new part: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
-6. `GROUP(DROP_RANGE {partitions: Q_t, new fence versions, source table, op: o}; u, ...)` in `T_t`. The dropped range
+2. `SOURCE-CHECK(E)`.
+3. `COMMIT-BLOBSET(b')`.
+4. `LAYOUT-CHECK` on `T_t`.
+5. `FENCE-BUMP(Q_t)` on `T_t`.
+6. For each new part: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
+7. `GROUP(DROP_RANGE {partitions: Q_t, new fence versions, source table, op: o}; u, ...)` in `T_t`. The dropped range
    is below `2 · s` of the header; the new parts are numbered above it (design §5.5).
 
-On failure (both): 1, `ZBADVERSION`: resolve the outcome by the guard. 2: the attempt was abandoned; stop. 3: the new
-parts were written for the old layout; the owner abandons `b'` and the operation, and the statement fails. 4: a conflict
-on the target; retry the final commit on a new basis of the same layout (the references and `b'` stay). 5: violation (R3
-holds through the operation's references, guarded by operation 1). Unknown outcome: the guard is operation 1. If GC
+On failure (both): 1, `ZBADVERSION`: resolve the outcome by the guard. 2: Keeper was restored; stop with `ABORTED`.
+3: the attempt was abandoned; stop. 4: the new
+parts were written for the old layout; the owner abandons `b'` and the operation, and the statement fails. 5: a conflict
+on the target; retry the final commit on a new basis of the same layout (the references and `b'` stay). 6: violation (R3
+holds through the operation's references, guarded by operations 1 and 2). Unknown outcome: the guard is operation 1. If GC
 abandoned the operation before the owner resolved the outcome, the record does not tell whether the commit applied
 before, because GC abandons committed operations too (section 9.6). No copy of the commit applies any more, so the owner
 applies the target's log to its tip, and the `commit_id` decides: found means applied, and GC does the release;
@@ -1577,17 +1602,20 @@ table, each with its own operation.
 `M-OP-BACKUP-CONVERT`, per batch `k`, instead of `M-OP-RELEASE`:
 
 1. `check T_s/ops/<o> v<w>`.
-2. `create R/backups/<id>/batches/<k> {blobsets: B_k}`.
-3. For each `b` in `B_k`: `create R/blobsets/<b>/refs/backup-<id> {}`, then `remove R/blobsets/<b>/refs/op-<o>`.
-4. `remove T_s/ops/<o>/batches/<k>`.
+2. `SOURCE-CHECK(E)`.
+3. `create R/backups/<id>/batches/<k> {blobsets: B_k}`.
+4. For each `b` in `B_k`: `create R/blobsets/<b>/refs/backup-<id> {}`, then `remove R/blobsets/<b>/refs/op-<o>`.
+5. `remove T_s/ops/<o>/batches/<k>`.
 
-R3: the operation's own reference to `b` exists, guarded by operation 1.
+R3: the operation's own reference to `b` exists, guarded by operations 1 and 2. A failed operation 2 stops the backup with
+`ABORTED`, as in `M-OP-REF`.
 
 `M-OP-BACKUP-CONVERT` runs when the files of the backup are written, and `M-BACKUP-ACTIVATE` when the backup's own metadata,
 including the list of the parts (Appendix A), was written to the destination:
 
 1. `set T_s/ops/<o> v<w> {state: committed}`.
-2. `set R/backups/<id> v0 {state: active}`.
+2. `SOURCE-CHECK(E)`.
+3. `set R/backups/<id> v0 {state: active}`.
 
 then `M-OP-RELEASE` for every batch that the operation still has, and `M-OP-FINISH`. There can be one: neither
 `M-OP-REF` nor `M-OP-BACKUP-CONVERT` changes the operation's version, so a lost `M-OP-REF` that was re-issued can apply
@@ -1737,7 +1765,10 @@ a group, so the first entry left can be the last part node of a truncated group;
 Issuer: a query node, at the start of serving a table and after every loss of its Keeper session (design §5.8, §5.9).
 
 Inputs, read after `sync`: `T/snapshot` (`S`, `T`, version `w`) and `T/gc_horizon` (`H`, version `u`). The applied
-position `A` is the node's own if it has a state with `A + 1 ≥ T`; otherwise the node loads snapshot `S`, and `A = S`.
+position `A` is the node's own only if `A + 1 ≥ T` and the identity of its last applied entry is the one in Keeper
+(section 10.6). If the entry is absent or different, or the tailer reports `log_lost`, the node loads snapshot `S` and
+`A = S`; it never registers the position of a lost history. The snapshot loader also remembers the identity of the entry
+at `S` when that entry is available.
 
 Operations:
 
@@ -1878,6 +1909,12 @@ The rules are those of an applier that reads one entry after another:
    reads `T/snapshot`, `T/dropped` and `T/log` in the same session.
 4. A missing entry inside a group means a truncation or a purge. The node makes the same check, also after a `sync`, and stops with an
    error if the log is neither truncated nor purged.
+5. Every read-ahead request also reads the last entry that the node applied, when its identity is known, in the same multi-read.
+   Before any new group is applied, its `czxid` and `ctime` must be unchanged. If the entry is missing or different, the whole applied
+   state belongs to a lost history: the tailer enters `log_lost`, readers refuse new queries, operation owners cannot select sources,
+   and waits for an applied position fail instead of succeeding on the stale position. A registration loads the published snapshot,
+   removes the old reader node and registers again. On a session re-establishment, an applied state without an entry identity is
+   rejected and reloaded in the same way.
 
 As before, the check of `T/snapshot` and `T/dropped` is not repeated for every entry: an entry that was read exists in the history of the table, and
 applying it is correct even if it was deleted since.
@@ -1887,8 +1924,16 @@ No write. Every node watches `T/snapshot` and reads it after every re-establishm
 (`M-READER-REGISTER`). By I-T1 this happens only to a node whose reader node disappeared (design §5.4). Every node
 also watches `T/dropped` (an `exists` watch while it is absent, a data watch once it exists) and reads it on every
 event of the `T/snapshot` watch. Against a lost watch, a node compares the `Stat` of `T/snapshot` and `T/dropped` with what it
-read last, together with the existence of the next log entry and of `T/log`, once per `watch_fallback_interval_ms` (60 s). A node that finds `T/dropped` in state `purging`, or `T/snapshot` or `T/log`
+read last, together with the existence of the next log entry and of `T/log` and the identity of the last applied entry, once per
+`watch_fallback_interval_ms` (60 s), in the same multi-read. A node that finds `T/dropped` in state `purging`, or `T/snapshot` or `T/log`
 missing, stops serving the table: it is being purged (section 11.4).
+
+A lost session already makes `ReaderRegistration` refuse new queries and cancel old pins after `session_loss_query_grace`; the new
+session must pass the identity check and the serving gate before `SELECT` resumes. If a test double or a lost watch hides the session
+change, the next read-ahead or fallback pass still detects a changed last entry. An operation that starts after this detection reloads
+or stops as section 9.2 says; one that already selected sources is stopped by `SOURCE-CHECK` or by its own source-part and fence
+checks. There is no Keeper request per query or per part: the identity is one extra read in an existing tailer multi-read, or one
+`CheckStat` in an operation's existing `multi`.
 
 ## 11. Supporting writes
 
@@ -2600,6 +2645,11 @@ protection, and it also keeps commits that were never acknowledged. Before remov
 again otherwise: raise `R/gc_generation` above the value in the meta store; for tables whose snapshots are newer than their log, and for
 blobsets that Keeper forgot, recover or delete the objects; for a `lost_commit`, recover the data of the blobset that `details` names, for example
 by a server with the Keeper data from before the restore, or give it up by deleting `commits/<b>`, after which GC deletes the blobset as a failed attempt.
+
+Readers and operation owners may keep running during that procedure (sections 9.2 and 10.6): on reconnect or their next tailer pass
+they stop using a lost log, reload the published snapshot or fail the operation, and only then serve or commit again. The operator may
+still stop them to make the recovery window deterministic; the GC stop and latch remain mandatory because reader detection does not
+replace the GC regression checks.
 
 ## 15. Review record
 

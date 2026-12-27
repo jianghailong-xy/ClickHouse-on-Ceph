@@ -439,6 +439,16 @@ cfg("restore_b_idle", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "orphan scan latches GC",
     lost=0, on=["gc", "rounds", "orphan", "snap", "kbackup", "kB", "kIdle"], lim=dict(gr=2, scan=1),
     invariants=RESTORE)
+LIVE_ON = ["kbackup", "kB", "liveNodes"]
+RESTORE_LIVE = ["InvNoLostState"] + RESTORE
+cfg("restore_live_reader", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "a reader keeps its session and its applied log while Keeper is restored: its next tailer pass compares the last "
+    "entry, stops a query from the lost state, reloads the published snapshot and registers again", lost=0,
+    on=LIVE_ON, readers=["r1"], lim=dict(reg=2, q=1), invariants=RESTORE_LIVE)
+cfg("restore_live_op", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "an operation owner keeps running across the restore: before it selects sources it checks the log it applied, and every "
+    "later reference or commit checks the source entry atomically", lost=0,
+    on=LIVE_ON, ops={"o1": OPR("attach", "q1")}, invariants=RESTORE_LIVE)
 cfg("restore_b_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no "
     "node, before and after the restore; no blobset that the lost history committed was writing at the restore point",
@@ -712,6 +722,10 @@ mutant3("mut_log_delete_no_pass_check", "restore_b_trunc", "LOG_DELETE_NO_PASS_C
         "M-LOG-DELETE without the check of the pass: the same")
 mutant3("mut_pass_no_log_check", "restore_b_lost_removal", "PASS_NO_LOG_CHECK", "InvR1R2",
         "GC does not read the last applied log entry after M-GC-PASS: it deletes a part that a request had removed in the lost history only")
+mutant3("mut_live_reader_no_log_check", "restore_live_reader", "NODE_NO_LOG_CHECK", "InvNoLostState",
+        "a running reader does not compare its last applied entry after the restore and returns rows of the lost log")
+mutant3("mut_live_op_no_log_check", "restore_live_op", "NODE_NO_LOG_CHECK", "InvNoLostState",
+        "an operation owner does not compare the log it applied and selects its sources from the lost history")
 mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
         "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
         "old term applies late, after the process's candidate of a new session (or a late candidate create of its "

@@ -2680,10 +2680,19 @@ NodeNext == NodeHeartbeat \/ NodeHbLoss \/ NodeHbResolve \/ NodeRestart \/ NodeS
 (* to the closed session and is removed when that session expires again   *)
 (* (ReExpire, K11).                                                        *)
 (***************************************************************************)
+LiveNodes == "liveNodes" \in On
+LogAt(t, p) == SubSeq(log[t], 1, p + 1)
+MemCurrent(t, p, mem) ==
+    /\ mem # <<>>
+    /\ Len(mem) = p + 1
+    /\ Len(log[t]) >= Len(mem)
+    /\ SubSeq(log[t], 1, Len(mem)) = mem
+
 RD0 == [ph |-> "off", pos |-> -1, rid |-> 0, ses |-> 1, pin |-> -1, qp |-> -1, qu |-> {}, qb |-> {},
-        nq |-> 0, nl |-> 0, fl |-> {}]
+        nq |-> 0, nl |-> 0, fl |-> {}, mem |-> <<>>]
 RNode(x) == <<"rdr", x, rd[x].rid>>
 SesAlive(x) == <<x, rd[x].ses>> \notin dead
+RdCurrent(x) == ~LiveNodes \/ rd[x].pos < 0 \/ MemCurrent(RT, rd[x].pos, rd[x].mem)
 \* The node of the reader's current registration exists in its current session.
 Registered(x) == RNode(x) \in DOMAIN zk /\ zk[RNode(x)].d.ses = rd[x].ses
 
@@ -2695,14 +2704,16 @@ RdRegister(x) ==
     /\ LET sn  == zk[<<"snap", RT>>]
            hz  == zk[<<"gch", RT>>]
            own == rd[x].pos >= 0 /\ (rd[x].pos + 1 >= sn.d.T \/ "REG_NO_RELOAD" \in Bugs)
+                  /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ RdCurrent(x))
            A   == IF own THEN rd[x].pos ELSE sn.d.S
+           M   == IF LiveNodes /\ ~(own /\ rd[x].mem # <<>>) THEN LogAt(RT, A) ELSE rd[x].mem
            P   == IF "PIN_APPLIED_ONLY" \in Bugs THEN A ELSE Max({A, hz.d.pos})
            r   == rd[x].rid + 1
            ops == << Op("create", <<"rdr", x, r>>, 0, [pin |-> P, app |-> A, ses |-> rd[x].ses], "reg") >>
                   \o (IF "REG_NO_HORIZON_SET" \in Bugs THEN <<>> ELSE << OpKeep("set", <<"gch", RT>>, hz.v, "hz") >>)
                   \o (IF "REG_NO_SNAPSHOT_SET" \in Bugs THEN <<>> ELSE << OpKeep("set", <<"snap", RT>>, sn.v, "snap") >>)
        IN /\ net' = net @@ (<<x, r>> :> ops)
-          /\ rd' = [rd EXCEPT ![x] = [@ EXCEPT !.ph = "reg", !.pos = A, !.rid = r, !.pin = P,
+          /\ rd' = [rd EXCEPT ![x] = [@ EXCEPT !.ph = "reg", !.pos = A, !.rid = r, !.pin = P, !.mem = M,
                                                !.fl = @ \cup (IF A < hz.d.pos THEN {"gated"} ELSE {})]]
     /\ UNCHANGED <<log, st, zk, cl, lost, gc, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
@@ -2727,16 +2738,20 @@ RdDeliver(k) ==
 \* starts serving once it has applied its pin.
 RdApply(x) ==
     /\ rd[x].ph \in {"reg", "gate", "serve"} /\ rd[x].pos >= 0 /\ rd[x].pos < Tip(RT) /\ Exists(RT, rd[x].pos)
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ RdCurrent(x))
     /\ LET p2 == NextEnd(RT, rd[x].pos)
-       IN rd' = [rd EXCEPT ![x].pos = p2, ![x].ph = IF rd[x].ph = "gate" /\ p2 >= rd[x].pin THEN "serve" ELSE @]
+       IN rd' = [rd EXCEPT ![x].pos = p2, ![x].ph = IF rd[x].ph = "gate" /\ p2 >= rd[x].pin THEN "serve" ELSE @,
+                           ![x].mem = IF LiveNodes THEN @ \o SubSeq(log[RT], Len(@) + 1, p2 + 1) ELSE @]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* A query of the table at the applied position: it reads the active parts
 \* of that state and their blobsets.
 RdQuery(x) ==
     /\ rd[x].ph = "serve" /\ rd[x].qp = -1 /\ rd[x].nq < Lim.q
-    /\ LET S == StateAtPos(RT, rd[x].pos)
-       IN rd' = [rd EXCEPT ![x].qp = rd[x].pos, ![x].qu = DOMAIN S.act, ![x].qb = Bss(S.act), ![x].nq = @ + 1]
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ RdCurrent(x))
+    /\ LET S == IF LiveNodes THEN StateAt(rd[x].mem, rd[x].pos) ELSE StateAtPos(RT, rd[x].pos)
+       IN rd' = [rd EXCEPT ![x].qp = rd[x].pos, ![x].qu = DOMAIN S.act, ![x].qb = Bss(S.act), ![x].nq = @ + 1,
+                           ![x].fl = @ \cup (IF LiveNodes /\ ~RdCurrent(x) THEN {"lost-query"} ELSE {})]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 RdQueryEnd(x) ==
@@ -2811,9 +2826,18 @@ RdTruncCheck(x) ==
     /\ rd' = [rd EXCEPT ![x] = [@ EXCEPT !.ph = "off", !.qp = -1, !.qu = {}, !.qb = {}, !.fl = @ \cup {"reload"}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
+\* A tailer pass finds that its last applied entry is not in this Keeper history. The reader stops, and its next
+\* registration loads the published snapshot. Mutant NODE_NO_LOG_CHECK has no such action and serves the old memory.
+RdLogCheck(x) ==
+    /\ LiveNodes /\ "NODE_NO_LOG_CHECK" \notin Bugs
+    /\ rd[x].ph \in {"reg", "gate", "serve"} /\ rd[x].pos >= 0 /\ ~RdCurrent(x)
+    /\ rd' = [rd EXCEPT ![x] = [@ EXCEPT !.ph = "off", !.pos = -1, !.mem = <<>>, !.qp = -1, !.qu = {}, !.qb = {},
+                                         !.fl = @ \cup {"logcheck", "reload"}]]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
 RdNext(x) ==
     \/ RdRegister(x) \/ RdApply(x) \/ RdQuery(x) \/ RdQueryEnd(x) \/ RdUpdate(x) \/ RdUnregister(x)
-    \/ RdDrop(x) \/ RdNotice(x) \/ RdTruncCheck(x)
+    \/ RdDrop(x) \/ RdNotice(x) \/ RdTruncCheck(x) \/ RdLogCheck(x)
     \/ \E s \in 1..rd[x].ses : SesExpire(x, s)
 
 -----------------------------------------------------------------------------
@@ -2855,8 +2879,9 @@ OpPhases == {"init", "apply", "ref", "intent", "commit", "release", "convert", "
              "cstart", "ccommit", "cdone", "cfinish"}
 OP0 == [ph |-> "init", pos |-> 0, P |-> -1, w |-> 0, src |-> EmptyFcn, sp |-> -1, B |-> <<>>,
         k |-> 1, bas |-> Basis(Empty), y |-> 0, rw |-> 0, tries |-> 0, out |-> "none", rout |-> "none",
-        abAt |-> -1, rabAt |-> -1, fl |-> {}, cw |-> 0]
+        abAt |-> -1, rabAt |-> -1, fl |-> {}, cw |-> 0, mem |-> <<>>]
 CopyBs(o) == <<o, "cp">>       \* the blobset b' of the new parts of an ATTACH, a REPLACE, or a copy across Keeper clusters
+OpCurrent(o) == ~LiveNodes \/ MemCurrent(SrcT(o), op[o].pos, op[o].mem)
 
 \* M-OP-PIN (9.2): snapshot (T, w_s) and gc_horizon (H, u) of the source read
 \* after sync; A as for a registration; P = max(A, H); create the record and
@@ -2871,7 +2896,10 @@ OpPin(o) ==
     /\ LET T   == SrcT(o)
            sn  == zk[<<"snap", T>>]
            hz  == zk[<<"gch", T>>]
-           A   == IF op[o].pos >= 0 /\ op[o].pos + 1 >= sn.d.T THEN op[o].pos ELSE sn.d.S
+           own == op[o].pos >= 0 /\ op[o].pos + 1 >= sn.d.T
+                  /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
+           A   == IF own THEN op[o].pos ELSE sn.d.S
+           M   == IF LiveNodes /\ ~(own /\ op[o].mem # <<>>) THEN LogAt(T, A) ELSE op[o].mem
            P   == IF "OP_PIN_APPLIED_ONLY" \in Bugs THEN A ELSE Max({A, hz.d.pos})
            ops == << Op("create", OpRec(o), 0, [st |-> "running", pin |-> P], "guard"),
                      Op("create", <<"opb", o>>, 0, "", "rec") >>
@@ -2883,10 +2911,10 @@ OpPin(o) ==
                   \o (IF "OP_PIN_NO_LOG_CHECK" \in Bugs THEN <<>> ELSE << Op("check", <<"logn", T>>, -1, "", "srclog") >>)
            res == Multi(ops, zk, log[T])
        IN /\ zk' = res.zk
-          /\ op' = [op EXCEPT ![o] = IF res.ok THEN [@ EXCEPT !.ph = "apply", !.pos = A, !.P = P, !.w = 0]
-                                     ELSE IF res.lb = "srclog" THEN [@ EXCEPT !.ph = "done", !.out = "refused",
+          /\ op' = [op EXCEPT ![o] = IF res.ok THEN [@ EXCEPT !.ph = "apply", !.pos = A, !.P = P, !.w = 0, !.mem = M]
+                                     ELSE IF res.lb = "srclog" THEN [@ EXCEPT !.ph = "done", !.out = "refused", !.pos = A, !.mem = M,
                                                                               !.fl = @ \cup {"pingone"}]
-                                     ELSE [@ EXCEPT !.pos = A, !.fl = @ \cup {"pinfail"}]]
+                                     ELSE [@ EXCEPT !.pos = A, !.mem = M, !.fl = @ \cup {"pinfail"}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* The owner applies the source's log; an entry already deleted makes it
@@ -2894,9 +2922,16 @@ OpPin(o) ==
 \* 3: a table that M-TABLE-PURGE removed stops it.
 OpApply(o) ==
     /\ op[o].ph = "apply" /\ op[o].pos >= 0 /\ op[o].pos < Tip(SrcT(o))
-    /\ op' = [op EXCEPT ![o] = IF Exists(SrcT(o), op[o].pos) THEN [@ EXCEPT !.pos = NextEnd(SrcT(o), op[o].pos)]
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
+    /\ op' = [op EXCEPT ![o] = IF Exists(SrcT(o), op[o].pos)
+                               THEN [@ EXCEPT !.pos = NextEnd(SrcT(o), op[o].pos),
+                                             !.mem = IF LiveNodes
+                                                     THEN @ \o SubSeq(log[SrcT(o)], Len(@) + 1, NextEnd(SrcT(o), op[o].pos) + 1)
+                                                     ELSE @]
                                ELSE IF <<"snap", SrcT(o)>> \notin DOMAIN zk THEN [@ EXCEPT !.ph = "stopped"]
-                               ELSE [@ EXCEPT !.pos = zk[<<"snap", SrcT(o)>>].d.S, !.fl = @ \cup {"reload"}]]
+                               ELSE [@ EXCEPT !.pos = zk[<<"snap", SrcT(o)>>].d.S,
+                                             !.mem = IF LiveNodes THEN LogAt(SrcT(o), zk[<<"snap", SrcT(o)>>].d.S) ELSE @,
+                                             !.fl = @ \cup {"reload"}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* The owner gives up before the commit applied: M-ABANDON-OWN(b') unless
@@ -2924,12 +2959,14 @@ OpAbandonOwn(o, why) ==
 OpSelect(o) ==
     /\ op[o].ph = "apply" /\ op[o].pos >= 0
     /\ op[o].pos >= op[o].P \/ "OP_NO_GATE" \in Bugs
-    /\ LET S   == StateAtPos(SrcT(o), op[o].pos)
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
+    /\ LET S   == IF LiveNodes THEN StateAt(op[o].mem, op[o].pos) ELSE StateAtPos(SrcT(o), op[o].pos)
            src == {u \in RegAct(S) : S.act[u].q = OW[o].q}
            ok  == src # {} /\ DetachValid(S, src) /\ \A u \in src : S.act[u].lay >= S.lastConv
        IN IF ok
           THEN /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = "ref", !.src = Restrict(S.act, src), !.sp = op[o].pos,
-                                                     !.B = SeqOf(Bss(Restrict(S.act, src))), !.k = 1]]
+                                                     !.B = SeqOf(Bss(Restrict(S.act, src))), !.k = 1,
+                                                     !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-select"} ELSE {})]]
                /\ UNCHANGED zk
           ELSE OpAbandonOwn(o, "refused")
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
@@ -2940,6 +2977,7 @@ OpSelect(o) ==
 \* basis of the final commit is taken after the last batch.
 OpRefBatch(o) ==
     /\ op[o].ph = "ref"
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET k    == op[o].k
            b    == op[o].B[k]
            ops  == (IF "OP_REF_NO_CHECK" \in Bugs THEN <<>> ELSE << Op("check", OpRec(o), op[o].w, "", "guard") >>)
@@ -2951,7 +2989,8 @@ OpRefBatch(o) ==
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
                        IF res.ok THEN [@ EXCEPT !.k = IF last THEN 1 ELSE k + 1, !.ph = IF last THEN nx ELSE "ref",
-                                                !.bas = IF last /\ nx = "intent" THEN Basis(st[TgtT(o)]) ELSE @]
+                                                !.bas = IF last /\ nx = "intent" THEN Basis(st[TgtT(o)]) ELSE @,
+                                                !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
                        ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                        ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
@@ -2989,6 +3028,7 @@ OpIntent(o) ==
 \* 5.5) and the operation validates nothing that a fence version protects.
 OpCommit(o) ==
     /\ op[o].ph = "commit"
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET q    == OW[o].q
            T    == TgtT(o)
            rep  == OW[o].t = "replace"
@@ -3014,7 +3054,7 @@ OpCommit(o) ==
                /\ st' = [st EXCEPT ![T] = ApplyNew(T, res, Len(log[T]))]
                /\ op' = [op EXCEPT ![o] =
                            IF res.ok THEN [@ EXCEPT !.ph = "release", !.w = @ + 1, !.k = 1, !.out = "applied",
-                                                    !.fl = @ \cup gone]
+                                                    !.fl = @ \cup gone \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
                            ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                            ELSE IF res.lb = "fence"
                                 THEN IF op[o].tries < MaxRetries /\ Basis(st[T]).lay = bas.lay
@@ -3137,6 +3177,7 @@ OpRelease(o) ==
 \* create refs/backup-<id>, remove refs/op-<o>, remove the op batch.
 OpConvert(o) ==
     /\ op[o].ph = "convert"
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET k    == op[o].k
            b    == op[o].B[k]
            ops  == (IF "OP_CONVERT_NO_CHECK" \in Bugs THEN <<>> ELSE << Op("check", OpRec(o), op[o].w, "", "guard") >>)
@@ -3149,7 +3190,8 @@ OpConvert(o) ==
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
                        IF res.ok THEN [@ EXCEPT !.k = IF last THEN 1 ELSE k + 1,
-                                                !.ph = IF last THEN "activate" ELSE "convert"]
+                                                !.ph = IF last THEN "activate" ELSE "convert",
+                                                !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
                        ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                        ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
@@ -3159,12 +3201,14 @@ OpConvert(o) ==
 \* sp, was written); then M-OP-FINISH.
 OpActivate(o) ==
     /\ op[o].ph = "activate"
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET g   == IF "OP_ACTIVATE_ANY_VERSION" \in Bugs THEN -1 ELSE op[o].w
            res == Multi(<< Op("set", OpRec(o), g, [st |-> "committed", pin |-> op[o].P], "guard"),
                            Op("set", <<"bk", o>>, 0, [st |-> "active", by |-> ""], "backup") >>, zk, log[SrcT(o)])
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
-                       IF res.ok THEN [@ EXCEPT !.ph = "bfinish", !.w = @ + 1, !.out = "applied"]
+                       IF res.ok THEN [@ EXCEPT !.ph = "bfinish", !.w = @ + 1, !.out = "applied",
+                                                !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
                        ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                        ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
@@ -3272,8 +3316,22 @@ BkRelease(o) ==
                 /\ op' = IF res.ok \/ FenceFail(res) THEN op ELSE [op EXCEPT ![o].fl = @ \cup {"bkfail"}]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
+\* An owner that has pinned but not selected its sources finds the lost log and ends the operation; the command can
+\* be retried. An owner that already selected them is protected by the operation record and the final commit checks.
+OpLogCheck(o) ==
+    /\ LiveNodes /\ "NODE_NO_LOG_CHECK" \notin Bugs /\ op[o].ph = "apply" /\ ~OpCurrent(o)
+    /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = "stopped", !.out = "refused", !.fl = @ \cup {"logcheck"}]]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
+\* The CheckStat of the source entry in M-OP-REF, M-OP-BACKUP-CONVERT, M-BACKUP-ACTIVATE, or the final commit.
+OpSourceGuard(o) ==
+    /\ LiveNodes /\ "NODE_NO_LOG_CHECK" \notin Bugs /\ op[o].ph \in {"ref", "commit", "convert", "activate"}
+    /\ ~OpCurrent(o)
+    /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = "stopped", !.out = "refused", !.fl = @ \cup {"logcheck"}]]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
 OpNext(o) ==
-    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpRefBatch(o) \/ OpIntent(o) \/ OpCommit(o) \/ OpRelease(o)
+    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpLogCheck(o) \/ OpSourceGuard(o) \/ OpRefBatch(o) \/ OpIntent(o) \/ OpCommit(o) \/ OpRelease(o)
     \/ OpConvert(o) \/ OpActivate(o) \/ OpBkFinish(o) \/ OpRestoreStart(o) \/ OpRestore(o)
     \/ OpCopyStart(o) \/ OpCopyCommit(o) \/ OpDone(o) \/ OpCopyFinish(o)
     \/ /\ op[o].ph = "abandon"
@@ -3402,12 +3460,12 @@ KRestore ==
                               !.d0 = del,
                               !.car = IF RecOn THEN {x \in Carriers : x[2] \notin del} ELSE {},
                               !.inr = \E g \in GCs : gc[g].rd = "round"]
-          /\ rd' = [x \in Readers |->
+          /\ rd' = IF LiveNodes THEN rd ELSE [x \in Readers |->
                       IF /\ rd[x].ph \in {"gate", "serve"} /\ rd[x].pos <= Len(ks.log[RT]) - 1
                          /\ RNode(x) \in DOMAIN ks.zk /\ SesAlive(x)
                       THEN rd[x]
                       ELSE [rd[x] EXCEPT !.ph = "off", !.pos = -1, !.qp = -1, !.qu = {}, !.qb = {}]]
-          /\ op' = [o \in Ops |-> IF op[o].ph = "init" THEN [op[o] EXCEPT !.pos = 0]
+          /\ op' = IF LiveNodes THEN op ELSE [o \in Ops |-> IF op[o].ph = "init" THEN [op[o] EXCEPT !.pos = 0]
                                   ELSE IF op[o].ph = "done" THEN op[o] ELSE [op[o] EXCEPT !.ph = "stopped"]]
     /\ UNCHANGED <<lost, gc, del, dead, sc, ms, hv, nd>>
 
@@ -3782,6 +3840,13 @@ InvT1 ==
 \* reader that serves or waits at its gate can apply the next group.
 InvNoServeTruncated ==
     \A x \in Readers : rd[x].ph \in {"gate", "serve"} /\ Registered(x) => rd[x].pos + 1 >= zk[<<"snap", RT>>].d.T
+
+\* With "liveNodes" readers and owners keep the log they applied across a restore. They must not start a query or
+\* select operation sources from it after Keeper has another history. The flags record those actual reads, not the
+\* interval before the tailer's check, so detection is allowed to be asynchronous.
+InvNoLostState ==
+    /\ \A x \in Readers : "lost-query" \notin rd[x].fl
+    /\ \A o \in Ops : "lost-select" \notin op[o].fl /\ "lost-write" \notin op[o].fl
 
 \* I-OP and no multi-step operation commit after abandonment (design 10): the
 \* versions of the operation, restore, and copy records; each operation and

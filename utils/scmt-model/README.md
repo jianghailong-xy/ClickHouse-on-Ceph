@@ -179,12 +179,12 @@ orphan scans (`scan`).
 | `M-READER-UNREGISTER` | 10.4 | the reader drops its state and registers again from the snapshot |
 | truncation detection | 10.6 | `applied + 1 < truncated_below`: stop serving, register again (which loads the snapshot) |
 | `M-OP-PIN` | 9.2 | the record, its batches (and for a backup the backup record and its batches), same-value `set`s of `gc_horizon` and `snapshot`; `P = max(A, H)` |
-| `M-OP-REF` | 9.3 | one batch per source blobset: `check v<w>`, the batch record, `refs/op-<o>` |
-| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | 9.4 | `M-INTENT` of the own blobset `b'` (the manifests of the new parts), then `set v<w> committed`, `COMMIT-BLOBSET(b')`, `LAYOUT-CHECK`, `FENCE-CHECK(q)` or `FENCE-BUMP(q)`, `ADD-PART` of every copy with `{b'} ∪ B_s`, the group; retried on a new basis of the same layout after a fence conflict, definitive after a layout conflict |
+| `M-OP-REF` | 9.3 | one batch per source blobset: `check v<w>`, `SOURCE-CHECK` of the entry whose state supplied the sources, the batch record, `refs/op-<o>` |
+| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | 9.4 | `M-INTENT` of the own blobset `b'` (the manifests of the new parts), then `set v<w> committed`, `SOURCE-CHECK`, `COMMIT-BLOBSET(b')`, `LAYOUT-CHECK`, `FENCE-CHECK(q)` or `FENCE-BUMP(q)`, `ADD-PART` of every copy with `{b'} ∪ B_s`, the group; retried on a new basis of the same layout after a fence conflict, definitive after a layout conflict |
 | `M-OP-RELEASE`, `M-OP-FINISH` | 9.5 | per batch: `check v<w'>`, remove `refs/op-<o>`, the batch, create the released record; then remove the batches and the record |
 | `M-OP-ABANDON-OWN` | 9.5 | after a refused validation (no source, a source below the last conversion layout, I-PATCH) or a final commit that failed `MaxRetries` times |
 | `M-GC-OP-ABANDON`, `M-GC-OP-CLEANUP` | 9.6 | `set v<w> abandoned` of a running or committed operation or restore; per batch: `check` the abandoned record, remove the references that exist, the batch, create the released record; then remove the batches and the record |
-| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | 9.7 | an in-place backup: per batch, `refs/op-<o>` becomes `refs/backup-<id>`; then the operation `committed` and the backup `active` in one `multi`; then `M-OP-FINISH` |
+| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | 9.7 | an in-place backup: per batch, the operation-version and source-log checks, `refs/op-<o>` becomes `refs/backup-<id>`; then the operation `committed`, the source-log check and the backup `active` in one `multi`; then `M-OP-FINISH` |
 | `M-OP-START`, `M-RESTORE-ATTACH` | 9.4, 9.7 | the `restore` record after reading the backup `active` (version `y`); one batch: `set` the record, `check` the backup `v<y>`, `LAYOUT-CHECK`, `ADD-PART` of every restored part with the backup's blobsets, the group; then `M-OP-FINISH` or `M-OP-ABANDON-OWN` of the record |
 | `M-BACKUP-DELETE`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH` | 9.6, 9.7 | by the owner (adversary `bkdel`) or by GC for the backup of an abandoned operation: `set deleting`; per batch: `check`, remove `refs/backup-<id>`, the batch, create the released record; then remove the batches and the backup |
 
@@ -227,6 +227,13 @@ pin before it takes the sources (the gate of 9.2), and loads the snapshot when i
 writes are single steps: each checks or sets the operation record at the version the owner last wrote (I-OP), so a
 write applied late, after GC changed the record, is the same as one issued after it, which `opZombie` covers.
 
+With `liveNodes`, `rd[x].mem` and `op[o].mem` hold the actual log prefix each node applied, including across `KRestore`.
+`RdCurrent` and `OpCurrent` compare that prefix with Keeper, an abstraction of comparing the last entry's `czxid` and
+`ctime`. A correct reader cannot query and a correct owner cannot select or write from a mismatch; `RdLogCheck` reloads
+and re-registers, while `OpLogCheck` / `OpSourceGuard` stop the operation. `SOURCE-CHECK` matters even when the operation
+record version survives the restore: without it a restored `writing` blobset could acquire an operation reference. The
+mutant `NODE_NO_LOG_CHECK` removes all of these checks.
+
 ### Part 3: leaders, the node registry, assignments, Keeper restores, several tables
 
 Part 3 makes every per-table variable a function of the table (`log[t]`, `st[t]`, `ldel[t]`, and GC's positions,
@@ -250,6 +257,7 @@ as well.
 | `single`, `dropPatches`, `ttl`, `ttlEmpty` | what may be assigned or happen: a merge of one part that applies patch parts, `DROP_PATCHES`, whole-part TTL drops, a TTL merge without rows |
 | `maxAtt` | `M-CANCEL` of an unclaimed assignment after its first failed attempt (`max_merge_attempts`) |
 | `kbackup`, `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch` | a Keeper backup taken at any time and restored later (adversary 5): the restore point before the last `M-GC-GENERATION` (`kA`) or after it (`kB`); `kNoOpen` leaves out the restore points at which a blobset was `writing` that was committed later (those are the points that need `rec`); `kIdle` restores only while no GC round is in progress; `kQuiet` restricts `kB` to the points that the snapshot check detects; `kLatch` adds the runbook rule |
+| `liveNodes` | readers and operation owners keep their session and the log they applied across `KRestore`; before a query, source selection or a write using the sources, the last applied entry must still identify a prefix of Keeper's log; a reader reloads and registers again, and an operation stops |
 | `rec` | the commit records of 8.11: an insert or an update writes the record of its blobset (`ms.rec`) after the commit and before the acknowledgement, and then reads the blobset again; a deduplicated insert also writes the record of the insert that it repeats; GC looks for the record of an `abandoned` blobset before it deletes the first object, and collects only parts that were removed before its round began |
 | `purge` | `M-TABLE-PURGE` by GC |
 | `dclean` | `M-DEDUP-CLEANUP` by GC, for any hash at any time |
@@ -309,7 +317,7 @@ the write that `InvLeaderTerms` catches.
 as described above and ends at any time or when `GC-FENCE` fails. `KBackup` takes a backup of every Keeper node (the
 logs included) at any time; `KRestore` later replaces Keeper with it. The requests in flight are lost and every
 waiting client resolves its outcome; the processes keep their memory (GC its round, `w_gen`, its applied positions
-and horizon); the objects of the blobsets that only the lost history knows stay in the object storage without a node.
+and horizon; with `liveNodes`, also a reader's or operation owner's applied log); the objects of the blobsets that only the lost history knows stay in the object storage without a node.
 `InvRestoreSafe` states design 5.6: once Keeper is restored, no blobset committed after the restore point is deleted
 (the data written after the restore point stays recoverable from the object storage). The restore point is either
 before the last `M-GC-GENERATION` (`restore_a`): then the round in progress fails `GC-FENCE` on the generation and
@@ -474,6 +482,7 @@ are disjoint, no `multi` spans both, and one GC process serves both.
 | `InvGCSound` | GC never met a failure that the specification excludes: `M < H`, a failed collection, deletion, removal, abandonment (other than on its version), or cleanup, a blobset node found by the orphan re-check | 8.5–8.9, 9.6, 10.5 |
 | `InvLeaderTerms` | part 3: the `multi`s of a role (GC; the scheduler of a table) that Keeper applied carry non-decreasing leader terms (candidate sequence numbers), so no write of an earlier leader applies after one of a later leader | design 5.16, 11.2, design 10 (zombie GC or scheduler leader) |
 | `InvRestoreSafe` | part 3: after a Keeper restore, no blobset committed after the restore point is deleted | design 5.6 (data written after the restore point stays recoverable), design 10 (no lost rows under adversary 5) |
+| `InvNoLostState` | with `liveNodes`: no reader starts a query and no operation selects or writes from its remembered log after Keeper has another history | I-LIVE, sections 9.2 and 10.6, design 10 (no wrong `SELECT` or operation commit from a lost log) |
 | `InvLifecycle` | part 3: one `CREATE_TABLE` per log, at position 0; no purge of a table that an `UNDROP` entry later than the purged `DROP` made live | 11.3, 11.4 |
 | `InvAttachments` | no catalog with a registered attachment owner is in `dropped` or `purging` state | 11.4 |
 | `InvLastOwner` | a live catalog that had an attachment owner has one (checked in `attachments`, `attach_move` and their mutants, and in `attach_dbremove`, `db_catalogs` and `db_given_up`, where no `UNDROP` runs: an undropped catalog has no owner until its table is activated) | 11.4 |
@@ -621,7 +630,9 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
   one (`restore_b_open_dedup`), a round collects the sources of a merge that committed after it began (`restore_b_open_merge`);
   `M-GC-COLLECT-PART` without `PASS-CHECK`, or with a check of the version of `gc_horizon` instead (`InvNoDeleteReadable`); `M-HORIZON-ADVANCE` with only `PASS-CHECK`;
   no `M-GC-PASS` before the list, for the horizon and for the truncation (`InvNoServeTruncated`); `M-TRUNCATE` with only `PASS-CHECK`, and `M-LOG-DELETE` without it (`InvT1Log`);
-  GC that does not read the last log entry it applied after `M-GC-PASS` (`InvR1R2`); `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
+  GC that does not read the last log entry it applied after `M-GC-PASS` (`InvR1R2`); a reader or operation owner that keeps its
+  applied log across a restore without the identity check (`InvNoLostState` on `restore_live_reader` and `restore_live_op`);
+  `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
   `M-MERGE` of a worker keeping its assignment (`InvAssign`); `M-NODE-REMOVE` removing the attempt entries with their
   container (`InvBlobsets`); `M-TABLE-PURGE`'s point of no return with any version, `M-TABLE-DROP` ignoring the entry
   that set the state, `M-TABLE-CREATE` with create-if-absent (`InvLifecycle`); the final-owner drop without the
@@ -669,10 +680,11 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
 
 ## Results
 
-Last full run: 2026-12-27, every configuration through `utils/scmt-model/run.sh` with TLC 2.19 (TLA+ tools v1.7.4), five
+Last full run: completed 2026-12-28, every configuration through `utils/scmt-model/run.sh` with TLC 2.19 (TLA+ tools v1.7.4), five
 configurations at once with 3 workers and a 1.5 GB heap each, on a shared machine with 24 processors, next to builds and test runs:
-190 minutes, of which `restore_b_stale_horizon` alone took 162. The model is the one of the pass over a table (`PASS-CHECK`, `M-GC-PASS`).
-All 321 configurations gave the expected result. `mut_trunc_no_pass` did so after its list of invariants was corrected: it violates `InvT1Log`
+190 minutes, of which `restore_b_stale_horizon` alone took 147. The model includes the pass over a table (`PASS-CHECK`, `M-GC-PASS`)
+and running readers and operation owners (`liveNodes`).
+All 325 configurations gave the expected result. `mut_trunc_no_pass` did so after its list of invariants was corrected: it violates `InvT1Log`
 too, about as early, and TLC had reported that one in the full run.
 
 Every row of the tables is from this run. The configurations without a pass of GC over a table have the same number of distinct states as in the
@@ -829,13 +841,15 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 | `restore_a` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kA` | `scan`=1, `gr`=2 | 0 | 98,177 | 21 | 12 |
 | `restore_b` | 2 × insert | `gc`, `rounds`, `orphan`, `snap`, `kbackup`, `kB` | `scan`=1, `gr`=2 | 0 | 178,487 | 23 | 21 |
 | `restore_b_idle` | 2 × insert | as `restore_b`, `kIdle` | `scan`=1, `gr`=2 | 0 | 93,624 | 23 | 12 |
+| `restore_live_reader` | 2 × insert | `kbackup`, `kB`, `liveNodes` | 1 reader; `reg`=2, `q`=1 | 0 | 6,070 | 16 | 3 |
+| `restore_live_op` | 2 × insert, operation `attach` | `kbackup`, `kB`, `liveNodes` |  | 0 | 11,598 | 20 | 3 |
 | `restore_b_zombie` | 2 × insert | as `restore_b`, `zombie`, `kNoOpen` | `scan`=1, `gr`=2 | 0 | 11,620,098 | 31 | 1214 |
 | `restore_b_open` | insert | `gc`, `zombie`, `rounds`, `orphan`, `snap`, `kbackup`, `kB`, `rec` | `scan`=1, `gr`=2 | 0 | 60,624 | 25 | 6 |
 | `restore_b_open_orphan` | 2 × insert | as `restore_b_open` | `scan`=1, `gr`=1 | 0 | 10,790,968 | 34 | 1143 |
 | `restore_b_open_dedup` | 2 × insert, the second with the row of the first | as `restore_b_open` without `orphan` | `gr`=2 | 0 | 16,518,465 | 36 | 1737 |
 | `restore_b_open_merge` | 2 × insert, merge | as `restore_b_open` without `orphan` | `gr`=1 | 0 | 19,997,405 | 37 | 2616 |
 | `restore_b_open_update` | insert, lightweight update | as `restore_b_open` without `orphan` | `gr`=2 | 0 | 1,596,970 | 30 | 148 |
-| `restore_b_stale_horizon` | 2 × insert, merge | as `restore_b_open_merge`, `hzSteps`, `gcMem` | `gr`=1 | 0 | 82,310,523 | 40 | 9720 |
+| `restore_b_stale_horizon` | 2 × insert, merge | as `restore_b_open_merge`, `hzSteps`, `gcMem` | `gr`=1 | 0 | 82,310,523 | 40 | 8824 |
 | `restore_b_horizon_reader` | insert, `DROP PART` | `gc`, `rounds`, `kbackup`, `kB`, `rec`, `hzSteps`, `rdUpdate` | 1 reader; `gr`=1, `reg`=2, `q`=1 | 0 | 2,358,481 | 35 | 188 |
 | `restore_b_horizon_op` | insert, `DROP PART`, operation `attach` | `gc`, `rounds`, `kbackup`, `kB`, `rec`, `hzSteps` | `gr`=1 | 0 | 1,877,668 | 31 | 242 |
 | `restore_b_trunc` | 2 × insert | `gc`, `rounds`, `snap`, `trunc`, `kbackup`, `kB`, `hzSteps`, `rdUpdate` | 1 reader; `gr`=1, `reg`=2 | 0 | 4,389,824 | 30 | 436 |
@@ -881,6 +895,8 @@ The mutants and the witnesses of part 3: TLC reported the expected invariant as 
 | `mut_trunc_keeps_pass` | `InvT1Log` | 49,049 |
 | `mut_log_delete_no_pass_check` | `InvT1Log` | 36,076 |
 | `mut_pass_no_log_check` | `InvR1R2` | 1,136,547 |
+| `mut_live_reader_no_log_check` | `InvNoLostState` | 1,700 |
+| `mut_live_op_no_log_check` | `InvNoLostState` | 1,461 |
 | `mut_orphan_no_tombstone` | `InvRestoreSafe` | 6,224 |
 | `mut_orphan_no_tombstone_idle` | `InvRestoreSafe` | 5,607 |
 | `mut_gc_fence_by_owner` | `InvLeaderTerms` | 299,733 |
@@ -1067,9 +1083,11 @@ backup and one restore at any points):
   could collect a part whose removal the restore undid: its rows would be lost. So GC reads the last entry that it applied after `M-GC-PASS`
   (`restore_b_lost_removal`, `mut_pass_no_log_check`). The model compares the whole log up to that entry; the code compares the `czxid` and the `ctime`
   of the entry, which tell its history.
-- What the restore does to the other processes is a simplification: a reader goes on only if its node is in the restored Keeper and its position is in the
-  restored log, and starts again otherwise; an operation that has pinned and is not done stops. A node that keeps serving a state from the
-  lost history is not modelled.
+- `restore_live_reader` and `restore_live_op` explicitly model a node that keeps running and retains its applied log across the
+  restore. The identity check makes them pass; `mut_live_reader_no_log_check` serves rows of the lost log, and
+  `mut_live_op_no_log_check` references or commits sources from it, both violating `InvNoLostState`. The operation case also
+  covers a restored operation record whose version is unchanged: only `SOURCE-CHECK` stops its next write. The older restore
+  configurations retain their original reader/owner simplification to keep their state spaces focused on GC.
 - With the runbook rule (`P6.3`: stop GC, create `R/gc/latch` in the restored Keeper before GC starts again;
   `restore_latched`), every GC write fails `GC-FENCE`, also when the restore point lies inside a round
   (`w_backup_in_round_latched`), and nothing written after the restore point is deleted. `mut_fence_ignores_latch`
@@ -1229,7 +1247,7 @@ applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reiss
 | `M-INTENT` | `Blobset::create` | `StartBlob`, `LostIntent` (`Intent`) | all; `gc_intent` |
 | `M-ABANDON-OWN` | `InsertCommit::abandonOwn`, `releaseMergeClaim` (`MergeAssignment.cpp`), `OwnerSelfCleanup::cleanupAttempt` | the abandonment by a client (`AbandonOps`), `SelfClean` | `ingest`, `assign_empty`, `gc_intent` |
 | `M-RESTORE-ATTACH`, `M-ATTACH-COPY` | `AttachCommit` | `OpRestore`, `OpCopyCommit`; backup | `backup`, `op_copy`, `op_copy_replace`, `bk_restore` |
-| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OperationCommit` | `OpIntent`, `OpCommit` | `op_attach`, `op_attach_blobset`, `op_replace`, `op_fence`, `op_layout`, `op_cross` |
+| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OperationCommit` | `OpIntent`, `OpCommit`, `OpSourceGuard` | `op_attach`, `op_attach_blobset`, `op_replace`, `op_fence`, `op_layout`, `op_cross`, `restore_live_op` |
 
 Garbage collection, operations, and readers:
 
@@ -1250,15 +1268,15 @@ Garbage collection, operations, and readers:
 | `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncPass`, `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2`, `restore_b_trunc` |
 | `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
 | `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
-| `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`; backup | `op_*`, `purge_shared` |
+| `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`, `OpCurrent`; backup | `op_*`, `purge_shared`, `restore_live_op` |
 | `M-OP-START` | `doStart` | `OpCopyStart`, `OpRestoreStart`; backup | `op_copy`, `backup` |
-| `M-OP-REF` | `reference` | `OpRefBatch`; backup | `op_*` |
+| `M-OP-REF` | `reference` | `OpRefBatch`, `OpSourceGuard`; backup | `op_*`, `restore_live_op` |
 | `M-OP-RELEASE`, `M-OP-FINISH` | `releaseBatch`, `finish` | `OpRelease`, `OpBkFinish`, `OpCopyFinish`, `RestoreEnd`; backup | `op_*`, `backup` |
 | `M-OP-DONE` | `markDone` | `OpDone` | `op_copy` |
 | `M-OP-ABANDON-OWN` | `abandon`, `OwnerSelfCleanup::cleanupOperation` | `OpAbandonOwn`, `RestoreEnd`; backup | `op_drop`, `op_layout` |
-| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | `convertToBackup`, `activateBackup` | `OpConvert`, `OpActivate`; backup | `backup`, `bk_create` |
+| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | `convertToBackup`, `activateBackup` | `OpConvert`, `OpActivate`, `OpSourceGuard`; backup | `backup`, `bk_create` |
 | `M-BACKUP-DELETE`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH` | `CatalogBackupDeletion` (`CatalogBackup.cpp`) | `BkDelete`, `GCBackupDelete`, `BkRelease`; backup | `backup`, `bk_delete` |
-| `M-READER-REGISTER` | `ReaderRegistration::tryRegisterOnce` | `RdRegister`, `RdDeliver` | `reader`, `reader_loss`, `readers2` |
+| `M-READER-REGISTER` | `ReaderRegistration::tryRegisterOnce` (including its own-session identity comparison after `sync`) | `RdRegister`, `RdDeliver`, `RdCurrent`, `RdLogCheck` | `reader`, `reader_loss`, `readers2`, `restore_live_reader` |
 | `M-READER-UPDATE` | `ReaderRegistry::flush`, `flushUrgent` | `RdUpdate` | `reader` |
 | `M-READER-UNREGISTER` | `ReaderRegistration::unregister` | `RdUnregister` | `reader` |
 

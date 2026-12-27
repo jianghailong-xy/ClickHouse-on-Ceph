@@ -85,9 +85,9 @@ enum class ReaderPhase : UInt8
     Gated = 1,
     /// Registered and the applied position reached the pinned position: queries may start.
     Serving = 2,
-    /// The Keeper session of the registration was lost, the reader node vanished, or the log was truncated past the
-    /// applied position. New queries are refused, running ones are cancelled after `session_loss_query_grace`, and the
-    /// node registers again (with a new reader ID) before serving again.
+    /// The Keeper session of the registration was lost, the reader node vanished, the log was truncated past the
+    /// applied position, or the applied log belongs to a lost Keeper history. New queries are refused, running ones are
+    /// cancelled after `session_loss_query_grace`, and the node registers again (with a new reader ID) before serving again.
     Lost = 3,
     /// The table is being purged or the tailer failed closed: nothing is served and the node does not register again.
     Stopped = 4,
@@ -201,8 +201,8 @@ public:
     ReaderRegistration & operator=(const ReaderRegistration &) = delete;
 
     /// One `M-READER-REGISTER` attempt (protocol section 10.3), including the snapshot reload when the node's own
-    /// state is truncated (`A + 1 < truncated_below`) or absent. Does nothing and returns `Registered` if a
-    /// registration is already in place.
+    /// state is truncated (`A + 1 < truncated_below`), belongs to a lost log, or is absent. Does nothing and returns
+    /// `Registered` if a registration is already in place.
     ReaderRegisterResult tryRegisterOnce();
 
     /// Retries `tryRegisterOnce` with jittered backoff until registered. Returns `false` if the table stopped, or
@@ -241,8 +241,8 @@ public:
     /// session of the server, which waits for a new connection if there is none.
     void checkSession();
 
-    /// Reaction to the tailer's status (protocol section 10.6): `Truncated` stops serving and leads to a snapshot
-    /// reload and a new registration; `Purging` and `FailedClosed` stop the table.
+    /// Reaction to the tailer's status (protocol section 10.6): `Truncated` and `LogLost` stop serving and lead to a
+    /// snapshot reload and a new registration; `Purging` and `FailedClosed` stop the table.
     void onTailerStatus(CatalogTailerStatus status);
 
     /// Reaction to a vanished reader node (`ZNONODE` from `M-READER-UPDATE`, or the node's watch).

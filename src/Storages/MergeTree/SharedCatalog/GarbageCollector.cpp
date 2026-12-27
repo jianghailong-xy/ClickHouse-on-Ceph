@@ -943,7 +943,9 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
         /// did not collect (protocol section 5.4).
         auto initial_state = loadPublishedState(round, paths, table_uuid, &created->snapshot_entry);
         CatalogLogTailer::FaultInjectingZooKeeperGetter getter = get_zookeeper;
-        created->tailer = std::make_unique<CatalogLogTailer>(paths, getter, std::move(initial_state));
+        created->tailer = std::make_unique<CatalogLogTailer>(
+            paths, getter, std::move(initial_state), 50, CatalogLogTailer::StatusCallback{},
+            DEFAULT_WATCH_FALLBACK_INTERVAL_MS, created->snapshot_entry);
         table = std::move(created);
     }
     table->nothing_left = false;
@@ -955,10 +957,16 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
     const GcApplyAtLeast apply_at_least = [&](UInt64 position) -> UInt64
     {
         auto status = tailer.syncAndApplyToTip(settings.max_retries);
+        if (status == CatalogTailerStatus::LogLost)
+        {
+            /// Continue as far as `M-GC-PASS` and its own identity comparison, which returns `LogLost` and latches GC.
+            /// No collection can happen before that comparison confirms the log.
+            return std::max(position, tailer.appliedPosition().value_or(0));
+        }
         if (status == CatalogTailerStatus::Truncated)
         {
             /// This collector was the leader before, and another one truncated the log since.
-            tailer.resetFromState(loadPublishedState(round, paths, table_uuid, &table->snapshot_entry));
+            tailer.resetFromState(loadPublishedState(round, paths, table_uuid, &table->snapshot_entry), table->snapshot_entry);
             status = tailer.syncAndApplyToTip(settings.max_retries);
         }
         if (status != CatalogTailerStatus::Running)

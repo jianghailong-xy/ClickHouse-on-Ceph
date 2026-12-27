@@ -790,7 +790,12 @@ void StorageSharedCatalogMergeTree::applyLatestSnapshot()
     const auto pointer = CatalogSnapshotPointer::parse(data);
     if (pointer.root.empty())
         return;
-    tailer->resetFromState(loadCatalogSnapshot(*meta_store, getStorageID().uuid, pointer));
+    std::optional<CatalogLogEntryIdentity> snapshot_entry;
+    Coordination::Stat entry_stat;
+    if (zookeeper->exists(catalog_paths->logEntry(pointer.position), &entry_stat))
+        snapshot_entry = CatalogLogEntryIdentity{
+            .position = pointer.position, .czxid = entry_stat.czxid, .ctime = entry_stat.ctime};
+    tailer->resetFromState(loadCatalogSnapshot(*meta_store, getStorageID().uuid, pointer), std::move(snapshot_entry));
     LOG_INFO(log, "Loaded the snapshot of the catalog at position {} (`{}`)", pointer.position, pointer.root);
 }
 
@@ -1202,9 +1207,10 @@ void StorageSharedCatalogMergeTree::syncWorkingSetForQuery()
         catalog_tailer.syncAndApplyToTip();
 
     const auto status = catalog_tailer.status();
-    if (status == CatalogTailerStatus::Truncated)
+    if (status == CatalogTailerStatus::Truncated || status == CatalogTailerStatus::LogLost)
         throw Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
-            "The log of the catalog of table {} was truncated past the position of this node, which loads the latest snapshot; retry the query",
+            "The log of the catalog of table {} was truncated past this node or replaced by a Keeper restore; "
+            "the node loads the latest snapshot before serving; retry the query",
             getStorageID().getNameForLogs());
     if (status != CatalogTailerStatus::Running)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,

@@ -67,6 +67,7 @@ ColumnsDescription StorageSystemScmtCatalog::getColumnsDescription()
         {"catalog_path", make_intrusive<DataTypeString>(), "The table's root `T` in the catalog (`R/tables/<uuid>`)."},
         {"status", make_intrusive<DataTypeString>(),
             "Status of the catalog log applier: `running`, `truncated` (the log was truncated past the applied position; "
+            "serving stops until a snapshot is loaded), `log_lost` (Keeper no longer has the last applied entry identity; "
             "serving stops until a snapshot is loaded), `purging` (the table is being purged), or `failed_closed` "
             "(an unsupported format version or a corrupted record)."},
         {"applied_position", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt64>()),
@@ -144,6 +145,8 @@ void StorageSystemScmtCatalog::fillData(MutableColumns & res_columns, ContextPtr
             const char * status_name = "running";
             if (status == SharedCatalog::CatalogTailerStatus::Truncated)
                 status_name = "truncated";
+            else if (status == SharedCatalog::CatalogTailerStatus::LogLost)
+                status_name = "log_lost";
             else if (status == SharedCatalog::CatalogTailerStatus::Purging)
                 status_name = "purging";
             else if (status == SharedCatalog::CatalogTailerStatus::FailedClosed)
