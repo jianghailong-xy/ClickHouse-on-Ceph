@@ -1171,6 +1171,49 @@ TYPED_TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
     EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
 }
 
+/// A failure after `M-TRUNCATE` must not leave the pre-truncation version for the global cleanup of the same table.
+TYPED_TEST(CatalogSnapshotGc, GlobalCleanupUsesThePassMovedBeforeALogDeleteFailure)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
+    env.add("moved-pass-first");
+    env.add("moved-pass-second");
+    const UUID attempt = env.lostIntent(env.owner_registry);
+    const String attempt_path = CatalogPaths::nodeAttemptPath(env.root, env.owner_registry.nodeId(), attempt);
+    const String blobset_path = CatalogPaths::blobsetPath(env.root, attempt);
+    Coordination::Requests abandon;
+    abandon.emplace_back(zkutil::makeSetRequest(blobset_path, BlobsetRecord::withState(env.zk->get(blobset_path), BlobsetState::Abandoned, "test"), 0));
+    abandon.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(env.root, attempt), -1));
+    env.zk->multi(abandon);
+
+    auto settings = env.gc->getSettings();
+    settings.max_retries = 0;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    bool failed_log_delete = false;
+    env.harness.writer_control->on_multi = [&, control = env.harness.writer_control](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        const auto removes_log_entry = [&](const auto & request)
+        {
+            const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(request.get());
+            return remove && request->getPath().starts_with(env.paths.log() + "/");
+        };
+        if (!std::ranges::any_of(requests, removes_log_entry))
+            return std::nullopt;
+        failed_log_delete = true;
+        control->on_multi = {};
+        return Coordination::Error::ZCONNECTIONLOSS;
+    };
+
+    const auto stats = env.gcRound();
+    EXPECT_TRUE(failed_log_delete);
+    EXPECT_GT(env.pointer().truncated_below, 0u);
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 1u);
+    EXPECT_EQ(env.blobsetState(attempt).first, '-');
+    EXPECT_FALSE(env.exists(attempt_path));
+}
+
 /// The outcome of each write is unknown, with and without the write applied, and a copy of it applies later (K12).
 TYPED_TEST(CatalogSnapshotGc, UnknownOutcomes)
 {

@@ -1017,12 +1017,16 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
     /// table happen only after all its workers have joined.
     round.table_passes.erase(table_uuid);
     round.table_passes.emplace(table_uuid, *round.pass);
+    SCOPE_EXIT({
+        /// Truncation can move the pass before an ordinary error leaves this function. Global cleanup needs that moved version.
+        round.table_passes.erase(table_uuid);
+        if (round.pass)
+            round.table_passes.emplace(table_uuid, *round.pass);
+    });
     collectRemovedParts(round, table_uuid, *table, collect_below);
 
     /// After the collection, so that the pending-removal list of the snapshot is short.
     const bool log_truncated = snapshotAndTruncate(round, table_uuid, *table);
-    round.table_passes.erase(table_uuid);
-    round.table_passes.emplace(table_uuid, *round.pass);
 
     /// An operation that exists already is found by the probe of the next round.
     table->nothing_left = log_truncated && collect_below == tailer.appliedPosition() && tailer.pendingRemovals().empty();
