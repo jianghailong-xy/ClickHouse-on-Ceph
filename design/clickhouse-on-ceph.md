@@ -3334,7 +3334,7 @@ Status and evidence of each: plan section 7, "Decision record".
 
 - Single catalog write wrapper `SharedCatalog/CatalogWriteId.h` and `SharedCatalog/CatalogKeeper.{h,cpp}` (`catalogTryMulti`,
   `catalogMulti`, `catalogTryCreate`, `catalogTrySet`, `catalogTryRemove`, `makeCatalogZooKeeper`). `APPLY_FOR_SCMT_PROTOCOL_WRITES`
-  enumerates all 65 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 130 `ONCE` failpoints
+  enumerates all 66 `M-*` writes of `design/clickhouse-on-ceph-protocol.md` sections 7–11 and generates 132 `ONCE` failpoints
   (`scmt_m_<name>_before` throwing `ZCONNECTIONLOSS` before the Keeper call, Class B, and `scmt_m_<name>_after` throwing
   `ZOPERATIONTIMEOUT` after `ZOK`, Class A) in `src/Common/FailPoint.cpp`. Every existing catalog write site routes through
   `CatalogKeeper`: `M-BOOTSTRAP` (`CatalogNode::bootstrap`), `M-TABLE-CREATE` (`StorageSharedCatalogMergeTree::createCatalogIfNotExists`),
@@ -3385,7 +3385,7 @@ Status and evidence of each: plan section 7, "Decision record".
 
   | `P0.8` section / row | Status in `P1.21` | Test or owning follow-up |
   |---|---|---|
-  | §1 Wrapper (`scmt_m_*_before`/`_after` for all 65 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
+  | §1 Wrapper (`scmt_m_*_before`/`_after` for all 66 `M-*` writes; style check) | Covered (infrastructure + all implemented writes) | `ScmtFaultInjection.AllProtocolWritesRegisteredAndUnique`, `check_scmt_catalog_writes`, `05987` |
   | §2 Resolution oracle (`outcome truth`, `at most once`, invariants, no leak/loss) | Covered inline in tests; item 3 also by `SYSTEM CHECK SCMT CATALOG` (`P1.19` follow-up, section 5.13) | `05985`, `05986`, `05987`, `05994`, `06008`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `sh` rows (`before_intent`, `m_intent_before`/`_after`, `after_intent` (P), `before_blob_write`, `after_blob_write`, `blob_write_fail_after_n`, `between_blobs_and_manifest`, `after_manifest_write`, `m_insert_before`/`_after`, `m_abandon_own_before`/`_after`, `dedup_conflict`, `before_ack` (P)) | Covered | `05987_scmt_fault_injection_failpoints`, `ScmtFaultInjection.InsertCommitFaultClassesAndResolutionOracle` |
   | §3.1 Insert path `int` rows (`scmt_m_insert_late` end-to-end, `scmt_m_insert_after_unresolvable` with `M-TRUNCATE`, `scmt_insert_after_intent` (X kill + restart/GC), `scmt_insert_before_ack` (X kill)) | Covered | `KeeperDispatcher.ClassLPauseFailpointsInPutRequest`; `P1.24`: `06370`, `test_shared_catalog::test_kill_query_nodes`; `P1.17`: `CatalogSnapshotGc.CommitOvertakenByASnapshotHasAnUnknownOutcome` |
