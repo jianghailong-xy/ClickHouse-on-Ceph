@@ -3653,6 +3653,9 @@ class TestCase:
     def uses_deprecated_merge_tree_syntax(self):
         return not subprocess.call(["grep", "-q", "allow_deprecated_syntax_for_merge_tree", self.case_file])
 
+    def alters_table_with_datetime(self):
+        return all(not subprocess.call(["grep", "-qiE", word, self.case_file]) for word in (r"\balter\b", r"\bdatetime\b"))
+
     def add_effective_settings(self, client_options):
         scmt_injected = getattr(self.args, "scmt_injected_settings", {})
         scmt_cli = self.cli_format_settings(scmt_injected) if scmt_injected else ""
@@ -4164,6 +4167,11 @@ class TestCase:
                 or (args.replace_merge_tree_engine and self.uses_deprecated_merge_tree_syntax())
             ):
                 base_settings.pop("force_primary_key_reverse_order", None)
+            # A `DateTime` without a zone keeps the zone of the thread that made the type. After an `ALTER`, `MergeTree` has the zone
+            # of the session, `ReplicatedMergeTree` that of the server, and `SharedCatalogMergeTree` either: the query or a
+            # background thread installs the metadata. The results are the same only when the two zones are the same.
+            if args.replace_merge_tree_engine and self.alters_table_with_datetime():
+                base_settings.pop("session_timezone", None)
 
         base_mt_settings = {}
         if allow_random_mt_settings:
