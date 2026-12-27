@@ -76,6 +76,22 @@ assert f"{ENG} = SharedCatalogGraphite{MT}('graphite_rollup')\nORDER BY k;" in s
 assert f"SET {DTE} = '{SCMT}';" in sql_out
 assert f"SET {DTE} = 'SharedCatalogReplacing{MT}';" in sql_out
 
+# 1a. The deprecated positional arguments become the clauses they stand for (`P5.7`)
+for legacy, clauses in (
+    (f"{MT}(d, (k, d), 8192)", f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k, d) SETTINGS index_granularity = 8192"),
+    (f"{MT}(d, intHash32(k), (k, intHash32(k)), 1)",
+     f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k, intHash32(k)) SAMPLE BY intHash32(k) SETTINGS index_granularity = 1"),
+    (f"{MT}(d, intHash32(k) AS s, (k AS x, s), 1)",
+     f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY (k AS x, s) SAMPLE BY (intHash32(k) AS s) SETTINGS index_granularity = 1"),
+    (f"{REP}Summing{MT}('/p', 'r', d, k, 8192, (a, b))",
+     f"SharedCatalogSumming{MT}((a, b)) PARTITION BY toYYYYMM(d) ORDER BY k SETTINGS index_granularity = 8192"),
+    (f"{MT}(d, k, 8192) SETTINGS min_bytes_for_wide_part = 0",
+     f"{SCMT} PARTITION BY toYYYYMM(d) ORDER BY k SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0"),
+    (f"VersionedCollapsing{MT}(sign, ver) ORDER BY k", f"SharedCatalogVersionedCollapsing{MT}(sign, ver) ORDER BY k"),
+):
+    rewritten = replacer._replace_merge_tree_engine_text(f"CREATE TABLE t (k UInt64) {ENG} = {legacy};", is_sql_like=True, is_reference=False)
+    assert rewritten == f"CREATE TABLE t (k UInt64) {ENG} = {clauses};", rewritten
+
 # 2. Shell script rewriting (including --default_table_engine and GRANT TABLE ENGINE ON)
 sh_in = (
     f"# comment {ENG} = {MT}\n"
@@ -161,6 +177,15 @@ direct_mixed_sh = os.path.join(work_dir, "direct_mixed.sh")
 with open(direct_mixed_sh, "w", encoding="utf-8") as f:
     f.write(f'#!/usr/bin/env bash\n${CH_LOC} -q "SELECT 1"\n${CH_CLI} -q "SELECT 2"\n')
 assert SharedEngineReplacer._is_clickhouse_local_only_script(direct_mixed_sh) is False
+
+# An `.expect` test that starts only `clickhouse-local` has no server either.
+local_expect = os.path.join(work_dir, "local_only_test.expect")
+with open(local_expect, "w", encoding="utf-8") as f:
+    f.write(f'spawn clickhouse-local --query "CREATE TABLE t (n UInt64) {ENG}={MT} ORDER BY n"\n')
+assert SharedEngineReplacer._is_clickhouse_local_only_script(local_expect) is True
+with open(local_expect, "a", encoding="utf-8") as f:
+    f.write("spawn bash -c \"$CLICKHOUSE_CLIENT_BINARY\"\n")
+assert SharedEngineReplacer._is_clickhouse_local_only_script(local_expect) is False
 
 no_ddl_sql = os.path.join(work_dir, "no_ddl.sql")
 with open(no_ddl_sql, "w", encoding="utf-8") as f:

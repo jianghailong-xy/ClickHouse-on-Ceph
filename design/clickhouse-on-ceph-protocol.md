@@ -432,9 +432,9 @@ used by the protocol). Type-specific fields:
 |------|------------|------------|--------|-----------------------------|
 | `CREATE_TABLE` | `M-TABLE-CREATE` | 0 | full metadata, `catalog_format` | metadata at version 0; layout version, mutation fence, table fence 0; no parts, no fences |
 | `ADD_PARTS` | `M-INSERT` | `k ≥ 1` | committing blobset | parts added |
-| `REPLACE_PARTS` | `M-MERGE`, `M-PART-DROP` | 1 or 0 | source part UUIDs, assignment, committing blobset, `kind` (`merge`, `mutate`, `ttl`, `drop_part`) | sources removed; result added |
+| `REPLACE_PARTS` | `M-MERGE`, `M-PART-DROP` | 1 or 0 | source part UUIDs, assignment, committing blobset, `kind` (`merge`, `mutate`, `ttl`, `drop_part`); for `mutate`, the counted affected rows (mutation version, number of the command, rows) | sources removed; result added; affected rows added to the pending mutations |
 | `DROP_RANGE` | `M-DROP-RANGE`, `M-OP-COMMIT-REPLACE`, `M-ATTACH-COPY` | 0, or `k` new parts | partitions (or table-wide), new fence versions; for `REPLACE PARTITION`: source table and operation | covered parts removed; fences set; new parts added |
-| `MUTATION` | `M-MUTATION` | 0 | commands, partition filter, metadata version checked, new mutation fence version | mutation pending at version `2 · s` |
+| `MUTATION` | `M-MUTATION` | 0 | commands, partition scope (section 5.3), metadata version checked, new mutation fence version | mutation pending at version `2 · s` |
 | `KILL_MUTATION` | `M-KILL-MUTATION` | 0 | mutation version | the mutation is no longer pending |
 | `ALTER_METADATA` | `M-ALTER` | 0 | full metadata, new metadata version, layout version, mutation fence version, optional conversion commands | metadata and versions replaced; with commands, a mutation pending at `2 · s`, and the last conversion layout set to the new layout version |
 | `PATCH` | `M-PATCH` | `k ≥ 1` | `P`, new patch fence versions, committing blobset | patch parts added with version `2P + 1` |
@@ -478,7 +478,7 @@ The catalog record of a part (design §5.3), about 400–500 bytes: part UUID, p
 patch), block range (for `REPLACE_PARTS` results and patch parts; for the others the range follows from the node's
 sequence number), level (stored on every part node, including sequence-derived `ADD_PARTS` with `optimize_on_insert = 1`,
 `ATTACH`, and `DROP_RANGE` new parts), data version (when the block range is explicit), metadata version, layout version
-(the layout under which its data was written), rows, bytes, TTL bounds, optional `ttl.txt` infos, optional default codec, projection names, part storage type, creation
+(the layout under which its data was written), rows, bytes, TTL bounds, optional `ttl.txt` infos, optional default codec, optional number of existing rows (without the rows that lightweight deletes removed; stored only when it is counted and differs from the rows), projection names, part storage type, creation
 time, manifest key (`manifests/<b>/<u>`) and checksum, and `blobsets`, the same list as in `T/parts/<u>`. A part attached
 from detached keeps its manifest under a new part UUID, so its record also has the UUID in the manifest key: the UUID the
 part was written with, however often it was detached and attached.
@@ -503,7 +503,25 @@ them (design §5.5, §9.3).
 
 A mutation (a `MUTATION` group, or an `ALTER_METADATA` group with conversion commands) is pending from its group on,
 until a `KILL_MUTATION` group names it, or until no active part of its partitions has a data version below its
-version; both are decided from the applied state, so every node agrees. Loading the snapshot of position 0, which has
+version; both are decided from the applied state, so every node agrees.
+
+The **partitions of a mutation** (`P5.7`) are fixed when its group is applied. The scope in the header is one of:
+
+- *whole table*: a command has no partition and no predicate that can be compared with the partitions;
+- *partitions*: the commands name them (`IN PARTITION`);
+- *partitions at the basis*: the committer compared the predicates of the commands with the partitions of the basis, and lists those that
+  can have matching rows. It decides by the value of the partition key, which is the same for every part of a partition, never by the
+  bounds of a part. So a part that is added to a partition after the basis changes nothing for a partition that the committer saw.
+
+The applying node takes, of the partitions that have an active part with a data version below the mutation version: all of them, those of
+the list, or, for the third kind, those of the list **and every partition without a part from the basis or before it**
+(`min_block ≤ 2 · basis`), which the committer may not have seen. The result depends on the applied state and the header only. Later parts
+of any partition have a higher data version, so the list never grows. A mutation without a partition is finished at once.
+
+A table-wide `DROP_RANGE` marks the finished mutations as hidden: `system.mutations` has no history from before a `TRUNCATE`, as in
+`MergeTree`.
+
+Loading the snapshot of position 0, which has
 no snapshot object (`root: none`, section 10.1), means applying the entry at sequence number 0 to the empty state.
 
 ### 5.4 Applied state
@@ -512,7 +530,7 @@ The applied state at a position, a function of the log alone and therefore equal
 detached parts with their records; for every partition the range fence state and the patch fence state; the versions of
 `table_fence`, `layout_version`, `mutation_fence`, and `metadata`, and the full metadata; the **last conversion
 layout**, the layout version set by the latest `ALTER_METADATA` group with conversion commands (0 if none); pending
-mutations (version, commands, partition filter); the position itself. The state checksum of a snapshot (design §5.8)
+mutations (version, commands, partitions, affected rows so far); the position itself. The state checksum of a snapshot (design §5.8)
 covers this shared state.
 
 A snapshot also carries the **pending-removal list**: parts removed from the catalog and not yet collected, with their
@@ -715,7 +733,8 @@ Inputs: parts `s_1 .. s_k` active at the basis, in partitions `Q`. A patch part 
 Operations:
 
 0. In the P1 interim path, and for the local executor of `merges_executor = 'local'` executing a `TTL` assignment
-   (`P5.2`, as for `M-MERGE` in section 7.2) or a `DROP_PATCHES` assignment (`P2.8`): `SCHED-FENCE`.
+   (`P5.2`, as for `M-MERGE` in section 7.2) or a `DROP_EXPIRED_PARTS`, `DROP_PATCHES` (`P2.8`) or `DROP_EMPTY_PARTS` (`P5.7`)
+   assignment: `SCHED-FENCE`.
 1. For each part: `remove T/parts/<s_i> v0`.
 2. `FENCE-CHECK(Q)`.
 3. With an assignment: `remove T/merges/queue/<a>`.
@@ -735,8 +754,8 @@ On failure:
 Notes. Fences are checked, not bumped, so merges of other parts of the partition are not aborted (design §5.5). The
 references of the dropped parts are removed by `M-GC-COLLECT-PART`.
 
-Whole-part TTL drops (`P5.2`). The scheduler writes a `TTL` assignment of merge type `TTLDrop` when every source's rows
-TTL has expired and the table has only an unconditional rows TTL (`MergeTask` would drop every row without reading
+Whole-part TTL drops (`P5.2`). The scheduler writes a `DROP_EXPIRED_PARTS` assignment (a `TTL` one of merge type `TTLDrop` before `P5.7`)
+when every source's rows TTL has expired and the table has only an unconditional rows TTL (`MergeTask` would drop every row without reading
 it); its claim has no blobset (`M-CLAIM` without `M-INTENT`, section 11.5), and the worker commits this operation with
 the assignment's basis and kind `ttl`. A TTL merge whose result has no rows commits this operation too instead of
 `M-MERGE`, then issues `M-ABANDON-OWN(b)` for its blobset, which no part references. Implemented by `DropCommit`
@@ -747,6 +766,12 @@ at least its own: each of them has the update. This does not change later: new p
 patch, and a result has at least the lowest data version of its sources. The scheduler writes a `DROP_PATCHES` assignment for the
 obsolete patch parts of one patch partition that no queued assignment applies or merges. Its claim has no blobset, and the
 commit is this operation with kind `drop_part`.
+
+Empty parts (`P5.7`). A mutation or a merge with `CLEANUP` may leave a part without rows. The scheduler writes a `DROP_EMPTY_PARTS`
+assignment for the active regular parts of one partition that have no rows in their catalog record, are older than `empty_parts_lifetime`,
+and are in no queued assignment, unless `remove_empty_parts` is off. Its claim has no blobset, and the commit is this operation with kind
+`drop_part`. Removing such a part loses nothing: no row, and no block number that a later part could get again, because block numbers come
+from the log.
 
 ### 7.4 `M-DETACH`: `DETACH PART`, `DETACH PARTITION` (`DETACH`)
 
@@ -847,9 +872,10 @@ Operations:
 
 1. `set T/mutation_fence v<f> {}` (new version `f + 1`).
 2. `check T/metadata v<m>`.
-3. `GROUP(MUTATION {commands, partition filter, metadata version: m, mutation fence: f + 1};)`.
+3. `GROUP(MUTATION {commands, partition scope, metadata version: m, mutation fence: f + 1};)`.
 
-The mutation version is `2 · s`. It applies to the parts of the filtered partitions whose data version is lower.
+The mutation version is `2 · s`. It applies to the parts of the partitions in its scope (section 5.3) whose data version is lower. The
+scope is computed again for every basis, together with the validation of the commands.
 
 On failure: 1: a concurrent mutation or layout-changing `ALTER`; retry. 2: an `ALTER` after the basis; re-validate and
 retry. Unknown outcome: the guard is operation 1.
@@ -1041,7 +1067,8 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
 2. If a check fails: `M-GC-LATCH` with the reason; no deletion until an operator decides. The round also ends if `M-GC-LATCH`
    itself fails: a round that went on would raise `R/gc_generation` and hide the finding from the next one.
 3. `M-GC-GENERATION`, then `raiseMonotonic(gc_state, g + 1)` in the meta store. If the meta store already holds a
-   higher value: `M-GC-LATCH`.
+   higher value: `M-GC-LATCH`. A meta store that cannot be written is treated as one that could not be checked in step 1: the
+   round does nothing with its tables and blobsets, and goes on with the others.
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
 5. The writes of sections 8.6–8.9, 9.6, 9.7 (for abandoned backups), 10.1, 10.2, 10.5, 11.4, 11.6 (including
    `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`.
@@ -2079,7 +2106,7 @@ following `DROP` entry purges it again. This is harmless.
 
 ### 11.5 Merge assignments (design §8.2–§8.4)
 
-Data of `T/merges/queue/assignment-<seq>`: `type` (`MERGE`, `MUTATE`, `TTL`, `DROP_PATCHES`), source part UUIDs, the UUIDs of
+Data of `T/merges/queue/assignment-<seq>`: `type` (`MERGE`, `MUTATE`, `TTL`, `DROP_PATCHES`, and since `P5.7`, format version 3, `DROP_EMPTY_PARTS` and `DROP_EXPIRED_PARTS`), source part UUIDs, the UUIDs of
 the patch parts to apply and the data version of the result (`P2.8`, section 7.2), basis position,
 range fence state of the partition, `table_fence` version, layout version, mutation version (`MUTATE`), priority,
 estimated size, `owner` (none, or node ID, incarnation, process ID, attempt), `blobset`, attempt count, last
@@ -2105,7 +2132,7 @@ the later unclaimed duplicate (`M-CANCEL`), and `M-MERGE`'s `remove T/parts/<uui
 `M-CLAIM`, by a worker:
 
 1. `set T/merges/queue/<a> v<x> {owner: (n, incarnation, process, attempt), blobset: b}`.
-2. The operations of `M-INTENT` for `b`; none for an assignment that writes no data (a whole-part TTL drop, `DROP_PATCHES`).
+2. The operations of `M-INTENT` for `b`; none for an assignment that writes no data (`DROP_EXPIRED_PARTS`, `DROP_PATCHES`, `DROP_EMPTY_PARTS`).
 
 On failure: 1, `ZBADVERSION` or `ZNONODE`: claimed by another worker, reassigned, or cancelled; skip it. During the
 resolution of an unknown outcome this applies only after section 3.7 ruled out that the lost claim applied.
@@ -2615,9 +2642,13 @@ Keeper memory per part low (design section 6).
   a part node starts with one flags byte (`P5.2`): bit 0, the table TTL bounds follow (two 4-byte little-endian seconds, min and max); bit 1, the part's TTL infos follow (a string,
   the text of its `ttl.txt`); bit 2, the part's default codec follows (a string, set only for tables with a
   `RECOMPRESS` TTL). Bit 3 of the byte is not about the TTL (`P5.3`): the UUID in the manifest key follows
-  `manifest_blobset`; it must be neither nil nor the part's own UUID. Other bits are rejected (`CORRUPTED_DATA`), so a server
+  `manifest_blobset`; it must be neither nil nor the part's own UUID. Bit 4 (`P5.7`): the number of existing rows
+  follows, a varint. Other bits are rejected (`CORRUPTED_DATA`), so a server
   older than `P5.3` refuses such a node instead of looking for a wrong manifest. A node written before `P5.2` has the byte 0 or 1, which
   reads the same; the infos and the codec are stored only for tables with a TTL, so tables without one pay nothing.
+  The scope of a `MUTATION` header (`P5.7`) is one byte (0 whole table, 1 partitions, 2 partitions at the basis), then, unless it is 0, a
+  varint count and the partition IDs as strings. A `REPLACE_PARTS` header of kind `mutate` ends with a varint count of affected rows and, for each,
+  the mutation version, the number of the command and the rows as varints. The format version stays 1: the engine was never released.
 - **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
   version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
   `set` writes the full record, so a reader must not depend on the version alone.
@@ -2643,7 +2674,7 @@ Keeper memory per part low (design section 6).
   parts likewise, and the number of pending removals and each as the part UUID, the removal position, a byte for "covered by a
   range drop", and the blobset list. The root (`'S'`): the position, the catalog format, the metadata, the versions of `metadata`, `layout_version`,
   `mutation_fence` and `table_fence`, the last conversion layout, the range fences and the patch fences (partition ID, version),
-  the pending mutations and the finished ones (with the finish time and a byte for "killed"), the partitions (ID, name of the
+  the pending mutations (with their partitions and affected rows) and the finished ones (with the finish time, a byte for "killed" and one for "hidden"), the partitions (ID, name of the
   directory that has the object, 16-byte `sipHash128` of the object), the directories of the snapshots before this one that are
   kept, newest first, and the 16-byte `sipHash128` of all bytes before it. A missing object, a wrong checksum, table, partition or
   position, and trailing bytes are errors: a node never loads a part of a snapshot.

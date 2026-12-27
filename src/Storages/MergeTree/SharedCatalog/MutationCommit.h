@@ -26,10 +26,8 @@ struct MutationCommitRequest
     /// The same for every attempt of this commit, including those on a new basis (protocol section 3.6).
     UUID commit_id;
 
-    /// `M-MUTATION`: the commands, as `MutationCommands::writeText` writes them, and the only partition they apply to, or
-    /// an empty string for a mutation of the whole table.
+    /// `M-MUTATION`: the commands, as `MutationCommands::writeText` writes them.
     String commands;
-    String partition_filter;
 };
 
 struct MutationCommitResult
@@ -52,7 +50,7 @@ struct MutationCommitResult
 /// `M-MUTATION` with the resolution of an unknown outcome (protocol section 3.6). Its operations, in this order:
 ///  1. `set T/mutation_fence v<f> {}`, the one-shot guard;
 ///  2. `check T/metadata v<m>`;
-///  3. `GROUP(MUTATION {commands, partition filter, metadata version: m, mutation fence: f + 1};)`.
+///  3. `GROUP(MUTATION {commands, partition scope, metadata version: m, mutation fence: f + 1};)`.
 /// `ZBADVERSION` on 1 is a concurrent mutation or a layout-changing `ALTER`, on 2 an `ALTER` after the basis: the commit
 /// is rebuilt on a new basis, where `validate` checks the commands again, and retried.
 ///
@@ -64,8 +62,9 @@ class MutationCommit
 {
 public:
     using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
-    /// Checks the commands against an applied state that becomes the basis. Throws if they are not valid for it.
-    using Validator = std::function<void(const CatalogState &)>;
+    /// Checks the commands against an applied state that becomes the basis, and returns the partitions they apply to in it. Throws
+    /// if they are not valid for it.
+    using Validator = std::function<CatalogMutationScope(const CatalogState &)>;
 
     MutationCommit(
         MutationCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, Validator validate_, size_t max_retries_);

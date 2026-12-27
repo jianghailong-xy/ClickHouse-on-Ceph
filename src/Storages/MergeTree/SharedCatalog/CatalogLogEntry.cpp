@@ -27,6 +27,7 @@ constexpr UInt8 PART_TTL_BOUNDS = 1;
 constexpr UInt8 PART_TTL_INFOS = 2;
 constexpr UInt8 PART_TTL_DEFAULT_CODEC = 4;
 constexpr UInt8 PART_MANIFEST_PART_UUID = 8;
+constexpr UInt8 PART_EXISTING_ROWS = 16;
 
 void putVarUint(String & out, UInt64 value)
 {
@@ -246,6 +247,16 @@ String CatalogLogHeader::serialize() const
             putString(out, assignment);
             putUUID(out, committing_blobset);
             putUUIDs(out, source_parts);
+            if (replace_kind == CatalogReplaceKind::Mutate)
+            {
+                putVarUint(out, affected_rows.size());
+                for (const auto & affected : affected_rows)
+                {
+                    putVarUint(out, affected.mutation_version);
+                    putVarUint(out, affected.command_index);
+                    putVarUint(out, affected.rows);
+                }
+            }
             break;
         case CatalogLogGroupType::DropRange:
             out.push_back(static_cast<char>(table_wide_drop ? 1 : 0));
@@ -263,7 +274,13 @@ String CatalogLogHeader::serialize() const
             break;
         case CatalogLogGroupType::Mutation:
             putString(out, mutation_commands);
-            putString(out, partition_filter);
+            out.push_back(static_cast<char>(mutation_scope.kind));
+            if (mutation_scope.kind != CatalogMutationScopeKind::WholeTable)
+            {
+                putVarUint(out, mutation_scope.partition_ids.size());
+                for (const auto & partition_id : mutation_scope.partition_ids)
+                    putString(out, partition_id);
+            }
             putVarUint(out, checked_metadata_version);
             putVarUint(out, new_mutation_fence_version);
             break;
@@ -352,6 +369,17 @@ CatalogLogHeader CatalogLogHeader::parse(std::string_view data)
             header.assignment = reader.string();
             header.committing_blobset = reader.uuid();
             header.source_parts = readUUIDs(reader);
+            if (header.replace_kind == CatalogReplaceKind::Mutate)
+            {
+                for (UInt64 count = reader.varUint(); count > 0; --count)
+                {
+                    CatalogAffectedRows affected;
+                    affected.mutation_version = reader.varUint();
+                    affected.command_index = reader.varUint();
+                    affected.rows = reader.varUint();
+                    header.affected_rows.push_back(affected);
+                }
+            }
             break;
         }
         case CatalogLogGroupType::DropRange:
@@ -367,11 +395,21 @@ CatalogLogHeader CatalogLogHeader::parse(std::string_view data)
             }
             break;
         case CatalogLogGroupType::Mutation:
+        {
             header.mutation_commands = reader.string();
-            header.partition_filter = reader.string();
+            const UInt8 raw_scope = reader.u8();
+            if (raw_scope > static_cast<UInt8>(CatalogMutationScopeKind::PartitionsAtBasis))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog log header: unknown mutation scope {}", static_cast<Int32>(raw_scope));
+            header.mutation_scope.kind = static_cast<CatalogMutationScopeKind>(raw_scope);
+            if (header.mutation_scope.kind != CatalogMutationScopeKind::WholeTable)
+            {
+                for (UInt64 count = reader.varUint(); count > 0; --count)
+                    header.mutation_scope.partition_ids.push_back(reader.string());
+            }
             header.checked_metadata_version = reader.varUint();
             header.new_mutation_fence_version = reader.varUint();
             break;
+        }
         case CatalogLogGroupType::KillMutation:
             header.killed_mutation_version = reader.varUint();
             break;
@@ -453,15 +491,18 @@ String CatalogPartRecord::serialize() const
     putVarUint(out, rows);
     putVarUint(out, bytes);
     /// The flags (protocol Appendix A): bit 0, the table TTL bounds; bit 1, the TTL infos; bit 2, the default codec; bit 3,
-    /// the part UUID of the manifest.
+    /// the part UUID of the manifest; bit 4, the number of rows that are not deleted.
     const UInt8 flags = static_cast<UInt8>((has_ttl ? PART_TTL_BOUNDS : 0) | (ttl_infos.empty() ? 0 : PART_TTL_INFOS)
-        | (default_codec.empty() ? 0 : PART_TTL_DEFAULT_CODEC) | (manifest_part_uuid == UUID{} ? 0 : PART_MANIFEST_PART_UUID));
+        | (default_codec.empty() ? 0 : PART_TTL_DEFAULT_CODEC) | (manifest_part_uuid == UUID{} ? 0 : PART_MANIFEST_PART_UUID)
+        | (existing_rows ? PART_EXISTING_ROWS : 0));
     out.push_back(static_cast<char>(flags));
     if (has_ttl)
     {
         putU32LE(out, ttl_min_sec);
         putU32LE(out, ttl_max_sec);
     }
+    if (existing_rows)
+        putVarUint(out, *existing_rows);
     if (!ttl_infos.empty())
         putString(out, ttl_infos);
     if (!default_codec.empty())
@@ -509,13 +550,20 @@ CatalogPartRecord CatalogPartRecord::parse(std::string_view data)
     record.rows = reader.varUint();
     record.bytes = reader.varUint();
     const UInt8 flags = reader.u8();
-    if (flags & ~(PART_TTL_BOUNDS | PART_TTL_INFOS | PART_TTL_DEFAULT_CODEC | PART_MANIFEST_PART_UUID))
+    if (flags & ~(PART_TTL_BOUNDS | PART_TTL_INFOS | PART_TTL_DEFAULT_CODEC | PART_MANIFEST_PART_UUID | PART_EXISTING_ROWS))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: unknown flags {}", static_cast<Int32>(flags));
     record.has_ttl = (flags & PART_TTL_BOUNDS) != 0;
     if (record.has_ttl)
     {
         record.ttl_min_sec = reader.u32LE();
         record.ttl_max_sec = reader.u32LE();
+    }
+    if (flags & PART_EXISTING_ROWS)
+    {
+        record.existing_rows = reader.varUint();
+        if (*record.existing_rows >= record.rows)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: {} of {} rows are not deleted, with the flag of deleted rows set",
+                *record.existing_rows, record.rows);
     }
     if (flags & PART_TTL_INFOS)
     {

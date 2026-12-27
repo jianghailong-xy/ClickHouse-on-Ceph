@@ -169,6 +169,7 @@ void MergeCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
     header.replace_kind = request.replace_kind;
     header.assignment = request.assignment_name.value_or("");
     header.source_parts = request.source_parts;
+    header.affected_rows = request.affected_rows;
     add(zkutil::makeCreateRequest(request.paths.logEntryPrefix(), header.serialize(), zkutil::CreateMode::PersistentSequential), OpKind::LogHeader);
     add(zkutil::makeCreateRequest(request.paths.logEntryPrefix(), request.result_part.serialize(), zkutil::CreateMode::PersistentSequential), OpKind::LogPartNode);
 }

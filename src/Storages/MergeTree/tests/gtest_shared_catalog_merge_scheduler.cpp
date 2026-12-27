@@ -323,7 +323,7 @@ struct SchedulerEnv
         return result;
     }
 
-    MutationCommitRequest mutationRequest(const String & commands, const String & partition_filter = "") const
+    MutationCommitRequest mutationRequest(const String & commands) const
     {
         return {
             .table_root = paths.root,
@@ -331,14 +331,22 @@ struct SchedulerEnv
             .issuer_incarnation = registry->incarnation(),
             .commit_id = UUIDHelpers::generateV4(),
             .commands = commands,
-            .partition_filter = partition_filter,
         };
     }
 
-    /// `M-MUTATION`. The default commands are not parsed by the catalog.
-    MutationCommitResult mutate(const String & commands = "UPDATE k = k + 1 WHERE 1", const String & partition_filter = "")
+    /// The scope of a mutation of one partition, or of the whole table if `partition_id` is empty.
+    static CatalogMutationScope mutationScope(const String & partition_id)
     {
-        const auto result = MutationCommit(mutationRequest(commands, partition_filter), getter(), *tailer, [](const CatalogState &) {}, 5).run();
+        if (partition_id.empty())
+            return {};
+        return {.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {partition_id}};
+    }
+
+    /// `M-MUTATION`. The default commands are not parsed by the catalog.
+    MutationCommitResult mutate(const String & commands = "UPDATE k = k + 1 WHERE 1", const String & partition_id = "")
+    {
+        const auto result = MutationCommit(
+            mutationRequest(commands), getter(), *tailer, [&](const CatalogState &) { return mutationScope(partition_id); }, 5).run();
         EXPECT_EQ(tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
         return result;
     }
@@ -682,7 +690,7 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     a.not_before_ms = 1700000000000;
 
     const String data = a.serialize();
-    EXPECT_TRUE(data.starts_with("format version: 2\ntype: TTL\n"));
+    EXPECT_TRUE(data.starts_with("format version: 3\ntype: TTL\n"));
     EXPECT_NE(data.find("\nrange fence: 7\n"), String::npos);
     EXPECT_NE(data.find("\nlayout version: 3\n"), String::npos);
     const auto parsed = MergeAssignment::parse(data);
@@ -716,7 +724,7 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     EXPECT_FALSE(parsed_unclaimed.commitBasis().rangeFenceVersion("202401").has_value());
 
     String other_version = data;
-    other_version.replace(0, String("format version: 2").size(), "format version: 1");
+    other_version.replace(0, String("format version: 3").size(), "format version: 2");
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(other_version); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data + "x"); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data.substr(0, data.size() / 2)); }), ErrorCodes::CORRUPTED_DATA);
@@ -1685,11 +1693,11 @@ TEST(SharedCatalogMergeScheduler, PredicateForPendingMutationVersions)
         state.applyGroup(header_seq, header, parts);
         return *state.findActivePart(scmt_test::makeUUID(seed));
     };
-    const auto mutate = [&](UInt64 header_seq, const String & seed, const String & partition_filter)
+    const auto mutate = [&](UInt64 header_seq, const String & seed, const String & partition_id)
     {
         CatalogLogHeader header = scmt_test::makeHeader(CatalogLogGroupType::Mutation, seed);
         header.mutation_commands = "DELETE WHERE k = 0";
-        header.partition_filter = partition_filter;
+        header.mutation_scope = SchedulerEnv::mutationScope(partition_id);
         header.checked_metadata_version = state.metadataVersion();
         header.new_mutation_fence_version = state.mutationFenceVersion() + 1;
         state.applyGroup(header_seq, header, {});
@@ -1837,7 +1845,7 @@ MergeScheduler::Selector wholePartTTLDropOfOnePartition()
         auto assignment = SchedulerEnv::allPartsOfOnePartition()(state, usage);
         if (assignment)
         {
-            assignment->type = MergeAssignmentType::Ttl;
+            assignment->type = MergeAssignmentType::DropExpiredParts;
             assignment->merge_type = MergeType::TTLDrop;
         }
         return assignment;
@@ -1965,12 +1973,12 @@ TEST(SharedCatalogMergeTtl, PartRecordTTLInfosRoundTrip)
         errorCodeOf([&] { SharedCatalogPartsCollector::parseCatalogTTLInfos(unknown_version); }), ErrorCodes::CORRUPTED_DATA);
 }
 
-/// Work item `P5.2`: an assignment that writes no data (`TTL` with merge type `TTLDrop`) is claimed without a blobset;
+/// Work item `P5.2`: an assignment that writes no data (`DROP_EXPIRED_PARTS`) is claimed without a blobset;
 /// any other claim has one, and a blobset never comes without an owner or with a whole-part drop.
 TEST(SharedCatalogMergeTtl, AssignmentWithoutBlobset)
 {
     MergeAssignment a;
-    a.type = MergeAssignmentType::Ttl;
+    a.type = MergeAssignmentType::DropExpiredParts;
     a.merge_type = MergeType::TTLDrop;
     a.partition_id = "p";
     a.base_partition_id = "p";
@@ -1986,7 +1994,8 @@ TEST(SharedCatalogMergeTtl, AssignmentWithoutBlobset)
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(with_blobset.serialize()); }), ErrorCodes::CORRUPTED_DATA);
 
     MergeAssignment delete_merge = a;
-    delete_merge.merge_type = MergeType::TTLDelete;
+    /// The merge type does not decide: a TTL merge of the type `TTLDrop` reads the parts that may have other TTLs.
+    delete_merge.type = MergeAssignmentType::Ttl;
     EXPECT_FALSE(delete_merge.writesNoData());
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(delete_merge.serialize()); }), ErrorCodes::CORRUPTED_DATA);
 
@@ -2240,7 +2249,7 @@ TEST(SharedCatalogMergeMutations, MutationCommitAndUnknownOutcome)
         const auto & mutation = mutations.pending.begin()->second;
         EXPECT_EQ(mutation.version, first.mutationVersion());
         EXPECT_EQ(mutation.commands, "UPDATE k = 1 WHERE k = 2");
-        EXPECT_EQ(mutation.partition_filter, "1");
+        EXPECT_EQ(mutation.partition_ids, (VectorWithMemoryTracking<String>{"1"}));
         EXPECT_GT(mutation.create_time_sec, 0u);
     }
 
@@ -2298,7 +2307,7 @@ TEST(SharedCatalogMergeMutations, ConcurrentMutationsAreOrdered)
     auto paused = std::async(std::launch::async, [&]
     {
         return MutationCommit(
-            env.mutationRequest("DELETE WHERE k = 1"), env.getter(), *tailer, [&](const CatalogState &) { ++validations; }, 5).run();
+            env.mutationRequest("DELETE WHERE k = 1"), env.getter(), *tailer, [&](const CatalogState &) { ++validations; return CatalogMutationScope{}; }, 5).run();
     });
     FailPointInjection::waitForPause("scmt_mutation_after_basis");
     const auto winner = env.mutate();
@@ -2860,6 +2869,39 @@ TEST(SharedCatalogPatchMerges, PlansOnTheStateAtTheTip)
         std::numeric_limits<Int64>::max(), 0, {}, 0, [&] { ++refreshes; return env.tailer->stateSnapshot(); });
     EXPECT_EQ(refreshes, 1u);
     EXPECT_EQ(round.assigned, 0u);
+    env.assertCleanCatalog();
+}
+
+/// A `DROP_EMPTY_PARTS` assignment (work item `P5.7`): claimed without a blobset, committed as `M-PART-DROP` of kind `drop_part`.
+TEST(SharedCatalogMergeScheduler, DropEmptyPartsAssignment)
+{
+    SchedulerEnv env;
+    const auto a1 = env.insertPart("a1", "1");
+    const auto a2 = env.insertPart("a2", "1");
+
+    MergeAssignment assignment;
+    assignment.type = MergeAssignmentType::DropEmptyParts;
+    assignment.partition_id = "1";
+    assignment.base_partition_id = "1";
+    assignment.source_parts = {a1};
+    EXPECT_EQ(env.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+    assignment.setBasis(env.tailer->stateSnapshot());
+    EXPECT_TRUE(assignment.writesNoData());
+    EXPECT_FALSE(assignment.dropsExpiredParts());
+    ASSERT_TRUE(assignMerges(*env.zk(), env.paths, env.election->fence(), env.queueVersion(), {assignment}).has_value());
+
+    const auto queue = env.queue();
+    ASSERT_EQ(queue.size(), 1u);
+    EXPECT_EQ(queue[0].assignment.type, MergeAssignmentType::DropEmptyParts);
+    const auto claim = env.claim(*env.registry, queue[0]);
+    ASSERT_TRUE(claim.has_value());
+    EXPECT_FALSE(claim->blobset.has_value());
+    commitTTLDrop(env, *claim, env.election->candidatePath(), CatalogReplaceKind::DropPart);
+
+    EXPECT_FALSE(env.tailer->stateSnapshot().findActivePart(a1));
+    EXPECT_TRUE(env.tailer->stateSnapshot().findActivePart(a2));
+    EXPECT_TRUE(env.queue().empty());
+    EXPECT_EQ(lastHeader(env).replace_kind, CatalogReplaceKind::DropPart);
     env.assertCleanCatalog();
 }
 

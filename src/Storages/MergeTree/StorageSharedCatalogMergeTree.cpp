@@ -11,7 +11,6 @@
 #include <Common/typeid_cast.h>
 #include <Common/CurrentThread.h>
 #include <Common/formatReadable.h>
-#include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -25,6 +24,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IStoragePolicy.h>
 #include <Disks/IVolume.h>
+#include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
@@ -90,6 +90,7 @@ namespace DB::FailPoints
 namespace ProfileEvents
 {
     extern const Event MergesRejectedByMemoryLimit;
+    extern const Event SharedStorageSnapshotReused;
 }
 
 namespace CurrentMetrics
@@ -115,6 +116,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int SCMT_TABLE_NOT_SERVED;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
@@ -147,7 +149,9 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool apply_patches_on_merge;
     extern const MergeTreeSettingsUInt64 bucket_count;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
+    extern const MergeTreeSettingsSeconds empty_parts_lifetime;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
+    extern const MergeTreeSettingsBool exclude_deleted_rows_for_part_size_in_merge;
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
@@ -160,9 +164,11 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsString merges_executor;
     extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
+    extern const MergeTreeSettingsBool remove_empty_parts;
     extern const MergeTreeSettingsBool remove_unused_patch_parts;
     extern const MergeTreeSettingsSeconds session_loss_query_grace;
     extern const MergeTreeSettingsString shared_bucket_map;
+    extern const MergeTreeSettingsBool table_readonly;
 }
 
 namespace
@@ -294,6 +300,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
             getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
+    /// Such a table could store nothing, neither parts nor the state of GC, and nothing of it could be removed. A table that exists
+    /// is loaded: another node may write to its disk.
+    if (mode == LoadingStrictnessLevel::CREATE && disk->isReadOnly())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} needs a writable disk, the disk `{}` of table {} is read-only",
+            getName(), disk->getName(), getStorageID().getNameForLogs());
     disk_name = disk->getName();
     auto disk_storage = disk->getObjectStorage();
     object_storage = std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(disk_storage);
@@ -736,7 +747,10 @@ void StorageSharedCatalogMergeTree::startServing()
         applyLatestSnapshot();
         const auto status = tailer->syncAndApplyToTip();
         if (status == CatalogTailerStatus::Running)
+        {
             syncWorkingSet();
+            prewarmCaches(getActivePartsLoadingThreadPool().get(), getCachesToPrewarm(0));
+        }
         else if (status == CatalogTailerStatus::Truncated)
             LOG_INFO(log, "GC truncated the log after the snapshot was read: the registration loads a newer one");
         else
@@ -1153,7 +1167,12 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
         /// the new ones again.
         removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
         addLoadedPartsToWorkingSet(to_add, parts_lock);
+        if (working_set_position)
+            updateSerializationHints(to_add, to_remove, parts_lock);
     }
+    /// The hints of a table that is loaded have no columns yet, also when it has no parts.
+    if (!working_set_position)
+        resetSerializationHints(lockParts());
     {
         std::lock_guard mutations_lock(pending_mutations_mutex);
         pending_mutations = std::move(mutations);
@@ -1299,7 +1318,10 @@ StorageSnapshotPtr StorageSharedCatalogMergeTree::getStorageSnapshot(const Stora
         auto [cache, lock] = query_metadata_cache->getStorageSnapshotCache();
         auto it = cache->find(this);
         if (it != cache->end())
+        {
+            ProfileEvents::increment(ProfileEvents::SharedStorageSnapshotReused);
             return it->second;
+        }
     }
     /// Not under the lock of the cache: taking the pin may wait for `scmt_min_catalog_version`. If another thread of the
     /// query cached a snapshot meanwhile, the query uses that one, and this one releases its pin.
@@ -1314,7 +1336,8 @@ SharedCatalog::ReaderQueryPinPtr StorageSharedCatalogMergeTree::acquireQueryPin(
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is not started", getStorageID().getNameForLogs());
     auto pin = reader_registration->acquireQueryPin();
 
-    /// A query that outlives a session loss by `session_loss_query_grace` reads a state GC may collect: cancel it.
+    /// A query that outlives a session loss by `session_loss_query_grace`, or the registration itself (`DROP`, `DETACH`), reads
+    /// a state GC may collect: cancel it.
     if (auto process_list_element = query_context->getProcessListElementSafe())
     {
         std::weak_ptr<QueryStatus> weak_element = process_list_element;
@@ -1324,8 +1347,8 @@ SharedCatalog::ReaderQueryPinPtr StorageSharedCatalogMergeTree::acquireQueryPin(
             if (!element)
                 return;
             auto reason = std::make_exception_ptr(Exception(ErrorCodes::SCMT_TABLE_NOT_SERVED,
-                "The query on table {} was cancelled: the Keeper session of the node's reader registration was lost and "
-                "`session_loss_query_grace` expired; retry the query", table));
+                "The query on table {} was cancelled: the table was dropped, detached or shut down on this node, or the Keeper session of "
+                "the node's reader registration was lost and `session_loss_query_grace` expired; retry the query", table));
             element->cancelQuery(CancelReason::CANCELLED_BY_ERROR, reason);
         });
     }
@@ -1520,8 +1543,37 @@ SinkToStoragePtr StorageSharedCatalogMergeTree::write(
     catalog_node->checkNotZombie();
     if (!catalog_tailer.appliedPosition())
         catalog_tailer.syncAndApplyToTip();
+    /// Without a round trip: the setting changes the layout version, so the commit of an insert that started before this node
+    /// applied it is refused.
+    assertNotReadonly(ReadonlyCheck::Applied);
     return std::make_shared<SharedCatalogMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
+}
+
+void StorageSharedCatalogMergeTree::checkInsertIsAllowed(ContextPtr) const
+{
+    /// An asynchronous insert is acknowledged before `write` is called.
+    if (isTableReadonly())
+        throwTableIsReadonly();
+}
+
+bool StorageSharedCatalogMergeTree::isTableReadonly() const
+{
+    return (*getSettings())[MergeTreeSetting::table_readonly];
+}
+
+void StorageSharedCatalogMergeTree::throwTableIsReadonly() const
+{
+    throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+        "Table {} is in readonly mode (`table_readonly`)", getStorageID().getNameForLogs());
+}
+
+void StorageSharedCatalogMergeTree::assertNotReadonly(ReadonlyCheck check)
+{
+    if (check == ReadonlyCheck::AtTip)
+        syncWorkingSetToCatalogTip();
+    if (isTableReadonly())
+        throwTableIsReadonly();
 }
 
 size_t StorageSharedCatalogMergeTree::getActivePartsCount() const
@@ -1569,14 +1621,11 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
             case PartitionCommand::UNFREEZE_ALL_PARTITIONS:
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "`FREEZE` and `UNFREEZE` are not supported by {}: the data is in object storage, not in a local directory", getName());
-            case PartitionCommand::DROP_PARTITION:
-                /// `MergeTreeData` checks the part or partition against the working set before the drop
-                /// (`checkPartCanBeDropped`): it must contain what other nodes committed before the query.
-            case PartitionCommand::ATTACH_PARTITION:
-                /// The detached parts are loaded for a check with the metadata of the table.
-                syncWorkingSetToCatalogTip();
-                break;
             default:
+                /// `MergeTreeData` checks the part or partition of a drop against the working set (`checkPartCanBeDropped`): it
+                /// must contain what other nodes committed before the query. It also refuses the commands that change a table
+                /// with `table_readonly`, and the detached parts are loaded for a check with the metadata of the table.
+                syncWorkingSetToCatalogTip();
                 break;
         }
     }
@@ -1587,6 +1636,7 @@ Pipe StorageSharedCatalogMergeTree::alterPartition(
 void StorageSharedCatalogMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr query_context, TableExclusiveLockHolder &)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::truncate");
+    assertNotReadonly(ReadonlyCheck::AtTip);
     SharedCatalog::DropCommitRequest request;
     request.kind = SharedCatalog::DropCommitRequest::Kind::Range;
     request.table_wide = true;
@@ -1986,7 +2036,8 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
     /// uses already.
     auto merge_predicate = std::make_shared<SharedCatalogMergePredicate>(
         state, usage, &merger_mutator.merges_blocker, (*getSettings())[MergeTreeSetting::apply_patches_on_merge]);
-    auto parts_collector = std::make_shared<SharedCatalogPartsCollector>(state, merge_predicate);
+    auto parts_collector = std::make_shared<SharedCatalogPartsCollector>(
+        state, merge_predicate, (*getSettings())[MergeTreeSetting::exclude_deleted_rows_for_part_size_in_merge]);
 
     std::expected<MergeSelectorChoices, SelectMergeFailure> select_result;
     if (partition_id.empty())
@@ -2085,8 +2136,8 @@ std::expected<SharedCatalog::MergeAssignment, SelectMergeFailure> StorageSharedC
     /// `M-PART-DROP` of its sources. Only where `MergeTask` would drop every row without reading them (a table with only
     /// an unconditional rows TTL, every source expired); any other `TTLDrop` choice is executed as a TTL merge, whose
     /// result, if it has no rows, is committed as a drop as well.
-    if (choice.merge_type == MergeType::TTLDrop && !(metadata_snapshot->hasOnlyRowsTTL() && all_rows_expired))
-        assignment.merge_type = MergeType::TTLDelete;
+    if (choice.merge_type == MergeType::TTLDrop && metadata_snapshot->hasOnlyRowsTTL() && all_rows_expired)
+        assignment.type = MergeAssignmentType::DropExpiredParts;
     if (!assignment.writesNoData())
     {
         for (const auto & prop : choice.range_patches)
@@ -2178,6 +2229,58 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     return std::nullopt;
 }
 
+std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::selectEmptyParts(
+    const SharedCatalog::CatalogState & state, const SharedCatalog::MergeQueueUsage & usage) const
+{
+    using namespace SharedCatalog;
+
+    const auto settings = getSettings();
+    if (!(*settings)[MergeTreeSetting::remove_empty_parts] || shutting_down.load(std::memory_order_acquire))
+        return std::nullopt;
+
+    const UInt64 lifetime = static_cast<UInt64>((*settings)[MergeTreeSetting::empty_parts_lifetime].totalSeconds());
+    const UInt64 now = static_cast<UInt64>(::time(nullptr));
+    const auto is_removable = [&](const CatalogPartRecord & record)
+    {
+        return record.kind == CatalogPartKind::Regular && record.rows == 0
+            && (lifetime == 0 || now >= record.creation_time_sec + lifetime)
+            && !usage.sources.contains(record.part_uuid) && !usage.skipped.contains(record.part_uuid)
+            && !merger_mutator.merges_blocker.isCancelledForPartition(record.partition_id);
+    };
+
+    /// All of one partition: the commit checks the range fence of a single one.
+    const CatalogPartRecord * first = nullptr;
+    for (const auto & [_, record] : state.activeParts())
+    {
+        if (is_removable(record)
+            && (!first || std::tie(record.partition_id, record.bucket, record.min_block) < std::tie(first->partition_id, first->bucket, first->min_block)))
+            first = &record;
+    }
+    if (!first)
+        return std::nullopt;
+
+    VectorWithMemoryTracking<const CatalogPartRecord *> records;
+    for (const auto & [_, record] : state.activeParts())
+    {
+        if (record.partition_id == first->partition_id && record.bucket == first->bucket && is_removable(record))
+            records.push_back(&record);
+    }
+    /// The block range of the executed assignment is that of its first and last source.
+    std::ranges::sort(records, {}, &CatalogPartRecord::min_block);
+    if (const size_t max_parts = (*settings)[MergeTreeSetting::max_parts_per_commit]; records.size() > max_parts)
+        records.resize(max_parts);
+
+    MergeAssignment assignment;
+    assignment.type = MergeAssignmentType::DropEmptyParts;
+    assignment.partition_id = first->partition_id;
+    assignment.base_partition_id = basePartitionIdOf(*first);
+    assignment.bucket = first->bucket;
+    assignment.result_part_name = catalogPartInfoFromRecord(*first).getPartNameV1();
+    for (const auto * record : records)
+        assignment.source_parts.push_back(record->part_uuid);
+    return assignment;
+}
+
 StorageSharedCatalogMergeTree::MergeQueueLimits StorageSharedCatalogMergeTree::getMergeQueueLimits() const
 {
     const auto settings = getSettings();
@@ -2219,6 +2322,8 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         /// The patch parts that nothing needs any more first: every query and merge of the partition loads them.
         if (auto obsolete = selectObsoletePatches(selection_state, usage))
             return obsolete;
+        if (auto empty = selectEmptyParts(selection_state, usage))
+            return empty;
         auto selected = selectMergeAssignment(
             metadata_snapshot, selection_state, usage, /*aggressive=*/ false, /*partition_id=*/ {}, /*final=*/ false,
             /*optimize_skip_merged_partitions=*/ false);
@@ -2517,6 +2622,11 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
         return false;
 
     if (!tailer || tailer->status() != CatalogTailerStatus::Running || merger_mutator.merges_blocker.isCancelled())
+        return false;
+
+    /// Nothing is assigned and nothing is claimed while the table is read-only. The `ALTER` that turns the setting off triggers
+    /// this function again on every node that applies it.
+    if (isTableReadonly())
         return false;
 
     /// What this node does for the merges of the table (work item `P2.3`, design section 8.1): with `'local'` the
@@ -2950,6 +3060,7 @@ bool StorageSharedCatalogMergeTree::optimize(
     ContextPtr local_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::optimize");
+    assertNotReadonly(ReadonlyCheck::AtTip);
     stopDelayingMergesAfterStartup();
 
     auto & catalog_tailer = getTailer();

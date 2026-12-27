@@ -17947,6 +17947,9 @@ void MergeTreeData::updateSerializationHints(const AddedParts & added_parts, con
         updateSerializationHintsForPart(part, storage_columns, serialization_hints, true);
 }
 
+/// For `StorageSharedCatalogMergeTree`, which has no `Transaction`.
+template void MergeTreeData::updateSerializationHints(const MutableDataPartsVector &, const DataPartsVector &, const DataPartsLock &);
+
 SerializationInfoByName MergeTreeData::getSerializationHints(const StorageInMemoryMetadata & metadata_snapshot) const
 {
     auto lock = readLockParts();

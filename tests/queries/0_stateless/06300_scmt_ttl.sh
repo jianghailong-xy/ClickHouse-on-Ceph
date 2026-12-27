@@ -6,10 +6,10 @@
 # P5.2: TTL of `SharedCatalogMergeTree` (design section 5.5; protocol sections 7.3, 11.5). The scheduler selects TTL
 # merges over the applied catalog state, with the full TTL infos and the default codec of every part in its catalog
 # record:
-#  - a whole-part TTL drop is a `TTL` assignment that writes no data (no blobset), committed as `REPLACE_PARTS` of kind
+#  - a whole-part TTL drop is a `DROP_EXPIRED_PARTS` assignment that writes no data (no blobset), committed as `REPLACE_PARTS` of kind
 #    `ttl` without a result, which removes the parts and checks (does not bump) the fences;
-#  - a TTL merge deletes expired rows (`TTLDeleteMerge`), and one whose result has no rows drops its sources instead of
-#    adding an empty part;
+#  - a TTL merge deletes expired rows (`TTLDeleteMerge`), and one whose result has no rows (chosen as a `TTLDropMerge`, but
+#    executed, because the TTL has a condition) drops its sources instead of adding an empty part;
 #  - `RECOMPRESS` TTL rewrites expired parts with the new codec (`TTLRecompressMerge`);
 #  - `ttl_only_drop_parts = 1` drops whole expired parts and leaves partially expired ones.
 

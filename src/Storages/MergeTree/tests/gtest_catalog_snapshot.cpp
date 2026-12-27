@@ -75,14 +75,15 @@ CatalogState richState(UInt64 position = 100)
         data.pending_removals.emplace(removed.part_uuid, removed);
     }
     data.pending_mutations.emplace(90, CatalogPendingMutation{
-        .version = 90, .commands = "UPDATE v = 1 WHERE 1", .partition_filter = "202612", .is_conversion = false, .layout_version = 1, .create_time_sec = 11});
+        .version = 90, .commands = "UPDATE v = 1 WHERE 1", .partition_ids = {"202611", "202612"}, .is_conversion = false, .layout_version = 1, .create_time_sec = 11, .affected_rows = {{0, 3}, {2, 5}}});
     for (const bool killed : {false, true})
     {
         const UInt64 version = 70 + killed;
         data.finished_mutations.emplace(version, CatalogFinishedMutation{
-            .mutation = {.version = version, .commands = "DELETE WHERE k = 1", .partition_filter = "", .is_conversion = !killed, .layout_version = 0, .create_time_sec = 12},
+            .mutation = {.version = version, .commands = "DELETE WHERE k = 1", .partition_ids = {}, .is_conversion = !killed, .layout_version = 0, .create_time_sec = 12, .affected_rows = {}},
             .finish_time_sec = 13,
-            .is_killed = killed});
+            .is_killed = killed,
+            .is_hidden = !killed});
     }
     return CatalogState::fromSnapshot(std::move(data));
 }
@@ -1443,7 +1444,7 @@ TYPED_TEST(CatalogSnapshotGc, CommitOvertakenByASnapshotHasAnUnknownOutcome)
             return env.getter()();
         };
         FailPointGuard fault("scmt_m_mutation_after");
-        EXPECT_EQ(errorCodeOf([&] { MutationCommit(request, getter, tailer, [](const CatalogState &) {}, 5).run(); }),
+        EXPECT_EQ(errorCodeOf([&] { MutationCommit(request, getter, tailer, [](const CatalogState &) { return CatalogMutationScope{}; }, 5).run(); }),
             ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
         EXPECT_EQ(calls, 2u);
         EXPECT_EQ(env.startedNode().pendingMutations().size(), 1u);

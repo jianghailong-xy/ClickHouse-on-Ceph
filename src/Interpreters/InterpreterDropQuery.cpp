@@ -1059,8 +1059,10 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
         database->assertCanBeDetached(true);
 
     /// If a table appeared meanwhile, `detachDatabase` refuses the drop, and the detached tables must keep their catalogs.
-    if (drop && !db_replicated && database->empty())
-        if (auto * db_atomic = dynamic_cast<DatabaseAtomic *>(database.get()))
+    /// Only an `Atomic` database is asked if it is empty: an external database would connect to its server for the answer, and
+    /// it must be possible to drop it when the server is not reachable.
+    if (drop && !db_replicated)
+        if (auto * db_atomic = dynamic_cast<DatabaseAtomic *>(database.get()); db_atomic && db_atomic->empty())
             db_atomic->dropSharedCatalogsWithoutLoadedTable(getContext());
 
     /// DETACH or DROP database itself. If TRUNCATE skip dropping/erasing the database.

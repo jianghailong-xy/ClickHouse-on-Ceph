@@ -6,6 +6,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/InsertDeduplication.h>
 #include <Interpreters/PartLog.h>
+#include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
@@ -45,6 +46,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsUInt64 max_insert_delayed_streams_for_parallel_write;
     extern const SettingsUInt64 scmt_insert_blob_write_fail_after_n;
 }
 
@@ -87,6 +89,13 @@ struct WrittenPart
     MergeTreeTemporaryPartPtr temp_part;
     SharedCatalog::InsertCommitPart commit_part;
     bool is_async_insert = false;
+};
+
+/// A part whose data was given to the write buffers, which may still upload it in the background.
+struct UnfinishedPart
+{
+    size_t pending_index = 0;
+    MergeTreeTemporaryPartPtr temp_part;
 };
 
 }
@@ -251,6 +260,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
         auto profile_events_scope = std::make_unique<ProfileEventsScope>(&batch_counters);
 
         VectorWithMemoryTracking<WrittenPart> written;
+        VectorWithMemoryTracking<UnfinishedPart> unfinished;
         bool committed = false;
         try
         {
@@ -267,26 +277,13 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                     ExecutionStatus(ErrorCodes::INSERT_WAS_DEDUPLICATED, "The part was deduplicated"));
             };
 
-            MergeTreeDataWriter writer(storage);
-            for (size_t i = begin; i < end; ++i)
+            /// Waits for the uploads of the part and seals it.
+            const auto finish_part = [&](UnfinishedPart & unfinished_part)
             {
-                auto & current = pending[i];
-                const UUID part_uuid = part_uuids[i - begin];
-                auto temp_part = writer.writeTempPartToStorage(
-                    current.block, metadata_snapshot, context,
-                    [&](const String & part_dir) -> MutableDataPartStoragePtr
-                    {
-                        return std::make_shared<DataPartStorageFromManifest>(
-                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage,
-                            fail_blob_write_after_n);
-                    });
-                /// An insert-time merge can leave nothing to write.
-                if (!temp_part->part)
-                    continue;
-
+                auto & current = pending[unfinished_part.pending_index];
+                const UUID part_uuid = part_uuids[unfinished_part.pending_index - begin];
+                auto & temp_part = unfinished_part.temp_part;
                 auto & part = temp_part->part;
-                /// GC removes the objects of the attempt (design section 5.6), never the part itself.
-                part->is_temp = false;
                 part->uuid = part_uuid;
                 temp_part->finalize();
                 /// Seals the manifest: it is complete before the commit can reference it (design section 5.3).
@@ -327,7 +324,57 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 entry.temp_part = std::move(temp_part);
                 entry.is_async_insert = current.deduplication_info->isAsyncInsert();
                 written.push_back(std::move(entry));
+            };
+            const auto finish_unfinished_parts = [&]
+            {
+                for (auto & unfinished_part : unfinished)
+                    finish_part(unfinished_part);
+                unfinished.clear();
+            };
+
+            /// As in `MergeTreeSink`: the uploads of several parts go on at once, up to this number of open files.
+            size_t max_delayed_streams = 0;
+            if (settings[Setting::max_insert_delayed_streams_for_parallel_write].changed)
+                max_delayed_streams = settings[Setting::max_insert_delayed_streams_for_parallel_write];
+            else if (storage.object_storage->supportParallelWrite())
+                max_delayed_streams = DEFAULT_DELAYED_STREAMS_FOR_PARALLEL_WRITE;
+            size_t delayed_streams = 0;
+            const auto process_list_element = context->getProcessListElement();
+
+            MergeTreeDataWriter writer(storage);
+            for (size_t i = begin; i < end; ++i)
+            {
+                if (process_list_element)
+                    process_list_element->checkTimeLimit();
+                auto & current = pending[i];
+                const UUID part_uuid = part_uuids[i - begin];
+                auto temp_part = writer.writeTempPartToStorage(
+                    current.block, metadata_snapshot, context,
+                    [&](const String & part_dir) -> MutableDataPartStoragePtr
+                    {
+                        return std::make_shared<DataPartStorageFromManifest>(
+                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage,
+                            fail_blob_write_after_n);
+                    });
+                /// An insert-time merge can leave nothing to write.
+                if (!temp_part->part)
+                    continue;
+
+                /// GC removes the objects of the attempt (design section 5.6), never the part itself.
+                temp_part->part->is_temp = false;
+
+                size_t streams = 0;
+                for (const auto & stream : temp_part->streams)
+                    streams += stream.stream->getNumberOfOpenStreams();
+                if (delayed_streams + streams > max_delayed_streams)
+                {
+                    finish_unfinished_parts();
+                    delayed_streams = 0;
+                }
+                unfinished.push_back({.pending_index = i, .temp_part = std::move(temp_part)});
+                delayed_streams += streams;
             }
+            finish_unfinished_parts();
 
             if (written.empty())
             {
@@ -429,6 +476,12 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
         }
         catch (...)
         {
+            /// Before the blobset is abandoned: no upload goes on after that.
+            for (auto & unfinished_part : unfinished)
+            {
+                if (unfinished_part.temp_part)
+                    unfinished_part.temp_part->cancel();
+            }
             if (!committed)
             {
                 /// The owner ends every attempt it starts (protocol section 3.5). If the commit ran, it abandoned the

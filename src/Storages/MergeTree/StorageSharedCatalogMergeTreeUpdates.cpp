@@ -121,6 +121,8 @@ QueryPipeline StorageSharedCatalogMergeTree::updateLightweight(const MutationCom
         if (status != CatalogTailerStatus::Running)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot update",
                 getStorageID().getNameForLogs(), static_cast<int>(status));
+        syncWorkingSet();
+        assertNotReadonly(ReadonlyCheck::Applied);
 
         const String conflict = tryUpdateLightweight(resolved, query_context);
         if (conflict.empty())
