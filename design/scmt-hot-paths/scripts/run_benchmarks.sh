@@ -21,6 +21,8 @@ GC_THREADS=${GC_THREADS:-16}
 GC_MAX_PARTS_PER_TABLE=${GC_MAX_PARTS_PER_TABLE:-10000}
 GC_REMOVE_BATCH=${GC_REMOVE_BATCH:-100}
 GC_INSERT_BATCH=${GC_INSERT_BATCH:-500}
+GC_INSERT_CLIENTS=${GC_INSERT_CLIENTS:-1}
+GC_MAX_LOAD=${GC_MAX_LOAD:-0}
 GC_INTERVAL_MS=${GC_INTERVAL_MS:-0}
 GC_SUSTAINED=${GC_SUSTAINED:-0}
 GC_SUSTAINED_PARTS=${GC_SUSTAINED_PARTS:-22000}
@@ -76,6 +78,18 @@ wait_for_quiet_host()
     while pgrep -x "ninja|clang-23|clang\+\+-23|ld\.lld-23|ld\.lld" >/dev/null 2>&1; do
         if (( SECONDS >= deadline )); then
             echo "Timed out waiting for foreign build to finish" >&2
+            return 1
+        fi
+        sleep 5
+    done
+}
+
+wait_for_load_below()
+{
+    local limit=$1 deadline=$((SECONDS + 600))
+    while "$PYTHON" -c 'import sys; sys.exit(float(sys.argv[1]) >= float(sys.argv[2]))' "$(load_avg_1m)" "$limit"; do
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for load average below $limit" >&2
             return 1
         fi
         sleep 5
@@ -543,15 +557,41 @@ run_gc_bench()
         "$CH" client --port 19001 -q "DROP TABLE IF EXISTS bench_gc SYNC"
         drain_gc
         "$CH" client --port 19001 -q "CREATE TABLE bench_gc (p UInt16, k UInt64) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1"
-        local inserted=0
-        while (( inserted < GC_SUSTAINED_PARTS )); do
-            local batch=$GC_INSERT_BATCH
-            if (( inserted + batch > GC_SUSTAINED_PARTS )); then
-                batch=$((GC_SUSTAINED_PARTS - inserted))
-            fi
-            "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_gc SELECT $inserted + number, number FROM numbers($batch)"
-            inserted=$((inserted + batch))
-        done
+        if (( GC_INSERT_CLIENTS == 1 )); then
+            local inserted=0
+            while (( inserted < GC_SUSTAINED_PARTS )); do
+                local batch=$GC_INSERT_BATCH
+                if (( inserted + batch > GC_SUSTAINED_PARTS )); then
+                    batch=$((GC_SUSTAINED_PARTS - inserted))
+                fi
+                "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_gc SELECT $inserted + number, number FROM numbers($batch)"
+                inserted=$((inserted + batch))
+            done
+        else
+            local insert_pids=()
+            for client in $(seq 0 "$((GC_INSERT_CLIENTS - 1))"); do
+                local first=$((client * GC_SUSTAINED_PARTS / GC_INSERT_CLIENTS))
+                local last=$(((client + 1) * GC_SUSTAINED_PARTS / GC_INSERT_CLIENTS))
+                (
+                    inserted=$first
+                    while (( inserted < last )); do
+                        batch=$GC_INSERT_BATCH
+                        if (( inserted + batch > last )); then
+                            batch=$((last - inserted))
+                        fi
+                        "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_gc SELECT $inserted + number, number FROM numbers($batch)"
+                        inserted=$((inserted + batch))
+                    done
+                ) &
+                insert_pids+=("$!")
+            done
+            for pid in "${insert_pids[@]}"; do
+                wait "$pid"
+            done
+        fi
+        if (( GC_MAX_LOAD > 0 )); then
+            wait_for_load_below "$GC_MAX_LOAD"
+        fi
         "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
 
         local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
@@ -611,10 +651,10 @@ run_gc_bench()
         fi
         local duration=$((last - t0))
         local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
-        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tremove_batch\tinterval_ms\tmax_gap_ms\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$OUT/gc_sustained.tsv"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tinsert_clients\tremove_batch\tinterval_ms\tmax_gap_ms\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$OUT/gc_sustained.tsv"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
             "$continued_parts" "$duration" "$continued_rounds" "$pps" "$first_parts" \
-            "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" "$load1m" \
+            "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_INSERT_CLIENTS" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" "$load1m" \
             "$continued_selection" "$continued_collect" "$continued_object" "$continued_nodes" "$continued_snapshot" >> "$OUT/gc_sustained.tsv"
     fi
     cleanup
