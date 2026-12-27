@@ -937,6 +937,7 @@
 05019_time_series_recent_samples_table  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
 05024_restore_rename_rewrites_refresh_depends_on  # [non-goal | refreshable-mv-non-replicated-db] a refreshable materialized view without APPEND into a shared table is refused outside of a Replicated database
 05025_min_unreserved_disk_space_for_merge  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+05026_client_disk_io_progress_streaming  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05026_client_io_progress_line_disk  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05026_time_series_recent_samples_default  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
 05028_time_series_default_table_engine  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions

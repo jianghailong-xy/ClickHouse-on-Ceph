@@ -1948,25 +1948,25 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Accepted: a session time zone in `ALTER`.** A `DateTime` column without a time zone keeps the zone of the thread that created its type. After
   an `ALTER` in a session with another `session_timezone`, dates read from the table can be shifted. `ReplicatedMergeTree` has
   the same behaviour (it always does it; here it depends on which thread applies the `ALTER`), so this change does not alter it.
-- **The allow-list has 1,478 entries, and before this change 1,546.** Every entry was run, and its reason compared with the failure. By what a user
+- **The allow-list has 1,490 entries, and before this change 1,546.** Every entry was run, and its reason compared with the failure. By what a user
   can see:
-  - *Scheduled* (146): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 86), `MOVE PARTITION TO TABLE` (27, a
+  - *Scheduled* (147): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 87), `MOVE PARTITION TO TABLE` (27, a
     follow-up of this item).
-  - *Non-goals of section 1* (154): storage policies with several volumes, local disks and `FREEZE` (100), transactions (54).
-  - *Differences a user can see that section 1 does not name* (406):
+  - *Non-goals of section 1* (156): storage policies with several volumes, local disks and `FREEZE` (101), transactions (55).
+  - *Differences a user can see that section 1 does not name* (410):
     - `STREAM` queries are refused (61);
     - `Ordinary` and `Memory` databases are refused: the table needs a UUID (52);
-    - `UNIQUE KEY` is refused (39);
+    - `UNIQUE KEY` is refused (40);
     - refreshable materialized views without `APPEND` in a database that is not `Replicated`, as for `ReplicatedMergeTree` (35);
     - incremental refreshable materialized views are refused (17);
     - temporary tables are refused (33);
     - `ATTACH` of a part detached before an `ALTER` that converts the data is refused (protocol section 7.6) (25);
     - `ON CLUSTER` is refused for `ALTER`, `UPDATE` and `DELETE` (20);
     - `KILL MUTATION` of the conversion of an `ALTER` is refused (17);
-    - a statement at the same time as an `ALTER` or a `DROP` ends with a retryable error or an unknown outcome (9);
+    - a statement at the same time as an `ALTER` or a `DROP` ends with a retryable error or an unknown outcome (10);
     - a disk on Azure Blob Storage is refused (section 5.15) (15);
     - identical inserts are deduplicated by default (6);
-    - `ATTACH TABLE` without a catalog, and tables or disks that another server writes as directories (`table_disk`, `plain_rewritable`) (29);
+    - `ATTACH TABLE` without a catalog, and tables or disks that another server writes as directories (`table_disk`, `plain_rewritable`) (31);
     - `FETCH PARTITION`, `FORGET PARTITION`, the conversion of the engine, the setting `leader_election`, `SYSTEM SCHEDULE MERGE` (22);
     - statements on a partition of patch parts, or on the parts of a table with unapplied patches (3);
     - `CREATE TABLE ... AS SELECT` in a `Replicated` database, and `MODIFY ORDER BY` that removes a column of an engine that collapses rows (3);
@@ -1975,9 +1975,9 @@ Status and evidence of each: plan section 7, "Decision record".
     - `system.parts` shows fewer inactive and empty parts (15).
   - *Part names* (265): `all_1_1_0` has other numbers here, because block numbers come from the log. The names are visible in the system tables,
     `_part` and the names of mutations; the data is the same.
-  - *The test itself* (507): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
-    and the Keeper nodes of `ReplicatedMergeTree` (266), the files of a part on a local disk (54), the read pipeline and the counters of a local disk
-    (tag `no-object-storage`) (50), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (59).
+  - *The test itself* (512): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
+    and the Keeper nodes of `ReplicatedMergeTree` (267), the files of a part on a local disk (54), the read pipeline and the counters of a local disk
+    (tag `no-object-storage`) (54), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (59).
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
 ### Projections (`P5.1`, 2026-12-27)

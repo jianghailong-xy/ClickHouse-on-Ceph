@@ -78,7 +78,7 @@ Exit:
       MinIO suite under `--replace-merge-tree-engine SharedCatalogMergeTree`, `local_blob_storage` SCMT tests,
       `*scmt*` tests x3 with and without `zookeeper_auth.xml`, and SharedCatalog/module gtests (exact counts and job
       IDs recorded in the `P1.23` completion evidence). `rados` and ASan execution are tracked in `P3.3`; allow-list
-      burn-down continues in `P1.10`, `P2.11`, `P5.7`. After `P5.7` (2026-12-27) the list has 1,478 entries, 146 of them
+      burn-down continues in `P1.10`, `P2.11`, `P5.7`. After `P5.7` (2026-12-27) the list has 1,490 entries, 147 of them
       scheduled (`P1.10`, `P4`, and `MOVE PARTITION TO TABLE`); the groups are in design section 13.
 - [x] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
       checksums exact (no lost or duplicated rows). `P1.24`: `test_shared_catalog::test_kill_query_nodes` and
