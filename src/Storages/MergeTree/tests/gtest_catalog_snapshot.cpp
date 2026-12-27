@@ -1776,9 +1776,9 @@ TYPED_TEST(CatalogSnapshotGc, RequestsPerCollectedPart)
         EXPECT_EQ(stats.blobsets_deleted, count);
         return env.harness.writer_control->requestCount() - before;
     };
-    /// One extra part costs the existence check of its removing entry. The syncs, reads and fenced writes of collection,
-    /// deletion and node removal are shared by each bounded batch, so twelve parts versus four adds only eight requests.
-    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 8u);
+    /// Selection also reads the distinct removing entries of a bounded batch in one multi-read. Every phase shares its
+    /// syncs, reads and fenced writes, so twelve parts versus four adds no Keeper request.
+    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 0u);
 }
 
 TYPED_TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)

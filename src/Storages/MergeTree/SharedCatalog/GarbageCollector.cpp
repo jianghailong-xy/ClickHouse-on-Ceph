@@ -1267,29 +1267,55 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
     const auto first = table.collection_cursor ? pending.upper_bound(*table.collection_cursor) : pending.begin();
     auto select = [&](auto begin, auto end)
     {
-        for (auto it = begin; it != end; ++it)
+        auto it = begin;
+        while (it != end)
         {
             if (candidates.size() == settings.max_parts_per_table)
                 return false;
-            const auto & [part_uuid, removed] = *it;
-            /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
-            if (removed.removal_position > horizon)
+
+            VectorWithMemoryTracking<decltype(it)> batch;
+            SetWithMemoryTracking<UInt64> positions;
+            for (; it != end && batch.size() < settings.remove_batch; ++it)
+            {
+                /// "Removed below `H`": by a group that ends at or before `H` (I-H2, protocol section 8.6).
+                if (it->second.removal_position <= horizon)
+                {
+                    batch.push_back(it);
+                    positions.insert(it->second.removal_position);
+                }
+            }
+            if (batch.empty())
                 continue;
 
-            /// A truncated entry is older than this round.
-            Coordination::Stat entry_stat;
-            if (zk.exists(paths.logEntry(removed.removal_position), &entry_stat))
+            VectorWithMemoryTracking<UInt64> ordered_positions(positions.begin(), positions.end());
+            std::vector<String> entry_paths;
+            entry_paths.reserve(ordered_positions.size());
+            for (const auto position : ordered_positions)
+                entry_paths.push_back(paths.logEntry(position));
+            auto entries = zk.exists(entry_paths);
+
+            for (const auto pending_it : batch)
             {
-                /// Safety: the group that removed the part must be older than this round. Then a restore of Keeper to a point before the
-                /// removal is before the generation of this round, and the regression checks find it. Otherwise a restore to a point
-                /// inside the round could undo a merge whose sources the round deleted (protocol sections 8.6, 8.11).
-                if (entry_stat.czxid > round.generation_zxid)
-                    continue;
-                /// Hygiene: it must be older than `old_parts_lifetime` in Keeper time.
-                if (round.clock_ms - entry_stat.ctime < settings.old_parts_lifetime_ms)
-                    continue;
+                if (candidates.size() == settings.max_parts_per_table)
+                    return false;
+                const auto & [part_uuid, removed] = *pending_it;
+                const size_t position_index = std::lower_bound(ordered_positions.begin(), ordered_positions.end(), removed.removal_position) - ordered_positions.begin();
+                const auto & entry = entries[position_index];
+                if (entry.error == Coordination::Error::ZOK)
+                {
+                    /// Safety: the group that removed the part must be older than this round. Then a restore of Keeper to a point before the
+                    /// removal is before the generation of this round, and the regression checks find it. Otherwise a restore to a point
+                    /// inside the round could undo a merge whose sources the round deleted (protocol sections 8.6, 8.11).
+                    if (entry.stat.czxid > round.generation_zxid)
+                        continue;
+                    /// Hygiene: it must be older than `old_parts_lifetime` in Keeper time.
+                    if (round.clock_ms - entry.stat.ctime < settings.old_parts_lifetime_ms)
+                        continue;
+                }
+                else if (entry.error != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(entry.error, paths.logEntry(removed.removal_position));
+                candidates.emplace(part_uuid, removed.blobsets);
             }
-            candidates.emplace(part_uuid, removed.blobsets);
         }
         return true;
     };
