@@ -1107,6 +1107,13 @@ Keeper they can raise it to the very version that the round knows (`mut_collect_
 round, such as another write of `R/gc_generation`, would make batches over several tables depend on each other. `PASS-CHECK` can be repeated for every
 table in one `multi`, and passes over different tables can run at the same time.
 
+Independent parts and blobsets can be collected by bounded worker pools. Each worker captures the version of the table's pass by
+value after the last `PASS-MOVE` before its pool starts; workers only check it, and the leader joins the pool before another
+`M-HORIZON-ADVANCE` or `M-TRUNCATE`. A batch that spans tables includes one `PASS-CHECK` per table in the same `multi`. A failed
+check ends the whole round like a failed `GC-FENCE`, and is not isolated as a bad item. Global attempt and release processing uses the
+same table versions, with one check per distinct live table of a release record. A table being purged has no horizon condition and
+keeps the exception of section 11.4. These are extra operations inside existing `multi` requests, not extra Keeper requests per part.
+
 `M-GC-PASS`, with the version `u` of `T/gc_horizon`, or `w` of `T/snapshot`:
 
 1. `GC-FENCE`.
@@ -1237,7 +1244,7 @@ Deleting an object twice, or after a zombie leader did, or one that the journal 
 `M-GC-RELEASED`, once every blobset listed in `R/gc/released/<id>` is still referenced (`M-GC-DELETE` failed with
 `ZNOTEMPTY`) or deleted completely (`M-GC-REMOVE-BLOBSET` done, or its node is gone), as for parts (section 8.10):
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, and one `PASS-CHECK` per distinct live table of the listed blobsets (section 8.5).
 2. `remove R/gc/released/<id>`.
 
 ### 8.8 `M-GC-ABANDON`: step 3, attempts of dead owners
@@ -1254,7 +1261,7 @@ Every round, GC lists `R/nodes/*/attempts/*`. For each entry `b` it reads `R/blo
 
 `M-GC-ABANDON`:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, and `PASS-CHECK` of the blobset's table when it is live (section 8.5).
 2. `set R/blobsets/<b> v0 {state: abandoned, reason: owner dead}`.
 3. `remove R/blobsets/<b>/refs`.
 

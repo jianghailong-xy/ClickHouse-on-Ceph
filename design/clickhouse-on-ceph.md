@@ -2095,7 +2095,10 @@ Status and evidence of each: plan section 7, "Decision record".
   deleting after a latch. Ordinary failures are isolated by part or blobset, while round-ending errors stop the whole round.
   `shared_catalog.gc.max_parts_per_table` defaults to 10,000; selection rotates so permanent failures cannot starve later
   candidates, and the next background round starts immediately after a capped pass.
-- **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; `M-GC-DELETE` still removes the `refs`
+- **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; each worker captures its table's `PASS-CHECK` version
+  after the last `PASS-MOVE` before the pool starts, and the leader joins the pool before horizon or truncation moves. Global release
+  and attempt processing uses the same per-table checks, with one check per live table in a multi-table release. A failed check ends
+  the round like a failed `GC-FENCE`. `M-GC-DELETE` still removes the `refs`
   container with a plain `remove` (R1); the order of the transition, object, journal and commit-record removals, tombstone,
   and node removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
   were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in

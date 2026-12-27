@@ -1355,6 +1355,53 @@ TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheHorizonAndTheCollection)
     EXPECT_FALSE(env.blobExists(part.manifest_blobset));
 }
 
+/// Two workers collect independent batches. A restore between them invalidates the second batch's captured pass, so it must not
+/// remove its part or its objects. Deliberately dropping `PASS-CHECK` makes this test fail on its own assertions.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenConcurrentBatches)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto first = env.add("restore-first");
+    const auto second = env.add("restore-second");
+    const auto later = std::max(first.part_uuid, second.part_uuid);
+    const UInt64 first_tip = env.dropPart(first);
+    env.dropPart(second);
+
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    bool restored = false;
+    size_t batches = 0;
+    env.harness.writer_control->on_multi = [&, control = env.harness.writer_control](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        if (std::ranges::any_of(requests, [&](const auto & request)
+        {
+            return dynamic_cast<const Coordination::SetRequest *>(request.get()) && request->getPath() == env.paths.gcHorizon();
+        }))
+            env.makeBackup();
+
+        const auto removes_part = [&](const auto & request)
+        {
+            const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(request.get());
+            return remove && request->getPath().starts_with(env.paths.parts() + "/");
+        };
+        if (!std::ranges::any_of(requests, removes_part))
+            return std::nullopt;
+        if (++batches == 1)
+            return std::nullopt;
+        env.restoreBackup();
+        env.setReader(/*applied=*/ first_tip, /*pinned=*/ first_tip);
+        restored = true;
+        control->on_multi = {};
+        return std::nullopt;
+    };
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(env.hasPart(later == first.part_uuid ? first : second));
+}
+
 /// GC listed the readers in the lost history, and a node registers in the restored Keeper before `M-HORIZON-ADVANCE`.
 TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheListAndTheHorizon)
 {
@@ -1650,8 +1697,9 @@ TYPED_TEST(CatalogSnapshotGc, RequestsPerCollectedPart)
         EXPECT_EQ(stats.blobsets_deleted, count);
         return env.harness.writer_control->requestCount() - before;
     };
-    /// `M-GC-COLLECT-PART`: `sync`, two reads and the `multi`; the removing entry; and step 2 for the blobset.
-    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 8 * 13u);
+    /// One extra part costs the existence check of its removing entry. The syncs, reads and fenced writes of collection,
+    /// deletion and node removal are shared by each bounded batch, so twelve parts versus four adds only eight requests.
+    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 8u);
 }
 
 TYPED_TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)

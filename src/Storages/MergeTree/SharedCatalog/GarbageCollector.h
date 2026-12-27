@@ -29,6 +29,7 @@ class CatalogLogTailer;
 class CatalogState;
 enum class CatalogTailerStatus : UInt8;
 struct CatalogLogEntryIdentity;
+class GcTablePass;
 
 /// Settings of the GC leader (server configuration `shared_catalog.gc.*`, design sections 5.6, 5.12, 5.16).
 struct GarbageCollectorSettings
@@ -209,6 +210,11 @@ private:
     /// Issues `ops` after `fence`. Returns the error and, on failure, the index in `ops` of the failing operation.
     /// Throws `ABORTED` if the fence failed or a stop was requested, and the Keeper exception of a hardware error.
     Coordination::Error fencedMulti(Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
+    /// A release record can name tables whose passes completed independently: include every one of their `PASS-CHECK`s.
+    Coordination::Error fencedMultiForTables(
+        Round & round, const SetWithMemoryTracking<UUID> & table_uuids, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
+    /// The last completed pass of a table, read once if a global cleanup step needs it after its own pass ended.
+    const GcTablePass * tablePass(Round & round, const UUID & table_uuid);
     /// The shared flag stops queued workers and every later destructive step of the round.
     void stopRound(Round & round) const noexcept;
     void checkRoundRunning(Round & round) const;
@@ -289,7 +295,7 @@ private:
     ItemErrors collectPartBatch(
         Round & round, const CatalogTablePaths & paths, const MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> & parts, bool purge);
     /// Step 2 for a candidate blobset: returns true if it is gone (deleted now or before), false if still referenced.
-    bool deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid);
+    bool deleteUnreferencedBlobset(Round & round, const UUID & blobset_uuid, UUID * table_uuid = nullptr);
     /// Step 2 for a batch of independent blobsets, with the plain `remove` of every `refs` container and failures isolated by blobset.
     BlobsetBatchResult deleteUnreferencedBlobsetObjects(Round & round, const VectorWithMemoryTracking<UUID> & blobset_uuids);
     /// Deletes the objects of the journal and the journal, then writes the blobset tombstone.
@@ -309,7 +315,7 @@ private:
     /// `M-GC-OP-CLEANUP` of an `abandoned` record read at version `abandoned_version`.
     void cleanupOperation(Round & round, const CatalogTablePaths & paths, const String & op_id, int32_t abandoned_version);
     /// Deletes the in-place backup `id` (protocol section 9.7) with `GC-FENCE`.
-    void deleteBackup(Round & round, const String & id);
+    void deleteBackup(Round & round, const String & id, const std::optional<UUID> & table_uuid = std::nullopt);
     /// Finishes the deletions of in-place backups that another process left in state `deleting`.
     void collectBackups(Round & round);
     /// `M-GC-RELEASED` (protocol section 8.7).
