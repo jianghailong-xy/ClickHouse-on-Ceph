@@ -986,7 +986,9 @@ TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheTruncationAndTheLogDelete)
     EXPECT_EQ(env.entries(), (Sequences{2, 3, 4}));
 }
 
-/// GC listed the readers in the lost history, and a node registers in the restored Keeper before `M-TRUNCATE`.
+/// GC listed the readers in the lost history, after the reader applied more of the log, and `M-TRUNCATE` comes after the restore: the
+/// reader still needs the entries that GC is about to truncate. The backup is made after the horizon step, so `M-GC-PASS` of the
+/// truncation alone tells the two histories apart. A registration brings the version of `T/snapshot` back to the one that GC read.
 TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheListAndTheTruncation)
 {
     RestoreEnv env(/*snapshot_min_log_entries=*/ 1);
@@ -995,25 +997,39 @@ TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheListAndTheTruncation)
     env.setReader(/*applied=*/ 2, /*pinned=*/ 2);
     ASSERT_EQ(env.gcRound().errors, 0u);
     ASSERT_EQ(env.entries(), (Sequences{2, 3, 4}));
+    env.add("p3");
 
+    const auto pointer_version = [&]
+    {
+        Coordination::Stat stat;
+        env.zk->get(env.paths.snapshot(), &stat);
+        return stat.version;
+    };
     bool restored = false;
-    env.beforeSet(CatalogPaths::gcClockPath(env.root), [&]
+    /// The first `set` of the pointer publishes the snapshot, the second one truncates.
+    env.beforeSet(env.paths.snapshot(), [&]
     {
         env.makeBackup();
-        env.setReader(/*applied=*/ 4, /*pinned=*/ 4);
-        env.setSameValue(env.paths.snapshot());
+        env.setReader(/*applied=*/ 6, /*pinned=*/ 6);
         env.beforeSet(env.paths.snapshot(), [&]
         {
+            const auto read = pointer_version();
             env.restoreBackup();
             env.setSameValue(env.paths.snapshot());
+            ASSERT_EQ(pointer_version(), read);
             restored = true;
         });
     });
     EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
     ASSERT_TRUE(restored);
-    /// The reader needs the entry 3 next.
+    EXPECT_EQ(env.pointer().position, 4u);
     EXPECT_EQ(env.pointer().truncated_below, 2u);
-    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4}));
+    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
+
+    EXPECT_EQ(env.gcRound().errors, 0u);
+    EXPECT_EQ(env.pointer().position, 6u);
+    EXPECT_EQ(env.pointer().truncated_below, 2u);
+    EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
 }
 
 /// GC applied `DROP PART` of one part, the restore undid it, and `DROP PART` of another part took its position in the log, before the
