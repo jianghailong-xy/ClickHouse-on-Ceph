@@ -1159,7 +1159,8 @@ Candidates: parts removed from the catalog (section 3.1), from GC's applied stat
 whose removal position `r` is at or before `H` (`r ≤ H`, I-H2), and whose removing group is older than
 `old_parts_lifetime` in Keeper time (hygiene) and older than `M-GC-GENERATION` of the round (safety, section 8.11: the `czxid` of the group's header
 is not above the `mzxid` of that write; a header that was truncated is older). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
-in its pass over the table; any value it holds is safe (I-H1), as long as it holds it: `PASS-CHECK`.
+in its pass over the table; any value it holds is safe (I-H1), as long as it holds it: `PASS-CHECK`. Selection reads the distinct removing entries
+of each bounded candidate chunk in one multi-read and applies both the `czxid` and `ctime` checks to every candidate.
 
 "Removed below `H`" in design §5.9 means exactly this: removed by a group that ends at or before `H`. The strict
 reading `r < H` protects no reader (none reads a state before `H`), and it would never collect the parts removed by

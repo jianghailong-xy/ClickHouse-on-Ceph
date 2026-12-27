@@ -891,9 +891,10 @@ neighbours free to finish, and the item is not counted as collected.
 
 A part leaves the pending-removal list only after every one of its blobsets was deleted or was found still referenced. One
 pass over a table selects at most `shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge.
-Selection rotates after the last selected UUID, so permanent failures cannot starve later candidates. The other tables still
-get their turns, and a pass that reached the limit starts the next background round immediately. GC uses the same batched
-`CatalogLogTailer` as inserts, with the same order and truncation checks. Horizon changes, snapshots, and
+Selection rotates after the last selected UUID, so permanent failures cannot starve later candidates, and reads the distinct removal
+entries of each bounded candidate chunk in one multi-read, preserving the `czxid` and `ctime` checks. The other tables still get their
+turns. A pass that reached the limit starts the next background round immediately only if it collected a part; a fully failing pass waits
+for `interval_ms`. GC uses the same batched `CatalogLogTailer` as inserts, with the same order and truncation checks. Horizon changes, snapshots, and
 pending-removal bookkeeping stay on the leader thread after the workers joined. The protocol model already quantifies over parts and blobsets in its GC actions. An atomic batch is a
 sequence of those actions with no other action in between, so its interleavings cover this pool without assuming one
 collector thread or changing a rule.
