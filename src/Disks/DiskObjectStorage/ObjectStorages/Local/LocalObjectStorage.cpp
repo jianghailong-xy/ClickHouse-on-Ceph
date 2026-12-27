@@ -740,8 +740,8 @@ void LocalObjectStorage::removeObject(const StoredObject & object) const
     /// Simulated per-request latency of a slow store, the DELETE analogue (one per object, before the exclusive lock).
     fiu_do_on(FailPoints::local_object_storage_slow_response, { sleepForMilliseconds(simulated_io_latency_ms); });
 
-    /// Exclusive: see `directories_mutex`.
-    std::unique_lock lock(directories_mutex);
+    /// Unlinks can proceed concurrently. Only pruning empty parents is exclusive with path resolution (see `directories_mutex`).
+    std::shared_lock lock(directories_mutex);
     const auto resolved = resolvePathRelativelyToKeyPrefix(object.remote_path);
     const String resolved_path = pathToString(resolved);
 
@@ -790,6 +790,10 @@ void LocalObjectStorage::removeObject(const StoredObject & object) const
             elapsed,
             error_code,
             error_message);
+
+    /// Wait for path resolution and file creation to leave before pruning empty parents.
+    lock.unlock();
+    std::unique_lock prune_lock(directories_mutex);
 
     /// Both paths have to be brought into the same form before they are compared: `resolved` is
     /// relative or otherwise not canonical when the `path` of the disk is (e.g. contains `..`), and then `dir`
