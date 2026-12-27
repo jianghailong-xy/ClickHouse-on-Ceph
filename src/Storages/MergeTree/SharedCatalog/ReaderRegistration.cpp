@@ -487,11 +487,22 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
         const auto pointer = CatalogSnapshotPointer::parse(snapshot_data);
         const auto horizon = CatalogGcHorizonRecord::parse(horizon_data);
 
-        /// `A` is the node's own applied position if it is not `LogLost` and `A + 1 >= T`; otherwise the node loads
-        /// snapshot `S` and `A = S` (protocol section 10.3).
+        /// `A` is the node's own applied position only if the entry identity read with it still exists in Keeper with
+        /// the same `czxid` and `ctime`. Otherwise the node loads snapshot `S` and `A = S` (protocol section 10.3).
         UInt64 applied_position = 0;
-        const auto own_applied = tailer.appliedPosition();
-        if (tailer_status != CatalogTailerStatus::LogLost && own_applied && *own_applied + 1 >= pointer.truncated_below)
+        const auto [own_state, own_entry] = tailer.stateSnapshotAndLastAppliedEntry();
+        const auto own_applied = own_state.position();
+        bool use_own_state = tailer_status != CatalogTailerStatus::LogLost && own_applied && own_entry
+            && *own_applied + 1 >= pointer.truncated_below;
+        if (use_own_state)
+        {
+            Coordination::Stat entry_stat;
+            const bool entry_exists = zk->exists(paths.logEntry(own_entry->position), &entry_stat);
+            use_own_state = entry_exists && own_entry->czxid == entry_stat.czxid && own_entry->ctime == entry_stat.ctime;
+            /// An entry below `truncated_below` may be legally absent. Loading the current snapshot is safe and does
+            /// not trust a state whose history can no longer be verified.
+        }
+        if (use_own_state)
         {
             applied_position = *own_applied;
         }
@@ -713,6 +724,11 @@ bool ReaderRegistration::registerWithRetries(size_t max_attempts)
 bool ReaderRegistration::checkServingGate()
 {
     checkRegisteredSession();
+    /// The tailer may have failed after `tryRegisterOnce` read its status but before `installRegistration` set `Gated`.
+    /// Forward a terminal or reload status here so that this registration cannot remain `Gated` without another callback.
+    const auto current_tailer_status = tailer.status();
+    if (current_tailer_status != CatalogTailerStatus::Running)
+        onTailerStatus(current_tailer_status);
     std::lock_guard lock(mutex);
     if (current_phase == ReaderPhase::Gated && registered_positions)
     {

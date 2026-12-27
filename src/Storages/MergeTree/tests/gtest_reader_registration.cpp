@@ -1019,6 +1019,137 @@ TEST(ReaderRegistration, KeeperRestoreFailsClosedAndReloadsReadersAndOperationOw
     }
 }
 
+/// Registration itself validates a reused state on its own session. No tailer pass occurs between the restore and this
+/// call, so the old implementation registered and served the lost position while its status was still `Running`.
+TEST(ReaderRegistration, RegistrationChecksLogIdentityBeforeAnyTailerPass)
+{
+    for (const bool replace_entry : {false, true})
+    {
+        SCOPED_TRACE(replace_entry);
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const String suffix = replace_entry ? "replaced" : "shorter";
+        const String kept_seed = "registration-kept-" + suffix;
+        const String lost_seed = "registration-lost-" + suffix;
+        const String replacement_seed = "registration-replacement-" + suffix;
+        const UInt64 snapshot_position = reference.add(harness, kept_seed);
+
+        CatalogSnapshotPointer pointer;
+        pointer.position = snapshot_position;
+        pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+        harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+        TableNode node(harness, &reference, "registration-first");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        const auto backup = harness.backend->makeBackup();
+
+        const UInt64 lost_position = reference.add(harness, lost_seed);
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.tailer->appliedPosition(), lost_position);
+
+        harness.backend->restoreBackup(backup);
+        reference.restore(snapshot_position);
+        if (replace_entry)
+        {
+            const auto now_ms = [] { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1); };
+            const auto restored_at = now_ms();
+            while (now_ms() == restored_at)
+                std::this_thread::yield();
+            ASSERT_EQ(reference.add(harness, replacement_seed), lost_position);
+        }
+        const String old_id = node.registration->readerId();
+        node.loseSession(old_id);
+        node.registration->checkSession();
+        ASSERT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        ASSERT_EQ(node.tailer->status(), CatalogTailerStatus::Running);
+
+        /// This is the first action after the restore that touches Keeper; in particular, no `pollOnce` happened.
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        if (replace_entry)
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+
+        const auto state = node.tailer->stateSnapshot();
+        EXPECT_NE(state.findActivePart(makeUUID(kept_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(lost_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(replacement_seed)) != nullptr, replace_entry);
+        EXPECT_EQ(countReaders(harness), 1u);
+    }
+
+    /// A missing entry can also be legal truncation. Registration reloads the published snapshot instead of throwing
+    /// or trusting an unverifiable state.
+    {
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const UInt64 snapshot_position = reference.add(harness, "registration-truncated");
+        TableNode node(harness, &reference, "truncated");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        publishAndTruncate(harness, snapshot_position, snapshot_position + 1);
+        node.loseSession(node.registration->readerId());
+        node.registration->checkSession();
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        EXPECT_TRUE(node.registration->checkServingGate());
+    }
+}
+
+/// `LogLost` arrives after the registration reads and before its `multi`: the callback observes the already-`Lost`
+/// phase, then `installRegistration` would leave `Gated` forever unless the gate forwards the current tailer status.
+TEST(ReaderRegistration, TailerFailureDuringRegistrationDoesNotLeaveGated)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    ReferenceLog reference;
+    const UInt64 snapshot_position = reference.add(harness, "gated-kept");
+    CatalogSnapshotPointer pointer;
+    pointer.position = snapshot_position;
+    pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+    harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+    TableNode node(harness, &reference, "gated-race");
+    ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+    ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    const String old_id = node.registration->readerId();
+    const auto backup = harness.backend->makeBackup();
+    reference.add(harness, "gated-lost");
+    ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+    node.loseSession(old_id);
+    node.registration->checkSession();
+    ASSERT_EQ(node.registration->phase(), ReaderPhase::Lost);
+
+    bool injected = false;
+    node.epoch_hook = [&]() -> UInt64
+    {
+        if (!injected)
+        {
+            injected = true;
+            harness.backend->restoreBackup(backup);
+            harness.writer_zk->tryRemove(harness.table_paths.reader(old_id));
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::LogLost);
+            EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        }
+        return 0;
+    };
+
+    ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+    ASSERT_TRUE(injected);
+    EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+
+    /// The next upkeep can register again immediately; the old code stayed `Gated` and made no attempt.
+    node.registration->runUpkeep();
+    EXPECT_EQ(node.registration->phase(), ReaderPhase::Serving);
+    EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+    EXPECT_EQ(node.tailer->stateSnapshot().findActivePart(makeUUID("gated-lost")), nullptr);
+}
+
 /// Keeper stays unreachable after the session is lost, so that asking for a new session does not return: queries are refused
 /// and cancelled all the same (design section 5.9). GC does not wait for this node any more.
 TEST(ReaderRegistry, SessionLossWhileKeeperIsUnreachable)

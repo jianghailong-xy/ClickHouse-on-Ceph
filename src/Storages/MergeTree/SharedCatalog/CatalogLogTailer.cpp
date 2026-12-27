@@ -936,6 +936,12 @@ CatalogState CatalogLogTailer::stateSnapshot() const
     return state;
 }
 
+std::pair<CatalogState, std::optional<CatalogLogEntryIdentity>> CatalogLogTailer::stateSnapshotAndLastAppliedEntry() const
+{
+    std::lock_guard lock(state_mutex);
+    return {state, last_applied_entry};
+}
+
 std::optional<CatalogLogEntryIdentity> CatalogLogTailer::lastAppliedEntry() const
 {
     std::lock_guard lock(state_mutex);

@@ -182,6 +182,9 @@ public:
     VectorWithMemoryTracking<CatalogPartRecord> takeRemovedParts(const UUID & commit_id);
 
     CatalogState stateSnapshot() const;
+    /// The applied state and the identity of its last log entry, copied under one lock so they cannot come from
+    /// different histories when a restore is detected and a snapshot is reloaded concurrently.
+    std::pair<CatalogState, std::optional<CatalogLogEntryIdentity>> stateSnapshotAndLastAppliedEntry() const;
     /// The pending and the remembered finished mutations, read together, without copying the parts (work item `P2.6`).
     struct Mutations
     {

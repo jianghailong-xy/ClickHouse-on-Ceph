@@ -315,7 +315,7 @@ void StorageSharedCatalogMergeTree::backupPartsOfCatalog(
     if (const auto wait = catalog_tailer.waitForPosition(operation_ref.pinnedPosition(), APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "This node did not apply the catalog of table {} up to the position {} of the backup (wait result {})",
             table_name, operation_ref.pinnedPosition(), static_cast<int>(wait));
-    const CatalogState state = catalog_tailer.stateSnapshot();
+    const auto [state, source_entry] = catalog_tailer.stateSnapshotAndLastAppliedEntry();
     operation_ref.checkSourcePosition(state.position().value());
     if (state.layoutVersion() != layout_version)
         throw Exception(ErrorCodes::CANNOT_BACKUP_TABLE,
@@ -360,7 +360,6 @@ void StorageSharedCatalogMergeTree::backupPartsOfCatalog(
                 "table. Wait until it is done and retry the `BACKUP`", table_name, version);
     }
 
-    const auto source_entry = catalog_tailer.lastAppliedEntry();
     if (!source_entry)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
             "The catalog of table {} has no verified log entry identity; retry the `BACKUP`", table_name);

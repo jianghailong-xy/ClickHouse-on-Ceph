@@ -1328,6 +1328,32 @@ TEST(CatalogState, ConversionWithoutParts)
 
 #endif
 
+TEST(CatalogLogTailer, StateSnapshotAndLastAppliedEntryComeFromOneState)
+{
+    SharedKeeperHarness harness;
+    harness.bootstrapTable();
+    const auto p1 = makePart("atomic-state-1", "1");
+    const auto p2 = makePart("atomic-state-2", "1");
+    const auto [_, end] = harness.commitGroup(
+        makeHeader(CatalogLogGroupType::AddParts, "atomic-state"), VectorWithMemoryTracking<CatalogPartRecord>{p1, p2});
+    auto [zk, control] = harness.newSession();
+    CatalogLogTailer tailer(harness.table_paths, [session = zk]() { return session; });
+    ASSERT_EQ(tailer.pollOnce(), CatalogTailerStatus::Running);
+    ASSERT_EQ(tailer.appliedPosition(), end);
+
+    const size_t requests_before = control->requestCount();
+    const auto [state, entry] = tailer.stateSnapshotAndLastAppliedEntry();
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(state.position(), entry->position);
+    EXPECT_EQ(state.position(), end);
+    EXPECT_EQ(state.activeParts().size(), 2u);
+    EXPECT_EQ(control->requestCount(), requests_before);
+    Coordination::Stat current;
+    harness.writer_zk->get(harness.table_paths.logEntry(end), &current);
+    EXPECT_EQ(entry->czxid, current.czxid);
+    EXPECT_EQ(entry->ctime, current.ctime);
+}
+
 TEST(CatalogLogTailer, RegisteredCommitCapturesAddedPartsBeforeLaterRemoval)
 {
     SharedKeeperHarness harness;

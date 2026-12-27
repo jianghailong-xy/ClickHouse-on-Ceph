@@ -1276,7 +1276,7 @@ Garbage collection, operations, and readers:
 | `M-OP-ABANDON-OWN` | `abandon`, `OwnerSelfCleanup::cleanupOperation` | `OpAbandonOwn`, `RestoreEnd`; backup | `op_drop`, `op_layout` |
 | `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | `convertToBackup`, `activateBackup` | `OpConvert`, `OpActivate`, `OpSourceGuard`; backup | `backup`, `bk_create` |
 | `M-BACKUP-DELETE`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH` | `CatalogBackupDeletion` (`CatalogBackup.cpp`) | `BkDelete`, `GCBackupDelete`, `BkRelease`; backup | `backup`, `bk_delete` |
-| `M-READER-REGISTER` | `ReaderRegistration::tryRegisterOnce` | `RdRegister`, `RdDeliver` | `reader`, `reader_loss`, `readers2` |
+| `M-READER-REGISTER` | `ReaderRegistration::tryRegisterOnce` (including its own-session identity comparison after `sync`) | `RdRegister`, `RdDeliver`, `RdCurrent`, `RdLogCheck` | `reader`, `reader_loss`, `readers2`, `restore_live_reader` |
 | `M-READER-UPDATE` | `ReaderRegistry::flush`, `flushUrgent` | `RdUpdate` | `reader` |
 | `M-READER-UNREGISTER` | `ReaderRegistration::unregister` | `RdUnregister` | `reader` |
 
