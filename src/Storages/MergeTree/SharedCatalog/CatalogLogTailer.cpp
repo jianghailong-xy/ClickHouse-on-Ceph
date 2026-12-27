@@ -267,6 +267,12 @@ std::optional<bool> CatalogLogTailer::readAhead(
             .position = applied_entry->position, .czxid = response.stat.czxid, .ctime = response.stat.ctime};
         if (response.error == Coordination::Error::ZNONODE || current != *applied_entry)
         {
+            if (response.error == Coordination::Error::ZNONODE)
+            {
+                const auto lifecycle = checkSnapshotAndLifecycle(zk, next_seq, /*arm_watches=*/false);
+                if (lifecycle != CatalogTailerStatus::Running)
+                    return std::nullopt;
+            }
             LOG_WARNING(log,
                 "The catalog log entry at position {} of `{}` is not the last entry this node applied: Keeper was restored "
                 "from an older state; the applied state is not served and must be replaced from the published snapshot",
@@ -458,7 +464,7 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 
             const auto read_result = readAhead(*zk, next_seq, incomplete_group ? incomplete_group->missing_entries : 0, entries);
             if (!read_result)
-                return CatalogTailerStatus::LogLost;
+                return status();
             const bool found_gap = *read_result;
 
             if (entries.size() > 1)

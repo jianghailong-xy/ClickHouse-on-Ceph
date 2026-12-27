@@ -262,7 +262,7 @@ private:
     CatalogTailerStatus stepImpl(bool arm_watches);
     /// Reads the log entries that follow `entries`, the first of which is `next_seq`, with one request. The request also
     /// checks the identity of the last applied entry when it is known. Adds the entries before the first missing one;
-    /// returns whether one was missing, or nullopt if the applied state belongs to a lost log.
+    /// returns whether one was missing, or nullopt if the identity/lifecycle checks stopped the tailer.
     std::optional<bool> readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries);
     /// Applies the complete groups at the front of `entries`, removes them, and moves `next_seq` behind them. Returns the group that
     /// is left, if any.

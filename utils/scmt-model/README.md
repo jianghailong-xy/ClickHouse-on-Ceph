@@ -1242,7 +1242,7 @@ applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reiss
 | `M-INTENT` | `Blobset::create` | `StartBlob`, `LostIntent` (`Intent`) | all; `gc_intent` |
 | `M-ABANDON-OWN` | `InsertCommit::abandonOwn`, `releaseMergeClaim` (`MergeAssignment.cpp`), `OwnerSelfCleanup::cleanupAttempt` | the abandonment by a client (`AbandonOps`), `SelfClean` | `ingest`, `assign_empty`, `gc_intent` |
 | `M-RESTORE-ATTACH`, `M-ATTACH-COPY` | `AttachCommit` | `OpRestore`, `OpCopyCommit`; backup | `backup`, `op_copy`, `op_copy_replace`, `bk_restore` |
-| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OperationCommit` | `OpIntent`, `OpCommit` | `op_attach`, `op_attach_blobset`, `op_replace`, `op_fence`, `op_layout`, `op_cross` |
+| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `OperationCommit` | `OpIntent`, `OpCommit`, `OpSourceGuard` | `op_attach`, `op_attach_blobset`, `op_replace`, `op_fence`, `op_layout`, `op_cross`, `restore_live_op` |
 
 Garbage collection, operations, and readers:
 
@@ -1263,13 +1263,13 @@ Garbage collection, operations, and readers:
 | `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncPass`, `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2`, `restore_b_trunc` |
 | `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
 | `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
-| `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`; backup | `op_*`, `purge_shared` |
+| `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`, `OpCurrent`; backup | `op_*`, `purge_shared`, `restore_live_op` |
 | `M-OP-START` | `doStart` | `OpCopyStart`, `OpRestoreStart`; backup | `op_copy`, `backup` |
-| `M-OP-REF` | `reference` | `OpRefBatch`; backup | `op_*` |
+| `M-OP-REF` | `reference` | `OpRefBatch`, `OpSourceGuard`; backup | `op_*`, `restore_live_op` |
 | `M-OP-RELEASE`, `M-OP-FINISH` | `releaseBatch`, `finish` | `OpRelease`, `OpBkFinish`, `OpCopyFinish`, `RestoreEnd`; backup | `op_*`, `backup` |
 | `M-OP-DONE` | `markDone` | `OpDone` | `op_copy` |
 | `M-OP-ABANDON-OWN` | `abandon`, `OwnerSelfCleanup::cleanupOperation` | `OpAbandonOwn`, `RestoreEnd`; backup | `op_drop`, `op_layout` |
-| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | `convertToBackup`, `activateBackup` | `OpConvert`, `OpActivate`; backup | `backup`, `bk_create` |
+| `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE` | `convertToBackup`, `activateBackup` | `OpConvert`, `OpActivate`, `OpSourceGuard`; backup | `backup`, `bk_create` |
 | `M-BACKUP-DELETE`, `M-BACKUP-RELEASE`, `M-BACKUP-FINISH` | `CatalogBackupDeletion` (`CatalogBackup.cpp`) | `BkDelete`, `GCBackupDelete`, `BkRelease`; backup | `backup`, `bk_delete` |
 | `M-READER-REGISTER` | `ReaderRegistration::tryRegisterOnce` | `RdRegister`, `RdDeliver` | `reader`, `reader_loss`, `readers2` |
 | `M-READER-UPDATE` | `ReaderRegistry::flush`, `flushUrgent` | `RdUpdate` | `reader` |
