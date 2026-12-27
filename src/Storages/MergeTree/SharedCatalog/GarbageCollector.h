@@ -76,7 +76,7 @@ struct GarbageCollectorRoundStats
     UInt64 tables_unchanged = 0;
     UInt64 horizons_advanced = 0;
     UInt64 parts_collected = 0;
-    /// A table pass reached `max_parts_per_table` with more candidates left. The next background round starts immediately.
+    /// A table pass reached `max_parts_per_table` with more candidates left. The next background round starts immediately after progress.
     bool backlog = false;
     UInt64 blobsets_deleted = 0;
     UInt64 blobsets_still_referenced = 0;
@@ -100,6 +100,8 @@ struct GarbageCollectorRoundStats
     UInt64 tables_purged = 0;
     OrphanScannerStats orphans;
     UInt64 errors = 0;
+
+    bool shouldRunNextRoundImmediately() const { return backlog && parts_collected > 0 && !latched; }
 
     String toString() const;
 };

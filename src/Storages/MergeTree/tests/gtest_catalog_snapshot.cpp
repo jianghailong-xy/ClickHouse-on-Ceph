@@ -894,6 +894,42 @@ TYPED_TEST(CatalogSnapshotGc, LimitsPartsPerTableRound)
     EXPECT_EQ(env.gcRound().parts_collected, 0u);
 }
 
+/// A capped pass whose candidates all fail waits for the normal interval instead of spinning on the same storage failure.
+TYPED_TEST(CatalogSnapshotGc, BacklogWithoutProgressWaitsForInterval)
+{
+    SnapshotEnv env;
+    auto settings = env.gc->getSettings();
+    settings.max_parts_per_table = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (const auto * seed : {"failing-first", "failing-second", "failing-third"})
+        parts.push_back(env.add(seed));
+    UInt64 tip = 0;
+    for (const auto & part : parts)
+    {
+        tip = env.dropPart(part);
+        env.meta_store->mapAppend("journals/" + toString(part.manifest_blobset), {{"another-blobset/object", env.root}});
+    }
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 1u);
+        EXPECT_EQ(stats.parts_collected, 0u);
+        EXPECT_TRUE(stats.backlog);
+        EXPECT_FALSE(stats.shouldRunNextRoundImmediately());
+    }
+
+    auto progress = env.gcRound();
+    EXPECT_FALSE(progress.shouldRunNextRoundImmediately());
+    progress.backlog = true;
+    progress.parts_collected = 1;
+    EXPECT_TRUE(progress.shouldRunNextRoundImmediately());
+}
+
 /// K9: every worker synchronizes the session from which it reads, including when several items share a fenced write.
 TYPED_TEST(CatalogSnapshotGc, SynchronizesEveryWorkerSession)
 {

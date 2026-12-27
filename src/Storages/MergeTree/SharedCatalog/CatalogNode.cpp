@@ -432,7 +432,7 @@ void CatalogNode::runBackgroundGarbageCollection()
         if (!zombie.load())
         {
             auto stats = garbage_collector->runRound(/*skip_unchanged_tables=*/ true);
-            backlog = stats.backlog && !stats.latched;
+            backlog = stats.shouldRunNextRoundImmediately();
             recordGcRound(stats);
         }
     }
@@ -444,7 +444,7 @@ void CatalogNode::runBackgroundGarbageCollection()
         else
             tryLogCurrentException(log, "GC round failed");
     }
-    /// Every table had its turn above. Continue a bounded pass immediately instead of sleeping while its backlog grows.
+    /// Continue a bounded pass immediately after progress; a pass that only failed waits for the normal interval.
     if (backlog)
         gc_task->schedule();
     else
