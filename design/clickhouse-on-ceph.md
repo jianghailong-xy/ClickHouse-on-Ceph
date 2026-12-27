@@ -1932,6 +1932,9 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Parts without rows** are removed by a new assignment, `DROP_EMPTY_PARTS`, after `empty_parts_lifetime`; whole-part TTL drops are the assignment
   `DROP_EXPIRED_PARTS`. Both remove parts through `M-PART-DROP` with its unchanged checks. The assignment format is version 3.
 - **`system.mutations`**: `affected_rows`, `finished_mutations_to_keep`, and no history from before a `TRUNCATE`.
+- **GC and a disk that cannot be written** (section 5.6; protocol section 8.5): one table on a read-only disk ended every GC round of the
+  deployment at the step that records the generation of the round, so nothing was collected anywhere. `CREATE TABLE` on a read-only disk
+  is refused now, and a meta store that cannot be written is skipped with its tables and blobsets, as one that cannot be read.
 - **The number of existing rows** of a part with a lightweight delete is in its catalog record, for `exclude_deleted_rows_for_part_size_in_merge`.
 - **Inserts** upload up to `max_insert_delayed_streams_for_parallel_write` parts at the same time. `RadosObjectStorage` does not
   support parallel writes, so its parts are still finished one after another.

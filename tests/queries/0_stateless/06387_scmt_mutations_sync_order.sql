@@ -17,7 +17,7 @@ SELECT 'the earlier mutation is pending';
 SYSTEM STOP MERGES scmt_sync_order;
 ALTER TABLE scmt_sync_order DELETE IN PARTITION '1' WHERE 1 SETTINGS mutations_sync = 0;
 ALTER TABLE scmt_sync_order DELETE WHERE p = 77 SETTINGS mutations_sync = 2, max_execution_time = 1; -- { serverError TIMEOUT_EXCEEDED }
-SELECT command, is_done FROM system.mutations WHERE database = currentDatabase() AND table = 'scmt_sync_order' ORDER BY mutation_id;
+SELECT command, is_done FROM system.mutations WHERE database = currentDatabase() AND table = 'scmt_sync_order' ORDER BY command DESC;
 
 SELECT 'both are done';
 SYSTEM START MERGES scmt_sync_order;

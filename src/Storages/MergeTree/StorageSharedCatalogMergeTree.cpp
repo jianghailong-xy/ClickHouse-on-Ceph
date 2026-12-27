@@ -300,6 +300,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
             getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
+    /// Such a table could store nothing, neither parts nor the state of GC, and nothing of it could be removed. A table that exists
+    /// is loaded: another node may write to its disk.
+    if (mode == LoadingStrictnessLevel::CREATE && disk->isReadOnly())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} needs a writable disk, the disk `{}` of table {} is read-only",
+            getName(), disk->getName(), getStorageID().getNameForLogs());
     disk_name = disk->getName();
     auto disk_storage = disk->getObjectStorage();
     object_storage = std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(disk_storage);

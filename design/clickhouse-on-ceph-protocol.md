@@ -1067,7 +1067,8 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
 2. If a check fails: `M-GC-LATCH` with the reason; no deletion until an operator decides. The round also ends if `M-GC-LATCH`
    itself fails: a round that went on would raise `R/gc_generation` and hide the finding from the next one.
 3. `M-GC-GENERATION`, then `raiseMonotonic(gc_state, g + 1)` in the meta store. If the meta store already holds a
-   higher value: `M-GC-LATCH`.
+   higher value: `M-GC-LATCH`. A meta store that cannot be written is treated as one that could not be checked in step 1: the
+   round does nothing with its tables and blobsets, and goes on with the others.
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
 5. The writes of sections 8.6–8.9, 9.6, 9.7 (for abandoned backups), 10.1, 10.2, 10.5, 11.4, 11.6 (including
    `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`.
