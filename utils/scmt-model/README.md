@@ -154,20 +154,25 @@ every part-2 invariant checked as well).
 | `opZombie` | GC declares the owner of any operation or restore dead at any time (`M-GC-OP-ABANDON`) while it goes on (adversary 8) |
 | `restore`, `bkdel` | the restore of a finished backup (`M-OP-START`, `M-RESTORE-ATTACH`); `M-BACKUP-DELETE` by the backup's owner at any time |
 
+| `hzSteps` | the list of readers and operations is a step of its own after `M-GC-PASS`, so a restore, a registration or a pin can come between the two; at most two `M-GC-PASS` per round |
+| `gcMem` | GC collects by the removals it applied itself, over several rounds, instead of those in the current log |
+
 `Lim` bounds the registrations per reader (`reg`), session losses per reader (`ses`), queries per reader (`q`), and
 orphan scans (`scan`).
 
 | Write | Specification | Modelled as |
 |-------|---------------|-------------|
-| `M-GC-COLLECT-PART` | 8.6 | a removed part with `r ≤ H` (and `r` at most GC's applied position): the record `v0` if it still exists (covered parts), the references that exist |
+| `M-GC-COLLECT-PART` | 8.6 | a removed part with `r ≤ H` (and `r` at most GC's applied position): the record `v0` if it still exists (covered parts), the references that exist; with `PASS-CHECK` |
 | `M-GC-DELETE` | 8.7 | for any blobset of a collected part or a released record: `set v1 deleting`, plain `remove` of `refs`; `ZNOTEMPTY` changes nothing |
 | `M-GC-REMOVE-BLOBSET` | 8.7, 8.8 | after the objects are deleted and the tombstone is in the meta store: `remove v2` (deleting) or `v1` and the attempt entry (abandoned) |
 | `M-GC-ABANDON` | 8.8 | for any blobset at any time: `set v0 abandoned`, `remove refs`; a failure of operation 1 is the owner's commit or abandonment in between, any other failure a violation |
 | `M-GC-ORPHAN-RECHECK` | 8.9 | list (blobset nodes and zombie objects), `sync`, find the ones without a node: latch GC if one of them has no tombstone, record the candidates otherwise; then `check-absent` per candidate and delete |
 | `M-GC-RELEASED` | 8.7, 8.10 | once each listed blobset is still referenced or gone |
-| `M-HORIZON-ADVANCE` | 10.5 | two steps: read `gc_horizon` (`H`, `u`), list readers and pinning operations, `M` = the minimum of their pins and GC's applied position (`M < H` is a violation); later `set gc_horizon v<u> {M}` |
+| the start of a pass over a table | 8.5 | read the version `x` of `T/readers`, then `gc_horizon` (`GCPassStart`) |
+| `M-GC-PASS` | 8.5 | `PASS-MOVE` with `check gc_horizon v<u>` or `check snapshot v<w>`, before the list; with `gcMem`, GC then compares the log up to its applied position with the one it applied |
+| `M-HORIZON-ADVANCE` | 10.5 | two steps: `M-GC-PASS`, list readers and pinning operations, `M` = the minimum of their pins and GC's applied position (`M < H` is a violation); later `PASS-MOVE`, `set gc_horizon v<u> {M}` |
 | `M-SNAPSHOT-PUBLISH` | 10.1 | at the tip, `truncated_below` unchanged; the snapshot objects are always loadable |
-| `M-TRUNCATE`, `M-LOG-DELETE` | 10.2 | two steps: read `snapshot` (`S`, `T`, `w`), list, `T'` = min(`S`, readers' applied positions, pins of pinning operations); later `set snapshot v<w> {S, T'}`; then the entries below `T'` are deleted |
+| `M-TRUNCATE`, `M-LOG-DELETE` | 10.2 | two steps: read `snapshot` (`S`, `T`, `w`), `M-GC-PASS`, list, `T'` = min(`S`, readers' applied positions, pins of pinning operations); later `PASS-MOVE`, `set snapshot v<w> {S, T'}`; then, with `PASS-CHECK`, the entries below `T'` are deleted |
 | `M-READER-REGISTER` | 10.3 | `create readers/<r>` {pinned `max(A, H)`, applied `A`, session} with the same-value `set`s of `gc_horizon` and `snapshot`; `A` is the node's own applied position if `A + 1 ≥ T`, otherwise the snapshot `S`; the request goes through `net`, so it can be applied late, after its session was closed (K11) |
 | serving gate | 5.8, 10.3 | a registered reader serves only once its applied position is at least its pin |
 | `M-READER-UPDATE` | 10.4 | pinned = the position of the running query, or the applied position if none runs; values only grow |
@@ -478,6 +483,7 @@ are disjoint, no `multi` spans both, and one GC process serves both.
 | `InvAssign` | part 3: an assignment whose merge was committed is gone | 11.5 |
 | `InvAckedKept` | with `rec`: after a Keeper restore, the rows of every acknowledged insert (deduplicated ones included) and update are in a blobset whose objects are not deleted, one that held them at the restore or one of the restored catalog | 8.11, design 5.6 (no acknowledged row is lost) |
 | `InvLostCommitOnlyAfterRestore` | with `rec`: GC finds a commit record on an `abandoned` blobset only after a Keeper restore | 8.11 |
+| `InvT1Log` | the part of `InvT1` without the readers and operations | I-T1 |
 | `InvLogBound` | the bound on the log length never cuts a behaviour (all configurations are explored completely) | |
 
 `InvRows` defines what each row is owed independently of the parts: a mutation applies to the rows active at its
@@ -494,7 +500,11 @@ of registered readers and the sources of operations that are not abandoned stay 
 they compare Keeper with what the processes remember or reported, which a restore invalidates by definition (a commit
 reported as applied is no longer in the log). The deletion invariants then count only the deletions after the restore
 that the lost history had not decided, and `InvRestoreSafe` states what must hold for the data written after the restore
-point. The configurations `restore_b_open*` check `InvAckedKept` instead of `InvRestoreSafe`.
+point. The configurations `restore_b_open*` and `restore_b_stale_horizon` check `InvAckedKept` instead of `InvRestoreSafe`;
+`restore_b_horizon_*` and `restore_b_lost_removal` check neither, because their `DROP PART` removes rows that were acknowledged.
+In `restore_b_trunc` the reader updates its node, and the restore brings back the node with the older position, although GC listed
+the newer one and the reader has it. So it checks the part of `InvT1` about the log (`InvT1Log`), and `InvNoServeTruncated` for the position that
+the reader has.
 
 ### Abstractions
 
@@ -573,8 +583,6 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
 - **Liveness** (`live_stale`, `pass`): the temporal property `LStaleRemoved` (a reader node of a closed session is
   eventually removed) under weak fairness of the server's session expiry (`LSpec`); TLC checks it on the complete
   state graph.
-- **The open item of the Keeper restore** (`restore_b_stale_horizon`; expected `InvNoDeleteReadable`): a round that goes on in the
-  restored Keeper with the horizon that it advanced before; the violation documents the item below.
 - **Regression scenarios of review round 1** (`f1`, `f2`, `f3`; specification section 15): the pre-fix form of the
   write, as in draft 1 (commit `109ca71e43e`), must be rejected. F1: `M-MUTATION` with the metadata check before its
   guard, and draft 1's reading of a failed re-issue, commits a mutation twice (`InvExactlyOnce`). F2: a deduplicated
@@ -610,7 +618,10 @@ Generated by `gen_configs.py`; `configs.tsv` lists them with their expected resu
   `restore_b_idle`), and a tombstone written after the removal of the node (`InvLostOnlyAfterRestore` on `gc_zombie`);
   the commit records (`InvAckedKept`): GC does not look for the record, the writer does not read the blobset again after it, or takes
   a missing blobset for one that was merged (all on `restore_b_open`), a deduplicated insert does not write the record of the first
-  one (`restore_b_open_dedup`), a round collects the sources of a merge that committed after it began (`restore_b_open_merge`); `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
+  one (`restore_b_open_dedup`), a round collects the sources of a merge that committed after it began (`restore_b_open_merge`);
+  `M-GC-COLLECT-PART` without `PASS-CHECK`, or with a check of the version of `gc_horizon` instead (`InvNoDeleteReadable`); `M-HORIZON-ADVANCE` with only `PASS-CHECK`;
+  no `M-GC-PASS` before the list, for the horizon and for the truncation (`InvNoServeTruncated`); `M-TRUNCATE` with only `PASS-CHECK`, and `M-LOG-DELETE` without it (`InvT1Log`);
+  GC that does not read the last log entry it applied after `M-GC-PASS` (`InvR1R2`); `SCHED-FENCE` by process or absent (`InvLeaderTerms` on `sched_drop`);
   `M-MERGE` of a worker keeping its assignment (`InvAssign`); `M-NODE-REMOVE` removing the attempt entries with their
   container (`InvBlobsets`); `M-TABLE-PURGE`'s point of no return with any version, `M-TABLE-DROP` ignoring the entry
   that set the state, `M-TABLE-CREATE` with create-if-absent (`InvLifecycle`); the final-owner drop without the
@@ -1037,10 +1048,18 @@ backup and one restore at any points):
     a restore, and then its sources must still have their objects (`restore_b_open_merge`, `mut_collect_same_round`).
 - A commit that was never acknowledged is not kept. `restore_b_zombie`, with dead owners and zombie writers, keeps those too, with
   every restore point at which no such blobset was `writing` (`kNoOpen`).
-- Open item (`restore_b_stale_horizon`): a round that goes on in the restored Keeper keeps the horizon that it advanced before the
-  restore in memory, which can be above the restored `gc_horizon`. It then deletes the sources of a merge that a reader, pinned below
-  the merge, may still read. No row is lost: the merged part has them, and the reader gets the retryable exception of a missing blob.
-  `restore_b_open_merge` therefore does not check `InvNoDeleteReadable`.
+- A round that goes on in the restored Keeper remembers the horizon that it advanced, the readers that it listed, the
+  `truncated_below` that it wrote, and the removals that it applied. `GC-FENCE` holds, because the generation is the same. The pass over the table
+  (specification 8.5) stops it: GC raises the version of `T/readers` before each list and with each advance, and checks it in every other write
+  (`restore_b_stale_horizon`, `restore_b_horizon_reader`, `restore_b_horizon_op`, `restore_b_trunc`). The version of `gc_horizon` itself is not enough: a
+  registration or a pin in the restored Keeper brings it back to the one that GC knows (`mut_collect_checks_horizon`).
+- GC keeps its applied state from round to round. If new commits make the restored log as long as the one GC applied, the regression checks find nothing, and GC
+  could collect a part whose removal the restore undid: its rows would be lost. So GC reads the last entry that it applied after `M-GC-PASS`
+  (`restore_b_lost_removal`, `mut_pass_no_log_check`). The model compares the whole log up to that entry; the code compares the `czxid` and the `ctime`
+  of the entry, which tell its history.
+- What the restore does to the other processes is a simplification: a reader goes on only if its node is in the restored Keeper and its position is in the
+  restored log, and starts again otherwise; an operation that has pinned and is not done stops. A node that keeps serving a state from the
+  lost history is not modelled.
 - With the runbook rule (`P6.3`: stop GC, create `R/gc/latch` in the restored Keeper before GC starts again;
   `restore_latched`), every GC write fails `GC-FENCE`, also when the restore point lies inside a round
   (`w_backup_in_round_latched`), and nothing written after the restore point is deleted. `mut_fence_ignores_latch`
@@ -1215,9 +1234,10 @@ Garbage collection, operations, and readers:
 | `M-GC-ABANDON` | `collectAttempt` | `GCAbandon` | `gc_zombie`, `gc_intent` |
 | `M-GC-RELEASED` | `collectReleased` | `GCReleased`; backup | `op_attach`, `backup` |
 | `M-GC-OP-ABANDON`, `M-GC-OP-CLEANUP` | `collectOperation`, `cleanupOperation` | `GCOpAbandon`, `GCOpCleanup`; backup | `op_attach`, `backup`, `bk_delete` |
-| `M-HORIZON-ADVANCE` | `advanceGcHorizon` (`ReaderRegistration.cpp`) | `GCHzList`, `GCHzWrite` | `reader`, `trunc` |
+| `M-GC-PASS` | `GcTablePass::begin` (`ReaderRegistration.cpp`), from `advanceGcHorizon` and `truncateCatalogLog`; the start of the pass: `collectTable` | `GCHzPass`, `GCTruncPass`; `GCPassStart` | `reader`, `trunc`, `restore_b_horizon_*`, `restore_b_trunc` |
+| `M-HORIZON-ADVANCE` | `advanceGcHorizon` (`ReaderRegistration.cpp`) | `GCHzPass`, `GCHzList`, `GCHzWrite` | `reader`, `trunc`, `restore_b_horizon_*` |
 | `M-SNAPSHOT-PUBLISH` | `GarbageCollector::publishSnapshot` | `GCSnapshot`; `PurgeLog` for a purged table | `trunc`, `op_trunc`, `reader`; `lifecycle` |
-| `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2` |
+| `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncPass`, `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2`, `restore_b_trunc` |
 | `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
 | `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
 | `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`; backup | `op_*`, `purge_shared` |
@@ -1323,7 +1343,7 @@ added). Each is modelled, in the configurations named:
 | 2 | stale Keeper reads on followers | reads of the log without `sync` are a lagging applied state; the reads that the specification makes after `sync` are exact (K9) | every configuration |
 | 3 | a zombie writer that continues after abandonment | `zombie` | `gc_zombie`, `gc_intent`, `node`, `op_copy`, `assign`, `assign_drop`, `assign_empty` |
 | 4 | a Keeper session loss during a `multi` whose outcome is unknown | `ConnLoss` and the late application of lost requests (K12); part 3 also loses candidate creates, heartbeats, and claims | every configuration with lost responses |
-| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch`, `rec` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_b_zombie`, `restore_b_open` and the other `restore_b_open_*` (`rec`), `restore_b_stale_horizon` (open item), `restore_quiet`, `restore_latched`, and `restore_a_zombie`, `restore_quiet_zombie`, `restore_latched_zombie` |
+| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch`, `rec` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_b_zombie`, `restore_b_open` and the other `restore_b_open_*` (`rec`), `restore_b_stale_horizon`, `restore_b_horizon_reader`, `restore_b_horizon_op`, `restore_b_trunc`, `restore_b_lost_removal`, `restore_quiet`, `restore_latched`, and `restore_a_zombie`, `restore_quiet_zombie`, `restore_latched_zombie` |
 | 6 | a node restart during an attempt | `node` (`Lim.rst`) | `node` |
 | 7 | a GC round that listed `readers/*` before a reader registered | `M-HORIZON-ADVANCE` and `M-TRUNCATE` list and write in different steps | `reader`, `reader_loss`, `trunc`, `readers2`, `live_stale` |
 | 8 | a zombie owner of a multi-step operation | `opZombie` | `op_attach`, `backup`, `op_cross`, `op_copy` |
@@ -1356,7 +1376,7 @@ reduction removes a check, only a request, a process, or a round: the merge and 
 and two rounds of one GC process (without a failover) are in the restore configurations. `restore_b_open_orphan` and
 `restore_b_open_merge` have one round, because with two they passed 21 and 17 million distinct states with a growing queue; what
 they add needs only the round that was in progress at the restore, and `restore_b_open`, `restore_b_open_dedup` and
-`restore_b_open_update` have two.
+`restore_b_open_update` have two. The configurations with `hzSteps` have one round too; `restore_b_lost_removal` has two, with the restore between them (`kIdle`).
 
 The configurations of `P2.9` have two assignments (three in `patch_sides`, one in `assign_empty` and `assign_local`) and at
 most two updates, and those with `plan` have no lost responses of clients: a late `M-ASSIGN` is a slow planner, and the
@@ -1369,7 +1389,7 @@ are two configurations because one with both passed 2 million distinct states wi
 |------|-------|
 | whether operation pins must hold back log truncation | answered by `P0.3`: no (see above) |
 | a Keeper restore inside a GC round | answered by `P0.4`; safe without the runbook rule since `P1.16` (tombstones) and its follow-up (commit records) for every acknowledged commit (see above) |
-| a GC round that goes on in a restored Keeper with its old horizon | open: `restore_b_stale_horizon`; a reader can get a retryable exception, no row is lost (see above) |
+| a GC round that goes on in a restored Keeper with its old horizon | closed on 2026-12-27 by the pass over a table (see above); `restore_b_stale_horizon` and the four configurations named there pass |
 | the data versions of merges that apply patch parts, the version check of `M-ASSIGN`, and planning at the tip after the listing | answered by `P2.9`: all of them are needed (see "Planning in steps") |
 | the `int32` `cversion` wrap | `P0.6`; the model does not read `cversion`, as the protocol does not (K-list of section 2) |
 | `TRY_REMOVE` behaviour | `P0.6` confirmed K8; `KeeperMulti.tla` implements it, and the mutant `mut_gc_delete_try_remove` shows why `M-GC-DELETE` must not use it |

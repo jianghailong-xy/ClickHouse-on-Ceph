@@ -651,11 +651,11 @@ BootOps(c) ==
 TableCreateOps(T, c) ==
     LET cr == IF "TABLE_CREATE_IF_ABSENT" \in Bugs THEN "cine" ELSE "create"
     IN << Op(cr, <<"T", T>>, 0, [by |-> c], "guard") >>
-       \o [i \in 1..11 |-> Op(cr, << <<"meta", T>>, <<"lay", T>>, <<"mf", T>>, <<"tf", T>>, <<"logn", T>>,
+       \o [i \in 1..12 |-> Op(cr, << <<"meta", T>>, <<"lay", T>>, <<"mf", T>>, <<"tf", T>>, <<"logn", T>>,
                                      <<"snap", T>>, <<"gch", T>>, <<"aq", T>>, <<"bmap", T>>,
-                                     <<"lead", SR(T)>>, <<"attachments", T>> >>[i], 0,
+                                     <<"lead", SR(T)>>, <<"attachments", T>>, <<"rdrs", T>> >>[i], 0,
                               << "", "", "", "", "", [S |-> 0, T |-> 0], [pos |-> 0], [ctr |-> 0],
-                                 [e |-> 1, hist |-> {}], [ctr |-> 0], "" >>[i], "create")]
+                                 [e |-> 1, hist |-> {}], [ctr |-> 0], "", "" >>[i], "create")]
        \o Group(T, [HD EXCEPT !.type = "CREATE_TABLE", !.cid = c], <<>>)
 
 -----------------------------------------------------------------------------
@@ -1487,7 +1487,10 @@ RecConfirm(c) ==
 (*   pos    pos[t]: GC's applied position of table t (it applies the log   *)
 (*          to its tip when it lists for M-HORIZON-ADVANCE and when it     *)
 (*          publishes a snapshot)                                          *)
-(*   H      H[t]: the horizon GC acts on: the last value it set            *)
+(*   H      H[t]: the horizon GC acts on: the last value it set or read    *)
+(*   x      x[t]: the pass over table t: the version of T/readers that GC  *)
+(*          read or wrote (8.5), NoPass before it read it in this round    *)
+(*   hu     hu[t]: mutant COLLECT_CHECKS_HORIZON: gc_horizon's version     *)
 (*   hz     hz[t]: M-HORIZON-ADVANCE in progress: [ph, H, u, M]            *)
 (*   tr     tr[t]: M-TRUNCATE in progress: [ph, w, S, T]                   *)
 (*   col    parts collected (M-GC-COLLECT-PART)                            *)
@@ -1513,13 +1516,25 @@ RecConfirm(c) ==
 GCOn == "gc" \in On
 Elect == "elect" \in On      \* part 3: GC leader elections (GC-FENCE with the candidate)
 Rounds == "rounds" \in On    \* part 3: GC rounds with M-GC-GENERATION and the regression checks
+NoPass == -1
 HZ0 == [ph |-> "idle", H |-> 0, u |-> 0, M |-> 0]
 TR0 == [ph |-> "idle", w |-> 0, S |-> 0, T |-> 0]
+\* With "gcMem": what GC's own applier of a table holds, across its rounds: the
+\* log that it applied and the parts removed in it.  Otherwise the model
+\* takes both from the current log.
+AP0 == [log |-> <<>>, rem |-> EmptyFcn]
+\* Bound: M-GC-PASS per round with "hzSteps", where a round can list again
+\* without writing anything else.
+MaxPasses == 2
+GcMem == "gcMem" \in On
 OR0(n) == [ph |-> "idle", L |-> {}, C |-> {}, n |-> n]
-GC0 == [pos |-> [t \in Tables |-> 0], H |-> [t \in Tables |-> 0], hz |-> [t \in Tables |-> HZ0],
+GC0 == [pos |-> [t \in Tables |-> 0], H |-> [t \in Tables |-> 0], x |-> [t \in Tables |-> IF Rounds THEN NoPass ELSE 0],
+        hu |-> [t \in Tables |-> 0],
+        hz |-> [t \in Tables |-> HZ0],
         tr |-> [t \in Tables |-> TR0], col |-> {}, orph |-> OR0(0), viol |-> {}, fl |-> {},
         wg |-> 0, rd |-> "idle", nr |-> 0, pg |-> [t \in Tables |-> -1], pl |-> [t \in Tables |-> <<>>],
-        bp |-> [t \in Tables |-> 0], ck |-> {}]
+        bp |-> [t \in Tables |-> 0], ck |-> {}, np |-> 0,
+        ap |-> [t \in Tables |-> AP0], vf |-> [t \in Tables |-> FALSE]]
 GCRun(g) == GCOn /\ gc[g].viol = {} /\ (Elect => sc[g].ld) /\ (Rounds => gc[g].rd = "round")
 Viol(g, why) == [gc EXCEPT ![g].viol = @ \cup {why}]
 LR == log[RT]       \* the log passed to multis that append to no log (it only stamps czxid)
@@ -1541,10 +1556,19 @@ GCFence(g) ==
     (IF Elect THEN CandCheck(g, "gcfence") ELSE <<>>)
     \o (IF "GC_FENCE_NO_GENERATION" \in Bugs THEN <<>> ELSE << Op("check", <<"gen">>, gc[g].wg, "", "gcfence") >>)
     \o (IF "FENCE_IGNORES_LATCH" \in Bugs THEN <<>> ELSE << Op("chkabs", <<"latch">>, -1, "", "gcfence") >>)
+\* PASS-CHECK(T) and PASS-MOVE(T) (3.4): the data version of T/readers, which
+\* only GC moves.  A round reads it before anything else of the table; each
+\* write that acts on what the round remembers of the table checks it, and
+\* M-GC-PASS, M-HORIZON-ADVANCE and M-TRUNCATE move it.  So after a restore of
+\* Keeper to a point before the last move, every such write fails, like a
+\* failed GC-FENCE, and the round ends.
+PassCheck(g, t) == << Op("check", <<"rdrs", t>>, gc[g].x[t], "", "gcfence") >>
+PassMove(g, t) == << OpKeep("set", <<"rdrs", t>>, gc[g].x[t], "gcfence") >>
 FenceFail(res) == ~res.ok /\ res.lb = "gcfence"
 \* A failed GC-FENCE ends the round: the process lost its leadership, a newer
 \* round bumped the generation, the latch is set, or Keeper was restored.
-Fenced(g) == [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
+Fenced(g) == [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.x = [t \in Tables |-> NoPass], !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
+                                         !.np = 0, !.vf = [t \in Tables |-> FALSE],
                                          !.orph = OR0(@.n), !.ck = {}, !.fl = @ \cup {"fenced"}]]
 \* A successful fenced write records the leader term it ran in (InvLeaderTerms).
 TermGC(g) == IF Elect THEN [Term(hv, "gc", sc[g].k) EXCEPT !.gcw = @ \cup {g}] ELSE hv
@@ -1555,30 +1579,99 @@ HzPins(z, t) ==
     (IF "HORIZON_IGNORES_READERS" \in Bugs \/ t # RT THEN {} ELSE {z[n].d.pin : n \in ReaderNodes(z)})
     \cup (IF "HORIZON_IGNORES_OPS" \in Bugs THEN {} ELSE {z[n].d.pin : n \in PinOps(z, t)})
 
-\* M-HORIZON-ADVANCE, the reads: gc_horizon (H, version u); GC applies the
-\* log, syncs, lists readers and operations, and computes M, which includes
-\* its own applied position.  M < H is a violation; nothing is written
-\* unless M > H.
-GCHzList(g, t) ==
-    /\ GCRun(g) /\ TblOK(t) /\ gc[g].hz[t].ph = "idle"
-    /\ LET H == zk[<<"gch", t>>].d.pos
-           M == Min(HzPins(zk, t) \cup {Tip(t)})
-       IN IF M < H THEN gc' = [Viol(g, "M < H") EXCEPT ![g].pos[t] = Tip(t)]
-          ELSE /\ M > H
-               /\ gc' = [gc EXCEPT ![g].pos[t] = Tip(t),
-                                   ![g].hz[t] = [ph |-> "listed", H |-> H, u |-> zk[<<"gch", t>>].v, M |-> M]]
+\* The start of a pass over a table (8.5): the version of T/readers and, after
+\* it, gc_horizon.  A round acts on any value that gc_horizon holds (I-H1).
+\* Without "rounds" a pass goes on until a write fails.
+GCPassStart(g, t) ==
+    /\ GCRun(g) /\ TblOK(t) /\ gc[g].x[t] = NoPass
+    /\ gc' = [gc EXCEPT ![g].x[t] = zk[<<"rdrs", t>>].v, ![g].H[t] = zk[<<"gch", t>>].d.pos,
+                        ![g].pos[t] = IF GcMem THEN @ ELSE Max({@, zk[<<"gch", t>>].d.pos}),
+                        ![g].hu[t] = IF "COLLECT_CHECKS_HORIZON" \in Bugs THEN zk[<<"gch", t>>].v ELSE @]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
-\* M-HORIZON-ADVANCE, the write: GC-FENCE, set gc_horizon v<u> {M}.  Only
+\* GC applies the log up to its tip on top of what it applied before ("gcMem";
+\* otherwise a part of M-GC-PASS).
+GCApply(g, t) ==
+    /\ GcMem /\ GCRun(g) /\ TblOK(t) /\ gc[g].x[t] # NoPass /\ ~gc[g].vf[t] /\ gc[g].hz[t].ph = "idle"
+    /\ LET n   == Len(gc[g].ap[t].log)
+           new == {u \in DOMAIN st[t].rem : st[t].rem[u].r >= n}
+       IN /\ Len(log[t]) > n
+          /\ gc' = [gc EXCEPT ![g].ap[t] = [log |-> @.log \o SubSeq(log[t], n + 1, Len(log[t])),
+                                            rem |-> [u \in new |-> st[t].rem[u]] @@ @.rem],
+                              ![g].pos[t] = Tip(t)]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+\* After M-GC-PASS GC reads the last log entry that it applied, with the
+\* readers: it must be the same node (czxid and ctime, which identify the log
+\* up to it).  Otherwise the log was lost and Keeper's new one has reached
+\* the position: GC stops (M-GC-LATCH) and forgets what it applied.  Mutant
+\* PASS_NO_LOG_CHECK: not read.
+AppliedLost(g, t) ==
+    /\ GcMem /\ "PASS_NO_LOG_CHECK" \notin Bugs
+    /\ LET a == gc[g].ap[t].log IN Len(log[t]) < Len(a) \/ SubSeq(log[t], 1, Len(a)) # a
+Forgot(g, t) == [Fenced(g) EXCEPT ![g].ap[t] = AP0, ![g].pos[t] = 0, ![g].fl = @ \cup {"applost"}]
+GCTip(g, t) == IF GcMem THEN gc[g].pos[t] ELSE Tip(t)
+
+\* M-GC-PASS (10.5), before the readers and the operations are listed:
+\* GC-FENCE, PASS-MOVE, check gc_horizon v<u>.  GC applied the log before.  It
+\* binds u to the pass: after a restore to a point before it the pass is
+\* another one, and after a restore to a later point the version is at least
+\* u, so a registration in the restored Keeper moves it above u.  Without it
+\* (mutant HORIZON_NO_PASS) registrations after the restore can bring the
+\* version back to u.
+\* The list follows in the same step, except with "hzSteps" (a restore, a
+\* registration, or a new pin between the two).
+GCHzPass(g, t) ==
+    /\ GCRun(g) /\ TblOK(t) /\ gc[g].x[t] # NoPass /\ gc[g].hz[t].ph = "idle"
+    /\ "hzSteps" \in On => gc[g].np < MaxPasses
+    /\ LET H   == zk[<<"gch", t>>].d.pos
+           u   == zk[<<"gch", t>>].v
+           A   == GCTip(g, t)
+           M   == Min(HzPins(zk, t) \cup {A})
+           res == Multi(GCFence(g) \o (IF "HORIZON_NO_PASS" \in Bugs THEN PassCheck(g, t) ELSE PassMove(g, t))
+                                   \o << Op("check", <<"gch", t>>, u, "", "horizon") >>, zk, log[t])
+           gc2 == [gc EXCEPT ![g].pos[t] = A, ![g].H[t] = H, ![g].x[t] = res.zk[<<"rdrs", t>>].v,
+                             ![g].np = IF "hzSteps" \in On THEN @ + 1 ELSE @,
+                             ![g].hz[t] = [ph |-> "pass", H |-> H, u |-> u, M |-> 0]]
+           first == GcMem /\ ~gc[g].vf[t]      \* the pass that finds whether GC applied this log
+       IN /\ A > H \/ (first /\ A = H)
+          /\ "hzSteps" \notin On => M # H \/ first
+          /\ IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
+             ELSE /\ zk' = res.zk
+                  /\ hv' = TermGC(g)
+                  /\ gc' = IF "hzSteps" \in On THEN gc2
+                           ELSE IF AppliedLost(g, t) THEN Forgot(g, t)
+                           ELSE IF M < H THEN [gc2 EXCEPT ![g].viol = @ \cup {"M < H"}]
+                           ELSE [gc2 EXCEPT ![g].vf[t] = GcMem,
+                                            ![g].hz[t] = IF M = H THEN HZ0 ELSE [@ EXCEPT !.ph = "listed", !.M = M]]
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
+
+\* M-HORIZON-ADVANCE, the reads ("hzSteps"): GC lists readers and operations,
+\* and computes M, which includes its own applied position.  M < H is a
+\* violation; nothing is written unless M > H.
+GCHzList(g, t) ==
+    /\ GCRun(g) /\ TblOK(t) /\ gc[g].hz[t].ph = "pass"
+    /\ LET H == gc[g].hz[t].H
+           M == Min(HzPins(zk, t) \cup {gc[g].pos[t]})
+       IN gc' = IF AppliedLost(g, t) THEN Forgot(g, t)
+                ELSE IF M < H THEN Viol(g, "M < H")
+                ELSE [gc EXCEPT ![g].vf[t] = GcMem,
+                                ![g].hz[t] = IF M > H THEN [@ EXCEPT !.ph = "listed", !.M = M] ELSE HZ0]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
+\* M-HORIZON-ADVANCE, the write: GC-FENCE, PASS-MOVE (mutant
+\* HORIZON_KEEPS_PASS: only the check), set gc_horizon v<u> {M}.  Only
 \* after it succeeded does GC collect below M.  ZBADVERSION: a registration
 \* or a pin in between; GC lists again.
 GCHzWrite(g, t) ==
     /\ GCRun(g) /\ gc[g].hz[t].ph = "listed"
     /\ LET u   == IF "HORIZON_ANY_VERSION" \in Bugs THEN -1 ELSE gc[g].hz[t].u
-           res == Multi(GCFence(g) \o << Op("set", <<"gch", t>>, u, [pos |-> gc[g].hz[t].M], "horizon") >>, zk, log[t])
+           res == Multi(GCFence(g) \o (IF "HORIZON_KEEPS_PASS" \in Bugs THEN PassCheck(g, t) ELSE PassMove(g, t))
+                                   \o << Op("set", <<"gch", t>>, u, [pos |-> gc[g].hz[t].M], "horizon") >>, zk, log[t])
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
           ELSE /\ zk' = res.zk
                /\ gc' = [gc EXCEPT ![g].hz[t] = HZ0, ![g].H[t] = IF res.ok THEN gc[g].hz[t].M ELSE @,
+                                   ![g].hu[t] = IF "COLLECT_CHECKS_HORIZON" \in Bugs THEN res.zk[<<"gch", t>>].v ELSE @,
+                                   ![g].x[t] = res.zk[<<"rdrs", t>>].v,
                                    ![g].fl = @ \cup (IF res.ok THEN {} ELSE {"hzfail"})]
                /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
@@ -1587,14 +1680,18 @@ GCHzWrite(g, t) ==
 \* knows and is at or before the horizon it acts on (I-H2).  Part 3,
 \* M-TABLE-PURGE step 4: every part of the final state of a table whose log
 \* the purge removed, without the horizon condition.
+\* With "gcMem" the removals are those that GC applied, after the pass found
+\* them to be of this log.
+Removed(g, t) == IF GcMem THEN gc[g].ap[t].rem ELSE st[t].rem
 Collectable(g, t, u) ==
-    /\ u \in DOMAIN st[t].rem /\ u \notin gc[g].col
-    /\ st[t].rem[u].r <= gc[g].pos[t]
-    /\ st[t].rem[u].r <= gc[g].H[t] \/ "COLLECT_IGNORES_HORIZON" \in Bugs
-    \* "rec": only parts removed before the round's M-GC-GENERATION (8.6), so
-    \* that a restore to a point before the removal is before the last bump of
-    \* the generation and the regression check finds it.
-    /\ RecOn /\ "COLLECT_SAME_ROUND" \notin Bugs => st[t].rem[u].r <= gc[g].bp[t]
+    /\ u \in DOMAIN Removed(g, t) /\ u \notin gc[g].col /\ gc[g].x[t] # NoPass /\ (GcMem => gc[g].vf[t])
+    /\ LET r == Removed(g, t)[u].r
+       IN /\ r <= gc[g].pos[t]
+          /\ r <= gc[g].H[t] \/ "COLLECT_IGNORES_HORIZON" \in Bugs
+          \* "rec": only parts removed before the round's M-GC-GENERATION (8.6), so
+          \* that a restore to a point before the removal is before the last bump of
+          \* the generation and the regression check finds it.
+          /\ RecOn /\ "COLLECT_SAME_ROUND" \notin Bugs => r <= gc[g].bp[t]
 PurgeParts(t) == IF Purging(t) /\ ~HasLog(t) THEN DOMAIN st[t].act \cup DOMAIN st[t].det \cup DOMAIN st[t].rem ELSE {}
 \* Step 4 of M-TABLE-PURGE follows step 3: GC listed the operations of the
 \* table (PurgeOpsList) and each of them is abandoned or gone.
@@ -1605,14 +1702,21 @@ RecBssT(t, u) == IF u \in DOMAIN st[t].act THEN st[t].act[u].bss
                  ELSE IF u \in DOMAIN st[t].det THEN st[t].det[u].bss
                  ELSE IF u \in DOMAIN st[t].rem THEN st[t].rem[u].bss ELSE {}
 
-\* M-GC-COLLECT-PART: GC-FENCE, remove the record v0 if it still exists (a
-\* part covered by a range drop; in M-TABLE-PURGE v0 or v1), remove the
-\* references that exist.
+\* M-GC-COLLECT-PART: GC-FENCE, PASS-CHECK (not in M-TABLE-PURGE, which has no
+\* horizon condition), remove the record v0 if it still exists (a part covered
+\* by a range drop; in M-TABLE-PURGE v0 or v1), remove the references that
+\* exist.  Mutant COLLECT_NO_PASS_CHECK: a round that goes on in a restored
+\* Keeper collects by the horizon that it remembers.  Mutant
+\* COLLECT_CHECKS_HORIZON: the version of gc_horizon instead, which
+\* registrations move too.
 GCCollect(g, t, u) ==
     /\ GCRun(g) /\ (Collectable(g, t, u) \/ (u \in PurgeParts(t) /\ u \notin gc[g].col /\ PurgeOpsDone(g, t)))
     /\ LET rec  == <<"part", u>>
            refs == {b \in RecBssT(t, u) : <<"ref", b, u>> \in DOMAIN zk}
            ops  == GCFence(g)
+                   \o (IF u \in PurgeParts(t) \/ "COLLECT_NO_PASS_CHECK" \in Bugs THEN <<>>
+                       ELSE IF "COLLECT_CHECKS_HORIZON" \in Bugs THEN << Op("check", <<"gch", t>>, gc[g].hu[t], "", "gcfence") >>
+                       ELSE PassCheck(g, t))
                    \o (IF rec \in DOMAIN zk THEN << Op("remove", rec, IF Purging(t) THEN zk[rec].v ELSE 0, "", "record") >>
                        ELSE <<>>)
                    \o MapCat(SeqOf(refs), LAMBDA b : << Op("remove", <<"ref", b, u>>, -1, "", "ref") >>)
@@ -1770,15 +1874,16 @@ GCOrphanDelete(g, b) ==
 
 \* M-SNAPSHOT-PUBLISH (10.1): GC applies the log to its tip, writes and
 \* validates the snapshot objects (always loadable in the model), then
-\* GC-FENCE, set snapshot v<w> {position, truncated_below unchanged}.  The
+\* GC-FENCE, PASS-CHECK, set snapshot v<w> {position, truncated_below unchanged}.  The
 \* read of w and the write are one step: a registration in between would
 \* only make the write fail and be retried.  Part 3: the snapshot object
 \* is in the meta store before the set (ms.snap, read by the regression
 \* check of 8.5), even if the set fails.
 GCSnapshot(g, t) ==
-    /\ GCRun(g) /\ "snap" \in On /\ TblOK(t) /\ Tip(t) > zk[<<"snap", t>>].d.S
+    /\ GCRun(g) /\ "snap" \in On /\ TblOK(t) /\ gc[g].x[t] # NoPass /\ Tip(t) > zk[<<"snap", t>>].d.S
     /\ LET sn  == zk[<<"snap", t>>]
-           res == Multi(GCFence(g) \o << Op("set", <<"snap", t>>, sn.v, [S |-> Tip(t), T |-> sn.d.T], "snapshot") >>,
+           res == Multi(GCFence(g) \o PassCheck(g, t)
+                                   \o << Op("set", <<"snap", t>>, sn.v, [S |-> Tip(t), T |-> sn.d.T], "snapshot") >>,
                         zk, log[t])
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
           ELSE /\ zk' = res.zk
@@ -1798,32 +1903,56 @@ TrBound(z, t, sn) ==
         \cup (IF "TRUNC_IGNORES_READERS" \in Bugs \/ t # RT THEN {} ELSE {z[n].d.app : n \in ReaderNodes(z)})
         \cup (IF "truncFree" \in On THEN {} ELSE {z[n].d.pin : n \in PinOps(z, t)}))
 
+\* Before the list, M-GC-PASS: GC-FENCE, PASS-MOVE, check snapshot v<w>, as
+\* for the horizon (mutant TRUNC_NO_PASS: only the check).  The list follows
+\* in the same step, except with "hzSteps".
+GCTruncPass(g, t) ==
+    /\ GCRun(g) /\ "trunc" \in On /\ TblOK(t) /\ gc[g].x[t] # NoPass /\ gc[g].tr[t].ph = "idle"
+    /\ "hzSteps" \in On => gc[g].np < MaxPasses
+    /\ LET sn  == zk[<<"snap", t>>]
+           Tn  == TrBound(zk, t, sn)
+           res == Multi(GCFence(g) \o (IF "TRUNC_NO_PASS" \in Bugs THEN PassCheck(g, t) ELSE PassMove(g, t))
+                                   \o << Op("check", <<"snap", t>>, sn.v, "", "truncate") >>, zk, log[t])
+       IN /\ sn.d.S > sn.d.T
+          /\ "hzSteps" \notin On => Tn > sn.d.T
+          /\ IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
+             ELSE /\ zk' = res.zk
+                  /\ hv' = TermGC(g)
+                  /\ gc' = [gc EXCEPT ![g].x[t] = res.zk[<<"rdrs", t>>].v,
+                                      ![g].np = IF "hzSteps" \in On THEN @ + 1 ELSE @,
+                                      ![g].tr[t] = [ph |-> IF "hzSteps" \in On THEN "pass" ELSE "listed", w |-> sn.v,
+                                                    S |-> sn.d.S, T |-> IF "hzSteps" \in On THEN sn.d.T ELSE Tn]]
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
+
 GCTruncList(g, t) ==
-    /\ GCRun(g) /\ "trunc" \in On /\ TblOK(t) /\ gc[g].tr[t].ph = "idle"
-    /\ LET sn == zk[<<"snap", t>>]
-           Tn == TrBound(zk, t, sn)
-       IN /\ Tn > sn.d.T
-          /\ gc' = [gc EXCEPT ![g].tr[t] = [ph |-> "listed", w |-> sn.v, S |-> sn.d.S, T |-> Tn]]
+    /\ GCRun(g) /\ TblOK(t) /\ gc[g].tr[t].ph = "pass"
+    /\ LET tr == gc[g].tr[t]
+           Tn == TrBound(zk, t, [d |-> [S |-> tr.S]])
+       IN gc' = [gc EXCEPT ![g].tr[t] = IF Tn > tr.T THEN [@ EXCEPT !.ph = "listed", !.T = Tn] ELSE TR0]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
-\* M-TRUNCATE, the write: GC-FENCE, set snapshot v<w> {S, truncated_below T'}.
+\* M-TRUNCATE, the write: GC-FENCE, PASS-MOVE (mutant TRUNC_KEEPS_PASS: only
+\* the check), set snapshot v<w> {S, truncated_below T'}.
 \* ZBADVERSION: a registration, a pin, or a publication in between.
 GCTruncWrite(g, t) ==
     /\ GCRun(g) /\ gc[g].tr[t].ph = "listed"
     /\ LET w   == IF "TRUNC_ANY_VERSION" \in Bugs THEN -1 ELSE gc[g].tr[t].w
-           res == Multi(GCFence(g) \o << Op("set", <<"snap", t>>, w, [S |-> gc[g].tr[t].S, T |-> gc[g].tr[t].T],
+           res == Multi(GCFence(g) \o (IF "TRUNC_KEEPS_PASS" \in Bugs THEN PassCheck(g, t) ELSE PassMove(g, t))
+                                   \o << Op("set", <<"snap", t>>, w, [S |-> gc[g].tr[t].S, T |-> gc[g].tr[t].T],
                                             "truncate") >>, zk, log[t])
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
           ELSE /\ zk' = res.zk
                /\ gc' = [gc EXCEPT ![g].tr[t] = IF res.ok THEN [@ EXCEPT !.ph = "delete"] ELSE TR0,
+                                   ![g].x[t] = res.zk[<<"rdrs", t>>].v,
                                    ![g].fl = @ \cup (IF res.ok THEN {} ELSE {"trfail"})]
                /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
-\* M-LOG-DELETE (10.2): GC-FENCE, remove the entries below T' (one batch).
+\* M-LOG-DELETE (10.2): GC-FENCE, PASS-CHECK (mutant LOG_DELETE_NO_PASS_CHECK:
+\* none), remove the entries below T' (one batch).
 GCLogDelete(g, t) ==
     /\ GCRun(g) /\ gc[g].tr[t].ph = "delete"
-    /\ IF Multi(GCFence(g), zk, log[t]).ok
+    /\ IF Multi(GCFence(g) \o (IF "LOG_DELETE_NO_PASS_CHECK" \in Bugs THEN <<>> ELSE PassCheck(g, t)), zk, log[t]).ok
        THEN /\ ldel' = [ldel EXCEPT ![t] = Max({@, gc[g].tr[t].T})]
             /\ gc' = [gc EXCEPT ![g].tr[t] = TR0]
             /\ hv' = TermGC(g)
@@ -1940,7 +2069,8 @@ GCRoundStart(g) ==
     /\ LET cidOK  == ms.cid = "" \/ zk[<<"cid">>].d.id = ms.cid
            genOK  == "REGRESSION_NO_GEN_CHECK" \in Bugs \/ zk[<<"gen">>].d.g >= ms.gen
            snapOK == "REGRESSION_NO_SNAP_CHECK" \in Bugs
-                     \/ \A t \in Tables : HasLog(t) /\ ~Purging(t) => ms.snap[t] <= Tip(t)
+                     \/ \A t \in Tables : HasLog(t) /\ ~Purging(t) =>
+                            ms.snap[t] <= Tip(t) /\ Len(gc[g].ap[t].log) <= Len(log[t])
            gv     == zk[<<"gen">>].d.g
            r1     == Multi(CandOps(g) \o << Op("chkabs", <<"latch">>, -1, "", "latch"),
                                             Op("set", <<"gen">>, zk[<<"gen">>].v, [g |-> gv + 1], "gen") >>, zk, LR)
@@ -1970,7 +2100,8 @@ GCRoundStart(g) ==
 
 GCRoundEnd(g) ==
     /\ Rounds /\ gc[g].rd = "round"
-    /\ gc' = [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
+    /\ gc' = [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.x = [t \in Tables |-> NoPass], !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
+                                         !.np = 0, !.vf = [t \in Tables |-> FALSE],
                                          !.orph = OR0(@.n), !.ck = {}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
@@ -2067,7 +2198,7 @@ PurgeOpsList(g, t) ==
 \* remove the rest of the subtree (the queue, deduplication nodes, fences,
 \* T/dropped, ...) and finally T, with GC-FENCE (one step; a lagging node's
 \* write in between fails on a removed node).
-TableNode(n, t) == n[1] \in {"meta", "lay", "mf", "tf", "logn", "fen", "pfen", "dq", "dh", "gch", "snap", "aq", "asg",
+TableNode(n, t) == n[1] \in {"meta", "lay", "mf", "tf", "logn", "fen", "pfen", "dq", "dh", "gch", "rdrs", "snap", "aq", "asg",
                              "bmap", "dropped", "attachments", "attachment", "T"} /\ n[2] = t
 PurgeRest(g, t) ==
     /\ GCRun(g) /\ Purging(t) /\ ~HasLog(t)
@@ -2084,10 +2215,12 @@ PurgeRest(g, t) ==
 GCNext(g) ==
     \/ GCOrphanList(g) \/ GCOrphanCheck(g) \/ GCRoundStart(g) \/ GCRoundEnd(g) \/ GCNodeRemove(g)
     \/ \E t \in Tables :
-          \/ GCHzList(g, t) \/ GCHzWrite(g, t) \/ GCSnapshot(g, t) \/ GCTruncList(g, t) \/ GCTruncWrite(g, t)
+          \/ GCPassStart(g, t) \/ GCHzPass(g, t) \/ GCHzList(g, t) \/ GCHzWrite(g, t) \/ GCSnapshot(g, t)
+          \/ GCTruncPass(g, t) \/ GCTruncList(g, t) \/ GCTruncWrite(g, t)
           \/ GCLogDelete(g, t) \/ PurgeRead(g, t) \/ PurgePoint(g, t) \/ PurgeLog(g, t) \/ PurgeOpsList(g, t)
           \/ PurgeRest(g, t)
-          \/ \E u \in DOMAIN st[t].rem \cup PurgeParts(t) : GCCollect(g, t, u)
+          \/ GCApply(g, t)
+          \/ \E u \in DOMAIN Removed(g, t) \cup PurgeParts(t) : GCCollect(g, t, u)
     \/ \E b \in NodeBs : GCDelete(g, b) \/ GCDestroy(g, b) \/ GCAbandon(g, b) \/ GCRecordCheck(g, b)
     \/ \E b \in gc[g].orph.C : GCOrphanDelete(g, b)
     \/ \E o \in Ops : \/ GCOpAbandon(g, o, "op") \/ GCOpAbandon(g, o, "rop") \/ GCOpAbandon(g, o, "cop")
@@ -3269,7 +3402,14 @@ KRestore ==
                               !.d0 = del,
                               !.car = IF RecOn THEN {x \in Carriers : x[2] \notin del} ELSE {},
                               !.inr = \E g \in GCs : gc[g].rd = "round"]
-    /\ UNCHANGED <<lost, gc, rd, op, del, dead, sc, ms, hv, nd>>
+          /\ rd' = [x \in Readers |->
+                      IF /\ rd[x].ph \in {"gate", "serve"} /\ rd[x].pos <= Len(ks.log[RT]) - 1
+                         /\ RNode(x) \in DOMAIN ks.zk /\ SesAlive(x)
+                      THEN rd[x]
+                      ELSE [rd[x] EXCEPT !.ph = "off", !.pos = -1, !.qp = -1, !.qu = {}, !.qb = {}]]
+          /\ op' = [o \in Ops |-> IF op[o].ph = "init" THEN [op[o] EXCEPT !.pos = 0]
+                                  ELSE IF op[o].ph = "done" THEN op[o] ELSE [op[o] EXCEPT !.ph = "stopped"]]
+    /\ UNCHANGED <<lost, gc, del, dead, sc, ms, hv, nd>>
 
 \* Keeper processes a request in flight.  Bound (part 3): an M-TABLE-CREATE
 \* that arrives after M-TABLE-PURGE removed its table (a replica replaying
@@ -3292,6 +3432,7 @@ TableNodes(t) ==
     @@ (<<"attachments", t>> :> [v |-> 0, d |-> "", cz |-> 0])
     @@ (<<"attachment", t, "db">> :> [v |-> 0, d |-> "", cz |-> 0])
     @@ (<<"gch", t>> :> [v |-> 0, d |-> [pos |-> 0], cz |-> 0])
+    @@ (<<"rdrs", t>> :> [v |-> 0, d |-> "", cz |-> 0])
     @@ (<<"snap", t>> :> [v |-> 0, d |-> [S |-> 0, T |-> 0], cz |-> 0])
     @@ (<<"aq", t>> :> [v |-> 0, d |-> [ctr |-> 0], cz |-> 0])
     @@ (<<"bmap", t>> :> [v |-> 0, d |-> [e |-> 1, hist |-> {}], cz |-> 0])
@@ -3541,7 +3682,7 @@ TypeOK ==
     /\ lost \in 0..MaxLost
     /\ \A x \in Readers : rd[x].ph \in {"off", "reg", "gate", "serve"}
     /\ \A o \in Ops : op[o].ph \in OpPhases
-    /\ \A g \in GCs : \A t \in Tables : gc[g].hz[t].ph \in {"idle", "listed"} /\ gc[g].tr[t].ph \in {"idle", "listed", "delete"}
+    /\ \A g \in GCs : \A t \in Tables : gc[g].hz[t].ph \in {"idle", "pass", "listed"} /\ gc[g].tr[t].ph \in {"idle", "pass", "listed", "delete"}
     /\ \A g \in GCs : gc[g].orph.ph \in {"idle", "listed", "cands"}
 
 \* The bound on the log never cuts a behaviour short: with it, the bounded
@@ -3621,12 +3762,20 @@ InvH1 ==
 \* I-T1: truncated_below is at most applied + 1 of every reader node, pinned
 \* + 1 of every pinning operation that is not abandoned (not with
 \* "truncFree", whose operations do not hold the log), and the snapshot
-\* position; no entry at or above it is deleted.
-InvT1 ==
+\* position; no entry at or above it is deleted (InvT1Log).  After a restore
+\* the node of a reader can be older than the position that the reader
+\* reported and GC listed, so the configurations that update reader nodes
+\* and restore check InvT1Log, and InvNoServeTruncated for the position the
+\* reader has (InvH1 is not checked after a restore for the same reason).
+InvT1Log ==
     \A t \in Tables : TblOK(t) =>
         LET sn == zk[<<"snap", t>>].d
-        IN /\ ldel[t] <= sn.T /\ sn.T <= sn.S /\ sn.S <= Tip(t)
-           /\ t = RT => \A n \in ReaderNodes(zk) : sn.T <= zk[n].d.app + 1
+        IN ldel[t] <= sn.T /\ sn.T <= sn.S /\ sn.S <= Tip(t)
+InvT1 ==
+    /\ InvT1Log
+    /\ \A t \in Tables : TblOK(t) =>
+        LET sn == zk[<<"snap", t>>].d
+        IN /\ t = RT => \A n \in ReaderNodes(zk) : sn.T <= zk[n].d.app + 1
            /\ "truncFree" \notin On => \A n \in PinOps(zk, t) : sn.T <= zk[n].d.pin + 1
 
 \* No node serving a table below truncated_below (design 10): a registered
