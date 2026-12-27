@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tags: no-ordinary-database, no-fasttest
+# Tags: no-ordinary-database, no-fasttest, no-parallel
 # no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
 # no-fasttest: needs Keeper.
+# no-parallel: a GC round acts on the catalogs of all tables of the server, so it waits for what other tests dropped.
 #
 # P5.7: a table cannot be created on a read-only disk. It could store nothing, and GC could not record the generation of its rounds
 # there, which ended every round, so that nothing of any other table was collected.
