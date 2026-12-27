@@ -8,6 +8,8 @@
 
 SET max_insert_threads = 1, async_insert = 0, insert_keeper_fault_injection_probability = 0, scmt_keeper_fault_injection_probability = 0;
 SET mutations_sync = 2, lightweight_deletes_sync = 2, alter_sync = 2, optimize_throw_if_noop = 0;
+-- Without it, an insert keeps the rows with equal keys, and the later `UPDATE` changes each of them, which changes the sums.
+SET optimize_on_insert = 1;
 
 {% set variants = {
     'replacing': {
