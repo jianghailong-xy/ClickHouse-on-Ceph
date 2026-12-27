@@ -578,8 +578,9 @@ bool CatalogLogTailer::watchedNodesUnchanged()
             return false;
         if (response.error != Coordination::Error::ZOK)
             throw zkutil::KeeperException::fromPath(response.error, node_paths[4]);
-        if (*applied_entry != CatalogLogEntryIdentity{
-                .position = applied_entry->position, .czxid = response.stat.czxid, .ctime = response.stat.ctime})
+        const CatalogLogEntryIdentity current{
+            .position = applied_entry->position, .czxid = response.stat.czxid, .ctime = response.stat.ctime};
+        if (*applied_entry != current)
             return false;
     }
     return !nodes[0].exists && nodes[1] == watched_nodes->snapshot && nodes[2] == watched_nodes->dropped && nodes[3].exists;

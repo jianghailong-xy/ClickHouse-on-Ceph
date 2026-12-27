@@ -487,8 +487,8 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
         const auto pointer = CatalogSnapshotPointer::parse(snapshot_data);
         const auto horizon = CatalogGcHorizonRecord::parse(horizon_data);
 
-        /// `A` is the node's own applied position if it has a state with `A + 1 >= T`; otherwise the node loads snapshot
-        /// `S` and `A = S` (protocol section 10.3).
+        /// `A` is the node's own applied position if it is not `LogLost` and `A + 1 >= T`; otherwise the node loads
+        /// snapshot `S` and `A = S` (protocol section 10.3).
         UInt64 applied_position = 0;
         const auto own_applied = tailer.appliedPosition();
         if (tailer_status != CatalogTailerStatus::LogLost && own_applied && *own_applied + 1 >= pointer.truncated_below)
