@@ -184,6 +184,8 @@ TEST(CatalogLogHeader, RoundTripEveryType)
         header.committing_blobset = makeUUID("blobset");
         header.source_parts = {makeUUID("source-1"), makeUUID("source-2")};
         EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
+        header.affected_rows = {{.mutation_version = 24680, .command_index = 3, .rows = 1000}, {.mutation_version = 24690, .command_index = 0, .rows = 1}};
+        EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
     }
     {
         auto header = makeHeader(CatalogLogGroupType::DropRange);
@@ -207,10 +209,16 @@ TEST(CatalogLogHeader, RoundTripEveryType)
         auto header = makeHeader(CatalogLogGroupType::Mutation);
         header.part_count = 0;
         header.mutation_commands = "UPDATE x SET y = 1 WHERE z = 2";
-        header.partition_filter = "2026-12";
         header.checked_metadata_version = 4;
         header.new_mutation_fence_version = 2;
         EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
+        for (const auto kind : {CatalogMutationScopeKind::Partitions, CatalogMutationScopeKind::PartitionsAtBasis})
+        {
+            header.mutation_scope = {.kind = kind, .partition_ids = {"2026-11", "2026-12"}};
+            EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
+            header.mutation_scope.partition_ids.clear();
+            EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
+        }
     }
     {
         auto header = makeHeader(CatalogLogGroupType::KillMutation);
@@ -370,6 +378,13 @@ TEST(CatalogPartRecord, NonExplicitRangeNonZeroLevelRoundTrip)
     EXPECT_EQ(parsed_combined.ttl_max_sec, 1769000000U);
     EXPECT_EQ(parsed_combined.ttl_infos, record.ttl_infos);
     EXPECT_EQ(parsed_combined.default_codec, record.default_codec);
+
+    /// The number of the rows that a lightweight `DELETE` left (`P5.7`), below the number of all rows.
+    record.existing_rows = record.rows - 1;
+    EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
+    record.existing_rows = record.rows;
+    EXPECT_THROW(CatalogPartRecord::parse(record.serialize()), Exception);
+    record.existing_rows.reset();
     EXPECT_EQ(parsed_combined.metadata_version, 7ULL);
     EXPECT_EQ(parsed_combined.layout_version, 2ULL);
 

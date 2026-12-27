@@ -82,10 +82,10 @@ using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 /// catalog record names the blobsets of these blobs besides the blobset of the claim (protocol section 7.2). The task stops
 /// if one of the mutations is killed. A result without rows is committed as an empty part, like an unchanged one.
 ///
-/// A whole-part TTL drop (a `TTL` assignment of merge type `TTLDrop`, claimed without a blobset) runs no `MergeTask`:
+/// A whole-part TTL drop (a `DROP_EXPIRED_PARTS` assignment, claimed without a blobset) runs no `MergeTask`:
 /// it commits `M-PART-DROP` of its sources with the removal of the assignment (work item `P5.2`, protocol section 7.3).
 /// A TTL merge whose result has no rows commits the same way instead of adding an empty part, and abandons its blobset.
-/// A `DROP_PATCHES` assignment (work item `P2.8`) also commits `M-PART-DROP` of its sources, of kind `drop_part`.
+/// A `DROP_PATCHES` assignment (work item `P2.8`) and a `DROP_EMPTY_PARTS` one (work item `P5.7`) also commit `M-PART-DROP` of its sources, of kind `drop_part`.
 ///
 /// A merge applies the patch parts of its assignment to its sources, and a mutation those below its version (work item
 /// `P2.8`). They stay active for the parts that have not applied them yet.

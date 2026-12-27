@@ -79,7 +79,6 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
     extern const MergeTreeSettingsBool share_nested_offsets;
-    extern const MergeTreeSettingsBool table_readonly;
 }
 
 namespace
@@ -107,7 +106,9 @@ constexpr std::string_view IMMUTABLE_SETTINGS[] = {
 constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
     "async_insert",
     "blobset_owner_timeout",
+    "count_affected_rows_in_mutations",
     "delay_merges_after_startup_seconds",
+    "empty_parts_lifetime",
     "finished_mutations_to_keep",
     "inactive_parts_to_delay_insert",
     "inactive_parts_to_throw_insert",
@@ -148,6 +149,8 @@ constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
     "orphan_grace",
     "parts_to_delay_insert",
     "parts_to_throw_insert",
+    "remove_empty_parts",
+    "remove_unused_patch_parts",
     "replicated_deduplication_window",
     "replicated_deduplication_window_for_async_inserts",
     "replicated_deduplication_window_seconds",
@@ -176,8 +179,6 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
     {
         if (std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name))
             throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", name, getName());
-        if (name == "table_readonly" && SettingFieldBool{new_value}.value)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The `table_readonly` setting is not supported for {}", getName());
         if (name == "max_parts_per_commit" && SettingFieldUInt64{new_value}.value == 0)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
     };
@@ -277,6 +278,14 @@ std::optional<SharedCatalog::AlterPlan> StorageSharedCatalogMergeTree::planAlter
         return std::nullopt;
     try
     {
+        /// As `StorageMergeTree::alter`: a read-only table accepts only an `ALTER` of nothing but settings, which can turn
+        /// `table_readonly` off.
+        const bool only_settings = std::ranges::all_of(commands, [](const AlterCommand & command)
+        {
+            return command.type == AlterCommand::MODIFY_SETTING || command.type == AlterCommand::RESET_SETTING;
+        });
+        if (!only_settings)
+            assertNotReadonly(ReadonlyCheck::Applied);
         return planAlterOfMetadata(commands, state, metadata_snapshot, query_context);
     }
     catch (...)

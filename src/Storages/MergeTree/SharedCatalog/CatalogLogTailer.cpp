@@ -902,6 +902,21 @@ CatalogMutationStatus CatalogLogTailer::waitForMutation(UInt64 version, UInt64 t
     return state.mutationStatus(version);
 }
 
+bool CatalogLogTailer::waitForEarlierMutations(UInt64 version, UInt64 timeout_ms) const
+{
+    std::unique_lock lock(state_mutex);
+    const auto none_is_pending = [&]
+    {
+        const auto & pending = state.pendingMutations();
+        return pending.empty() || pending.begin()->first >= version;
+    };
+    state_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]
+    {
+        return none_is_pending() || tailer_status != CatalogTailerStatus::Running || stop_requested.load(std::memory_order_relaxed);
+    });
+    return none_is_pending();
+}
+
 VectorWithMemoryTracking<CatalogSkippedGroup> CatalogLogTailer::skippedGroups() const
 {
     std::lock_guard lock(state_mutex);

@@ -669,6 +669,25 @@ class SharedEngineReplacer:
         )
 
     @staticmethod
+    def _legacy_engine_args_to_clauses(args: List[str]) -> Optional[Tuple[str, str]]:
+        # The deprecated positional arguments `(date, [sampling expression,] primary key, index granularity[, arguments of the
+        # variant])` as the clauses they stand for, which are the only syntax that `SharedCatalogMergeTree` has. Returns the
+        # arguments with the clauses, and the settings; `None` for the extended syntax, which has no index granularity.
+        for i in (2, 3):
+            if len(args) > i and re.fullmatch(r"\d+", args[i]):
+                break
+        else:
+            return None
+        variant_args = args[i + 1 :]
+        call = f"({', '.join(variant_args)})" if variant_args else ""
+        # A clause ends before `AS`: an expression with an alias needs parentheses.
+        order_by, sample_by = (f"({arg})" if re.search(r"\bAS\s+\w+$", arg, re.IGNORECASE) else arg for arg in (args[i - 1], args[1]))
+        call += f" PARTITION BY toYYYYMM({args[0]}) ORDER BY {order_by}"
+        if i == 3:
+            call += f" SAMPLE BY {sample_by}"
+        return call, f"index_granularity = {args[i]}"
+
+    @staticmethod
     def _is_rewritable_reference_line(line: str) -> bool:
         if re.match(r"^\s*SELECT\b", line, re.IGNORECASE):
             return False
@@ -802,9 +821,20 @@ class SharedEngineReplacer:
                                 kept = [a.strip() for a in arg_list if a.strip()]
                             call = f"({', '.join(kept)})" if kept else ""
                         else:
+                            kept = [a.strip() for a in arg_list if a.strip()]
                             inner = text[after_ws + 1 : close_pos - 1]
                             call = f"({inner})" if inner.strip() else ""
                         end_pos = close_pos
+                        clauses = None if is_reference else self._legacy_engine_args_to_clauses(kept)
+                        if clauses is not None:
+                            call, settings = clauses
+                            # The statement may have settings of its own.
+                            own_settings = re.compile(r"\s*\bSETTINGS\b", re.IGNORECASE).match(text, end_pos)
+                            if own_settings:
+                                call += f" SETTINGS {settings},"
+                                end_pos = own_settings.end()
+                            else:
+                                call += f" SETTINGS {settings}"
 
                 out.append(f"{engine_kw}{prefix}{kind_mt}{call}")
                 pos = end_pos
@@ -854,7 +884,11 @@ class SharedEngineReplacer:
 
     @staticmethod
     def _is_clickhouse_local_only_script(file_path: Optional[str]) -> bool:
-        if not file_path or not file_path.endswith(".sh") or not os.path.exists(file_path):
+        if (
+            not file_path
+            or not file_path.endswith((".sh", ".expect"))
+            or not os.path.exists(file_path)
+        ):
             return False
 
         server_markers = (
@@ -883,7 +917,7 @@ class SharedEngineReplacer:
             visited.add(cur)
             with open(cur, "r", encoding="utf-8", errors="surrogateescape") as f:
                 text = f.read()
-            if "CLICKHOUSE_LOCAL" in text:
+            if "CLICKHOUSE_LOCAL" in text or "clickhouse-local" in text:
                 has_local = True
             if any(marker in text for marker in server_markers):
                 return False
@@ -3622,6 +3656,12 @@ class TestCase:
             ]
         )
 
+    def uses_deprecated_merge_tree_syntax(self):
+        return not subprocess.call(["grep", "-q", "allow_deprecated_syntax_for_merge_tree", self.case_file])
+
+    def alters_table_with_datetime(self):
+        return all(not subprocess.call(["grep", "-qiE", word, self.case_file]) for word in (r"\balter\b", r"\bdatetime\b"))
+
     def add_effective_settings(self, client_options):
         scmt_injected = getattr(self.args, "scmt_injected_settings", {})
         scmt_cli = self.cli_format_settings(scmt_injected) if scmt_injected else ""
@@ -4125,8 +4165,19 @@ class TestCase:
             # only when MergeTree settings are. It also rewrites the stored `CREATE`
             # query text (including hidden inner tables, e.g. of `TimeSeries`), so it is
             # not randomized for tests that observe that text.
-            if not allow_random_mt_settings or self.test_observes_create_query_text():
+            # The deprecated positional arguments of an engine cannot be reversed. With `--replace-merge-tree-engine` they become
+            # an `ORDER BY` clause, which can, but a test of that syntax does not expect the reverse order.
+            if (
+                not allow_random_mt_settings
+                or self.test_observes_create_query_text()
+                or (args.replace_merge_tree_engine and self.uses_deprecated_merge_tree_syntax())
+            ):
                 base_settings.pop("force_primary_key_reverse_order", None)
+            # A `DateTime` without a zone keeps the zone of the thread that made the type. After an `ALTER`, `MergeTree` has the zone
+            # of the session, `ReplicatedMergeTree` that of the server, and `SharedCatalogMergeTree` either: the query or a
+            # background thread installs the metadata. The results are the same only when the two zones are the same.
+            if args.replace_merge_tree_engine and self.alters_table_with_datetime():
+                base_settings.pop("session_timezone", None)
 
         base_mt_settings = {}
         if allow_random_mt_settings:

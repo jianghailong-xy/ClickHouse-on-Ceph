@@ -134,7 +134,7 @@ struct GarbageCollector::Round
     /// The meta stores that passed `useStorage`, and those that have the generation of this round, by identity.
     SetWithMemoryTracking<String> checked_stores;
     SetWithMemoryTracking<String> recorded_generation;
-    /// The tables whose storage could not be checked.
+    /// The tables whose storage could not be checked, or does not have the generation of the round.
     SetWithMemoryTracking<UUID> skipped_tables;
     /// The pass over the current table.
     std::optional<GcTablePass> pass;
@@ -423,7 +423,8 @@ void GarbageCollector::useStorage(Round & round, const BlobsetStorage & storage)
 
 void GarbageCollector::recordGeneration(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store)
 {
-    if (!round.recorded_generation.insert(meta_store->identity()).second)
+    const String identity = meta_store->identity();
+    if (round.recorded_generation.contains(identity))
         return;
     GcMetaState state(meta_store, root);
     state.raiseGeneration(round.stats.generation);
@@ -431,6 +432,8 @@ void GarbageCollector::recordGeneration(Round & round, const std::shared_ptr<ICa
         latch(round, "gc_generation", fmt::format(
             "`gc_generation` of this round is {}, and the meta store has {}: Keeper was restored from an older state",
             round.stats.generation, recorded.value_or(0)));
+    /// Only now: a store without the generation of the round is not used in it.
+    round.recorded_generation.insert(identity);
 }
 
 bool GarbageCollector::keeperKnowsPosition(Round & round, const CatalogTablePaths & paths, UInt64 position)
@@ -627,7 +630,25 @@ void GarbageCollector::runLedRound(Round & round)
     bumpGeneration(round);
     last_generation = round.stats.generation;
     for (const auto & identity : round.checked_stores)
-        recordGeneration(round, known_storages.at(identity).meta_store);
+    {
+        try
+        {
+            recordGeneration(round, known_storages.at(identity).meta_store);
+        }
+        catch (const Exception & e)
+        {
+            if (isRoundEnding(e))
+                throw;
+            /// As for a store that could not be checked: nothing is collected in it, and the tables of the other stores are
+            /// not held up. Its blobsets are not deleted either, because `useStorage` records the generation first.
+            ++round.stats.errors;
+            for (const auto & [table_uuid, storage] : table_storages)
+                if (storage.meta_store->identity() == identity)
+                    round.skipped_tables.insert(table_uuid);
+            tryLogCurrentException(log, fmt::format(
+                "GC skips the tables of the meta store `{}` in this round, because the generation of the round cannot be recorded in it", identity));
+        }
+    }
 
     /// The adversary "zombie GC leader" (fault-injection plan section 3.3): the leader is paused after it took the
     /// generation, loses its candidate meanwhile, and continues; every later write of the round fails on `GC-FENCE`.

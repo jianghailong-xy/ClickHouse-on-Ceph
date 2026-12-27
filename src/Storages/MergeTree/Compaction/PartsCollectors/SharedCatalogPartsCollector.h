@@ -17,7 +17,9 @@ namespace DB
 class SharedCatalogPartsCollector final : public IPartsCollector
 {
 public:
-    SharedCatalogPartsCollector(SharedCatalog::CatalogState state_, SharedCatalogMergePredicatePtr merge_pred_);
+    /// `exclude_deleted_rows_`: the setting `exclude_deleted_rows_for_part_size_in_merge`.
+    SharedCatalogPartsCollector(
+        SharedCatalog::CatalogState state_, SharedCatalogMergePredicatePtr merge_pred_, bool exclude_deleted_rows_ = false);
     ~SharedCatalogPartsCollector() override = default;
 
     static MergeTreePartInfo partInfoFromCatalogRecord(const SharedCatalog::CatalogPartRecord & record);
@@ -31,13 +33,16 @@ public:
     static void fillCatalogTTLFields(
         SharedCatalog::CatalogPartRecord & record, const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata);
 
+    /// Fills `CatalogPartRecord::existing_rows` from `part`.
+    static void fillCatalogExistingRows(SharedCatalog::CatalogPartRecord & record, const IMergeTreeDataPart & part);
+
     /// `IMergeTreeDataPart::checkAllTTLCalculated` over TTL infos from the catalog.
     static bool allTTLCalculated(const StorageInMemoryMetadata & metadata, const MergeTreeDataPartTTLInfos & ttl_infos, UInt64 rows);
 
-    static PartProperties buildPartPropertiesFromCatalogRecord(
+    PartProperties buildPartPropertiesFromCatalogRecord(
         const SharedCatalog::CatalogPartRecord & record,
         const StorageMetadataPtr & metadata_snapshot,
-        time_t current_time);
+        time_t current_time) const;
 
     CollectedPartsRanges grabAllPossibleRanges(
         const StorageMetadataPtr & metadata_snapshot,
@@ -58,6 +63,11 @@ public:
 private:
     const SharedCatalog::CatalogState state;
     const SharedCatalogMergePredicatePtr merge_pred;
+    const bool exclude_deleted_rows;
+
+    /// `IMergeTreeDataPart::getExistingBytesOnDisk` over the record.
+    UInt64 getSizeForMerge(const SharedCatalog::CatalogPartRecord & record) const;
+
     MapWithMemoryTracking<String, const SharedCatalog::CatalogPartRecord *> records_by_name;
 };
 

@@ -104,7 +104,7 @@ public:
     std::string getDiskName() const override;
     std::string getDiskType() const override;
     bool isStoredOnRemoteDisk() const override { return object_storage->isRemote(); }
-    bool supportParallelWrite() const override { return false; }
+    bool supportParallelWrite() const override { return object_storage->supportParallelWrite(); }
     bool isBroken() const override { return false; }
     bool isReadonly() const override;
     /// There is no local disk.

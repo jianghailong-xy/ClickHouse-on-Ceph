@@ -12,6 +12,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/PartLog.h>
+#include <Interpreters/PreparedSets.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
@@ -56,6 +57,7 @@ namespace MergeTreeSetting
 
 namespace Setting
 {
+    extern const SettingsBool enable_sharing_sets_for_mutations;
     extern const SettingsUInt64 insert_keeper_max_retries;
 }
 
@@ -247,8 +249,9 @@ void MergeSharedCatalogTask::prepare()
     for (const UInt64 version : merge_entry->mutation_versions)
         mutation_ids.push_back(MergeTreeMutationEntry::versionToFileName(version));
 
-    /// The removal of applied patch parts merges nothing: its only events are the `RemovePart` ones of the parts.
-    const bool is_logged = merge_entry->claim && merge_entry->claim->assignment.type != SharedCatalog::MergeAssignmentType::DropPatches;
+    /// The removal of applied patch parts or empty parts merges nothing: its only events are the `RemovePart` ones of the parts.
+    const bool is_logged = merge_entry->claim && merge_entry->claim->assignment.type != SharedCatalog::MergeAssignmentType::DropPatches
+        && merge_entry->claim->assignment.type != SharedCatalog::MergeAssignmentType::DropEmptyParts;
     if (is_logged)
         storage.writePartLog(
             mutates() ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0,
@@ -322,6 +325,10 @@ void MergeSharedCatalogTask::prepare()
     {
         /// `MutateTask` writes this UUID into the part.
         future_part->uuid = result_part_uuid;
+        /// As `MutatePlainMergeTreeTask`: the tasks of one mutation that run at the same time share the sets of its subqueries.
+        if (task_context->getSettingsRef()[Setting::enable_sharing_sets_for_mutations])
+            task_context->setPreparedSetsCache(
+                std::make_shared<PreparedSetsCache>(storage.getPreparedSetsCache(future_part->part_info.mutation)));
         mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
             future_part,
             metadata_snapshot,
@@ -419,6 +426,12 @@ void MergeSharedCatalogTask::finish()
     /// A kill may come after this check: the result of the mutation then stays, as in `MergeTree` (protocol section 7.9).
     checkMutationsNotKilled();
 
+    VectorWithMemoryTracking<CatalogAffectedRows> affected_rows;
+    if (mutate_task)
+    {
+        for (const auto & [command, rows] : mutate_task->getAffectedRows())
+            affected_rows.push_back({.mutation_version = command.mutation_number, .command_index = command.command_index, .rows = rows});
+    }
     new_part = mutate_task ? mutate_task->takeResultPart() : merge_task->takeResultPart();
     new_part->is_temp = false;
     new_part->uuid = result_part_uuid;
@@ -486,7 +499,10 @@ void MergeSharedCatalogTask::finish()
     record.rows = new_part->rows_count;
     record.bytes = new_part->getBytesOnDisk();
     if (!new_part->info.isPatch())
+    {
         SharedCatalogPartsCollector::fillCatalogTTLFields(record, *new_part, *metadata_snapshot);
+        SharedCatalogPartsCollector::fillCatalogExistingRows(record, *new_part);
+    }
     for (const auto & [projection_name, _] : new_part->getProjectionParts())
         record.projections.push_back(projection_name);
     record.storage_type = CatalogPartStorageType::PlainObject;
@@ -524,6 +540,7 @@ void MergeSharedCatalogTask::finish()
         .result_part = std::move(record),
         .replace_kind = mutate_task ? CatalogReplaceKind::Mutate
             : isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::Merge,
+        .affected_rows = std::move(affected_rows),
         /// The local executor commits in the scheduler leader's role (design sections 5.16, 8.1): `SCHED-FENCE`. A worker
         /// of the merge service commits without a leader fence: its lease is the assignment (protocol section 11.2).
         .scheduler_candidate_path = merge_entry->scheduler_candidate_path.empty()
@@ -610,7 +627,7 @@ UInt64 MergeSharedCatalogTask::commitPartsDrop()
 
     /// Protocol section 7.3 with the assignment: the parts' records removed at version 0, the fences of the
     /// assignment's basis checked (not bumped), the assignment removed, `REPLACE_PARTS {kind: ttl}` without a result, or
-    /// `{kind: drop_part}` for patch parts.
+    /// `{kind: drop_part}` for patch parts and empty parts.
     DropCommitRequest request;
     request.kind = DropCommitRequest::Kind::Parts;
     request.root = node.root();
@@ -624,8 +641,7 @@ UInt64 MergeSharedCatalogTask::commitPartsDrop()
     request.assignment_partitions = {merge_entry->base_partition_id};
     if (!merge_entry->scheduler_candidate_path.empty())
         request.scheduler_candidate_path = merge_entry->scheduler_candidate_path;
-    request.replace_kind = merge_entry->claim->assignment.type == MergeAssignmentType::DropPatches
-        ? CatalogReplaceKind::DropPart : CatalogReplaceKind::Ttl;
+    request.replace_kind = isTTLMergeType(future_part->merge_type) ? CatalogReplaceKind::Ttl : CatalogReplaceKind::DropPart;
 
     DropCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
     const auto result = commit.run();
@@ -648,7 +664,7 @@ void MergeSharedCatalogTask::finishPartsDrop()
 {
     const UInt64 position = commitPartsDrop();
     LOG_DEBUG(log, "Committed the {} of {} parts ({}) of table {} at catalog position {}",
-        merge_entry->claim->assignment.type == SharedCatalog::MergeAssignmentType::DropPatches ? "drop" : "whole-part TTL drop",
+        isTTLMergeType(future_part->merge_type) ? "whole-part TTL drop" : "drop",
         merge_entry->source_uuids.size(), future_part->name, storage.getStorageID().getNameForLogs(), position);
     if (!std::exchange(part_log_written, true))
         write_part_log({});

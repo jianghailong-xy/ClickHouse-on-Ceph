@@ -31,7 +31,8 @@ namespace
 {
 
 /// 2: `patches`, `result data version`, and the type `DROP_PATCHES` (work item `P2.8`).
-constexpr UInt64 ASSIGNMENT_FORMAT_VERSION = 2;
+/// 3: the types `DROP_EMPTY_PARTS` and `DROP_EXPIRED_PARTS`; the latter was a `TTL` of merge type `TTLDrop` (work item `P5.7`).
+constexpr UInt64 ASSIGNMENT_FORMAT_VERSION = 3;
 constexpr std::string_view ASSIGNMENT_PREFIX = "assignment-";
 /// Bounds the re-reads of `releaseMergeClaim` when the records keep changing under it (each change is a commit, a
 /// reassignment, a cancellation, or GC, so a few rounds always suffice).
@@ -47,6 +48,10 @@ MergeAssignmentType parseType(const String & value)
         return MergeAssignmentType::Ttl;
     if (value == "DROP_PATCHES")
         return MergeAssignmentType::DropPatches;
+    if (value == "DROP_EMPTY_PARTS")
+        return MergeAssignmentType::DropEmptyParts;
+    if (value == "DROP_EXPIRED_PARTS")
+        return MergeAssignmentType::DropExpiredParts;
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown merge assignment type `{}`", value);
 }
 
@@ -143,6 +148,8 @@ std::string_view toString(MergeAssignmentType type)
         case MergeAssignmentType::Mutate: return "MUTATE";
         case MergeAssignmentType::Ttl: return "TTL";
         case MergeAssignmentType::DropPatches: return "DROP_PATCHES";
+        case MergeAssignmentType::DropEmptyParts: return "DROP_EMPTY_PARTS";
+        case MergeAssignmentType::DropExpiredParts: return "DROP_EXPIRED_PARTS";
     }
 }
 

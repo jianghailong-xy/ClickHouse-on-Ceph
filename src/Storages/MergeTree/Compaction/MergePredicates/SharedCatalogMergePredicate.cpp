@@ -68,14 +68,11 @@ SharedCatalogMergePredicate::SharedCatalogMergePredicate(
         /// pending at the basis as its data version, so a merge of patch parts must not span those versions either.
         for (const auto & [version, mutation] : state.pendingMutations())
         {
-            if (!mutation.partition_filter.empty())
+            for (const auto & partition_id : mutation.partition_ids)
             {
-                if (auto it = data_versions_by_partition.find(mutation.partition_filter); it != data_versions_by_partition.end())
+                if (auto it = data_versions_by_partition.find(partition_id); it != data_versions_by_partition.end())
                     it->second.push_back(static_cast<Int64>(version));
-                continue;
             }
-            for (auto & [_, versions] : data_versions_by_partition)
-                versions.push_back(static_cast<Int64>(version));
         }
         for (auto & [_, versions] : data_versions_by_partition)
         {
@@ -158,7 +155,7 @@ UInt64 SharedCatalogMergePredicate::getCurrentMutationVersion(UInt64 data_versio
     {
         --it;
         const auto & mutation = it->second;
-        if (mutation.partition_filter.empty() || mutation.partition_filter == partition_id)
+        if (mutation.appliesToPartition(partition_id))
             return mutation.version;
     }
     return 0;
@@ -260,7 +257,7 @@ Int64 SharedCatalogMergePredicate::getNextMutationVersion(Int64 data_version, co
     const auto & mutations = state.pendingMutations();
     for (auto it = mutations.upper_bound(static_cast<UInt64>(data_version)); it != mutations.end(); ++it)
     {
-        if (it->second.partition_filter.empty() || it->second.partition_filter == partition_id)
+        if (it->second.appliesToPartition(partition_id))
             return static_cast<Int64>(it->first);
     }
     return 0;

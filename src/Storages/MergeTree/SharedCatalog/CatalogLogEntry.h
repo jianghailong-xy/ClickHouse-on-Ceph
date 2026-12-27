@@ -78,6 +78,37 @@ struct CatalogFenceVersion
     bool operator==(const CatalogFenceVersion &) const = default;
 };
 
+/// Which partitions a `MUTATION` group names (protocol sections 5.1 and 5.3).
+enum class CatalogMutationScopeKind : UInt8
+{
+    /// All partitions of the table.
+    WholeTable = 0,
+    /// The listed partitions: the commands name them (`IN PARTITION`).
+    Partitions = 1,
+    /// The listed partitions, which the committer derived from the predicates of the commands on the state at the basis of the
+    /// group, and every partition that has parts only from after the basis: the committer did not compare those with the predicates.
+    PartitionsAtBasis = 2,
+};
+
+struct CatalogMutationScope
+{
+    CatalogMutationScopeKind kind = CatalogMutationScopeKind::WholeTable;
+    VectorWithMemoryTracking<String> partition_ids;
+
+    bool operator==(const CatalogMutationScope &) const = default;
+};
+
+/// The rows that a command of a mutation affected in one part (`affected_rows` of `system.mutations`).
+struct CatalogAffectedRows
+{
+    UInt64 mutation_version = 0;
+    /// The number of the command among the commands of the mutation.
+    UInt64 command_index = 0;
+    UInt64 rows = 0;
+
+    bool operator==(const CatalogAffectedRows &) const = default;
+};
+
 /// The header node of a catalog log group (protocol section 5.1). Which fields are populated depends on `type`;
 /// the serialization writes exactly the fields of the type, so the unused ones never cost bytes.
 struct CatalogLogHeader
@@ -109,6 +140,8 @@ struct CatalogLogHeader
     CatalogReplaceKind replace_kind = CatalogReplaceKind::Merge;
     String assignment;
     VectorWithMemoryTracking<UUID> source_parts;
+    /// Of the kind `Mutate` only: the counted rows of the commands. For `system.mutations`; empty if they are not counted.
+    VectorWithMemoryTracking<CatalogAffectedRows> affected_rows;
 
     /// `DropRange`: the affected partitions (empty for a table-wide drop), the new fence versions (one per
     /// partition, or `new_table_fence_version` for a table-wide drop), and for `REPLACE PARTITION` the source
@@ -125,10 +158,10 @@ struct CatalogLogHeader
     String attach_backup;
     VectorWithMemoryTracking<UUID> detached_sources;
 
-    /// `Mutation`: the commands, the partition filter (empty for the whole table), the metadata version the
-    /// commit checked, and the new mutation fence version.
+    /// `Mutation`: the commands, the partitions they apply to, the metadata version the commit checked, and the new
+    /// mutation fence version.
     String mutation_commands;
-    String partition_filter;
+    CatalogMutationScope mutation_scope;
     UInt64 checked_metadata_version = 0;
     UInt64 new_mutation_fence_version = 0;
 
@@ -198,6 +231,9 @@ struct CatalogPartRecord
     /// The layout under which the part's data was written (I-LAYOUT).
     UInt64 layout_version = 0;
     UInt64 rows = 0;
+    /// The rows that no lightweight `DELETE` has deleted, if they were counted (`exclude_deleted_rows_for_part_size_in_merge`) and
+    /// are fewer than `rows` (work item `P5.7`).
+    std::optional<UInt64> existing_rows;
     UInt64 bytes = 0;
     /// Part-level TTL min/max (`ttl_info` of a part); absent when the part has none.
     bool has_ttl = false;

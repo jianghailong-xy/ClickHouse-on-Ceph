@@ -59,9 +59,9 @@ scmt_mut_wide	1	1
 1	10	0
 0	11	2009
 1	9	90
-(UPDATE a = a + 1 WHERE 1)	2	2	0	0		['']	1
+(UPDATE a = a + 1 WHERE 1)	2	2	0	0		['0','1']	1
 (UPDATE a = a * 10 IN PARTITION ID \'1\' WHERE 1)	1	1	0	0		['1']	1
-(UPDATE _row_exists = 0 WHERE k = 9)	2	2	0	0		['']	1
+(UPDATE _row_exists = 0 WHERE k = 9)	2	2	0	0		['0','1']	1
 0	11	2064
 1	9	135
 4	1	0	0

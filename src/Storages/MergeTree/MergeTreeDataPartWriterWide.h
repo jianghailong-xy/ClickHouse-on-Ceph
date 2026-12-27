@@ -85,6 +85,11 @@ private:
 
     void writeFinalMark(
         const NameAndTypePair & name_and_type,
+        const WrittenOffsetSubstreams & offset_substreams);
+
+    /// Tells the writers of the other subcolumns of a `Nested` that the shared offsets are written.
+    void memorizeWrittenOffsets(
+        const NameAndTypePair & name_and_type,
         WrittenOffsetSubstreams & offset_substreams);
 
     void addStreams(const NameAndTypePair & name_and_type) override;

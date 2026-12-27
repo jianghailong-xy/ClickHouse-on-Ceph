@@ -79,6 +79,7 @@ CatalogLogHeader sampleHeader(CatalogLogGroupType type)
             header.assignment = "assignment-0000000042";
             header.committing_blobset = sampleUUID("blobset");
             header.source_parts = {sampleUUID("source-1"), sampleUUID("source-2")};
+            header.affected_rows = {{.mutation_version = 24680, .command_index = 0, .rows = 1000}};
             break;
         case CatalogLogGroupType::DropRange:
             header.part_count = 0;
@@ -87,7 +88,7 @@ CatalogLogHeader sampleHeader(CatalogLogGroupType type)
         case CatalogLogGroupType::Mutation:
             header.part_count = 0;
             header.mutation_commands = "UPDATE x SET y = 1 WHERE z = 2";
-            header.partition_filter = "2026-12";
+            header.mutation_scope = {.kind = CatalogMutationScopeKind::PartitionsAtBasis, .partition_ids = {"2026-12"}};
             header.checked_metadata_version = 4;
             header.new_mutation_fence_version = 2;
             break;

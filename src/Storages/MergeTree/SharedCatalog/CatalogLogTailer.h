@@ -181,6 +181,8 @@ public:
     /// Waits until the mutation is no longer pending in the applied state, the tailer leaves `Running`, or the timeout.
     /// The mutation's group must be applied already.
     CatalogMutationStatus waitForMutation(UInt64 version, UInt64 timeout_ms) const;
+    /// The same for the mutations before `version`. Returns whether none of them is pending.
+    bool waitForEarlierMutations(UInt64 version, UInt64 timeout_ms) const;
     /// The log groups skipped by the defense-in-depth checks of protocol section 5.3 (`system.scmt_catalog`,
     /// work item `P1.22`), without copying the rest of the state.
     VectorWithMemoryTracking<CatalogSkippedGroup> skippedGroups() const;

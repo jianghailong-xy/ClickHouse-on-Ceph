@@ -171,7 +171,7 @@ TEST(CatalogState, FullLifecycleAllGroupTypes)
     /// 12: MUTATION on "202612" (version 24 > r12's data_version 22 -> pending).
     auto mut1 = makeHeader(CatalogLogGroupType::Mutation, "c6");
     mut1.mutation_commands = "UPDATE x = x + 1 WHERE 1";
-    mut1.partition_filter = "202612";
+    mut1.mutation_scope = {.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {"202612"}};
     mut1.checked_metadata_version = 0;
     mut1.new_mutation_fence_version = 1;
     state.applyGroup(12, mut1);
@@ -527,6 +527,68 @@ TEST(CatalogState, DefenseInDepthOnReplacePartsAndConvergentSkip)
 
 /// The result of a mutation stands in the place of exactly one part (protocol section 7.2, work item `P2.6`); anything else is
 /// skipped by every node. The mutation is done once no part has a lower data version.
+TEST(CatalogState, MutationScope)
+{
+    CatalogState state;
+    auto create_hdr = makeHeader(CatalogLogGroupType::CreateTable, "c0");
+    create_hdr.metadata = "CREATE TABLE t (x UInt64) ENGINE = SharedCatalogMergeTree ORDER BY x";
+    state.applyGroup(0, create_hdr);
+
+    size_t commits = 0;
+    const auto add_part = [&](const String & name, const String & partition_id)
+    {
+        auto header = makeHeader(CatalogLogGroupType::AddParts, fmt::format("add{}", ++commits));
+        header.part_count = 1;
+        state.applyGroup(state.nextExpectedSequence(), header, std::array{makePart(name, partition_id)});
+    };
+    const auto mutate = [&](CatalogMutationScope scope, UInt64 basis)
+    {
+        auto header = makeHeader(CatalogLogGroupType::Mutation, fmt::format("mutation{}", ++commits));
+        header.mutation_commands = "DELETE WHERE x = 0";
+        header.mutation_scope = std::move(scope);
+        header.basis = basis;
+        header.new_mutation_fence_version = state.mutationFenceVersion() + 1;
+        const UInt64 version = 2 * state.nextExpectedSequence();
+        state.applyGroup(state.nextExpectedSequence(), header);
+        return version;
+    };
+    const auto partitions_of = [&](UInt64 version) { return state.pendingMutations().at(version).partition_ids; };
+    using Partitions = VectorWithMemoryTracking<String>;
+
+    add_part("p1", "1");
+    add_part("p2", "2");
+    const UInt64 basis = *state.position();
+    /// Committed after the basis: another part of a partition that the committer saw, and a partition that it did not see.
+    add_part("p1_new", "1");
+    add_part("p3_new", "3");
+
+    EXPECT_EQ(partitions_of(mutate({}, basis)), (Partitions{"1", "2", "3"}));
+    EXPECT_EQ(partitions_of(mutate({.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {"2", "4"}}, basis)), (Partitions{"2"}));
+    EXPECT_EQ(partitions_of(mutate({.kind = CatalogMutationScopeKind::PartitionsAtBasis, .partition_ids = {"2"}}, basis)), (Partitions{"2", "3"}));
+    /// With the current state as the basis there is no such partition, and a mutation of nothing is done at once.
+    EXPECT_EQ(partitions_of(mutate({.kind = CatalogMutationScopeKind::PartitionsAtBasis, .partition_ids = {"2"}}, *state.position())), (Partitions{"2"}));
+    const UInt64 of_nothing = mutate({.kind = CatalogMutationScopeKind::PartitionsAtBasis, .partition_ids = {}}, *state.position());
+    EXPECT_EQ(state.mutationStatus(of_nothing), CatalogMutationStatus::Done);
+    EXPECT_FALSE(state.finishedMutations().at(of_nothing).is_hidden);
+
+    const auto restored = CatalogState::fromSnapshot(state.toSnapshotData());
+    EXPECT_TRUE(restored.sharedStateEquals(state));
+    EXPECT_EQ(restored.checksum(), state.checksum());
+
+    /// `TRUNCATE` ends every mutation and hides the history, and a query that waits for one still learns that it is done.
+    auto truncate = makeHeader(CatalogLogGroupType::DropRange, "truncate");
+    truncate.table_wide_drop = true;
+    truncate.new_table_fence_version = 1;
+    state.applyGroup(state.nextExpectedSequence(), truncate);
+    EXPECT_TRUE(state.pendingMutations().empty());
+    EXPECT_EQ(state.finishedMutations().size(), 5UL);
+    for (const auto & [version, finished] : state.finishedMutations())
+    {
+        EXPECT_TRUE(finished.is_hidden);
+        EXPECT_EQ(state.mutationStatus(version), CatalogMutationStatus::Done);
+    }
+}
+
 TEST(CatalogState, MutationResults)
 {
     CatalogState state;
@@ -542,7 +604,7 @@ TEST(CatalogState, MutationResults)
 
     auto mutation = makeHeader(CatalogLogGroupType::Mutation, "c2");
     mutation.mutation_commands = "DELETE WHERE x = 0";
-    mutation.partition_filter = "1";
+    mutation.mutation_scope = {.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {"1"}};
     mutation.new_mutation_fence_version = 1;
     state.applyGroup(4, mutation);
     EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Pending);
@@ -552,6 +614,8 @@ TEST(CatalogState, MutationResults)
     replace.part_count = 1;
     replace.replace_kind = CatalogReplaceKind::Mutate;
     replace.source_parts = {p1.part_uuid};
+    /// The counts of a mutation that is not pending are ignored.
+    replace.affected_rows = {{.mutation_version = 8, .command_index = 1, .rows = 5}, {.mutation_version = 2, .command_index = 0, .rows = 7}};
     const auto & source = *state.findActivePart(p1.part_uuid);
     auto good = makePart("p1_mut", "1");
     good.has_explicit_range = true;
@@ -589,12 +653,14 @@ TEST(CatalogState, MutationResults)
     state.applyGroup(sequence, replace, std::array{good});
     EXPECT_NE(state.findActivePart(good.part_uuid), nullptr);
     EXPECT_EQ(state.mutationStatus(8), CatalogMutationStatus::Done);
+    /// The rejected groups before counted nothing.
+    EXPECT_EQ(state.finishedMutations().at(8).mutation.affected_rows, (MapWithMemoryTracking<UInt64, UInt64>{{1, 5}}));
 
     /// The history is bounded: the oldest mutations are forgotten.
     sequence += 2;
     for (size_t i = 0; i < CatalogState::MAX_FINISHED_MUTATIONS; ++i)
     {
-        mutation.partition_filter = "none";
+        mutation.mutation_scope = {.kind = CatalogMutationScopeKind::Partitions, .partition_ids = {"none"}};
         mutation.new_mutation_fence_version += 1;
         state.applyGroup(sequence + i, mutation);
     }

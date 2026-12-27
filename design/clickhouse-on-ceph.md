@@ -1615,7 +1615,7 @@ One active scheduler (leader election among merge nodes). For every partition (i
 existing selectors from `src/Storages/MergeTree/Compaction/` over `PartProperties` built from its applied catalog
 state, with a parts collector and merge predicate for the catalog. The predicate forbids merging parts across a
 pending mutation version, as `ReplicatedMergeTree` does. It writes assignments to `merges/queue/<id>`: type
-(`MERGE`, `MUTATE`, `TTL`), source part UUIDs, the scheduler's applied position, the fence versions and layout
+(`MERGE`, `MUTATE`, `TTL`, and those that only remove parts: `DROP_PATCHES`, `DROP_EMPTY_PARTS`, `DROP_EXPIRED_PARTS`), source part UUIDs, the scheduler's applied position, the fence versions and layout
 version **from its applied state at that position** (section 5.5), priority, estimated size.
 
 `P2.2`: `SharedCatalog::MergeScheduler` (`src/Storages/MergeTree/SharedCatalog/MergeScheduler.{h,cpp}`) and the record
@@ -1691,8 +1691,9 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
 `P2.6`: `StorageSharedCatalogMergeTreeMutations.cpp` and `SharedCatalog::MutationCommit`.
 
 - **Commands.** The group carries the commands with their partitions resolved to IDs, so no node evaluates a partition
-  expression again, and a partition filter: the only partition all commands name, otherwise empty (`P4.2` expands it to
-  the bucket partitions of a user partition). Lightweight `DELETE` is the same group with the command that updates
+  expression again, and the scope of the mutation (`P5.7`, protocol section 5.3): the partitions the commands name, those whose values
+  can match the predicates (`optimize_mutations_with_partition_pruning`), or the whole table (`P4.2` expands it to the bucket partitions
+  of a user partition). `block_numbers` of `system.mutations` shows the resulting partitions, and parts of the others are not touched. Lightweight `DELETE` is the same group with the command that updates
   `_row_exists`.
 - **Scheduling.** The scheduler of section 8.2 assigns mutations before merges, one part per assignment, in the order
   of partition and block number, up to `max_replicated_mutations_in_queue` and at most half of the queue. One
@@ -1703,10 +1704,13 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   `max_merge_attempts`: as in `MergeTree`, it is tried until it succeeds or is killed, and `system.mutations` shows its
   last exception on every node. It does not keep the partition from being merged.
 - **Waiting.** `mutations_sync` of 1 and 2 mean the same, because the parts are shared: the query waits until no active
-  part is older than the mutation. It raises an exception when the mutation is killed or an attempt fails.
+  part in the partitions of the mutation is older than it, and until the earlier mutations are done too, also those of other
+  partitions, so that the next query sees the result of all of them (`P5.7`). It raises an exception when the mutation is killed,
+  or an attempt of it or of an earlier one fails.
 - **`system.mutations`.** Pending mutations come from the applied state, their progress and failures from the queue of
   assignments. Finished and killed ones are kept in memory, the last 100 of each table; a restarted node has them again
-  from the log and from the snapshot (section 5.8). `parts_postpone_reasons` says why a part is not being mutated: its
+  from the log and from the snapshot (section 5.8). `finished_mutations_to_keep` selects how many of them are shown, and a `TRUNCATE`
+  hides them (`P5.7`). `affected_rows` is counted by the worker that mutates a part and comes with the commit of the result. `parts_postpone_reasons` says why a part is not being mutated: its
   assignment is not claimed yet or waits for its next attempt, a merge or an earlier mutation has the part, or it has no
   assignment. Only the scheduler leader knows its own reasons for the last case (merges stopped, part too large, queue
   full, no free threads, no memory); the other nodes show that the scheduler has not assigned the part.
@@ -1752,6 +1756,12 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
   table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
   `session_loss_query_grace` is read at activation, so a change is in effect from the next start of a node.
+- **`table_readonly`** (`P5.7`) is a setting in the catalog, so it makes the table read-only on every node. Every statement that writes is refused with
+  `TABLE_IS_PERMANENTLY_READ_ONLY`, except an `ALTER` of nothing but settings. The setting changes the layout version, so an insert, a merge or a
+  detach that started before it cannot commit after it. A drop does not check the layout version, so `TRUNCATE`, `DROP PARTITION` and the other
+  partition commands, mutations and `OPTIMIZE` read the log to its tip before they check the setting: a node that lags does not write
+  either. Only a drop that is concurrent with the `ALTER` can come after it in the log. While the setting is on, no merge and no mutation
+  is assigned or claimed. GC goes on: it deletes only what the catalog removed before.
 - **Sorting key.** If merges of the table collapse or combine rows (every engine variant except `SharedCatalogMergeTree`
   itself), `MODIFY ORDER BY` cannot remove columns from the sorting key: `FINAL` and merges trust a part with a non-zero
   level to have no rows with equal keys, which is not true for the shorter key (protocol section 5.1).
@@ -1908,6 +1918,67 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Engine variants and the last engine gaps (`P5.7`, 2026-12-27)
+
+- **The engine variants** `Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing` and `Coalescing` give the
+  results of their `MergeTree` counterparts for `FINAL`, `OPTIMIZE ... FINAL [CLEANUP]` and the modes of the merge (`06380_scmt_engine_variants`).
+- **The partitions of a mutation** (section 9.1; protocol section 5.3): a mutation touches the partitions that its commands name or that its
+  predicates can match, not every part of the table. The committer decides by the value of the partition key and the applying node adds the partitions the committer had
+  not seen, so no part is missed.
+  A mutation can so be done before an earlier one; `mutations_sync` and `alter_sync` wait for both, as in
+  `MergeTree` and `ReplicatedMergeTree`, where mutations finish in their order (`06387_scmt_mutations_sync_order`).
+- **`table_readonly`** (section 9.2) is accepted. Statements whose commit does not check the layout version read the log to its tip first.
+- **Parts without rows** are removed by a new assignment, `DROP_EMPTY_PARTS`, after `empty_parts_lifetime`; whole-part TTL drops are the assignment
+  `DROP_EXPIRED_PARTS`. Both remove parts through `M-PART-DROP` with its unchanged checks. The assignment format is version 3.
+- **`system.mutations`**: `affected_rows`, `finished_mutations_to_keep`, and no history from before a `TRUNCATE`.
+- **GC and a disk that cannot be written** (section 5.6; protocol section 8.5): one table on a read-only disk ended every GC round of the
+  deployment at the step that records the generation of the round, so nothing was collected anywhere. `CREATE TABLE` on a read-only disk
+  is refused now, and a meta store that cannot be written is skipped with its tables and blobsets, as one that cannot be read.
+- **The number of existing rows** of a part with a lightweight delete is in its catalog record, for `exclude_deleted_rows_for_part_size_in_merge`.
+- **Inserts** upload up to `max_insert_delayed_streams_for_parallel_write` parts at the same time. `RadosObjectStorage` does not
+  support parallel writes, so its parts are still finished one after another.
+- **Fixed: the serialization hints of a table** were never set, so sparse columns were not used in `Tuple` and other
+  subcolumns from the first insert on, and `system.columns` did not show the hints. **Fixed: the counter of snapshots** of a table without parts.
+- **Fixed: a vertical merge of a table with `Nested`** whose result has no rows, or whose granularity is not adaptive, created the file with the
+  shared offsets once for every subcolumn. A manifest part accepts no second file of the same name while the first is uploaded, so on S3 the merge
+  threw a logical error (`06386_scmt_vertical_merge_nested_offsets`). The writer is shared, so `MergeTree` does not write the file again either.
+- **Fixed: `DROP DATABASE` of an external database** (`PostgreSQL`, `MySQL`, `Remote`, `DataLakeCatalog`) failed while its server was not reachable,
+  because the step of `P1.19` for tables that are not loaded asked every database if it is empty. Only an `Atomic` database is asked now.
+- **Accepted: a session time zone in `ALTER`.** A `DateTime` column without a time zone keeps the zone of the thread that created its type. After
+  an `ALTER` in a session with another `session_timezone`, dates read from the table can be shifted. `ReplicatedMergeTree` has
+  the same behaviour (it always does it; here it depends on which thread applies the `ALTER`), so this change does not alter it.
+- **The allow-list has 1,490 entries, and before this change 1,546.** Every entry was run, and its reason compared with the failure. By what a user
+  can see:
+  - *Scheduled* (147): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 87), `MOVE PARTITION TO TABLE` (27, a
+    follow-up of this item).
+  - *Non-goals of section 1* (156): storage policies with several volumes, local disks and `FREEZE` (101), transactions (55).
+  - *Differences a user can see that section 1 does not name* (410):
+    - `STREAM` queries are refused (61);
+    - `Ordinary` and `Memory` databases are refused: the table needs a UUID (52);
+    - `UNIQUE KEY` is refused (40);
+    - refreshable materialized views without `APPEND` in a database that is not `Replicated`, as for `ReplicatedMergeTree` (35);
+    - incremental refreshable materialized views are refused (17);
+    - temporary tables are refused (33);
+    - `ATTACH` of a part detached before an `ALTER` that converts the data is refused (protocol section 7.6) (25);
+    - `ON CLUSTER` is refused for `ALTER`, `UPDATE` and `DELETE` (20);
+    - `KILL MUTATION` of the conversion of an `ALTER` is refused (17);
+    - a statement at the same time as an `ALTER` or a `DROP` ends with a retryable error or an unknown outcome (10);
+    - a disk on Azure Blob Storage is refused (section 5.15) (15);
+    - identical inserts are deduplicated by default (6);
+    - `ATTACH TABLE` without a catalog, and tables or disks that another server writes as directories (`table_disk`, `plain_rewritable`) (31);
+    - `FETCH PARTITION`, `FORGET PARTITION`, the conversion of the engine, the setting `leader_election`, `SYSTEM SCHEDULE MERGE` (22);
+    - statements on a partition of patch parts, or on the parts of a table with unapplied patches (3);
+    - `CREATE TABLE ... AS SELECT` in a `Replicated` database, and `MODIFY ORDER BY` that removes a column of an engine that collapses rows (3);
+    - `DROP TABLE` cancels the running reads; `DROP DATABASE ... SYNC` does not wait for the deletion of the data; a table that is not loaded is
+      loaded to move it between databases (5);
+    - `system.parts` shows fewer inactive and empty parts (15).
+  - *Part names* (265): `all_1_1_0` has other numbers here, because block numbers come from the log. The names are visible in the system tables,
+    `_part` and the names of mutations; the data is the same.
+  - *The test itself* (512): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
+    and the Keeper nodes of `ReplicatedMergeTree` (267), the files of a part on a local disk (54), the read pipeline and the counters of a local disk
+    (tag `no-object-storage`) (54), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (59).
+- **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
 ### Projections (`P5.1`, 2026-12-27)
 

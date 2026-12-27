@@ -81,14 +81,14 @@ void MutationCommit::buildOnAppliedState()
     if (!state.hasPosition() || state.metadata().empty())
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of {} has no `CREATE_TABLE` group applied: cannot mutate", paths.root);
 
-    validate(state);
+    auto scope = validate(state);
 
     basis_position = *state.position();
     basis_mutation_fence = state.mutationFenceVersion();
 
     auto header = makeHeader(request, CatalogLogGroupType::Mutation, basis_position);
     header.mutation_commands = request.commands;
-    header.partition_filter = request.partition_filter;
+    header.mutation_scope = std::move(scope);
     header.checked_metadata_version = state.metadataVersion();
     header.new_mutation_fence_version = basis_mutation_fence + 1;
 

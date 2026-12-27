@@ -33,9 +33,11 @@ struct CatalogPartEntry
 
 SharedCatalogPartsCollector::SharedCatalogPartsCollector(
     SharedCatalog::CatalogState state_,
-    SharedCatalogMergePredicatePtr merge_pred_)
+    SharedCatalogMergePredicatePtr merge_pred_,
+    bool exclude_deleted_rows_)
     : state(std::move(state_))
     , merge_pred(std::move(merge_pred_))
+    , exclude_deleted_rows(exclude_deleted_rows_)
 {
     for (const auto & [_, record] : state.activeParts())
         records_by_name.emplace(partInfoFromCatalogRecord(record).getPartNameV1(), &record);
@@ -80,6 +82,20 @@ void SharedCatalogPartsCollector::fillCatalogTTLFields(
     }
 }
 
+void SharedCatalogPartsCollector::fillCatalogExistingRows(SharedCatalog::CatalogPartRecord & record, const IMergeTreeDataPart & part)
+{
+    record.existing_rows.reset();
+    if (part.hasLightweightDelete() && part.existing_rows_count.has_value() && *part.existing_rows_count < part.rows_count)
+        record.existing_rows = *part.existing_rows_count;
+}
+
+UInt64 SharedCatalogPartsCollector::getSizeForMerge(const SharedCatalog::CatalogPartRecord & record) const
+{
+    if (!exclude_deleted_rows || !record.existing_rows)
+        return record.bytes;
+    return static_cast<UInt64>(UInt128(record.bytes) * *record.existing_rows / record.rows);
+}
+
 bool SharedCatalogPartsCollector::allTTLCalculated(
     const StorageInMemoryMetadata & metadata, const MergeTreeDataPartTTLInfos & ttl_infos, UInt64 rows)
 {
@@ -118,7 +134,7 @@ MergeTreePartInfo SharedCatalogPartsCollector::partInfoFromCatalogRecord(const S
 PartProperties SharedCatalogPartsCollector::buildPartPropertiesFromCatalogRecord(
     const SharedCatalog::CatalogPartRecord & record,
     const StorageMetadataPtr & metadata_snapshot,
-    time_t current_time)
+    time_t current_time) const
 {
     MergeTreePartInfo info = partInfoFromCatalogRecord(record);
     std::set<std::string> projection_names(record.projections.begin(), record.projections.end());
@@ -184,7 +200,7 @@ PartProperties SharedCatalogPartsCollector::buildPartPropertiesFromCatalogRecord
         .projection_names = std::move(projection_names),
         .all_ttl_calculated_if_any = all_ttl_calculated_if_any,
         .is_in_volume_where_merges_avoid = false,
-        .size = record.bytes,
+        .size = getSizeForMerge(record),
         .age = current_time - static_cast<time_t>(record.creation_time_sec),
         .rows = record.rows,
         .general_ttl_info = std::move(general_ttl_info),
@@ -226,7 +242,16 @@ CollectedPartsRanges SharedCatalogPartsCollector::grabAllPossibleRanges(
         PartitionStatistics & stats = partitions_stats[record.partition_id];
         stats.part_count += 1;
         stats.min_age = std::min(stats.min_age, current_time - static_cast<time_t>(record.creation_time_sec));
-        stats.total_size += record.bytes;
+        stats.total_size += getSizeForMerge(record);
+        /// The times of the last TTL merges, with `persist_ttl_merge_times`. Without the setting no part has them, and their absence
+        /// is seen without parsing the text again.
+        if (record.ttl_infos.contains("ttl_applied_at"))
+        {
+            const auto ttl_infos = parseCatalogTTLInfos(record);
+            stats.delete_ttl_applied_at = std::max(stats.delete_ttl_applied_at, ttl_infos.delete_ttl_applied_at);
+            stats.group_by_ttl_applied_at = std::max(stats.group_by_ttl_applied_at, ttl_infos.group_by_ttl_applied_at);
+            stats.recompression_ttl_applied_at = std::max(stats.recompression_ttl_applied_at, ttl_infos.recompression_ttl_applied_at);
+        }
     }
 
     /// Group contiguous entries by `(partition_id, bucket)` so ranges never span partitions or buckets,

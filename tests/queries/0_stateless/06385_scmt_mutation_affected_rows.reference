@@ -1,0 +1,10 @@
+(UPDATE v = 1 WHERE k < 10)	10	1
+(DELETE WHERE p = 1)	10	1
+(UPDATE v = 2 WHERE k >= 30)	8	1
+(UPDATE v = 3 WHERE p = 77)	0	1
+-- several mutations of a part at once
+(DELETE WHERE k < 16)	6	1
+(DELETE WHERE k < 8)	6	1
+(UPDATE v = 1 WHERE k < 10)	10	1
+-- after the state of the table is built from the log again
+7	7

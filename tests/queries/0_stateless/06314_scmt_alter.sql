@@ -138,7 +138,6 @@ ALTER TABLE scmt_alter MODIFY SETTING bucket_count = 7; -- { serverError READONL
 ALTER TABLE scmt_alter MODIFY SETTING merges_executor = 'service'; -- { serverError READONLY_SETTING }
 ALTER TABLE scmt_alter MODIFY SETTING index_granularity = 77; -- { serverError READONLY_SETTING }
 ALTER TABLE scmt_alter MODIFY SETTING max_parts_per_commit = 0; -- { serverError BAD_ARGUMENTS }
-ALTER TABLE scmt_alter MODIFY SETTING table_readonly = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE scmt_alter MODIFY SETTING no_such_setting = 1; -- { serverError UNKNOWN_SETTING }
 SELECT count() FROM (SELECT * FROM before EXCEPT SELECT * FROM scmt_alter_versions);
 

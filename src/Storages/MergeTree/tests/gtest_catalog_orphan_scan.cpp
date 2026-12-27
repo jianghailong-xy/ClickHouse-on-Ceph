@@ -470,3 +470,59 @@ TYPED_TEST(CatalogOrphanScan, MetaStoreIsUnavailableForSomeRounds)
         EXPECT_NE(env.latch().find(generation ? "reason: gc_generation\n" : "reason: log_position\n"), String::npos) << env.latch();
     }
 }
+
+/// A meta store that can be read but not written does not get the generation of the round: nothing is collected in it, and the
+/// round goes on with the table of another store (`P5.7`).
+TEST(CatalogOrphanScanStores, MetaStoreIsReadOnly)
+{
+    OrphanEnv env;
+    env.appendGroups(2);
+
+    /// A second table with the same catalog: only its metadata differs.
+    const CatalogTablePaths other(CatalogPaths::tablePath(env.root, makeUUID("other-table")));
+    const std::function<void(const String &, const String &)> copy = [&](const String & from, const String & to)
+    {
+        env.zk->create(to, env.zk->get(from), zkutil::CreateMode::Persistent);
+        for (const auto & child : env.zk->getChildren(from))
+            copy(from + "/" + child, to + "/" + child);
+    };
+    copy(env.paths.root, other.root);
+    env.zk->set(other.metadata(), env.zk->get(env.paths.metadata()) + " COMMENT 'other'");
+
+    const TempDirGuard dir{"scmt_read_only"};
+    const auto storageOf = [&](bool read_only) -> BlobsetStorage
+    {
+        ObjectStoragePtr storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("read_only_disk", dir.path.string(), read_only));
+        return {storage, createCatalogMetaStore(storage, "scmt/")};
+    };
+    /// A round before the disk became read-only wrote the state of GC.
+    GcMetaState state(storageOf(false).meta_store, env.root);
+    state.getOrCreateClusterId(env.zk->get(CatalogPaths::clusterIdPath(env.root)));
+
+    const auto horizonOf = [&](const CatalogTablePaths & table) { return CatalogGcHorizonRecord::parse(env.zk->get(table.gcHorizon())).position; };
+    const auto gcOf = [&](bool read_only)
+    {
+        const BlobsetStorage writable{env.object_storage, env.meta_store};
+        const auto storage = storageOf(read_only);
+        return env.scanningGc([=](const String & metadata) { return metadata.contains("COMMENT 'other'") ? writable : storage; });
+    };
+
+    {
+        auto gc = gcOf(/*read_only=*/ true);
+        for (size_t i = 0; i < 3; ++i)
+        {
+            const auto stats = gc->runRound();
+            EXPECT_FALSE(stats.latched);
+            EXPECT_GE(stats.errors, 1u);
+        }
+    }
+    EXPECT_EQ(horizonOf(env.paths), 0u);
+    EXPECT_GT(horizonOf(other), 0u);
+    EXPECT_FALSE(state.generation().has_value());
+
+    const auto stats = gcOf(/*read_only=*/ false)->runRound();
+    EXPECT_FALSE(stats.latched);
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(horizonOf(env.paths), horizonOf(other));
+    EXPECT_TRUE(state.generation().has_value());
+}

@@ -1,0 +1,8 @@
+the earlier mutation is pending
+(DELETE WHERE p = 77)	1
+(DELETE IN PARTITION ID \'1\' WHERE 1)	0
+both are done
+2	2
+the earlier mutation fails
+and is killed
+2	2	2
