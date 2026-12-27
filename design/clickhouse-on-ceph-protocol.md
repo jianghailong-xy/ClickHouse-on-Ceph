@@ -2493,6 +2493,11 @@ For the model (`P0.2`–`P0.4`):
 
   Cost: one more operation in the `multi`s of a pass and no further request per part. Per pass over a table `M-GC-PASS` takes the place of the
   `sync` before a list. The last log entry is read in the request that reads the readers' data; only for a table without readers is it a request of its own.
+- Open, found with it: the same cause in two places that the pass over a table does not cover.
+  - `M-TABLE-PURGE`: a restore to a point before its step 1 makes the table `dropped` again, and `UNDROP TABLE` can bring it back. A purge that
+    goes on passes `GC-FENCE`, and removes what the live table has. The model does not show it, because its purge reads `T/dropped` in every step.
+  - A server that keeps running while Keeper is restored has the entries of the lost history in its applied state. Only GC compares its last
+    applied entry with the log. The model does not have a node that keeps serving such a state.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.
