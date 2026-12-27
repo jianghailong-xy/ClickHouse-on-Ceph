@@ -1,0 +1,16 @@
+-- the last two
+(UPDATE v = 2 WHERE 1)	1
+(UPDATE v = 3 WHERE 1)	1
+-- the setting selects from the history that the catalog has
+(UPDATE v = 1 WHERE 1)	1
+(UPDATE v = 2 WHERE 1)	1
+(UPDATE v = 3 WHERE 1)	1
+-- a dropped partition keeps the history
+3
+-- a truncated table has none, and the pending ones are finished
+1
+0
+0
+-- the next one is there again
+(UPDATE v = 5 WHERE 1)	1
+50

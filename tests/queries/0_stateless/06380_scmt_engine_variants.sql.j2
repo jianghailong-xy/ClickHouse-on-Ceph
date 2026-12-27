@@ -1,0 +1,102 @@
+-- Tags: no-ordinary-database, no-fasttest
+-- no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
+-- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+--
+-- P5.7: every variant of the engine combines rows as its plain twin does: in inserts, with `FINAL`, in merges (also of merged
+-- with new parts), after mutations and lightweight deletes, and for parts that were detached and attached. Each stage compares
+-- the rows of the two tables; the rows after the last merge are in the reference, so that both cannot be wrong together.
+
+SET max_insert_threads = 1, async_insert = 0, insert_keeper_fault_injection_probability = 0, scmt_keeper_fault_injection_probability = 0;
+SET mutations_sync = 2, lightweight_deletes_sync = 2, alter_sync = 2, optimize_throw_if_noop = 0;
+
+{% set variants = {
+    'replacing': {
+        'engine': 'ReplacingMergeTree(ver)', 'columns': 'p UInt8, k UInt64, ver UInt64, v String', 'read': 'p, k, ver, v',
+        'rows': ["SELECT number % 2, number % 20, 1, 'first' FROM numbers(40)", "SELECT number % 2, number, 2, 'second' FROM numbers(10)",
+                 "SELECT number % 2, number, 0, 'older' FROM numbers(20)"],
+        'update': "v = concat(v, '!') WHERE k % 3 = 0"},
+    'replacing_deleted': {
+        'engine': 'ReplacingMergeTree(ver, is_deleted)', 'columns': 'p UInt8, k UInt64, ver UInt64, v String, is_deleted UInt8', 'read': 'p, k, ver, v, is_deleted',
+        'rows': ["SELECT number % 2, number % 20, 1, 'first', 0 FROM numbers(40)", "SELECT number % 2, number, 2, 'gone', 1 FROM numbers(10)",
+                 "SELECT number % 2, number, 3, 'back', 0 FROM numbers(5)"],
+        'update': "v = concat(v, '!') WHERE k % 3 = 0"},
+    'aggregating': {
+        'engine': 'AggregatingMergeTree', 'columns': 'p UInt8, k UInt64, s SimpleAggregateFunction(sum, UInt64), m SimpleAggregateFunction(max, String), u AggregateFunction(uniqExact, UInt64)',
+        'read': 'p, k, s, m, finalizeAggregation(u)',
+        'rows': ["SELECT number % 2, number % 20, sum(1), max(toString(number)), uniqExactState(number) FROM numbers(40) GROUP BY number",
+                 "SELECT number % 2, number, sum(10), max('z'), uniqExactState(number + 1000) FROM numbers(10) GROUP BY number",
+                 "SELECT number % 2, number, sum(100), max('a'), uniqExactState(number) FROM numbers(20) GROUP BY number"],
+        'update': "s = s + 1 WHERE k % 3 = 0"},
+    'summing': {
+        'engine': 'SummingMergeTree', 'columns': 'p UInt8, k UInt64, s Int64, `cMap.id` Array(UInt64), `cMap.n` Array(Int64)', 'read': 'p, k, s, `cMap.id`, `cMap.n`',
+        'rows': ["SELECT number % 2, number % 20, 1, [1, 2], [1, 1] FROM numbers(40)", "SELECT number % 2, number, 10, [2, 3], [5, 7] FROM numbers(10)",
+                 "SELECT number % 2, number, -2, [1, 2], [-2, -2] FROM numbers(10, 5)"],
+        'update': "s = s + 1 WHERE k % 3 = 0"},
+    'summing_columns': {
+        'engine': 'SummingMergeTree(s)', 'columns': 'p UInt8, k UInt64, s Int64, other UInt64', 'read': 'p, k, s, other',
+        'rows': ["SELECT number % 2, number % 20, 1, 7 FROM numbers(40)", "SELECT number % 2, number, 10, 7 FROM numbers(10)", "SELECT number % 2, number, -2, 7 FROM numbers(10, 5)"],
+        'update': "s = s + 1 WHERE k % 3 = 0"},
+    'collapsing': {
+        'engine': 'CollapsingMergeTree(sign)', 'columns': 'p UInt8, k UInt64, v UInt64, sign Int8', 'read': 'p, k, v, sign',
+        'rows': ["SELECT number % 2, number, 1, 1 FROM numbers(20)", "SELECT number % 2, number, 1, -1 FROM numbers(10)", "SELECT number % 2, number, 2, 1 FROM numbers(5)"],
+        'update': "v = v + 10 WHERE k % 3 = 0"},
+    'versioned_collapsing': {
+        'engine': 'VersionedCollapsingMergeTree(sign, ver)', 'columns': 'p UInt8, k UInt64, v UInt64, sign Int8, ver UInt64', 'read': 'p, k, v, sign, ver',
+        'rows': ["SELECT number % 2, number, 1, -1, 1 FROM numbers(10)", "SELECT number % 2, number, 2, 1, 2 FROM numbers(5)", "SELECT number % 2, number, 1, 1, 1 FROM numbers(20)"],
+        'update': "v = v + 10 WHERE k % 3 = 0"},
+    'coalescing': {
+        'engine': 'CoalescingMergeTree', 'columns': 'p UInt8, k UInt64, a Nullable(UInt64), b Nullable(String)', 'read': 'p, k, a, b',
+        'rows': ["SELECT number % 2, number % 20, number, NULL FROM numbers(20)", "SELECT number % 2, number, NULL, 'b' FROM numbers(10)", "SELECT number % 2, number, 100 + number, NULL FROM numbers(5)"],
+        'update': "b = 'updated' WHERE k % 3 = 0"},
+} -%}
+
+{% for name, t in variants.items() -%}
+{% macro compare(stage, final) -%}
+SELECT '{{ stage }}', (SELECT groupArray(r) FROM (SELECT ({{ t['read'] }}) AS r FROM v_scmt {{ final }} ORDER BY toString(r)))
+    = (SELECT groupArray(r) FROM (SELECT ({{ t['read'] }}) AS r FROM v_plain {{ final }} ORDER BY toString(r)));
+{% endmacro -%}
+SELECT '-- {{ name }}';
+DROP TABLE IF EXISTS v_scmt;
+DROP TABLE IF EXISTS v_plain;
+CREATE TABLE v_scmt ({{ t['columns'] }}) ENGINE = SharedCatalog{{ t['engine'] }} PARTITION BY p ORDER BY k
+SETTINGS disk = 'local_disk_2', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1;
+CREATE TABLE v_plain ({{ t['columns'] }}) ENGINE = {{ t['engine'] }} PARTITION BY p ORDER BY k
+SETTINGS max_bytes_to_merge_at_max_space_in_pool = 1;
+{% for table in ['v_scmt', 'v_plain'] -%}
+INSERT INTO {{ table }} {{ t['rows'][0] }};
+INSERT INTO {{ table }} {{ t['rows'][1] }};
+{% endfor -%}
+{{ compare('inserted', '') }}
+{{ compare('inserted, final', 'FINAL') }}
+{% for table in ['v_scmt', 'v_plain'] -%}
+OPTIMIZE TABLE {{ table }} PARTITION 0 FINAL;
+INSERT INTO {{ table }} {{ t['rows'][2] }};
+{% endfor -%}
+{{ compare('one partition merged', '') }}
+{{ compare('merged with new parts, final', 'FINAL') }}
+{% for table in ['v_scmt', 'v_plain'] -%}
+ALTER TABLE {{ table }} UPDATE {{ t['update'] }};
+DELETE FROM {{ table }} WHERE k = 1;
+{% endfor -%}
+{{ compare('mutated', '') }}
+{{ compare('mutated, final', 'FINAL') }}
+{% for table in ['v_scmt', 'v_plain'] -%}
+ALTER TABLE {{ table }} DETACH PARTITION 0;
+{% endfor -%}
+{{ compare('one partition detached', 'FINAL') }}
+{% for table in ['v_scmt', 'v_plain'] -%}
+ALTER TABLE {{ table }} ATTACH PARTITION 0;
+DETACH TABLE {{ table }};
+ATTACH TABLE {{ table }};
+{% endfor -%}
+{{ compare('attached, final', 'FINAL') }}
+{% for table in ['v_scmt', 'v_plain'] -%}
+OPTIMIZE TABLE {{ table }} FINAL;
+{% endfor -%}
+{{ compare('merged', '') }}
+SELECT 'parts', count() FROM system.parts WHERE database = currentDatabase() AND table = 'v_scmt' AND active;
+SELECT {{ t['read'] }} FROM v_scmt WHERE k < 12 ORDER BY ALL;
+DROP TABLE v_scmt;
+DROP TABLE v_plain;
+
+{% endfor -%}
