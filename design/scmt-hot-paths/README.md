@@ -230,19 +230,19 @@ Comparison with `P1.25` and bottleneck: `P1.25` measured ~170 removed parts/s fo
 
 ### Concurrent GC and its measured limit (`P1.25` follow-up)
 
-The final real collector at commit `a335fb68de8a3da5660cf826edf7ae5e4d6e620d`, with project tip `808a510b74d28dae61576311b1d7aec029b060d2` merged. The timing run used the defaults `collection_threads = 16` and `remove_batch = 100`, `max_parts_per_table = 10000`, one blobset per part, and no profiler. The measured path includes fenced Keeper writes, actual object, journal and commit-record removals, and tombstones. All nine repetitions collected every requested part, blobset and 9 objects per part. `loadavg_1m` was 17.14–32.31, so the range also includes heavy contention from other work on this host.
+The final real collector at commit `3c20ff142f1be02cb293488cd9eda0290f145660`, with project tip `2fc01a3f9623907bb7bc84fdd6857ac6f6224ddf` merged. The timing run used the defaults `collection_threads = 16` and `remove_batch = 100`, `max_parts_per_table = 10000`, one blobset per part, and no profiler. The measured path includes fenced Keeper writes and per-table `PASS-CHECK`s, actual object, journal and commit-record removals, and tombstones. All nine repetitions collected every requested part, blobset and 9 objects per part. `loadavg_1m` was 8.55–25.23, so the range also includes heavy contention from other work on this host.
 
 | Parts | Reps | Duration median ms (min–max) | Parts/s median (min–max) | Objects/s median (min–max) | Blobsets per repetition | Objects per repetition |
 |---:|---:|---:|---|---|---:|---:|
-| 500 | 3 | 2232 (1370–2445) | 224.0 (204.5–365.0) | 2016.1 (1840.5–3284.7) | 500 | 4500 |
-| 1000 | 3 | 2900 (2209–8796) | 344.8 (113.7–452.7) | 3103.4 (1023.2–4074.2) | 1000 | 9000 |
-| 2000 | 3 | 23700 (6133–24698) | 84.4 (81.0–326.1) | 759.5 (728.8–2934.9) | 2000 | 18000 |
+| 500 | 3 | 1202 (1201–1209) | 416.0 (413.6–416.3) | 3743.8 (3722.1–3746.9) | 500 | 4500 |
+| 1000 | 3 | 2038 (1819–13665) | 490.7 (73.2–549.8) | 4416.1 (658.6–4947.8) | 1000 | 9000 |
+| 2000 | 3 | 3487 (3210–6811) | 573.6 (293.6–623.1) | 5162.0 (2642.8–5607.5) | 2000 | 18000 |
 
-The background run had three rounds of 10,000, 10,000 and 2,000 parts. Measured from completion of the first capped round, the two continuations collected 12,000 parts in 56,484 ms: **212.4 parts/s**, or about **193 one-part inserts/s** at 1.1 removed parts per insert. The largest completion gap was 51,273 ms and includes actual collection work. Raw rows: [`gc_throughput.tsv`](results/2026-12-26-gc-final-default/gc_throughput.tsv), [`gc_sustained.tsv`](results/2026-12-26-gc-final-default/gc_sustained.tsv), [`gc_sustained_rounds.tsv`](results/2026-12-26-gc-final-default/gc_sustained_rounds.tsv), [`env.txt`](results/2026-12-26-gc-final-default/env.txt).
+The background run had three rounds of 10,000, 10,000 and 2,000 parts. Measured from completion of the first capped round, the two continuations collected 12,000 parts in 26,367 ms: **455.1 parts/s**, or about **414 one-part inserts/s** at 1.1 removed parts per insert. The largest completion gap was 23,466 ms and includes actual collection work. Raw rows: [`gc_throughput.tsv`](results/2026-12-27-gc-pass-check/gc_throughput.tsv), [`gc_sustained.tsv`](results/2026-12-27-gc-pass-check/gc_sustained.tsv), [`gc_sustained_rounds.tsv`](results/2026-12-27-gc-pass-check/gc_sustained_rounds.tsv), [`env.txt`](results/2026-12-27-gc-pass-check/env.txt).
 
 **This does not keep up with the current insert path.** One table now reaches about 720 one-part inserts/s with 32 clients, about 790 removed parts/s, and the acceptance target is 1,000 collected parts/s. The measured limit is therefore an open gap, not evidence that GC is fast enough.
 
-A separate global profile of the same final code at 10 ms (`bgj_1928a801889c`) shows where the remaining time goes. It is for diagnosis only: profiling every worker makes collection much slower and its throughput is not used above. The largest sampled costs are the leader waiting for the worker pool (25.39%), tombstone finalization and its `fsync` (13.43% + 11.82%), and the exclusive local object-removal lock (11.37%). Journal listings, metadata reads, other removal locks, and fenced Keeper `sync` / `multi` round trips make up most of the rest. Increasing the pool to 64 workers did not improve the sustained rate and was reverted. Raw stacks: [`gc_profile_stacks.txt`](results/2026-12-26-gc-profile-final-16/gc_profile_stacks.txt).
+A separate global profile of the same collection pipeline at 10 ms (`bgj_1928a801889c`) shows where the remaining time goes. It is for diagnosis only: profiling every worker makes collection much slower and its throughput is not used above. The largest sampled costs are the leader waiting for the worker pool (25.39%), tombstone finalization and its `fsync` (13.43% + 11.82%), and the exclusive local object-removal lock (11.37%). Journal listings, metadata reads, other removal locks, and fenced Keeper `sync` / `multi` round trips make up most of the rest. Increasing the pool to 64 workers did not improve the earlier sustained rate and was reverted. Raw stacks: [`gc_profile_stacks.txt`](results/2026-12-26-gc-profile-final-16/gc_profile_stacks.txt).
 
 ### Orphan-scan throughput (`orphan_scan_interval_ms = 1`, job `bgj_0e0909e130bd`)
 
@@ -312,7 +312,7 @@ For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and 
 
 ## Gaps {#gaps}
 
-- **Sustained GC throughput**: the final background measurement is 212.4 removed parts/s, about 193 one-part inserts/s, below the current table's roughly 720 inserts/s and the 1,000 parts/s target. The final profile above identifies local removal, metadata, tombstone and Keeper costs. This capacity gap remains open.
+- **Sustained GC throughput**: the final background measurement is 455.1 removed parts/s, about 414 one-part inserts/s, below the current table's roughly 720 inserts/s and the 1,000 parts/s target. The profile above identifies local removal, metadata, tombstone and Keeper costs. This capacity gap remains open.
 - **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` currently rejects flushes with multiple sub-inserts per part (`NOT_IMPLEMENTED`, gated on open work item `P1.10`). Only `async_insert = 0` was measured.
 - **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`.
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).

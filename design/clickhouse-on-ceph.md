@@ -1537,11 +1537,11 @@ transactions):
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
 - **Measured GC limit.** With the default 16 workers and batches of 100, two capped continuation rounds collected 12,000 parts in
-  56,484 ms, a sustained **212.4 parts/s**, or about **193 one-part inserts/s** at 1.1 removed parts per insert. That is above the original
-  155 inserts/s threshold but below the current table's roughly 720 inserts/s with 32 clients and the 1,000 parts/s target. The final
-  profile identifies leader waits for the pool, tombstone finalization and `fsync`, exclusive local removal locks, and metadata reads as the
-  remaining costs. This capacity gap is open. Raw measurements, environment and profile: `design/scmt-hot-paths/README.md`, section
-  "Concurrent GC and its measured limit".
+  26,367 ms, a sustained **455.1 parts/s**, or about **414 one-part inserts/s** at 1.1 removed parts per insert. That is above the original
+  155 inserts/s threshold but below the current table's roughly 720 inserts/s with 32 clients and the 1,000 parts/s target. A profile of the
+  same collection pipeline identifies leader waits for the pool, tombstone finalization and `fsync`, exclusive local removal locks, and
+  metadata reads as the remaining costs. This capacity gap is open. Raw measurements, environment and profile:
+  `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit".
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
@@ -2106,10 +2106,10 @@ Status and evidence of each: plan section 7, "Decision record".
   without a one-collector assumption or a weakened check.
 - The `P1.27` GC harness has `GC_THREADS`, `GC_REMOVE_BATCH` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover independent
   progress, a `sync` on every worker session, bounded live sessions over many rounds, ordinary and purge round bounds,
-  isolation of invalid part records and permanent journal failures, fair rotation, and stopping other workers after a latch.
-  Negative controls deliberately break each property and make its assertion fail.
+  isolation of invalid part records and permanent journal failures, fair rotation, stopping other workers after a latch, a restore between
+  concurrent batches, and the request count per collected part. Negative controls deliberately break each property and make its assertion fail.
 - **Measured limit and open gap:** with the default 16 workers and batches of 100, the two continuation rounds after the first cap
-  collected 12,000 parts in 56,484 ms, a sustained 212.4 parts/s, or about 193 one-part inserts/s at 1.1 removed parts per insert. The
+  collected 12,000 parts in 26,367 ms, a sustained 455.1 parts/s, or about 414 one-part inserts/s at 1.1 removed parts per insert. The
   original threshold was 155 inserts/s, but one table now reaches about 720 with 32 clients. GC therefore does not keep up with the current
   insert path. The profile identifies tombstone finalization and `fsync`, exclusive local removal locks and metadata work as the remaining
   costs. Raw measurements and the full result are in `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit";
