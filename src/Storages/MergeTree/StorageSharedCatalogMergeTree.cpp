@@ -1162,6 +1162,7 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
         /// the new ones again.
         removePartsFromWorkingSet(nullptr, to_remove, /*clear_without_timeout=*/ true, parts_lock);
         addLoadedPartsToWorkingSet(to_add, parts_lock);
+        updateSerializationHints(to_add, to_remove, parts_lock);
     }
     {
         std::lock_guard mutations_lock(pending_mutations_mutex);
