@@ -651,6 +651,19 @@ struct SharedKeeperHarness
     }
 };
 
+/// `M-HORIZON-ADVANCE` in a pass of its own over the table, by a GC whose applied log needs no comparison with Keeper.
+inline HorizonAdvanceResult advanceGcHorizon(
+    ZooKeeperWithFaultInjection & zk,
+    const CatalogTablePaths & paths,
+    const GcApplyAtLeast & apply_at_least,
+    const Coordination::Requests & fence_ops = {},
+    const OpPinParser & op_pin_parser = {})
+{
+    GcTablePass pass(zk, paths, fence_ops);
+    return SharedCatalog::advanceGcHorizon(
+        zk, paths, pass, apply_at_least, [] { return std::optional<CatalogLogEntryIdentity>{}; }, op_pin_parser);
+}
+
 inline CatalogLogHeader makeHeader(CatalogLogGroupType type, const String & commit_seed)
 {
     CatalogLogHeader h;

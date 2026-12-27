@@ -1236,11 +1236,18 @@ TEST(GcHorizon, AdvanceComputesMinimumFailsClosedAndResolvesUnknownOutcomes)
     const UInt64 tip2 = reference.add(harness, "k4");
     {
         auto [gc_raw, gc_control] = harness.newSession();
+        /// Not with `M-GC-PASS`, which comes first and has the same fence.
+        gc_control->on_multi = [control = gc_control, horizon_path = harness.table_paths.gcHorizon()](
+            std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
         {
-            std::lock_guard lock(gc_control->mutex);
-            gc_control->expire_next_get_or_multi = true;
-            gc_control->fail_on_path_substring = "/fence";
-        }
+            if (std::ranges::any_of(requests, [&](const auto & request)
+                { return dynamic_cast<const Coordination::SetRequest *>(request.get()) && request->getPath() == horizon_path; }))
+            {
+                std::lock_guard lock(control->mutex);
+                control->expire_next_get_or_multi = true;
+            }
+            return std::nullopt;
+        };
         auto gc_session = wrap(gc_raw);
         Coordination::Requests fence{zkutil::makeCheckRequest("/fence", 0)};
         result = advanceGcHorizon(*gc_session, harness.table_paths, [&](UInt64) { return tip2; }, fence);
@@ -1322,7 +1329,8 @@ TEST(ReaderRegistration, RandomKeeperFaultsKeepTheHorizonRule)
     });
 
     VectorWithMemoryTracking<ReaderQueryPinPtr> pins(node_count);
-    for (size_t round = 0; round < 200; ++round)
+    /// On a busy machine all rounds can be over before the thread of GC runs: go on until it advanced the horizon.
+    for (size_t round = 0; round < 200 || (advances == 0 && round < 20000); ++round)
     {
         if (round % 10 == 0)
             tip = reference.add(harness, "lr" + std::to_string(round));

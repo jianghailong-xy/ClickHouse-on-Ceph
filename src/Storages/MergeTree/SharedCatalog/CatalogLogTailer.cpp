@@ -239,7 +239,7 @@ CatalogTailerStatus CatalogLogTailer::checkSnapshotAndLifecycle(
 }
 
 bool CatalogLogTailer::readAhead(
-    ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<String> & entries)
+    ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries)
 {
     const UInt64 first_seq = next_seq + entries.size();
     /// The rest of a group is read with one request, however long it is.
@@ -262,7 +262,7 @@ bool CatalogLogTailer::readAhead(
         if (response.error != Coordination::Error::ZOK)
             throw zkutil::KeeperException::fromPath(response.error, entry_paths[found]);
         found_bytes += response.data.size();
-        entries.push_back(std::move(response.data));
+        entries.push_back({.data = std::move(response.data), .czxid = response.stat.czxid, .ctime = response.stat.ctime});
     }
 
     /// The window doubles while the applier is behind, and gets small at the tip.
@@ -274,7 +274,7 @@ bool CatalogLogTailer::readAhead(
 }
 
 std::optional<CatalogLogTailer::IncompleteGroup>
-CatalogLogTailer::applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<String> & entries)
+CatalogLogTailer::applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<ReadEntry> & entries)
 {
     bool applied = false;
     /// One notification for all groups, after the lock is released. Also if a later group throws: the groups before it are applied.
@@ -290,7 +290,7 @@ CatalogLogTailer::applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking
     std::lock_guard lock(state_mutex);
     while (!entries.empty())
     {
-        const CatalogLogHeader header = CatalogLogHeader::parse(entries.front());
+        const CatalogLogHeader header = CatalogLogHeader::parse(entries.front().data);
         const UInt64 read_parts = entries.size() - 1;
         if (read_parts < header.part_count)
             return IncompleteGroup{.part_count = header.part_count, .missing_entries = header.part_count - read_parts};
@@ -298,10 +298,12 @@ CatalogLogTailer::applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking
         VectorWithMemoryTracking<CatalogPartRecord> part_records;
         part_records.reserve(header.part_count);
         for (UInt64 i = 0; i < header.part_count; ++i)
-            part_records.push_back(CatalogPartRecord::parse(entries[1 + i]));
+            part_records.push_back(CatalogPartRecord::parse(entries[1 + i].data));
 
         applyGroup(next_seq, header, part_records);
         applied = true;
+        const auto & last = entries[header.part_count];
+        last_applied_entry = CatalogLogEntryIdentity{.position = next_seq + header.part_count, .czxid = last.czxid, .ctime = last.ctime};
         next_seq += header.part_count + 1;
         entries.erase(entries.begin(), entries.begin() + static_cast<ssize_t>(header.part_count) + 1);
     }
@@ -404,7 +406,7 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 
         /// Log entries that were read and not applied yet, `entries.front()` is `next_seq`. The entries of a step only come from its
         /// session: an exception, such as the loss of the session, drops them.
-        DequeWithMemoryTracking<String> entries;
+        DequeWithMemoryTracking<ReadEntry> entries;
         /// The group at the front of `entries`, if its last entries were not read yet.
         std::optional<IncompleteGroup> incomplete_group;
         for (;;)
@@ -587,6 +589,7 @@ void CatalogLogTailer::resetFromState(CatalogState new_state)
                     overtaken_commits.insert(commit_id);
         }
         state = std::move(new_state);
+        last_applied_entry.reset();
         tailer_status = CatalogTailerStatus::Running;
         fatal_error_code = 0;
         fatal_error_message.clear();
@@ -862,6 +865,12 @@ CatalogState CatalogLogTailer::stateSnapshot() const
 {
     std::lock_guard lock(state_mutex);
     return state;
+}
+
+std::optional<CatalogLogEntryIdentity> CatalogLogTailer::lastAppliedEntry() const
+{
+    std::lock_guard lock(state_mutex);
+    return last_applied_entry;
 }
 
 std::optional<UInt64> CatalogLogTailer::appliedPosition() const

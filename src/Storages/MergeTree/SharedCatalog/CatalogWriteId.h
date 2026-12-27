@@ -63,6 +63,7 @@ namespace DB::SharedCatalog
     M(MReaderRegister, "M-READER-REGISTER", scmt_m_reader_register) \
     M(MReaderUpdate, "M-READER-UPDATE", scmt_m_reader_update) \
     M(MReaderUnregister, "M-READER-UNREGISTER", scmt_m_reader_unregister) \
+    M(MGcPass, "M-GC-PASS", scmt_m_gc_pass) \
     M(MHorizonAdvance, "M-HORIZON-ADVANCE", scmt_m_horizon_advance) \
     /* Section 11: Nodes, leaders, bootstrap, table lifecycle, assignments, dedup, bucket map */ \
     M(MNodeStart, "M-NODE-START", scmt_m_node_start) \
