@@ -87,7 +87,7 @@ wait_for_quiet_host()
 wait_for_load_below()
 {
     local limit=$1 deadline=$((SECONDS + 600))
-    while "$PYTHON" -c 'import sys; sys.exit(float(sys.argv[1]) >= float(sys.argv[2]))' "$(load_avg_1m)" "$limit"; do
+    while "$PYTHON" -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$(load_avg_1m)" "$limit"; do
         if (( SECONDS >= deadline )); then
             echo "Timed out waiting for load average below $limit" >&2
             return 1
