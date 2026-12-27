@@ -1933,6 +1933,9 @@ Status and evidence of each: plan section 7, "Decision record".
   support parallel writes, so its parts are still finished one after another.
 - **Fixed: the serialization hints of a table** were never set, so sparse columns were not used in `Tuple` and other
   subcolumns from the first insert on, and `system.columns` did not show the hints. **Fixed: the counter of snapshots** of a table without parts.
+- **Fixed: a vertical merge of a table with `Nested`** whose result has no rows, or whose granularity is not adaptive, created the file with the
+  shared offsets once for every subcolumn. A manifest part accepts no second file of the same name while the first is uploaded, so on S3 the merge
+  threw a logical error (`06386_scmt_vertical_merge_nested_offsets`). The writer is shared, so `MergeTree` does not write the file again either.
 - **Accepted: a session time zone in `ALTER`.** A `DateTime` column without a time zone keeps the zone of the thread that created its type. After
   an `ALTER` in a session with another `session_timezone`, dates read from the table can be shifted. `ReplicatedMergeTree` has
   the same behaviour (it always does it; here it depends on which thread applies the `ALTER`), so this change does not alter it.

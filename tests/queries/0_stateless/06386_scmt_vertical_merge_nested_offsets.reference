@@ -1,0 +1,14 @@
+index_granularity_bytes = 10Mi, the result has no rows
+0
+index_granularity_bytes = 10Mi, the result has rows
+2	1	y	[3]	['c']	[[4]]
+3	1	z	[4,5,6]	['d','e','f']	[[],[5],[]]
+Vertical	Wide	0	0
+Vertical	Wide	2	0
+index_granularity_bytes = 0, the result has no rows
+0
+index_granularity_bytes = 0, the result has rows
+2	1	y	[3]	['c']	[[4]]
+3	1	z	[4,5,6]	['d','e','f']	[[],[5],[]]
+Vertical	Wide	0	0
+Vertical	Wide	2	0

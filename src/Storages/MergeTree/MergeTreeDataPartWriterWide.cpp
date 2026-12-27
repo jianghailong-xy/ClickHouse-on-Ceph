@@ -1003,6 +1003,10 @@ void MergeTreeDataPartWriterWide::finalizeIndexGranularity()
 
             if (write_final_mark)
                 writeFinalMark(*it, offset_substreams);
+
+            /// Also without the final mark: the files of the streams exist already, and the writer of the next
+            /// subcolumn of the same `Nested` must not create the file with the shared offsets again.
+            memorizeWrittenOffsets(*it, offset_substreams);
         }
     }
 }
@@ -1103,11 +1107,14 @@ void MergeTreeDataPartWriterWide::cancel() noexcept
 }
 
 void MergeTreeDataPartWriterWide::writeFinalMark(const NameAndTypePair & name_and_type,
-    WrittenOffsetSubstreams & offset_substreams)
+    const WrittenOffsetSubstreams & offset_substreams)
 {
     writeSingleMark(name_and_type, offset_substreams, 0);
+}
 
-    /// Memorize information about offsets
+void MergeTreeDataPartWriterWide::memorizeWrittenOffsets(const NameAndTypePair & name_and_type,
+    WrittenOffsetSubstreams & offset_substreams)
+{
     for (const auto & resolved_stream : getResolvedStreams(name_and_type.name))
     {
         if (resolved_stream.is_offsets)
