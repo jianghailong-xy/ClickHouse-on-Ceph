@@ -532,10 +532,23 @@ void MultiStepOperation::checkSourcePosition(UInt64 applied_position) const
             op_id, paths.root, applied_position, record.pinned);
 }
 
-size_t MultiStepOperation::reference(const VectorWithMemoryTracking<UUID> & blobsets)
+std::optional<Coordination::RequestPtr> MultiStepOperation::sourceLogGuard() const
+{
+    if (!source_log_entry)
+        return std::nullopt;
+    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    stat.czxid = source_log_entry->czxid;
+    stat.ctime = source_log_entry->ctime;
+    return zkutil::makeCheckRequest(paths.logEntry(source_log_entry->position), -1, false, stat);
+}
+
+size_t MultiStepOperation::reference(
+    const VectorWithMemoryTracking<UUID> & blobsets, std::optional<CatalogLogEntryIdentity> source_entry)
 {
     if (record_version < 0 || is_finished || record.state != OperationState::Running)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Multi-step operation {} of `{}` references blobsets while not running", op_id, paths.root);
+    if (source_entry)
+        source_log_entry = std::move(source_entry);
 
     VectorWithMemoryTracking<UUID> fresh;
     SetWithMemoryTracking<UUID> seen;
@@ -563,6 +576,9 @@ size_t MultiStepOperation::reference(const VectorWithMemoryTracking<UUID> & blob
 
             Coordination::Requests ops;
             ops.emplace_back(zkutil::makeCheckRequest(path(), record_version));
+            const bool has_source_log_guard = source_log_entry.has_value();
+            if (auto guard = sourceLogGuard())
+                ops.emplace_back(std::move(*guard));
             ops.emplace_back(zkutil::makeCreateRequest(paths.opBatch(op_id, batch), batch_data, zkutil::CreateMode::Persistent, lost));
             for (const auto & blobset : batch_blobsets)
                 ops.emplace_back(zkutil::makeCreateRequest(CatalogPaths::blobsetRefPath(root, blobset, ref_id), "", zkutil::CreateMode::Persistent, lost));
@@ -599,6 +615,14 @@ size_t MultiStepOperation::reference(const VectorWithMemoryTracking<UUID> & blob
                         throw;
                 }
                 throwAbandoned("M-OP-REF", current);
+            }
+            if (has_source_log_guard && failed == 1
+                && (error == Coordination::Error::ZBADVERSION || error == Coordination::Error::ZNONODE))
+            {
+                throw Exception(ErrorCodes::ABORTED,
+                    "The source catalog log entry at position {} of multi-step operation {} is not the one in Keeper: "
+                    "Keeper was restored from an older state; the operation stops and the command can be retried",
+                    source_log_entry->position, op_id);
             }
             if (error == Coordination::Error::ZNONODE)
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -762,6 +786,8 @@ void MultiStepOperation::convertToBackup()
 
         Coordination::Requests ops;
         ops.emplace_back(zkutil::makeCheckRequest(path(), record_version));
+        if (auto guard = sourceLogGuard())
+            ops.emplace_back(std::move(*guard));
         ops.emplace_back(zkutil::makeCreateRequest(backup_batch_path, BlobsetListRecord{blobsets}.serialize(), zkutil::CreateMode::Persistent));
         for (const auto & blobset : blobsets)
         {
@@ -807,6 +833,9 @@ void MultiStepOperation::convertToBackup()
                 /// The operation was abandoned, or a lost copy applied just before this one.
                 if ((failed == 0 || reissued) && is_converted(*zk))
                     break;
+                if (source_log_entry && failed == 1)
+                    throw Exception(ErrorCodes::ABORTED,
+                        "The source catalog log of multi-step operation {} was replaced by a Keeper restore; the backup stops", op_id);
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "Protocol violation: M-OP-BACKUP-CONVERT of batch {} of operation {} failed on `{}` ({})",
                     batch, op_id, ops[failed]->getPath(), responses[failed]->error);
@@ -834,6 +863,8 @@ void MultiStepOperation::activateBackup(const CatalogBackupRecord & backup)
 
     Coordination::Requests ops;
     ops.emplace_back(commitGuard());
+    if (auto guard = sourceLogGuard())
+        ops.emplace_back(std::move(*guard));
     ops.emplace_back(zkutil::makeSetRequest(CatalogPaths::backupPath(root, record.backup_id), active.serialize(), 0));
 
     bool lost = false;
@@ -856,6 +887,9 @@ void MultiStepOperation::activateBackup(const CatalogBackupRecord & backup)
             /// The operation was abandoned, or a lost copy applied just before this one.
             if (failed == 0 && resolveBackupActivation())
                 break;
+            if (source_log_entry && failed == 1)
+                throw Exception(ErrorCodes::ABORTED,
+                    "The source catalog log of multi-step operation {} was replaced by a Keeper restore; the backup stops", op_id);
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "Protocol violation: M-BACKUP-ACTIVATE of operation {} failed on `{}` ({}) while the operation was running",
                 op_id, ops[failed]->getPath(), responses[failed]->error);

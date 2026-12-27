@@ -144,6 +144,8 @@ void StorageSystemScmtCatalog::fillData(MutableColumns & res_columns, ContextPtr
             const char * status_name = "running";
             if (status == SharedCatalog::CatalogTailerStatus::Truncated)
                 status_name = "truncated";
+            else if (status == SharedCatalog::CatalogTailerStatus::LogLost)
+                status_name = "log_lost";
             else if (status == SharedCatalog::CatalogTailerStatus::Purging)
                 status_name = "purging";
             else if (status == SharedCatalog::CatalogTailerStatus::FailedClosed)

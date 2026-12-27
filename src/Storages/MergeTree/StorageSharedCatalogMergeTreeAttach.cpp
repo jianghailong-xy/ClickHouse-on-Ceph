@@ -446,8 +446,13 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
                 getPartitionOfAdoptedParts(partition_parts, *source, source_metadata, *this, metadata_snapshot, query_context));
     }
 
-    /// 2. Reference their blobsets, so that the objects stay when the parts are removed from the source.
-    operation->reference(source_parts.blobsets);
+    /// 2. Reference their blobsets, so that the objects stay when the parts are removed from the source. The log identity
+    /// guards this and the final commit against a Keeper restore after the source state was chosen.
+    const auto source_entry = source_tailer.lastAppliedEntry();
+    if (!source_entry)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The source catalog of table {} has no verified log entry identity; retry the statement", source_name);
+    operation->reference(source_parts.blobsets, source_entry);
 
     bool same_cluster = catalog_node == source->catalog_node;
     fiu_do_on(FailPoints::scmt_attach_from_another_cluster, { same_cluster = false; });

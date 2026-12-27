@@ -467,6 +467,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
     FailPointInjection::pauseFailPoint(FailPoints::scmt_node_start_before_snapshot_read);
 
     bool loading_snapshot = false;
+    std::optional<CatalogLogEntryIdentity> loaded_entry;
     try
     {
         /// A registration of a node that was truncated while its reader node existed (protocol section 10.6) removes
@@ -490,7 +491,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
         /// `S` and `A = S` (protocol section 10.3).
         UInt64 applied_position = 0;
         const auto own_applied = tailer.appliedPosition();
-        if (own_applied && *own_applied + 1 >= pointer.truncated_below)
+        if (tailer_status != CatalogTailerStatus::LogLost && own_applied && *own_applied + 1 >= pointer.truncated_below)
         {
             applied_position = *own_applied;
         }
@@ -514,6 +515,12 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
                         paths.root, pointer.root, pointer.position);
                 try
                 {
+                    /// Read the identity before loading the object. If Keeper is restored while the object is loaded,
+                    /// the next tailer pass compares the entry and snapshot of the same lost history and rejects both.
+                    Coordination::Stat entry_stat;
+                    if (zk->exists(paths.logEntry(pointer.position), &entry_stat))
+                        loaded_entry = CatalogLogEntryIdentity{
+                            .position = pointer.position, .czxid = entry_stat.czxid, .ctime = entry_stat.ctime};
                     loading_snapshot = true;
                     loaded = snapshot_loader(pointer);
                     loading_snapshot = false;
@@ -542,7 +549,7 @@ ReaderRegisterResult ReaderRegistration::tryRegisterOnce()
                 std::lock_guard lock(mutex);
                 ++counters.snapshot_reloads;
             }
-            tailer.resetFromState(std::move(loaded));
+            tailer.resetFromState(std::move(loaded), std::move(loaded_entry));
             applied_position = pointer.position;
         }
 
@@ -924,13 +931,15 @@ void ReaderRegistration::onTailerStatus(CatalogTailerStatus status)
     bool changed = false;
     {
         std::lock_guard lock(mutex);
-        if (status == CatalogTailerStatus::Truncated)
+        if (status == CatalogTailerStatus::Truncated || status == CatalogTailerStatus::LogLost)
         {
-            /// By I-T1 this happens only to a node whose reader node disappeared; if it still exists, it is removed
-            /// before the new registration.
+            /// By I-T1 truncation happens only to a node whose reader node disappeared; a lost log can be found while
+            /// it still exists. In both cases the old node is removed before the new registration, which reloads the snapshot.
             const String old_id = reader_id;
             auto old_keeper = registered_keeper;
-            changed = markLostLocked("the log was truncated past the applied position");
+            changed = markLostLocked(status == CatalogTailerStatus::LogLost
+                ? "the last applied log entry belongs to a lost Keeper history"
+                : "the log was truncated past the applied position");
             if (changed)
             {
                 stale_reader_id = old_id;

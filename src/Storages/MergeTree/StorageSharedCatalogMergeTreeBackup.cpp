@@ -360,7 +360,11 @@ void StorageSharedCatalogMergeTree::backupPartsOfCatalog(
                 "table. Wait until it is done and retry the `BACKUP`", table_name, version);
     }
 
-    operation_ref.reference(blobsets);
+    const auto source_entry = catalog_tailer.lastAppliedEntry();
+    if (!source_entry)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The catalog of table {} has no verified log entry identity; retry the `BACKUP`", table_name);
+    operation_ref.reference(blobsets, source_entry);
 
     BackupEntries entries;
     if (in_place_backup)

@@ -73,6 +73,13 @@ struct ReferenceLog
     {
         return at.at(pointer.position);
     }
+
+    void restore(UInt64 position)
+    {
+        state = at.at(position);
+        for (auto it = at.upper_bound(position); it != at.end();)
+            it = at.erase(it);
+    }
 };
 
 CatalogGcHorizonRecord readHorizon(SharedKeeperHarness & harness, Coordination::Stat * stat = nullptr)
@@ -938,6 +945,78 @@ TEST(ReaderRegistration, SessionLossRefusesQueriesCancelsAfterGraceAndReregister
     EXPECT_TRUE(doomed->isCancelled());
     EXPECT_EQ(quick.registration->stats().cancelled_pins, 1u);
     EXPECT_EQ(quick.registration->phase(), ReaderPhase::Serving);
+}
+
+/// A running node keeps its applied state when Keeper is restored, even though its client session stays alive and no
+/// watch fires (`TestKeeper::restoreBackup`). The next tailer pass rejects that state before it can serve a query or
+/// supply operation sources; registration loads the published snapshot and only then serves the restored history.
+TEST(ReaderRegistration, KeeperRestoreFailsClosedAndReloadsReadersAndOperationOwners)
+{
+    for (const bool replace_entry : {false, true})
+    {
+        SCOPED_TRACE(replace_entry);
+        SharedKeeperHarness harness;
+        harness.bootstrapTable();
+        ReferenceLog reference;
+        const String suffix = replace_entry ? "replaced" : "shorter";
+        const String kept_seed = "restore-kept-" + suffix;
+        const String lost_seed = "restore-lost-" + suffix;
+        const String replacement_seed = "restore-replacement-" + suffix;
+        const UInt64 snapshot_position = reference.add(harness, kept_seed);
+
+        CatalogSnapshotPointer pointer;
+        pointer.position = snapshot_position;
+        pointer.root = fmt::format("snapshots/t/{}/root", snapshot_position);
+        harness.writer_zk->set(harness.table_paths.snapshot(), pointer.serialize());
+
+        TableNode node(harness, &reference, "running");
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        const auto backup = harness.backend->makeBackup();
+
+        const UInt64 lost_position = reference.add(harness, lost_seed);
+        ASSERT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+        ASSERT_EQ(node.tailer->appliedPosition(), lost_position);
+        ASSERT_NE(node.tailer->stateSnapshot().findActivePart(makeUUID(lost_seed)), nullptr);
+
+        harness.backend->restoreBackup(backup);
+        reference.restore(snapshot_position);
+        if (replace_entry)
+        {
+            /// Keeper restores its zxid clock too. Make `ctime` different when the replacement gets the same `czxid`.
+            const auto now_ms = [] { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1); };
+            const auto restored_at = now_ms();
+            while (now_ms() == restored_at)
+                std::this_thread::yield();
+            ASSERT_EQ(reference.add(harness, replacement_seed), lost_position);
+        }
+
+        EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::LogLost);
+        EXPECT_EQ(node.registration->phase(), ReaderPhase::Lost);
+        EXPECT_FALSE(node.registration->checkServingGate());
+        EXPECT_EQ(errorCodeOf([&] { node.registration->acquireQueryPin(); }), ErrorCodes::SCMT_TABLE_NOT_SERVED);
+        EXPECT_EQ(node.tailer->waitForPosition(lost_position, 0), CatalogWaitResult::LogLost);
+
+        ASSERT_EQ(node.registration->tryRegisterOnce(), ReaderRegisterResult::Registered);
+        ASSERT_TRUE(node.registration->checkServingGate());
+        EXPECT_EQ(node.registration->registeredPositions()->applied, snapshot_position);
+        EXPECT_EQ(node.tailer->appliedPosition(), snapshot_position);
+        EXPECT_EQ(node.registration->stats().snapshot_reloads, 1u);
+        if (replace_entry)
+            EXPECT_EQ(node.tailer->pollOnce(), CatalogTailerStatus::Running);
+
+        const auto state = node.tailer->stateSnapshot();
+        EXPECT_NE(state.findActivePart(makeUUID(kept_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(lost_seed)), nullptr);
+        EXPECT_EQ(state.findActivePart(makeUUID(replacement_seed)) != nullptr, replace_entry);
+        EXPECT_EQ(countReaders(harness), 1u);
+
+        /// Detection is in the tailer's existing reads; starting a query adds no Keeper request.
+        const size_t requests_before = node.control->requestCount();
+        auto query_pin = node.registration->acquireQueryPin();
+        EXPECT_EQ(node.control->requestCount(), requests_before);
+    }
 }
 
 /// Keeper stays unreachable after the session is lost, so that asking for a new session does not return: queries are refused

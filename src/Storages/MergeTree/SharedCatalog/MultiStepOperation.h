@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/CatalogBackup.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
@@ -217,7 +218,12 @@ public:
     void checkSourcePosition(UInt64 applied_position) const;
 
     /// `M-OP-REF` (protocol section 9.3) for the blobsets not referenced yet. Returns how many it referenced.
-    size_t reference(const VectorWithMemoryTracking<UUID> & blobsets);
+    /// `source_entry` identifies the applied log entry from which the sources were selected. Every write that can use
+    /// those sources checks it in the same `multi`, so a Keeper restore cannot make the owner write from a lost history.
+    size_t reference(
+        const VectorWithMemoryTracking<UUID> & blobsets, std::optional<CatalogLogEntryIdentity> source_entry = std::nullopt);
+    /// The `CheckStat` of `source_entry`, for the caller's final commit; nullopt if no source identity was supplied.
+    std::optional<Coordination::RequestPtr> sourceLogGuard() const;
 
     /// The guard of a final commit (protocol section 9.4, operation 1): `set T_s/ops/<o> v<w> {state: committed}`.
     Coordination::RequestPtr commitGuard() const;
@@ -318,6 +324,7 @@ private:
     SetWithMemoryTracking<UUID> referenced;
     MapWithMemoryTracking<UInt64, VectorWithMemoryTracking<UUID>> batches;
     UInt64 next_batch = 0;
+    std::optional<CatalogLogEntryIdentity> source_log_entry;
 };
 
 }
