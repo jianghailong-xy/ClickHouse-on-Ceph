@@ -24,8 +24,50 @@ Goals:
    of inside the query-serving nodes.
 
 Non-goals for the first iterations: cross-datacenter Ceph, `MergeTreeTransaction`, upstream mergeability,
-compatibility with zero-copy replication, storage policies with several volumes, `ALTER ... FREEZE`,
-`MOVE PART TO SHARD`.
+compatibility with zero-copy replication, storage policies with several volumes, parts on a local disk (the engine
+needs object storage), `ALTER ... FREEZE` and `UNFREEZE`, `MOVE PART TO SHARD`.
+
+**Accepted limits** (decision of the owner, 2026-12-27; section 13, entry of `P5.7`, has the counts of tests). These
+are non-goals too: permanent, documented limits for which no work item is filed. One can still be lifted later.
+
+What a user can see:
+
+- **Part names** differ (`all_1_1_0` has other numbers): block numbers are positions of the catalog log. The data is the same.
+- **`STREAM` queries and incremental refreshable materialized views** are refused: the engine gives no stream of new rows.
+- **`Ordinary` and `Memory` databases** are refused: the catalog of a table is found by its UUID.
+- **Temporary tables** are refused: the catalog is for tables that all nodes share, not for the tables of one session.
+- **`UNIQUE KEY`** is refused: its index of keys is a local structure of `MergeTree`.
+- **A refreshable materialized view without `APPEND`** needs a `Replicated` database, as with `ReplicatedMergeTree`:
+  every node must see the table that replaces the old one.
+- **`ATTACH` of a part detached before an `ALTER` that converts the data** is refused: the conversion does not run
+  again (protocol section 7.6).
+- **`ON CLUSTER` for `ALTER`, `UPDATE` and `DELETE`** is refused: the catalog brings the change to every node (section 9.2).
+- **`KILL MUTATION` of the conversion of an `ALTER`** is refused: the metadata is already changed (section 9.1).
+- **A statement at the same time as an `ALTER` or a `DROP`** can end with a retryable error or an unknown outcome:
+  commits are checked against the state of the table, and no lock spans the nodes.
+- **Disks on Azure Blob Storage** are refused: catalog and GC are built for S3 and RADOS (section 5.15).
+- **Identical inserts are deduplicated** by default, as with `ReplicatedMergeTree`, so that a retried insert adds nothing.
+- **`ATTACH TABLE` without a live catalog** (also with the UUID of a dropped table), **`table_disk`,
+  `plain_rewritable` and read-only disks** are refused: the catalog, not the files of a disk, defines the table.
+- **`FETCH PARTITION`, `FORGET PARTITION`, the conversion of the engine, `leader_election`, `SYSTEM SCHEDULE MERGE`**
+  are refused: they control replicas or the merges of one server, and here every node shares one catalog.
+- **Statements on a partition of patch parts, or on the parts of a table with unapplied patches,** are refused where
+  they would undo or lose a lightweight update.
+- **`CREATE TABLE ... AS SELECT` in a `Replicated` database** is refused, as for `ReplicatedMergeTree`, and so is
+  **`MODIFY ORDER BY` that removes a column** of an engine that collapses rows: parts that are already merged are trusted (section 9.2).
+- **`DROP TABLE` cancels the running reads** of the table and **`DROP DATABASE ... SYNC` does not wait** for the
+  deletion of the data, because GC deletes objects later. A table that is not loaded is loaded to move it to another
+  database, because the owner in its catalog moves too.
+- **`system.parts` shows fewer inactive and empty parts**, and `inactive_parts_to_delay_insert` / `_throw_insert` do
+  not fire: one commit removes parts, and a node does not keep them.
+
+What only tests see: tests of what only the other engines have. They check the replication queue, replicas and Keeper
+nodes of `ReplicatedMergeTree`; the files, read pipeline and counters of a part on a local disk; the name of the
+engine; failpoints in the code of the other engines; and other internals. Some of the latter can be noticed outside a
+test, and none changes the result of a query: the deprecated syntax of `MergeTree` is refused; mutations that replicas
+would compute differently are allowed; metadata text is normalized as by `ReplicatedMergeTree`; a mutation skips
+partitions that it cannot match; `OPTIMIZE ... FINAL` merges one partition after another; an error message, or the
+order of a refusal and a privilege check, can differ.
 
 ## 2. Key observation: the three goals are one architecture
 
@@ -1975,10 +2017,10 @@ Status and evidence of each: plan section 7, "Decision record".
   the same behaviour (it always does it; here it depends on which thread applies the `ALTER`), so this change does not alter it.
 - **The allow-list has 1,490 entries, and before this change 1,546.** Every entry was run, and its reason compared with the failure. By what a user
   can see:
-  - *Scheduled* (147): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 87), `MOVE PARTITION TO TABLE` (27, a
+  - *Scheduled* (146): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 86), `MOVE PARTITION TO TABLE` (27, a
     follow-up of this item).
-  - *Non-goals of section 1* (156): storage policies with several volumes, local disks and `FREEZE` (101), transactions (55).
-  - *Differences a user can see that section 1 does not name* (410):
+  - *Non-goals named before the decision* (156): storage policies with several volumes, local disks and `FREEZE` (101), transactions (55).
+  - *Differences a user can see* (411; accepted by the owner on 2026-12-27, named in section 1):
     - `STREAM` queries are refused (61);
     - `Ordinary` and `Memory` databases are refused: the table needs a UUID (52);
     - `UNIQUE KEY` is refused (40);
@@ -1997,12 +2039,17 @@ Status and evidence of each: plan section 7, "Decision record".
     - `CREATE TABLE ... AS SELECT` in a `Replicated` database, and `MODIFY ORDER BY` that removes a column of an engine that collapses rows (3);
     - `DROP TABLE` cancels the running reads; `DROP DATABASE ... SYNC` does not wait for the deletion of the data; a table that is not loaded is
       loaded to move it between databases (5);
-    - `system.parts` shows fewer inactive and empty parts (15).
-  - *Part names* (265): `all_1_1_0` has other numbers here, because block numbers come from the log. The names are visible in the system tables,
+    - `system.parts` shows fewer inactive and empty parts, and the limits on inactive parts do not fire (16).
+  - *Part names* (266; accepted, section 1): `all_1_1_0` has other numbers here, because block numbers come from the log. The names are visible in the system tables,
     `_part` and the names of mutations; the data is the same.
-  - *The test itself* (512): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
-    and the Keeper nodes of `ReplicatedMergeTree` (267), the files of a part on a local disk (54), the read pipeline and the counters of a local disk
-    (tag `no-object-storage`) (54), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (59).
+  - *The test itself* (510; accepted, section 1): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
+    and the Keeper nodes of `ReplicatedMergeTree` (267), the files of a part on a local disk (55), the read pipeline and the counters of a local disk
+    (tag `no-object-storage`) (54), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (56).
+  - *Not accepted, a defect* (1): `max_table_size_rows` and the byte limits are checked only when an `INSERT` starts, so one
+    `INSERT` can pass them (`05229_max_table_size_rows_multiple_parts`); it has a follow-up task.
+- **The owner accepted these groups** as permanent limits on 2026-12-27, and section 1 names them. A follow-up corrected
+  four reasons whose entries it checked on a server: `01709` (no inactive parts stay), `03254` (part names), `05840` (the
+  UUID of a dropped table is refused), and `05979` (the writer's primary index is not kept; `P4.5` is done).
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was changed.**
 
 ### Projections (`P5.1`, 2026-12-27)
