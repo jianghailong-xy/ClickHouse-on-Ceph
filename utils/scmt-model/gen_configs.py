@@ -647,9 +647,10 @@ cfg("patch_no_applied_check", C["patch_merge"]["parts"], C["patch_merge"]["clien
     lost=0, on=C["patch_merge"]["on"], scheds=["s1"], lim=dict(cand=1, asg=2))
 
 # --- Part 3 mutants: the expected invariant is checked first. ---
-def mutant3(name, base, bug, invariant, about):
+def mutant3(name, base, bug, invariant, about, without=()):
+    """`without`: invariants that the mutant violates as well, about as early: with several workers TLC may report one of them first."""
     b = C[base]
-    inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant]
+    inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant and i not in without]
     cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug],
         lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, readers=b["readers"],
         ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
@@ -704,7 +705,7 @@ mutant3("mut_horizon_no_pass", "restore_b_horizon_reader", "HORIZON_NO_PASS", "I
         "no M-GC-PASS before the list: GC listed the readers before the restore, a registration after it brings the version of "
         "gc_horizon back, and the horizon moves above the new pin")
 mutant3("mut_trunc_no_pass", "restore_b_trunc", "TRUNC_NO_PASS", "InvNoServeTruncated",
-        "the same for M-TRUNCATE: truncated_below moves above the applied position of a reader")
+        "the same for M-TRUNCATE: truncated_below moves above the applied position of a reader", without=["InvT1Log"])
 mutant3("mut_trunc_keeps_pass", "restore_b_trunc", "TRUNC_KEEPS_PASS", "InvT1Log",
         "M-TRUNCATE does not move the pass: M-LOG-DELETE removes entries at and above the restored truncated_below")
 mutant3("mut_log_delete_no_pass_check", "restore_b_trunc", "LOG_DELETE_NO_PASS_CHECK", "InvT1Log",
