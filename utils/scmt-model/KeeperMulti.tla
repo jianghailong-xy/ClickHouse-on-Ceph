@@ -69,10 +69,12 @@
 (*   <<"aq", t>>, <<"asg", t, k>>   T/merges/queue, assignment-<k>         *)
 (*   <<"cop", o>>                   T_t/ops/<o'>: the copy record of       *)
 (*                                  operation o (M-ATTACH-COPY)            *)
+(*   <<"rdrs", t>>                  T/readers: only its data version, the   *)
+(*                                  pass of GC over the table (8.5)        *)
 (*   <<"dropped", t>>, <<"bmap", t>>, <<"T", t>>                           *)
 (*                                  T/dropped, T/bucket_map, T itself      *)
 (* Parents that always exist while the table exists (T/parts, T/fences,    *)
-(* R/blobsets, T/readers, R/gc/released, ...) are not represented.         *)
+(* R/blobsets, R/gc/released, ...) are not represented.                    *)
 (***************************************************************************)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 

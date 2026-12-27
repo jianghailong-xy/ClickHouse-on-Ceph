@@ -47,6 +47,17 @@ enum class CatalogWaitResult : UInt8
     Timeout = 5,
 };
 
+/// One log entry of one Keeper history. After Keeper was restored from an older state the entry with the same sequence number is
+/// another node: it has another `czxid` or was created at another time. It also stands for the entries before it.
+struct CatalogLogEntryIdentity
+{
+    UInt64 position = 0;
+    Int64 czxid = 0;
+    Int64 ctime = 0;
+
+    bool operator==(const CatalogLogEntryIdentity &) const = default;
+};
+
 /// Tails and applies a table's catalog log `T/log/entry-<seq>` into a `CatalogState` (work item `P1.4`;
 /// design section 5.4; protocol specification, sections 3.6, 5.3, 10.6).
 ///
@@ -190,6 +201,8 @@ public:
     size_t activePartsCount() const;
     std::pair<size_t, size_t> maxActivePartsCountAndSizeForPartition() const;
     std::optional<UInt64> appliedPosition() const;
+    /// The entry at `appliedPosition`, or nullopt if this tailer read no entry of the applied state: that came from a snapshot.
+    std::optional<CatalogLogEntryIdentity> lastAppliedEntry() const;
     /// The metadata version of the applied state, 0 before the first `ALTER_METADATA` group.
     UInt64 metadataVersion() const;
     UInt64 nextExpectedSequence() const;
@@ -219,6 +232,14 @@ private:
         NodeState dropped;
     };
 
+    /// A log entry that was read and not applied yet.
+    struct ReadEntry
+    {
+        String data;
+        Int64 czxid = 0;
+        Int64 ctime = 0;
+    };
+
     /// The first group of the entries that were read, whose last entries were not.
     struct IncompleteGroup
     {
@@ -229,10 +250,10 @@ private:
     CatalogTailerStatus stepImpl(bool arm_watches);
     /// Reads the log entries that follow `entries`, the first of which is `next_seq`, with one request: `missing_entries`, the rest
     /// of a group, and `read_ahead_entries` more. Adds those before the first missing entry, and returns whether one was missing.
-    bool readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<String> & entries);
+    bool readAhead(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, UInt64 missing_entries, DequeWithMemoryTracking<ReadEntry> & entries);
     /// Applies the complete groups at the front of `entries`, removes them, and moves `next_seq` behind them. Returns the group that
     /// is left, if any.
-    std::optional<IncompleteGroup> applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<String> & entries);
+    std::optional<IncompleteGroup> applyCompleteGroups(UInt64 & next_seq, DequeWithMemoryTracking<ReadEntry> & entries);
     /// Under `state_mutex`.
     void applyGroup(UInt64 header_seq, const CatalogLogHeader & header, const VectorWithMemoryTracking<CatalogPartRecord> & part_records);
     /// The background step without an event: a complete step only if a watched node changed, that is, a watch was lost.
@@ -270,6 +291,7 @@ private:
     mutable std::mutex state_mutex;
     mutable std::condition_variable state_cv;
     CatalogState state;
+    std::optional<CatalogLogEntryIdentity> last_applied_entry;
     CatalogTailerStatus tailer_status = CatalogTailerStatus::Running;
     std::optional<CatalogSnapshotPointer> latest_snapshot;
     std::optional<CatalogDroppedRecord> latest_dropped;

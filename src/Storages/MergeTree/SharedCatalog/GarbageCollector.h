@@ -28,6 +28,7 @@ namespace DB::SharedCatalog
 class CatalogLogTailer;
 class CatalogState;
 enum class CatalogTailerStatus : UInt8;
+struct CatalogLogEntryIdentity;
 
 /// Settings of the GC leader (server configuration `shared_catalog.gc.*`, design sections 5.6, 5.12, 5.16).
 struct GarbageCollectorSettings
@@ -131,7 +132,10 @@ using TableStorageResolver = std::function<BlobsetStorage(const String & table_m
 ///     round: the leader lost its candidate (a session loss), another round bumped the generation, or the latch is set.
 ///  3. `M-GC-CLOCK`: the round's Keeper time, the `mtime` of `R/gc/clock`, against which owner heartbeats, the age of
 ///     removing groups (`old_parts_lifetime`) and of `T/dropped` are measured. The local clock is never used.
-///  4. Per table: the multi-step operations (`T/ops/*`, work item `P1.20`, protocol section 9.6): `M-GC-OP-ABANDON` for a
+///  4. Per table a pass (`GcTablePass`): the version of `T/readers` first; then every `multi` below also has `PASS-CHECK`, so a
+///     round that goes on in a restored Keeper does not act on what it read of the table before the restore. `M-GC-PASS`
+///     precedes the lists of the readers and operations, and the last log entry that GC applied is read with them: if it is
+///     another one, GC latches. In the pass: the multi-step operations (`T/ops/*`, work item `P1.20`, protocol section 9.6): `M-GC-OP-ABANDON` for a
 ///     `running` or `committed` operation whose owner is dead in Keeper time, then `M-GC-OP-CLEANUP` of every
 ///     `abandoned` one (abandoned by GC or by its owner): per batch record, the removal of its `op-<o>` references with
 ///     the operation-version `check`, handing the blobsets to step 2 through `R/gc/released/<o>-<k>`, and finally the
@@ -198,9 +202,11 @@ private:
     struct Round;
     struct TableState;
 
-    /// Leads every `multi` of the round.
+    /// `GC-FENCE`.
+    Coordination::Requests leaderFence(const Round & round) const;
+    /// Leads every `multi` of the round: `GC-FENCE`, and `PASS-CHECK` within a pass over a table.
     Coordination::Requests fence(const Round & round) const;
-    /// Issues `ops` after `GC-FENCE`. Returns the error and, on failure, the index in `ops` of the failing operation.
+    /// Issues `ops` after `fence`. Returns the error and, on failure, the index in `ops` of the failing operation.
     /// Throws `ABORTED` if the fence failed or a stop was requested, and the Keeper exception of a hardware error.
     Coordination::Error fencedMulti(Round & round, CatalogWriteId write_id, const Coordination::Requests & ops, size_t & failed, Coordination::Responses * responses = nullptr);
     /// The shared flag stops queued workers and every later destructive step of the round.
@@ -242,6 +248,8 @@ private:
     /// Whether the round leaves the table out (`runRound`).
     bool canSkip(const Round & round, const UUID & table_uuid);
     void collectTable(Round & round, const UUID & table_uuid);
+    /// The pass over a table that is not purged; `Round::pass` is set.
+    void passOverTable(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     void collectRemovedParts(Round & round, const UUID & table_uuid, TableState & table, UInt64 horizon);
     /// Removes part records and references concurrently, then deletes each candidate blobset once. A part is returned
     /// only after all its blobsets reached a terminal or still-referenced state, as protocol section 8.10 requires.
@@ -254,8 +262,10 @@ private:
 
     /// The storage of the disk of the table.
     const BlobsetStorage & tableStorage(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
-    /// The state in the latest published snapshot; an empty state if there is none.
-    CatalogState loadPublishedState(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
+    /// The state in the latest published snapshot; an empty state if there is none. `entry`: the log entry at its position; not
+    /// asked for by the purge, which may have removed it.
+    CatalogState loadPublishedState(
+        Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, std::optional<CatalogLogEntryIdentity> * entry);
     /// Writes and validates the snapshot of `state`, `M-SNAPSHOT-PUBLISH` (protocol section 10.1), then deletes the snapshots
     /// older than the last `snapshot_retention`.
     void publishSnapshot(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid, const CatalogState & state);

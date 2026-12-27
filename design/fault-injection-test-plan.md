@@ -127,6 +127,7 @@ Keeper write and the object delete of every step:
 |-----------|-------|----------|----------|
 | `scmt_gc_after_listing_readers` | P | GC listed `readers/*`, then a reader registers (the adversary of design §10). | The reader's registration serializes against `M-HORIZON-ADVANCE` (10.3, 10.5): either the reader is pinned at or above the horizon, or its registration fails and it re-registers; no collected part is readable by it. |
 | `scmt_m_gc_collect_part_after` / `_before` | A, B | Step 1, removed parts. | Re-issue for what still exists (3.7); no part collected at `r > H`. |
+| `scmt_m_gc_pass_before` / `scmt_m_gc_pass_after` | B, A | 8.5, before the readers are listed. | The version of `T/readers` decides (3.7); the round goes on with the version it wrote. A restore of Keeper in the middle of a round: gtests `CatalogSnapshotGc.Restore*`. |
 | `scmt_gc_before_horizon_advance` / `scmt_m_horizon_advance_after` | B, A | 10.5. | `gc_horizon`'s version decides; horizon never moves backward; collection never uses an unconfirmed horizon. |
 | `scmt_m_gc_delete_after` | A | Blobset moved to `deleting`, response lost. | Read state: target state means applied (3.7); objects are deleted only after the state is read as `deleting` with our version. |
 | `scmt_gc_between_deleting_and_object_delete` | P, X | `deleting` set, no object deleted. | A resumed or a new GC deletes the objects; **no reference can be added** to a `deleting` blobset (R1): a concurrent `M-OP-REF` / commit that references it fails. Test runs both orders. |

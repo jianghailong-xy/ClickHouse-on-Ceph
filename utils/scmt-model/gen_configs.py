@@ -462,13 +462,35 @@ cfg("restore_b_open_dedup", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "a", 
 cfg("restore_b_open_merge", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
     "the same with a merge, which writes no record: its blobset can be abandoned after the restore, and then its sources are in "
     "the restored catalog with their objects, because a round collects only what was removed before it began", lost=0,
-    on=RECORD_ON, lim=dict(gr=1), invariants=[i for i in RESTORE_RECORD if i != "InvNoDeleteReadable"])
-# Not part of the rows' safety, and older than the commit records: the round keeps its horizon in memory.
+    on=RECORD_ON, lim=dict(gr=1), invariants=RESTORE_RECORD)
+# What a round remembers of a table when it goes on in a restored Keeper: the pass over the table (PASS-CHECK, PASS-MOVE,
+# M-GC-PASS). "hzSteps": the list of readers and operations is a step of its own after M-GC-PASS. A dropped row is not kept, so
+# InvAckedKept is not checked where a request drops a part.
+PASS_ON = ["gc", "rounds", "kbackup", "kB", "rec", "hzSteps"]
+RESTORE_PASS = [i for i in RESTORE if i != "InvRestoreSafe"]
+# The restored node of a reader can hold an older position than the one it reported and GC listed: the log and the position
+# that the reader has are checked (InvT1Log, InvNoServeTruncated), not the node.
+RESTORE_TRUNC = ["InvT1Log" if i == "InvT1" else i for i in RESTORE]
 cfg("restore_b_stale_horizon", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
-    "open item of protocol specification 14: a round in progress goes on in the restored Keeper with the horizon that it "
-    "advanced before the restore, and deletes the sources of a merge above the restored gc_horizon: the rows are in the merged "
-    "part, but a reader that is pinned below the merge gets the retryable exception of a missing blob", lost=0,
-    on=RECORD_ON, lim=dict(gr=1), invariants=["InvNoDeleteReadable"], expect="InvNoDeleteReadable")
+    "a round in progress goes on in the restored Keeper with the horizon that it advanced before the restore: the check of the "
+    "pass over the table stops it before it deletes the sources of a merge above the restored gc_horizon", lost=0,
+    on=RECORD_ON + ["hzSteps", "gcMem"], lim=dict(gr=1), invariants=RESTORE_RECORD)
+cfg("restore_b_lost_removal", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "p1": DROPPART},
+    "GC applied the removal of a part that the restore undoes, and new commits reach the position up to which it applied the log, "
+    "before its next round: the last applied entry, read after M-GC-PASS, is another one, and GC deletes nothing", lost=0,
+    on=["gc", "rounds", "kbackup", "kB", "kIdle", "rec", "gcMem"], lim=dict(gr=2), invariants=RESTORE_PASS)
+cfg("restore_b_horizon_reader", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "the same with a reader that registers before and after the restore, below a horizon that the lost history set or was about "
+    "to set, and brings the version of gc_horizon back to the one that GC read", lost=0,
+    on=PASS_ON + ["rdUpdate"], readers=["r1"], lim=dict(gr=1, reg=2, q=1), invariants=RESTORE_PASS)
+cfg("restore_b_horizon_op", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "the same with a multi-step operation that pins the table after the restore", lost=0,
+    on=PASS_ON, ops={"o1": OPR("attach", "q1")}, lim=dict(gr=1), invariants=RESTORE_PASS)
+cfg("restore_b_trunc", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the same for the log: a round goes on with the truncated_below that it wrote, or with the list of readers that it made, "
+    "before the restore", lost=0,
+    on=["gc", "rounds", "snap", "trunc", "kbackup", "kB", "rdUpdate", "hzSteps"], readers=["r1"], lim=dict(gr=1, reg=2),
+    invariants=RESTORE_TRUNC)
 cfg("restore_b_open_update", ["q1"], {"i1": INS("q1", "a"), "u1": UPD("q1")},
     "the same with a lightweight update, which commits a patch part", lost=0,
     on=RECORD_ON, lim=dict(gr=2), invariants=RESTORE_RECORD)
@@ -625,9 +647,10 @@ cfg("patch_no_applied_check", C["patch_merge"]["parts"], C["patch_merge"]["clien
     lost=0, on=C["patch_merge"]["on"], scheds=["s1"], lim=dict(cand=1, asg=2))
 
 # --- Part 3 mutants: the expected invariant is checked first. ---
-def mutant3(name, base, bug, invariant, about):
+def mutant3(name, base, bug, invariant, about, without=()):
+    """`without`: invariants that the mutant violates as well, about as early: with several workers TLC may report one of them first."""
     b = C[base]
-    inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant]
+    inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant and i not in without]
     cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug],
         lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, readers=b["readers"],
         ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
@@ -670,6 +693,25 @@ mutant3("mut_record_dedup", "restore_b_open_dedup", "DEDUP_NO_RECORD", "InvAcked
 mutant3("mut_collect_same_round", "restore_b_open_merge", "COLLECT_SAME_ROUND", "InvAckedKept",
         "a round collects the sources of a merge that committed after the round began: a restore to a point inside the round, "
         "before the merge, abandons the blobset of the merge, whose sources have no objects any more")
+mutant3("mut_collect_no_pass_check", "restore_b_stale_horizon", "COLLECT_NO_PASS_CHECK", "InvNoDeleteReadable",
+        "M-GC-COLLECT-PART without the check of the pass: a round that goes on in the restored Keeper deletes the sources of a "
+        "merge above the restored gc_horizon")
+mutant3("mut_horizon_keeps_pass", "restore_b_stale_horizon", "HORIZON_KEEPS_PASS", "InvNoDeleteReadable",
+        "M-HORIZON-ADVANCE does not move the pass: a restore to a point between M-GC-PASS and the advance is not noticed")
+mutant3("mut_collect_checks_horizon", "restore_b_horizon_op", "COLLECT_CHECKS_HORIZON", "InvNoDeleteReadable",
+        "M-GC-COLLECT-PART checks the version of gc_horizon instead of the pass: the pin of an operation after the restore "
+        "brings the version back to the one that the round knows")
+mutant3("mut_horizon_no_pass", "restore_b_horizon_reader", "HORIZON_NO_PASS", "InvNoDeleteReadable",
+        "no M-GC-PASS before the list: GC listed the readers before the restore, a registration after it brings the version of "
+        "gc_horizon back, and the horizon moves above the new pin")
+mutant3("mut_trunc_no_pass", "restore_b_trunc", "TRUNC_NO_PASS", "InvNoServeTruncated",
+        "the same for M-TRUNCATE: truncated_below moves above the applied position of a reader", without=["InvT1Log"])
+mutant3("mut_trunc_keeps_pass", "restore_b_trunc", "TRUNC_KEEPS_PASS", "InvT1Log",
+        "M-TRUNCATE does not move the pass: M-LOG-DELETE removes entries at and above the restored truncated_below")
+mutant3("mut_log_delete_no_pass_check", "restore_b_trunc", "LOG_DELETE_NO_PASS_CHECK", "InvT1Log",
+        "M-LOG-DELETE without the check of the pass: the same")
+mutant3("mut_pass_no_log_check", "restore_b_lost_removal", "PASS_NO_LOG_CHECK", "InvR1R2",
+        "GC does not read the last applied log entry after M-GC-PASS: it deletes a part that a request had removed in the lost history only")
 mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
         "SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its "
         "old term applies late, after the process's candidate of a new session (or a late candidate create of its "
