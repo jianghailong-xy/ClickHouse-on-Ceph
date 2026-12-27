@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/Stopwatch.h>
 #include <Common/ThreadPool.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -101,13 +102,15 @@ bool isSessionGone(const Coordination::Exception & e, const ZooKeeperWithFaultIn
 String GarbageCollectorRoundStats::toString() const
 {
     return fmt::format(
-        "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, backlog {}, blobsets deleted {}, "
+        "leader {}, latched {}, generation {}, tables {}, tables unchanged {}, horizons advanced {}, parts collected {}, backlog {}, "
+        "selection ms {}, collect ms {}, object deletion ms {}, node removal ms {}, snapshot/truncation ms {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
         "tables purged {}, orphan scans finished {}, objects scanned {}, orphan candidates {}, orphaned objects deleted {}, "
         "unattributed objects {}, tombstones expired {}, errors {}",
-        leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, backlog, blobsets_deleted, blobsets_still_referenced,
+        leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, backlog,
+        selection_ms, collect_ms, object_deletion_ms, node_removal_ms, snapshot_truncation_ms, blobsets_deleted, blobsets_still_referenced,
         attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
         operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
         logs_truncated, log_entries_deleted, tables_purged, orphans.scans_finished, orphans.objects_scanned, orphans.candidates,
@@ -1026,7 +1029,9 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
     collectRemovedParts(round, table_uuid, *table, collect_below);
 
     /// After the collection, so that the pending-removal list of the snapshot is short.
+    Stopwatch snapshot_stopwatch;
     const bool log_truncated = snapshotAndTruncate(round, table_uuid, *table);
+    round.stats.snapshot_truncation_ms += snapshot_stopwatch.elapsedMilliseconds();
 
     /// An operation that exists already is found by the probe of the next round.
     table->nothing_left = log_truncated && collect_below == tailer.appliedPosition() && tailer.pendingRemovals().empty();
@@ -1261,6 +1266,7 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
 {
     const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
     auto & zk = *round.zk;
+    Stopwatch selection_stopwatch;
 
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> candidates;
     const auto & pending = table.tailer->pendingRemovals();
@@ -1329,6 +1335,7 @@ void GarbageCollector::collectRemovedParts(Round & round, const UUID & table_uui
     else
         table.collection_cursor = candidates.rbegin()->first;
 
+    round.stats.selection_ms += selection_stopwatch.elapsedMilliseconds();
     const auto collected = collectParts(round, table_uuid, paths, candidates, /*purge=*/ false);
 
     /// The partitions of parts covered by a range drop, per removing group (`M-DEDUP-CLEAR`, protocol section 11.6).
@@ -1528,7 +1535,9 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         });
     }
 
+    Stopwatch collect_stopwatch;
     const auto part_errors = run_jobs(part_jobs);
+    round.stats.collect_ms += collect_stopwatch.elapsedMilliseconds();
     VectorWithMemoryTracking<UUID> collected_records;
     MapWithMemoryTracking<UUID, VectorWithMemoryTracking<UUID>> parts_by_blobset;
     SetWithMemoryTracking<UUID> blobset_candidates;
@@ -1578,7 +1587,9 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         });
     }
 
+    Stopwatch object_stopwatch;
     const auto blobset_errors = run_jobs(blobset_jobs);
+    round.stats.object_deletion_ms += object_stopwatch.elapsedMilliseconds();
     SetWithMemoryTracking<UUID> completed;
     for (const auto & part_uuid : collected_records)
         completed.insert(part_uuid);
@@ -1620,7 +1631,9 @@ VectorWithMemoryTracking<UUID> GarbageCollector::collectParts(
         });
     }
 
+    Stopwatch removal_stopwatch;
     const auto remove_errors = run_jobs(remove_jobs);
+    round.stats.node_removal_ms += removal_stopwatch.elapsedMilliseconds();
     for (size_t job_index = 0; job_index < removal_indices.size(); ++job_index)
     {
         const size_t batch_index = removal_indices[job_index];

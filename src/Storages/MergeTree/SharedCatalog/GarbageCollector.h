@@ -78,6 +78,12 @@ struct GarbageCollectorRoundStats
     UInt64 parts_collected = 0;
     /// A table pass reached `max_parts_per_table` with more candidates left. The next background round starts immediately after progress.
     bool backlog = false;
+    /// Wall time of the bounded collection pipeline: selection, part records and references, objects, nodes, and snapshot/truncation.
+    UInt64 selection_ms = 0;
+    UInt64 collect_ms = 0;
+    UInt64 object_deletion_ms = 0;
+    UInt64 node_removal_ms = 0;
+    UInt64 snapshot_truncation_ms = 0;
     UInt64 blobsets_deleted = 0;
     UInt64 blobsets_still_referenced = 0;
     UInt64 attempts_abandoned = 0;

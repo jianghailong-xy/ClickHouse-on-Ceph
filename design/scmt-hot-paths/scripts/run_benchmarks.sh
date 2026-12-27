@@ -25,6 +25,7 @@ GC_INTERVAL_MS=${GC_INTERVAL_MS:-0}
 GC_SUSTAINED=${GC_SUSTAINED:-0}
 GC_SUSTAINED_PARTS=${GC_SUSTAINED_PARTS:-22000}
 GC_SIZES=${GC_SIZES:-"500 1000 2000"}
+GC_BLOBS_DIR=${GC_BLOBS_DIR:-$WORK/gc_blobs}
 GC_PROFILE_PERIOD_NS=${GC_PROFILE_PERIOD_NS:-0}
 # The clients of the insert phases.
 INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
@@ -92,6 +93,9 @@ record_env()
         free -m
         "$CH" --version
         echo "binary_git_hash=$("$CH" local -q "SELECT value FROM system.build_options WHERE name = 'GIT_HASH'")"
+        mkdir -p "$GC_BLOBS_DIR"
+        echo "gc_blobs_dir=$GC_BLOBS_DIR"
+        echo "gc_blobs_fstype=$(stat -f -c %T "$GC_BLOBS_DIR")"
     } > "$OUT/env.txt"
 }
 
@@ -101,7 +105,7 @@ write_node_config()
     local orphan_grace_ms=${6:-3600000}
     local orphan_scan_interval_ms=${7:-86400000}
     local gc_interval_ms=${8:-0}
-    mkdir -p "$WORK/shared_insert_blobs" "$WORK/gc_blobs" "$WORK/orph_blobs"
+    mkdir -p "$WORK/shared_insert_blobs" "$GC_BLOBS_DIR" "$WORK/orph_blobs"
     mkdir -p "$dir/etc/config.d" "$dir/data" "$dir/tmp" "$dir/log" "$dir/user_files" "$dir/format_schemas" "$dir/caches" "$dir/blobs" "$dir/custom_local_disks"
     sed "s|/var/lib/clickhouse/|$dir/data/|g" "$REPO/programs/server/config.xml" > "$dir/etc/config.xml"
     cp "$REPO/programs/server/users.xml" "$dir/etc/users.xml"
@@ -145,7 +149,7 @@ write_node_config()
                 <type>object_storage</type>
                 <object_storage_type>local_blob_storage</object_storage_type>
                 <metadata_type>local</metadata_type>
-                <path>$WORK/gc_blobs/</path>
+                <path>$GC_BLOBS_DIR/</path>
             </scmt_gc_disk>
             <scmt_orph_disk>
                 <type>object_storage</type>
@@ -225,7 +229,7 @@ start_cluster()
 {
     local nodes=$1 orphan_grace=${2:-3600000} orphan_scan_interval=${3:-86400000} gc_interval_ms=${4:-0}
     cleanup
-    rm -rf "$WORK"/node* "$WORK/shared_insert_blobs" "$WORK/gc_blobs" "$WORK/orph_blobs"
+    rm -rf "$WORK"/node* "$WORK/shared_insert_blobs" "$GC_BLOBS_DIR" "$WORK/orph_blobs"
     for i in $(seq 1 "$nodes"); do
         local tcp=$((19000 + i))
         local http=$((18123 + i))
@@ -551,22 +555,26 @@ run_gc_bench()
         "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
 
         local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
-        printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\n" > "$rounds_tsv"
-        local last_generation=-1 total_parts=0 total_bs=0 total_objs=0
+        printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$rounds_tsv"
+        local last_generation=-1 total_parts=0 total_bs=0 total_objs=0 load1m=0
         local first_parts=0 continued_parts=0 continued_rounds=0 t0=0 previous=0 last=0 max_gap=0
+        local continued_selection=0 continued_collect=0 continued_object=0 continued_nodes=0 continued_snapshot=0
         local deadline=$((SECONDS + 1800))
         while (( SECONDS < deadline )); do
-            local row generation rp rbs robj rerr
-            row=$("$CH" client --port 19001 -q "SELECT coalesce(generation,0), coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(errors,0) FROM system.scmt_gc")
-            read -r generation rp rbs robj rerr <<< "$row"
+            local row generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot
+            row=$("$CH" client --port 19001 -q "SELECT coalesce(generation,0), coalesce(parts_collected,0), coalesce(blobsets_deleted,0), coalesce(objects_deleted,0), coalesce(errors,0), coalesce(selection_ms,0), coalesce(collect_ms,0), coalesce(object_deletion_ms,0), coalesce(node_removal_ms,0), coalesce(snapshot_truncation_ms,0) FROM system.scmt_gc")
+            read -r generation rp rbs robj rerr rsel rcollect robject rnode rsnapshot <<< "$row"
+            rp=${rp:-0}; rbs=${rbs:-0}; robj=${robj:-0}; rerr=${rerr:-0}
+            rsel=${rsel:-0}; rcollect=${rcollect:-0}; robject=${robject:-0}; rnode=${rnode:-0}; rsnapshot=${rsnapshot:-0}
             if [[ "$generation" == "$last_generation" ]]; then
                 sleep 0.1
                 continue
             fi
             last_generation=$generation
-            if (( ${rp:-0} > 0 )); then
+            if (( rp > 0 )); then
                 local now gap=0
                 now=$(date +%s%3N)
+                load1m=$(load_avg_1m)
                 if (( previous > 0 )); then
                     gap=$((now - previous))
                     if (( gap > max_gap )); then
@@ -574,6 +582,11 @@ run_gc_bench()
                     fi
                     continued_parts=$((continued_parts + rp))
                     continued_rounds=$((continued_rounds + 1))
+                    continued_selection=$((continued_selection + rsel))
+                    continued_collect=$((continued_collect + rcollect))
+                    continued_object=$((continued_object + robject))
+                    continued_nodes=$((continued_nodes + rnode))
+                    continued_snapshot=$((continued_snapshot + rsnapshot))
                 else
                     first_parts=$rp
                     t0=$now
@@ -583,7 +596,9 @@ run_gc_bench()
                 total_parts=$((total_parts + rp))
                 total_bs=$((total_bs + rbs))
                 total_objs=$((total_objs + robj))
-                printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$now" "$generation" "$rp" "$rbs" "$robj" "${rerr:-0}" >> "$rounds_tsv"
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                    "$now" "$generation" "$rp" "$rbs" "$robj" "$rerr" "$load1m" \
+                    "$rsel" "$rcollect" "$robject" "$rnode" "$rsnapshot" >> "$rounds_tsv"
                 if (( total_parts >= GC_SUSTAINED_PARTS )); then
                     break
                 fi
@@ -596,10 +611,11 @@ run_gc_bench()
         fi
         local duration=$((last - t0))
         local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
-        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tremove_batch\tinterval_ms\tmax_gap_ms\n" > "$OUT/gc_sustained.tsv"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        printf "parts\tduration_ms\tcontinuation_rounds\tparts_per_sec\tfirst_parts\tcollection_threads\tmax_parts_per_table\tinsert_batch\tremove_batch\tinterval_ms\tmax_gap_ms\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\n" > "$OUT/gc_sustained.tsv"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
             "$continued_parts" "$duration" "$continued_rounds" "$pps" "$first_parts" \
-            "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" >> "$OUT/gc_sustained.tsv"
+            "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" "$load1m" \
+            "$continued_selection" "$continued_collect" "$continued_object" "$continued_nodes" "$continued_snapshot" >> "$OUT/gc_sustained.tsv"
     fi
     cleanup
 }
