@@ -46,6 +46,7 @@ namespace ErrorCodes
     extern const int BAD_DATA_PART_NAME;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -323,18 +324,18 @@ PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
     /// The pin keeps the files of a part that is dropped meanwhile from garbage collection.
     getTailer();
     const auto pin = reader_registration->acquireQueryPin();
-    request.select = [this, select = std::move(request.select), checked = SetWithMemoryTracking<UUID>{}](const CatalogState & state) mutable
+    request.select = [this, select = std::move(request.select), checked = MapWithMemoryTracking<UUID, NewPartSize>{}](const CatalogState & state) mutable
     {
         auto chosen = select(state);
         for (const auto & part_uuid : chosen)
         {
             const auto * record = state.findDetachedPart(part_uuid);
             /// The commit refuses a part with an old layout with a better message.
-            if (!record || record->layout_version < state.lastConversionLayout() || !checked.insert(part_uuid).second)
+            if (!record || record->layout_version < state.lastConversionLayout() || checked.contains(part_uuid))
                 continue;
             try
             {
-                loadPartFromCatalog(*record);
+                checked.emplace(part_uuid, NewPartSize(loadPartFromCatalog(*record)));
             }
             catch (Exception & e)
             {
@@ -342,6 +343,13 @@ PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
                 throw;
             }
         }
+
+        NewPartSizes sizes;
+        for (const auto & part_uuid : chosen)
+            if (const auto it = checked.find(part_uuid); it != checked.end())
+                sizes.push_back(it->second);
+        if (auto message = findExceededTableSizeLimitForNewParts(sizes, /*reservation=*/ nullptr))
+            throw Exception(std::move(*message), ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED);
         return chosen;
     };
 

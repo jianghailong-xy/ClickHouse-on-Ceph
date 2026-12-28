@@ -2672,6 +2672,7 @@ private:
         bool rename_in_transaction,
         bool check_table_size_limits);
 
+protected:
     /// The same as the public throwIfTableSizeLimitsExceeded, but for the callers that already hold a lock on the parts set.
     /// The 'covered_parts' are the active parts that the committed 'added_part' replaces: they are not counted,
     /// because they are removed from the active set when the operation commits. An operation replacing them with
@@ -2698,6 +2699,16 @@ private:
     /// occupy the disks, including the inactive ones.
     PartsSize calculateTableSizeForLimits(const DataPartsAnyLock & parts_lock) const;
 
+    /// Whether any of the 'max_table_size_*' settings is set.
+    bool hasTableSizeLimits() const;
+
+    /// The check of `throwIfTableSizeLimitsExceeded` for a table of the size `current`: the message of the exception
+    /// `TABLE_SIZE_LIMIT_EXCEEDED` if an operation that adds a part of the size `added` (if any) in place of parts of the size
+    /// `covered` is not allowed, or nothing.
+    std::optional<PreformattedMessage> findExceededTableSizeLimit(
+        const PartsSize & current, const std::optional<PartsSize> & added, const PartsSize & covered) const;
+
+private:
     /// RAII Wrapper for atomic work with currently moving parts
     /// Acquire them in constructor and remove them in destructor
     /// Uses data.currently_moving_parts_mutex

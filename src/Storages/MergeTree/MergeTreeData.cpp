@@ -10747,14 +10747,18 @@ std::optional<Int64> MergeTreeData::getMinPartDataVersion() const
 }
 
 
-void MergeTreeData::throwIfTableSizeLimitsExceeded() const
+bool MergeTreeData::hasTableSizeLimits() const
 {
     const auto settings = getSettings();
+    return (*settings)[MergeTreeSetting::max_table_size_rows]
+        || (*settings)[MergeTreeSetting::max_table_size_bytes_compressed]
+        || (*settings)[MergeTreeSetting::max_table_size_bytes_uncompressed];
+}
 
+void MergeTreeData::throwIfTableSizeLimitsExceeded() const
+{
     /// Fast path to avoid taking the parts lock when the limits are not set.
-    if (!(*settings)[MergeTreeSetting::max_table_size_rows]
-        && !(*settings)[MergeTreeSetting::max_table_size_bytes_compressed]
-        && !(*settings)[MergeTreeSetting::max_table_size_bytes_uncompressed])
+    if (!hasTableSizeLimits())
         return;
 
     auto parts_lock = readLockParts();
@@ -10840,17 +10844,25 @@ void MergeTreeData::throwIfTableSizeLimitsExceeded(
     const IMergeTreeDataPart * added_part,
     const DataPartsVector & covered_parts) const
 {
+    if (!hasTableSizeLimits())
+        return;
+
+    std::optional<PartsSize> added;
+    if (added_part)
+        added = calculatePartsSize({added_part->shared_from_this()});
+
+    if (auto message = findExceededTableSizeLimit(calculateTableSizeForLimits(parts_lock), added, calculatePartsSize(covered_parts)))
+        throw Exception(std::move(*message), ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED);
+}
+
+std::optional<PreformattedMessage> MergeTreeData::findExceededTableSizeLimit(
+    const PartsSize & current, const std::optional<PartsSize> & added, const PartsSize & covered) const
+{
     const auto settings = getSettings();
 
     const UInt64 max_rows = (*settings)[MergeTreeSetting::max_table_size_rows];
     const UInt64 max_bytes_compressed = (*settings)[MergeTreeSetting::max_table_size_bytes_compressed];
     const UInt64 max_bytes_uncompressed = (*settings)[MergeTreeSetting::max_table_size_bytes_uncompressed];
-
-    if (!max_rows && !max_bytes_compressed && !max_bytes_uncompressed)
-        return;
-
-    const PartsSize current = calculateTableSizeForLimits(parts_lock);
-    const PartsSize covered = calculatePartsSize(covered_parts);
 
     if (max_rows)
     {
@@ -10865,12 +10877,11 @@ void MergeTreeData::throwIfTableSizeLimitsExceeded(
         /// can ever commit, so the table cannot be compacted at all and its part count grows until
         /// inserts start failing with `parts_to_throw_insert`.
         /// A patch part represents a mutation of rows in a regular part rather than additional table
-        /// rows, so it never grows the row count.
-        const UInt64 added_rows = added_part && !added_part->info.isPatch() ? added_part->rows_count : 0;
-        const bool is_shrinking_rows = added_part && added_rows <= covered.rows;
+        /// rows, so it never grows the row count (`calculatePartsSize`).
+        const bool is_shrinking_rows = added && added->rows <= covered.rows;
 
         if (total_rows > max_rows && !is_shrinking_rows)
-            throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
+            return PreformattedMessage::create(
                 "Table size limit exceeded: the total number of rows in active data parts of table {} is {}, "
                 "which exceeds the 'max_table_size_rows' setting value ({})",
                 getLogName(), total_rows, max_rows);
@@ -10883,23 +10894,25 @@ void MergeTreeData::throwIfTableSizeLimitsExceeded(
         /// mutation, and not only by dropping whole parts. Note that the covered parts are not subtracted
         /// from the total: they only become inactive and still occupy the disk until they are removed in
         /// the background.
-        const bool is_shrinking_compressed = added_part && added_part->getBytesOnDisk() <= covered.bytes_compressed;
-        const bool is_shrinking_uncompressed = added_part && added_part->getBytesUncompressedOnDisk() <= covered.bytes_uncompressed;
+        const bool is_shrinking_compressed = added && added->bytes_compressed <= covered.bytes_compressed;
+        const bool is_shrinking_uncompressed = added && added->bytes_uncompressed <= covered.bytes_uncompressed;
 
         if (max_bytes_compressed && current.bytes_compressed > max_bytes_compressed && !is_shrinking_compressed)
-            throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
+            return PreformattedMessage::create(
                 "Table size limit exceeded: the total size of compressed data in active and inactive parts of table {} is {}, "
                 "which exceeds the 'max_table_size_bytes_compressed' setting value ({}). "
                 "Note: inactive parts are removed in the background, so the total size can decrease over time",
                 getLogName(), ReadableSize(current.bytes_compressed), ReadableSize(max_bytes_compressed));
 
         if (max_bytes_uncompressed && current.bytes_uncompressed > max_bytes_uncompressed && !is_shrinking_uncompressed)
-            throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
+            return PreformattedMessage::create(
                 "Table size limit exceeded: the total size of uncompressed data in active and inactive parts of table {} is {}, "
                 "which exceeds the 'max_table_size_bytes_uncompressed' setting value ({}). "
                 "Note: inactive parts are removed in the background, so the total size can decrease over time",
                 getLogName(), ReadableSize(current.bytes_uncompressed), ReadableSize(max_bytes_uncompressed));
     }
+
+    return std::nullopt;
 }
 
 void MergeTreeData::throwIfTableSizeLimitsExceededForReplacement(

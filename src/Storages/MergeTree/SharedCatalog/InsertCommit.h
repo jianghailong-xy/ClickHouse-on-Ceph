@@ -103,11 +103,16 @@ class InsertCommit
 {
 public:
     using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
+    /// Whether the table has room for the given parts, indices into `InsertCommitRequest::parts`: the reason if it has not.
+    using SizeLimitCheck = std::function<std::optional<String>(const VectorWithMemoryTracking<size_t> &)>;
 
-    InsertCommit(InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_);
+    InsertCommit(
+        InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_,
+        SizeLimitCheck check_size_limits_ = {});
     ~InsertCommit();
 
-    /// Runs the commit. Throws on a definitive failure, after abandoning the blobset.
+    /// Runs the commit. Throws on a definitive failure, after abandoning the blobset. The size limits are checked before the
+    /// first `multi`: no Keeper operation checks them, and a commit that was sent must not be refused any more.
     InsertCommitResult run();
 
     /// `M-ABANDON-OWN(b)` (protocol section 8.3) with the resolution of its unknown outcome (section 3.7). Returns
@@ -151,6 +156,9 @@ private:
     InsertCommitResult resultFromApplier();
     /// Called after a `ZNODEEXISTS` on a dedup node. Returns false if nothing remains.
     bool dropDuplicates(ZooKeeperWithFaultInjection & zookeeper);
+    /// The reason to refuse the commit because of the size limits of the table, if any. Duplicates add nothing to the table, so if
+    /// there is no room for all parts, they are dropped first; `remaining` can be empty then. Called before the first `multi`.
+    std::optional<String> findExceededSizeLimit();
     /// A definitive failure: abandons the blobset and throws. Returns the result instead if the abandonment found the
     /// blobset `committed`, because a lost copy of the commit applied in between.
     InsertCommitResult failDefinitively(int code, const String & message);
@@ -168,6 +176,7 @@ private:
     const ZooKeeperGetter get_zookeeper;
     CatalogLogTailer & tailer;
     const size_t max_retries;
+    const SizeLimitCheck check_size_limits;
     LoggerPtr log;
 
     /// The parts still in the commit, indices into `request.parts`.

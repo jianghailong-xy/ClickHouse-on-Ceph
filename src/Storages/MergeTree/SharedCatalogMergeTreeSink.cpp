@@ -399,7 +399,19 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
             CommitRecorder recorder(
                 storage.catalogMetaStore(), node.root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
-            InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries);
+            /// Other sinks of this `INSERT` and other queries commit at the same time: they count these parts until the working set has them.
+            StorageSharedCatalogMergeTree::TableSizeReservation size_reservation(storage);
+            const auto check_size_limits = [&](const VectorWithMemoryTracking<size_t> & parts_of_commit) -> std::optional<String>
+            {
+                StorageSharedCatalogMergeTree::NewPartSizes sizes;
+                sizes.reserve(parts_of_commit.size());
+                for (const size_t index : parts_of_commit)
+                    sizes.emplace_back(written[index].temp_part->part);
+                if (auto message = storage.findExceededTableSizeLimitForNewParts(sizes, &size_reservation))
+                    return std::move(message->text);
+                return std::nullopt;
+            };
+            InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries, check_size_limits);
             const auto result = commit.run();
             committed = true;
 

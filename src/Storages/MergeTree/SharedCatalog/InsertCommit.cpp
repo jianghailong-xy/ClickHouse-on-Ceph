@@ -16,6 +16,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 
+#include <algorithm>
 #include <ctime>
 
 namespace DB::FailPoints
@@ -31,6 +32,7 @@ namespace DB::ErrorCodes
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
@@ -81,11 +83,13 @@ UInt64 sequenceOfCreated(const CatalogTablePaths & paths, const Coordination::Re
 
 }
 
-InsertCommit::InsertCommit(InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_)
+InsertCommit::InsertCommit(
+    InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_, SizeLimitCheck check_size_limits_)
     : request(std::move(request_))
     , get_zookeeper(std::move(get_zookeeper_))
     , tailer(tailer_)
     , max_retries(max_retries_)
+    , check_size_limits(std::move(check_size_limits_))
     , log(getLogger("SharedCatalogInsertCommit"))
 {
     for (const auto & part : request.parts)
@@ -366,10 +370,46 @@ InsertCommitResult InsertCommit::failDefinitively(int code, const String & messa
     throw Exception(code, "{}", message);
 }
 
+std::optional<String> InsertCommit::findExceededSizeLimit()
+{
+    if (!check_size_limits)
+        return std::nullopt;
+    auto reason = check_size_limits(remaining);
+    if (!reason || std::ranges::all_of(remaining, [this](size_t index) { return request.parts[index].dedup_hashes.empty(); }))
+        return reason;
+
+    for (size_t attempt = 0;; ++attempt)
+    {
+        try
+        {
+            if (!dropDuplicates(*get_zookeeper()))
+                return std::nullopt;
+            break;
+        }
+        catch (const Coordination::Exception & e)
+        {
+            /// Only reads: read the hashes again.
+            if (!Coordination::isHardwareError(e.code) || attempt >= max_retries)
+                throw;
+            LOG_INFO(log, "Cannot read the deduplication hashes of the commit {}: {}", request.commit_id, e.message());
+        }
+    }
+    return check_size_limits(remaining);
+}
+
 InsertCommitResult InsertCommit::run()
 {
     tailer.registerCommitId(request.commit_id);
     SCOPE_EXIT_SAFE(tailer.unregisterCommitId(request.commit_id));
+
+    if (const auto reason = findExceededSizeLimit())
+        return failDefinitively(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED, *reason);
+    if (remaining.empty() && !request.parts.empty())
+    {
+        if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
+            return resultFromApplier();
+        return makeResult();
+    }
 
     buildOps();
     /// Set after an unknown outcome until the guard is read (protocol section 3.6, step 1).

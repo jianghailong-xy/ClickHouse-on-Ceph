@@ -683,6 +683,37 @@ private:
         PreformattedMessage & out_disable_reason,
         bool optimize_skip_merged_partitions);
 
+    /// The size of a part that is not in the working set yet, for the `max_table_size_*` settings.
+    struct NewPartSize
+    {
+        explicit NewPartSize(const DataPartPtr & part);
+
+        UUID part_uuid;
+        PartsSize size;
+        /// A part without rows is always allowed, as in `MergeTree`.
+        bool is_empty = false;
+    };
+    using NewPartSizes = VectorWithMemoryTracking<NewPartSize>;
+
+    /// Counts parts in the size of the table while this node commits them, until its working set has them.
+    class TableSizeReservation : private boost::noncopyable
+    {
+    public:
+        explicit TableSizeReservation(StorageSharedCatalogMergeTree & storage_) : storage(storage_) {}
+        ~TableSizeReservation();
+
+    private:
+        friend class StorageSharedCatalogMergeTree;
+        StorageSharedCatalogMergeTree & storage;
+        VectorWithMemoryTracking<UUID> part_uuids;
+    };
+
+    /// The check of `MergeTreeData::throwIfTableSizeLimitsExceeded` for new parts that are committed together: `MergeTree` commits
+    /// them one after another and refuses a part if the table with the parts before it is over a limit. Here the whole commit is
+    /// refused then. Counts the working set of this node and the parts of every live reservation (as `MergeTree` counts `PreActive` parts).
+    /// Returns the message of the exception `TABLE_SIZE_LIMIT_EXCEEDED`, or nothing; then `reservation`, if given, has the parts.
+    std::optional<PreformattedMessage> findExceededTableSizeLimitForNewParts(const NewPartSizes & parts, TableSizeReservation * reservation);
+
     /// Commits a range drop or a part-level drop (work item `P1.14`; protocol sections 7.3, 7.7), waits until this node
     /// applied it, and brings the working set to it, so that the next query on this node does not see the dropped parts.
     /// A range drop then clears the deduplication hashes of the dropped partitions (`M-DEDUP-CLEAR`, section 11.6).
@@ -820,6 +851,10 @@ private:
 
     /// Keeps the lightweight updates of this node from computing in vain (`updateLightweight`); never needed for correctness.
     std::shared_timed_mutex lightweight_updates_mutex;
+
+    /// The parts of the live `TableSizeReservation`s. Locked before the parts lock.
+    std::mutex reserved_table_size_mutex;
+    MapWithMemoryTracking<UUID, PartsSize> reserved_table_size TSA_GUARDED_BY(reserved_table_size_mutex);
 
     std::atomic<bool> shutting_down{false};
     /// Assignments of this table counted in `CurrentMetrics::MergeQueueDepth`.

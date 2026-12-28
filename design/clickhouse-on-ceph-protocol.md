@@ -660,6 +660,10 @@ On failure:
 - 5, `ZNONODE`: `T/log` is gone, the table was purged. Definitive.
 - Unknown outcome: section 3.6; the guard is operation 1.
 
+Size limits. Before the first `multi` the node checks `max_table_size_*` (design §5.5). If there is no room for all parts, it reads the
+hashes and drops the duplicates as for operation 2, and then checks the rest. A refusal, or nothing left, ends in `M-ABANDON-OWN(b)`; no
+`multi` was sent, so there is no unknown outcome. The check is not a part of the `multi` and guards no invariant.
+
 Splitting. Each commit uses its own blobset, so a blobset is committed at most once (I-BS1). An insert block with more
 than `max_parts_per_commit` parts is committed in several `M-INSERT`s, each with its own blobset; the split is made
 between user partitions where possible (all bucket parts of one user partition in the same commit). A block is

@@ -1,0 +1,30 @@
+-- rows: two partitions
+0
+-- rows: the last part may cross the limit
+6	6
+-- compressed bytes: two partitions
+0
+-- uncompressed bytes: two partitions
+0
+10
+-- one part per commit: the commits before the refused one stay
+5
+-- duplicates add nothing
+6
+9
+0	3
+1	3
+2	3
+-- attach of detached parts
+0
+6
+-- lightweight update
+scmt	a	999
+scmt	b	1
+mt	a	999
+mt	b	1
+-- mutation: a smaller result is allowed, a larger one is not
+500	500
+mt_size_data	0	1
+scmt_size_data	0	1
+0	0

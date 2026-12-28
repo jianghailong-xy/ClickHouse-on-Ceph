@@ -1,0 +1,9 @@
+rows while the first insert commits	0
+TABLE_SIZE_LIMIT_EXCEEDED
+inserted 0
+rows	5
+inserted 1
+rows	10
+TABLE_SIZE_LIMIT_EXCEEDED
+rows after the refused restore	0
+rows after the restore	10

@@ -1729,6 +1729,78 @@ void StorageSharedCatalogMergeTree::undropInCatalog()
     registerAttachmentInCatalog(node);
 }
 
+StorageSharedCatalogMergeTree::NewPartSize::NewPartSize(const DataPartPtr & part)
+    : part_uuid(part->uuid)
+    , size(calculatePartsSize({part}))
+    , is_empty(part->rows_count == 0)
+{
+}
+
+StorageSharedCatalogMergeTree::TableSizeReservation::~TableSizeReservation()
+{
+    if (part_uuids.empty())
+        return;
+    std::lock_guard lock(storage.reserved_table_size_mutex);
+    for (const auto & part_uuid : part_uuids)
+        storage.reserved_table_size.erase(part_uuid);
+}
+
+std::optional<PreformattedMessage> StorageSharedCatalogMergeTree::findExceededTableSizeLimitForNewParts(
+    const NewPartSizes & parts, TableSizeReservation * reservation)
+{
+    if (!hasTableSizeLimits())
+        return std::nullopt;
+
+    /// What this node applied already, also from the commits of the other nodes.
+    syncWorkingSet();
+
+    const auto add = [](PartsSize & total, const PartsSize & size)
+    {
+        total.rows += size.rows;
+        total.bytes_compressed += size.bytes_compressed;
+        total.bytes_uncompressed += size.bytes_uncompressed;
+    };
+
+    /// The check and the reservation are one step: of two commits at the same time, one sees the other.
+    std::lock_guard lock(reserved_table_size_mutex);
+    PartsSize current;
+    {
+        auto parts_lock = readLockParts();
+        current = calculateTableSizeForLimits(parts_lock);
+        if (!reserved_table_size.empty())
+        {
+            /// A reserved part can be in the working set already: do not count it twice.
+            SetWithMemoryTracking<UUID> counted;
+            for (const auto state : {DataPartState::Active, DataPartState::Outdated})
+                for (const auto & part : getDataPartsStateRange(state))
+                    if (reserved_table_size.contains(part->uuid))
+                        counted.insert(part->uuid);
+            for (const auto & [part_uuid, size] : reserved_table_size)
+                if (!counted.contains(part_uuid))
+                    add(current, size);
+        }
+    }
+
+    for (const auto & part : parts)
+    {
+        if (!part.is_empty)
+            if (auto message = findExceededTableSizeLimit(current, part.size, /*covered=*/ {}))
+                return message;
+        add(current, part.size);
+    }
+
+    if (reservation)
+    {
+        reservation->part_uuids.reserve(reservation->part_uuids.size() + parts.size());
+        for (const auto & part : parts)
+        {
+            reserved_table_size.emplace(part.part_uuid, part.size);
+            reservation->part_uuids.push_back(part.part_uuid);
+        }
+    }
+    return std::nullopt;
+}
+
 void StorageSharedCatalogMergeTree::commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context)
 {
     using namespace SharedCatalog;

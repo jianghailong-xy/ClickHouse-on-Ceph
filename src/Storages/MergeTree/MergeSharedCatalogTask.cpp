@@ -473,6 +473,13 @@ void MergeSharedCatalogTask::finish()
         return;
     }
 
+    /// As `MergeTree` (`renameTempPartAndReplaceImpl`): only a result that is larger than its sources can be refused.
+    if (new_part->rows_count != 0)
+    {
+        auto parts_lock = storage.readLockParts();
+        storage.throwIfTableSizeLimitsExceeded(parts_lock, new_part.get(), future_part->parts);
+    }
+
     /// Seals the manifest so `getManifestChecksum` and `manifestKey` are final before `M-MERGE`.
     new_part->getDataPartStorage().commitTransaction();
 
