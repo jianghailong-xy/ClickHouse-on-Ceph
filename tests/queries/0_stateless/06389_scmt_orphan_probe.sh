@@ -19,7 +19,7 @@ stats="SELECT latched, orphan_scans_finished AS scans, orphan_candidates AS cand
 function gc()
 {
     node "$load_table SYSTEM SCMT GC; $stats"
-    find "$disk_path" -type f -path "*/probes/*" | sed "s|.*/probes/||; s|${probe}|<probe>|" | sort
+    find "$disk_path" -type f -path "*/probes/*" | sed "s|.*/probes/||; s|${probe}|<probe>|" | LC_ALL=C sort
 }
 
 gc_config "<orphan_grace_ms>3600000</orphan_grace_ms>"
