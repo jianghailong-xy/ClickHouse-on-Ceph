@@ -36,7 +36,12 @@ namespace FailPoints
 namespace DB::SharedCatalog
 {
 
-/// An object that names its blobset or its table.
+namespace
+{
+constexpr std::string_view PROBES = "probes";
+}
+
+/// An object that names its blobset or its table, or a probe of a meta store, which belongs to neither.
 struct OrphanScanner::Object
 {
     /// Where the object is: a blob in the object storage of the disk, everything else in the meta store.
@@ -50,6 +55,9 @@ struct OrphanScanner::Object
     String key;
     GcMetaState::Kind kind = GcMetaState::Kind::Blobset;
     UUID id;
+    /// `probes/<uuid>`: the object with which `createCatalogMetaStore` checks an S3 storage. It lives for one check and holds no
+    /// data, so an old one was left by a process that was killed, and there is no node or tombstone to look for.
+    bool is_probe = false;
 
     /// Returns nothing for the key of an object that is not of a catalog, or does not name its owner.
     static std::optional<Object> tryParse(Place place, const String & key)
@@ -57,7 +65,7 @@ struct OrphanScanner::Object
         std::string_view rest = key;
         /// The omap of a journal, and the index of the snapshots of a table, are one object of the RADOS layout.
         bool may_be_whole_map = false;
-        Object object{.place = place, .key = key, .kind = GcMetaState::Kind::Blobset, .id = UUIDHelpers::Nil};
+        Object object{.place = place, .key = key, .kind = GcMetaState::Kind::Blobset, .id = UUIDHelpers::Nil, .is_probe = false};
         if (place == Place::Meta)
         {
             const size_t directory_end = rest.find('/');
@@ -66,9 +74,11 @@ struct OrphanScanner::Object
             const auto directory = rest.substr(0, directory_end);
             if (directory == "snapshots")
                 object.kind = GcMetaState::Kind::Table;
+            else if (directory == PROBES)
+                object.is_probe = true;
             else if (directory != "manifests" && directory != "journals" && directory != "commits")
                 return {};
-            /// A commit record is always one object, named by the blobset.
+            /// A commit record is always one object, named by the blobset, and a probe is one object too.
             may_be_whole_map = directory != "manifests";
             rest.remove_prefix(directory_end + 1);
         }
@@ -76,6 +86,8 @@ struct OrphanScanner::Object
         /// `<uuid>/<name>`, or `<uuid>` for a map, with the text form in which the catalog writes a UUID.
         constexpr size_t uuid_length = 36;
         const bool is_whole_map = may_be_whole_map && rest.size() == uuid_length;
+        if (object.is_probe && !is_whole_map)
+            return {};
         if (!is_whole_map && (rest.size() < uuid_length + 2 || rest[uuid_length] != '/'))
             return {};
         const auto name = rest.substr(0, uuid_length);
@@ -84,8 +96,11 @@ struct OrphanScanner::Object
         return object;
     }
 
+    /// Empty for a probe.
     String nodePath(const String & catalog_root) const
     {
+        if (is_probe)
+            return {};
         return kind == GcMetaState::Kind::Blobset ? CatalogPaths::blobsetPath(catalog_root, id) : CatalogPaths::tablePath(catalog_root, id);
     }
 };
@@ -133,7 +148,7 @@ constexpr size_t CANDIDATES_PER_CHUNK = 10'000;
 constexpr auto DONE = "done";
 
 /// What a scan lists, in this order. The blobs are in the object storage of the disk, the rest in the meta store.
-constexpr std::array LISTINGS{"", "manifests", "journals", "commits", "snapshots"};
+constexpr std::array<std::string_view, 6> LISTINGS{"", "manifests", "journals", "commits", "snapshots", PROBES};
 
 String scanId(Int64 finished_ms, UInt64 generation)
 {
@@ -270,7 +285,8 @@ void OrphanScanner::deleteCandidates(
                 VectorWithMemoryTracking<String> keys;
                 for (; it != by_node.end() && paths.size() < settings.delete_batch; ++it)
                 {
-                    paths.push_back(it->first);
+                    if (!it->first.empty())
+                        paths.push_back(it->first);
                     for (const auto & object : it->second)
                     {
                         if (object.place == Object::Place::Blob)
@@ -280,6 +296,7 @@ void OrphanScanner::deleteCandidates(
                     }
                 }
 
+                /// For probes it only checks that this round still leads.
                 round.recheck(paths);
 
                 for (size_t begin = 0; begin < blobs.size(); begin += settings.delete_batch)
@@ -326,6 +343,13 @@ void OrphanScanner::scan(
             return;
         round.check_stop();
 
+        /// The meta store of RADOS makes no probes, and a listing there walks over the whole pool.
+        if (LISTINGS[current.listing] == PROBES && state.metaStore().hasNativeMaps())
+        {
+            ++current.listing;
+            continue;
+        }
+
         const bool blobs = current.listing == 0;
         const size_t limit = std::min<UInt64>(PAGE, settings.objects_per_round - listed);
         ListedPage page;
@@ -337,7 +361,7 @@ void OrphanScanner::scan(
             page.walked = page.objects.size();
         }
         else
-            page = state.metaStore().listPage(LISTINGS[current.listing], current.cursor, limit, /*with_time=*/ false);
+            page = state.metaStore().listPage(String(LISTINGS[current.listing]), current.cursor, limit, /*with_time=*/ false);
         listed += page.walked;
 
         FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_orphan_scan_between_list_and_recheck);
@@ -366,9 +390,22 @@ void OrphanScanner::classify(
     current.objects_scanned += objects.size();
     stats.objects_scanned += objects.size();
 
+    const auto check_count = [&]
+    {
+        if (current.candidates.size() > settings.max_count)
+            round.latch("orphan_count", fmt::format("The orphan scan found more than {} orphaned objects", settings.max_count));
+    };
+
     MapWithMemoryTracking<String, VectorWithMemoryTracking<Object>> by_node;
     for (auto & object : objects)
-        by_node[object.nodePath(root)].push_back(std::move(object));
+    {
+        /// A probe that is still in use is gone long before `orphan_grace` has passed.
+        if (object.is_probe)
+            current.candidates.push_back(std::move(object));
+        else
+            by_node[object.nodePath(root)].push_back(std::move(object));
+    }
+    check_count();
     if (by_node.empty())
         return;
 
@@ -392,8 +429,7 @@ void OrphanScanner::classify(
         if (state.hasTombstone(kind, id))
         {
             std::ranges::move(orphans, std::back_inserter(current.candidates));
-            if (current.candidates.size() > settings.max_count)
-                round.latch("orphan_count", fmt::format("The orphan scan found more than {} orphaned objects", settings.max_count));
+            check_count();
             continue;
         }
 

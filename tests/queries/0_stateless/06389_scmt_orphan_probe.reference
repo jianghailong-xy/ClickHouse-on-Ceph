@@ -1,0 +1,10 @@
+-- the scan records the probe, which stays during the grace
+latched=0	scans=1	candidates=1	deleted=0	unattributed=0	errors=0
+<probe>
+other
+-- after the grace it is deleted, and nothing else is
+latched=0	scans=1	candidates=0	deleted=1	unattributed=0	errors=0
+other
+latched=0	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+other
+10	45

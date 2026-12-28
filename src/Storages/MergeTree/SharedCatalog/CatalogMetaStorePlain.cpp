@@ -1,4 +1,5 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
+#include <Common/FailPoint.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <IO/ReadBufferFromString.h>
@@ -19,6 +20,11 @@ namespace DB::ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
 }
 
+namespace DB::FailPoints
+{
+    extern const char scmt_meta_store_pause_after_probe[];
+}
+
 namespace DB::SharedCatalog
 {
 namespace
@@ -35,8 +41,11 @@ public:
 
         if (storage->getType() == ObjectStorageType::S3)
         {
+            /// A process that is killed before `remove` leaves the probe: the orphan scan of GC deletes it.
             String probe = "probes/" + toString(UUIDHelpers::generateV4());
-            if (!putIfAbsent(probe, "first") || putIfAbsent(probe, "second") || get(probe) != "first")
+            const bool created = putIfAbsent(probe, "first");
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_meta_store_pause_after_probe);
+            if (!created || putIfAbsent(probe, "second") || get(probe) != "first")
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Catalog metadata requires exclusive S3 object creation");
             remove(probe);
         }

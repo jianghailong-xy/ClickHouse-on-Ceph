@@ -224,6 +224,7 @@ namespace DB
     ONCE(scmt_gc_after_n_object_deletes) \
     ONCE(scmt_gc_between_object_delete_and_remove_blobset) \
     PAUSEABLE_ONCE(scmt_gc_orphan_scan_between_list_and_recheck) \
+    PAUSEABLE_ONCE(scmt_meta_store_pause_after_probe) \
     REGULAR(scmt_gc_orphan_fraction_trip) \
     PAUSEABLE_ONCE(scmt_gc_zombie_leader) \
     PAUSEABLE_ONCE(scmt_op_after_pin) \

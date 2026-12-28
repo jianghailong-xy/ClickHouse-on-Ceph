@@ -57,7 +57,10 @@ struct OrphanScannerStats
 /// blobset (`GcMetaState`). A blobset of this catalog root without a node and without a tombstone was never deleted by GC,
 /// so Keeper forgot it, and the scan latches GC instead of deleting anything.
 ///
-/// Two phases. A scan lists the objects of a disk (blobs, manifests, journals, snapshots) in pages, over as many rounds as it
+/// The probes of `createCatalogMetaStore` (`probes/<uuid>`) are the exception: they belong to no blobset and hold no data. One
+/// that is left was written by a process that was killed before it removed it, and is an orphan without a proof.
+///
+/// Two phases. A scan lists the objects of a disk (blobs, manifests, journals, commit records, snapshots, probes) in pages, over as many rounds as it
 /// needs, and calls `sync` between the listing of a page and the check of its nodes: the node of a blobset is created
 /// before its first object, so the check sees the node of every listed object that is in use. At its end it records the
 /// candidates in the meta store. After `orphan_grace` a later round checks them again with `GC-FENCE`
