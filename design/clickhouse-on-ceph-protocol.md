@@ -1111,6 +1111,13 @@ Keeper they can raise it to the very version that the round knows (`mut_collect_
 round, such as another write of `R/gc_generation`, would make batches over several tables depend on each other. `PASS-CHECK` can be repeated for every
 table in one `multi`, and passes over different tables can run at the same time.
 
+Independent parts and blobsets can be collected by bounded worker pools. Each worker captures the version of the table's pass by
+value after the last `PASS-MOVE` before its pool starts; workers only check it, and the leader joins the pool before another
+`M-HORIZON-ADVANCE` or `M-TRUNCATE`. A batch that spans tables includes one `PASS-CHECK` per table in the same `multi`. A failed
+check ends the whole round like a failed `GC-FENCE`, and is not isolated as a bad item. Global attempt and release processing uses the
+same table versions, with one check per distinct live table of a release record. A table being purged has no horizon condition and
+keeps the exception of section 11.4. These are extra operations inside existing `multi` requests, not extra Keeper requests per part.
+
 `M-GC-PASS`, with the version `u` of `T/gc_horizon`, or `w` of `T/snapshot`:
 
 1. `GC-FENCE`.
@@ -1156,36 +1163,59 @@ Candidates: parts removed from the catalog (section 3.1), from GC's applied stat
 whose removal position `r` is at or before `H` (`r ≤ H`, I-H2), and whose removing group is older than
 `old_parts_lifetime` in Keeper time (hygiene) and older than `M-GC-GENERATION` of the round (safety, section 8.11: the `czxid` of the group's header
 is not above the `mzxid` of that write; a header that was truncated is older). `H` is the value of `T/gc_horizon` that GC set (section 10.5) or read
-in its pass over the table; any value it holds is safe (I-H1), as long as it holds it: `PASS-CHECK`.
+in its pass over the table; any value it holds is safe (I-H1), as long as it holds it: `PASS-CHECK`. Selection reads the distinct removing entries
+of each bounded candidate chunk in one multi-read and applies both the `czxid` and `ctime` checks to every candidate.
 
 "Removed below `H`" in design §5.9 means exactly this: removed by a group that ends at or before `H`. The strict
 reading `r < H` protects no reader (none reads a state before `H`), and it would never collect the parts removed by
 the last group of a table that gets no further commit, such as a `TRUNCATE` of an idle table: `H` never exceeds GC's
 applied position, which is then `r` itself.
 
-Operations, one part per `multi`, many `multi`s in parallel:
+Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi` (default 100), many batches in parallel:
 
 1. `GC-FENCE`, and `PASS-CHECK` (not in `M-TABLE-PURGE`, which has no horizon condition).
-2. If `T/parts/<u>` exists: `remove T/parts/<u> v0` (a part covered by a range drop), or `remove T/parts/<u> v1` (a
-   detached part of a table being purged, section 11.4).
-3. For each `b` in the part's `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
+2. For each part `u` in the batch: if `T/parts/<u>` exists, `remove T/parts/<u> v0` (a part covered by a range drop), or
+   `remove T/parts/<u> v1` (a detached part of a table being purged, section 11.4).
+3. For each part `u` in the batch and each `b` in its `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
 
-Existence is read after `sync`. Only GC removes these records (a range drop makes every other consumer of a covered
-part fail its fence check) and these references (R2), and it removes the record and all references of the part in one
-`multi`, so after `sync` the reads are exact. The record is never removed with `TRY_REMOVE` (K8); the references may
-be, which saves the existence reads.
+Existence is read after one `sync` of the catalog root **on the session of each batch worker**. Only GC removes these records (a range drop
+makes every other consumer of a covered part fail its fence check) and these references (R2), and it removes each part's
+record and all its references in one `multi`, so after that session's `sync` the multi-reads are exact. A `sync` by the leader's
+session would not provide K9 freshness to a worker connected to another Keeper node. The record is never removed with
+`TRY_REMOVE` (K8); the references may be, which saves the existence reads.
 
 On failure: 1: stop the round. 2, `ZBADVERSION`: violation (a covered part cannot be detached, because `M-DETACH`
-checks fences). 2 or 3, `ZNONODE`: an earlier attempt of GC applied; re-read and retry.
+checks fences), recorded for that part while the other parts continue. 2 or 3, `ZNONODE`: an earlier attempt of GC applied;
+re-read and retry. A part is counted as collected only after every one of its blobsets also finished or was found still referenced.
 
 Then the part's blobsets are candidates for `M-GC-DELETE` (section 8.10).
+
+**Concurrent collection.** One round uses at most `shared_catalog.gc.collection_threads` workers (default 16), each with
+its own Keeper session. These sessions belong to the round, are shared by its three phases, and close when the round ends,
+including on resignation and shutdown; global-pool threads own none of them. Collection has three phases:
+`M-GC-COLLECT-PART` for bounded batches of parts; `M-GC-DELETE` and the object, journal and commit-record removals and
+tombstones for the union of their blobsets, each once; and `M-GC-REMOVE-BLOBSET` for those blobsets. Workers join between
+phases, and every batch calls `sync` on its own reading session before its multi-reads, so K9 applies to every session that
+reads. Deduplication matters because several parts can share one blobset. For every part, its step 1 precedes step 2 of each
+of its blobsets; the order of `M-GC-DELETE`, the object, journal and commit-record removals, the tombstone, and
+`M-GC-REMOVE-BLOBSET` within one blobset does not change. Every `multi` still leads with `GC-FENCE`.
+
+A shared stop flag is set by a latch, a lost fence or session, or a round-ending error. Queued jobs check it before starting,
+and every worker checks it before each blobset's object and metadata removal. An ordinary item failure is recorded against
+that item alone: other parts and blobsets finish their fenced batches and final node removals. At most
+`shared_catalog.gc.max_parts_per_table` parts (default 10,000) are selected in one pass over a table, including a purge.
+Selection rotates after the last selected UUID, so a permanent failure cannot starve later candidates. The other tables still
+get their turns, then the next background round starts immediately if a pass reached its limit. The model's existential
+choices of `GCCollect`, `GCDelete` and `GCDestroy` already allow every interleaving of the individual actions. An atomic
+batch is one such sequence with no other action in between, so grouping independent writes does not add a dependency or
+weaken a check.
 
 ### 8.7 `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`: step 2, unreferenced blobsets
 
 Candidates: blobsets of collected parts (section 8.6) and blobsets listed in `R/gc/released/*` (released operation
 and backup references, sections 9.5–9.7), read as `committed`.
 
-`M-GC-DELETE`:
+`M-GC-DELETE`, for each blobset `b` in a batch of at most `shared_catalog.gc.remove_batch`:
 
 1. `GC-FENCE`.
 2. `set R/blobsets/<b> v1 {state: deleting}`.
@@ -1194,14 +1224,17 @@ and backup references, sections 9.5–9.7), read as `committed`.
 Operation 3 is a plain `remove`: with `TRY_REMOVE` it would succeed while references exist, and the blobset would be
 deleted while referenced (K8, R1).
 
-On failure: 3, `ZNOTEMPTY`: still referenced; not a candidate any more. 2, `ZBADVERSION`: an earlier attempt applied
-(the state is `deleting`); continue below.
+On failure: 3, `ZNOTEMPTY`: that blobset is still referenced; not a candidate any more. Since the whole batch rolled back,
+remove it from the batch and retry the rest. 2, `ZBADVERSION` or `ZNONODE`: an earlier attempt or another GC action
+changed the state; handle that blobset separately, then retry the rest. Every version check and every plain `remove`
+stays in the batch.
 
 Then GC deletes every object listed in `journals/<b>` (blobs and manifests), then the journal and the commit record `commits/<b>` (section 8.11). Then it writes the
 **tombstone** of `b` to the meta store: a durable record that GC ended this blobset, which a restore of Keeper does not
 undo (`tombstones/<root>/blobsets/<b>`). Only then:
 
-`M-GC-REMOVE-BLOBSET` (also for `abandoned` blobsets, section 8.8):
+`M-GC-REMOVE-BLOBSET` (also for `abandoned` blobsets, section 8.8), for every blobset `b` in the batch after all its
+object and journal removals and its tombstone finished:
 
 1. `GC-FENCE`.
 2. `remove R/blobsets/<b> v2` for `deleting`, `remove R/blobsets/<b> v1` for `abandoned`.
@@ -1216,7 +1249,7 @@ Deleting an object twice, or after a zombie leader did, or one that the journal 
 `M-GC-RELEASED`, once every blobset listed in `R/gc/released/<id>` is still referenced (`M-GC-DELETE` failed with
 `ZNOTEMPTY`) or deleted completely (`M-GC-REMOVE-BLOBSET` done, or its node is gone), as for parts (section 8.10):
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, and one `PASS-CHECK` per distinct live table of the listed blobsets (section 8.5).
 2. `remove R/gc/released/<id>`.
 
 ### 8.8 `M-GC-ABANDON`: step 3, attempts of dead owners
@@ -1233,7 +1266,7 @@ Every round, GC lists `R/nodes/*/attempts/*`. For each entry `b` it reads `R/blo
 
 `M-GC-ABANDON`:
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, and `PASS-CHECK` of the blobset's table when it is live (section 8.5).
 2. `set R/blobsets/<b> v0 {state: abandoned, reason: owner dead}`.
 3. `remove R/blobsets/<b>/refs`.
 
@@ -1276,7 +1309,8 @@ side.
 
 Liveness rules; safety does not depend on them. A part leaves the pending-removal list of the next snapshot only after
 `M-GC-COLLECT-PART` succeeded and, for each of its blobsets, `M-GC-DELETE` failed with `ZNOTEMPTY` or the blobset was
-deleted completely (`M-GC-REMOVE-BLOBSET`). References released by an owner are handed to GC in the same `multi` that
+deleted completely (`M-GC-REMOVE-BLOBSET`). When the two phases run concurrently, an error for one blobset keeps every
+part collected in this pass that names it on the list; a shared blobset is still attempted only once. References released by an owner are handed to GC in the same `multi` that
 removes them, through `R/gc/released/<id>` (sections 9.5–9.7), and GC removes that record only once each of its blobsets
 is still referenced or deleted completely (`M-GC-RELEASED`). So a crash of the GC leader never leaves an unreferenced
 `committed` or a `deleting` blobset that no later round looks at. An optional, infrequent full listing of `R/blobsets`

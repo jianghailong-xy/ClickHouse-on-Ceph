@@ -1,0 +1,4 @@
+observed_ms	generation	parts_collected	blobsets_deleted	objects_deleted	errors	loadavg_1m	selection_ms	collect_ms	object_deletion_ms	node_removal_ms	snapshot_truncation_ms
+1798401809187	97	10000	10000	90000	0	3.05	38	218	32062	89	3
+1798401858334	98	10000	10000	90000	0	3.83	35	214	31222	84	3
+1798401865588	99	2000	2000	18000	0	4.16	6	89	6073	25	5

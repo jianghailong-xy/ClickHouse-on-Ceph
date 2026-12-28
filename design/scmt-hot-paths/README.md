@@ -8,7 +8,7 @@ Recorded in [`results/2026-12-26-workstation/env.txt`](results/2026-12-26-workst
 
 - Host: `workstation`, Linux `7.2.12+deb13-amd64`, 24-core Intel(R) Core(TM) Ultra 7 270K Plus, 79.8 GiB RAM.
   A resident `VLLM::Worker_TP` service ran on the host during measurements (`loadavg_1m` is recorded per repetition in every TSV: 10.58–22.58 across runs).
-- Binary: in-tree Release build (`build/programs/clickhouse`, version `27.1.1.1`, `clang-23`, `USE_MUSL=ON`, `ENABLE_THINLTO=0`, `ENABLE_RUST=OFF`), built at commit `0cfa7c3cc9ecb1fb23e31bf754fd4b1ccb8e7992`. Later commits on the branch add tests, scripts, and this report without changing product code of the binary.
+- Binary: in-tree Release build (`build/programs/clickhouse`, version `27.1.1.1`, `clang-23`, `USE_MUSL=ON`, `ENABLE_THINLTO=0`, `ENABLE_RUST=OFF`), built at commit `0cfa7c3cc9ecb1fb23e31bf754fd4b1ccb8e7992`. This is the original baseline below; follow-up sections name their own commits and build options.
 - Storage: `local_blob_storage` (`scmt_local_disk`, `scmt_shared_disk`, `scmt_gc_disk`, `scmt_orph_disk`) and embedded ClickHouse Keeper on loopback.
 
 ## Single-server `tests/performance/*.xml` suites {#perf-xml}
@@ -228,6 +228,34 @@ Each repetition drained GC before starting, timed from the first collecting roun
 
 Comparison with `P1.25` and bottleneck: `P1.25` measured ~170 removed parts/s for Keeper-only GC. On the full engine (`26.7–62.4` parts/s here), the bottleneck is **sequential Keeper round trips**, not object deletion (the orphan benchmark deletes 8,427–13,100 objects/s on the same disk). In the coordinator's repeat of this `gc` phase (500 and 1,000 parts, `query_profiler_real_time_period_ns = 10 ms`, 21.9–69.9 parts/s), one round over 1,000 parts issued `8,108` Keeper requests (`3,023` `multi` of which `2,018` write, `2,021` `sync`, `1,018` `exists`, `1,030` `get`, `1,016` `list`, ~8 per part) and `4` `FileSync` calls (`15 ms` total); of ~11,300 wall-clock samples, at least `5,400` (48%) were in `ZooKeeperWithFaultInjection::sync` and `3,900` (35%) in `tryMulti` called from `collectPart` and `deleteUnreferencedBlobset`, with no object-deletion stack among the most frequent. The 2–3× duration variance at the same part count (e.g. `8,045` vs `19,406 ms` for 500 parts) is not explained from the available data.
 
+### Concurrent GC and its measured limit (`P1.25` follow-up)
+
+The final real collector at commit `a0295f737037d5e0a5ef925acefb5a4f8e4bafc5`, including project tip `abfe04810aefcb7e2271d39fc704fe2391b46f0e`, ran on the dedicated `ch-ceph-bench` machine (`n2-standard-16`, 16 vCPU, 64 GB). It used the defaults `collection_threads = 16`, `remove_batch = 100` and `max_parts_per_table = 10000`, one blobset per part, and no profiler. The measured path includes fenced Keeper writes and per-table `PASS-CHECK`s, actual object, journal and commit-record removals, and tombstones. Sixteen clients prepared the parts; collection started only after `loadavg_1m` fell below 4. Every run removed all 22,000 requested parts and blobsets and all nine objects per part, with zero errors.
+
+Each run had rounds of 10,000, 10,000 and 2,000 parts. The measurements below cover the 12,000 parts in the two continuation rounds after the first cap. Equivalent insert rate uses 1.1 removed parts per inserted part.
+
+| Object store | Run | Duration ms | Parts/s | Equivalent inserts/s | Final `loadavg_1m` | Raw rows |
+|---|---:|---:|---:|---:|---:|---|
+| Local NVMe | 1 | 35,205 | **340.9** | 309.9 | 4.55 | [`nvme-2`](results/2026-12-28-gc-phase-nvme-2) |
+| Local NVMe | 2 | 32,829 | **365.5** | 332.3 | 4.73 | [`nvme-3`](results/2026-12-28-gc-phase-nvme-3) |
+| Local NVMe | 3 | 32,739 | **366.5** | 333.2 | 4.21 | [`nvme-4`](results/2026-12-28-gc-phase-nvme-4) |
+| tmpfs, same Keeper and collector | 1 | 14,365 | **835.4** | 759.5 | 3.67 | [`tmpfs-map-fix`](results/2026-12-28-gc-phase-tmpfs-map-fix) |
+
+Wall-clock phase totals for those continuation rounds, in milliseconds. Orphan scanning was zero in every run; each directory contains the per-round rows and environment as well as the summary.
+
+| Run | Selection | Collection | Object deletion | Node removal | Snapshot / truncation | Preparation | Horizon | Global cleanup | Whole rounds |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVMe 1 | 39 | 301 | **31,308** | 112 | 5 | 14 | 20 | 9 | 35,310 |
+| NVMe 2 | 40 | 271 | **29,008** | 106 | 6 | 14 | 19 | 12 | 32,706 |
+| NVMe 3 | 35 | 277 | **29,110** | 100 | 4 | 15 | 18 | 8 | 32,855 |
+| tmpfs | 41 | 277 | **10,711** | 108 | 5 | 11 | 19 | 8 | 14,398 |
+
+**The default local-NVMe configuration misses the 1,000 parts/s target and the current insert path.** One table reaches about 720 one-part inserts/s with 32 clients, approximately 790 removed parts/s. Object deletion accounts for 29.0–31.3 s of each 32.7–35.3 s NVMe measurement, while selection, collection, node removal and the other phases are small and nearly unchanged on tmpfs.
+
+Moving only the object store to tmpfs raises sustained collection to **835.4 parts/s**, above those 790 removals/s. This isolates the remaining gap to local object deletion and shows that the current insert rate is sustainable without that storage cost. It does not establish throughput on RADOS: `StorageSharedCatalogMergeTree` does not yet accept a `rados` disk, so the [RADOS GC measurement follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
+
+The earlier global profile (`bgj_1928a801889c`) agrees with this attribution: its largest sampled costs were the leader waiting for the worker pool, tombstone finalization and `fsync`, and the exclusive local object-removal lock. Profiling every worker itself slowed collection, so no throughput from that run is used here. Raw stacks: [`gc_profile_stacks.txt`](results/2026-12-26-gc-profile-final-16/gc_profile_stacks.txt).
+
 ### Orphan-scan throughput (`orphan_scan_interval_ms = 1`, job `bgj_0e0909e130bd`)
 
 Verified table purge in Keeper and deletion of all `bench_orph` objects before restoring `1500` / `3000` orphan objects with tombstones; verified `orphan_candidates == orphan_objects_deleted == orphan_objects`. Raw rows: [`orphan_scan_throughput.tsv`](results/2026-12-26-workstation/orphan_scan_throughput.tsv).
@@ -290,8 +318,13 @@ python3 design/scmt-hot-paths/scripts/summarize.py design/scmt-hot-paths/results
 
 Individual phases: `env`, `perf`, `insert`, `insert_wide`, `catchup`, `gc`, `orphan`. `INSERT_NODES`, `INSERT_ENGINES`, `INSERT_CONCURRENCY`, `INSERT_ITERATIONS` and `REPS` select what `insert` runs. `CH` is the binary and `OUT` the directory of the results. `profile_insert.sh` takes the sampling period (`PERIOD_NS`), `CLIENTS` and `ITERATIONS` from the environment.
 
+The `gc` phase takes `GC_THREADS` (default 16), `GC_MAX_PARTS_PER_TABLE` (default 10,000), `GC_REMOVE_BATCH` (default 100), and `GC_INSERT_BATCH` (default 500; use 1 for one blobset per part), and records them in every row of `gc_throughput.tsv`. `GC_BLOBS_DIR` relocates only the GC object store (default `$WORK/gc_blobs`), while the server and embedded Keeper stay under `$WORK`; `env.txt` records its path and filesystem type. `GC_PROFILE_PERIOD_NS` sets `query_profiler_real_time_period_ns` in the server's default user profile (default 0, disabled; use 10000000 for 10 ms wall-clock sampling) and writes `gc_profile_stacks.txt`.
+
+For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and `GC_SUSTAINED_PARTS` (default 22,000), above twice `GC_MAX_PARTS_PER_TABLE`. `GC_INSERT_CLIENTS` (default 1) splits only the insert setup over that many independent clients, preserving one blobset per part when `GC_INSERT_BATCH=1`; `GC_MAX_LOAD` (default 0, disabled) waits after insertion until the one-minute load average is below the given bound before `TRUNCATE`. The run writes every observed round to `gc_sustained_rounds.tsv`, including load and the wall time of selection, part collection, object deletion, node removal, snapshot/truncation, preparation, horizon confirmation, global cleanup, orphan scanning and the whole round. `gc_sustained.tsv` measures from the first capped round's completion through at least two continuation rounds, reports the largest gap and the phase totals of those continuations, and fails if the parts, blobsets and objects do not match. `GC_SIZES` selects the explicit-round sizes (default `500 1000 2000`; set it empty for a sustained-only run).
+
 ## Gaps {#gaps}
 
+- **Sustained GC throughput**: three final NVMe repetitions sustained 340.9–366.5 removed parts/s, below the current roughly 790 removals/s and the 1,000 parts/s target. Moving only the object store to tmpfs reached 835.4 parts/s, above the current insert path's removal rate; object deletion accounts for the difference. The default-storage target remains unmet.
 - **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` currently rejects flushes with multiple sub-inserts per part (`NOT_IMPLEMENTED`, gated on open work item `P1.10`). Only `async_insert = 0` was measured.
-- **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`.
+- **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`. The [RADOS GC throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).

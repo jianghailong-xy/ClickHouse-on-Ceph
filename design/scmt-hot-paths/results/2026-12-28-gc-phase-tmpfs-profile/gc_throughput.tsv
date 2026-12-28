@@ -1,0 +1,2 @@
+parts	rep	loadavg_1m	duration_ms	rounds	parts_collected	blobsets_deleted	objects_deleted	log_entries_deleted	parts_per_sec	objects_per_sec	collection_threads	max_parts_per_table	insert_batch	remove_batch
+2000	1	1.68	4471	2	2000	2000	18000	4001	447.3	4025.9	16	10000	1	100

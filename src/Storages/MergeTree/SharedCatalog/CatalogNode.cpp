@@ -321,6 +321,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     gc_settings.interval_ms = config.getUInt64("shared_catalog.gc.interval_ms", gc_settings.interval_ms);
     gc_settings.blobset_owner_timeout_ms = config.getInt64("shared_catalog.gc.blobset_owner_timeout_ms", gc_settings.blobset_owner_timeout_ms);
     gc_settings.old_parts_lifetime_ms = config.getInt64("shared_catalog.gc.old_parts_lifetime_ms", gc_settings.old_parts_lifetime_ms);
+    gc_settings.collection_threads = config.getUInt64("shared_catalog.gc.collection_threads", gc_settings.collection_threads);
+    gc_settings.max_parts_per_table = config.getUInt64("shared_catalog.gc.max_parts_per_table", gc_settings.max_parts_per_table);
+    if (gc_settings.collection_threads == 0 || gc_settings.max_parts_per_table == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`shared_catalog.gc.collection_threads` and `shared_catalog.gc.max_parts_per_table` must be positive");
     gc_settings.snapshot_min_log_entries = config.getUInt64("shared_catalog.gc.snapshot_min_log_entries", gc_settings.snapshot_min_log_entries);
     gc_settings.snapshot_retention = config.getUInt64("shared_catalog.gc.snapshot_retention", gc_settings.snapshot_retention);
     if (gc_settings.snapshot_min_log_entries == 0 || gc_settings.snapshot_retention == 0)
@@ -421,10 +426,15 @@ GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
 void CatalogNode::runBackgroundGarbageCollection()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::GarbageCollector");
+    bool backlog = false;
     try
     {
         if (!zombie.load())
-            recordGcRound(garbage_collector->runRound(/*skip_unchanged_tables=*/ true));
+        {
+            auto stats = garbage_collector->runRound(/*skip_unchanged_tables=*/ true);
+            backlog = stats.shouldRunNextRoundImmediately();
+            recordGcRound(stats);
+        }
     }
     catch (...)
     {
@@ -434,7 +444,11 @@ void CatalogNode::runBackgroundGarbageCollection()
         else
             tryLogCurrentException(log, "GC round failed");
     }
-    gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
+    /// Continue a bounded pass immediately after progress; a pass that only failed waits for the normal interval.
+    if (backlog)
+        gc_task->schedule();
+    else
+        gc_task->scheduleAfter(garbage_collector->getSettings().interval_ms);
 }
 
 OwnerSelfCleanupStats CatalogNode::runSelfCleanup()

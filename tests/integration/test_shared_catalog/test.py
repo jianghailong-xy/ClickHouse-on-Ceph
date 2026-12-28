@@ -443,7 +443,7 @@ def test_kill_workers_and_scheduler(started_cluster):
             worker.stop_clickhouse(kill=True)
         parts = table.active_parts()
         inserts.wait_for_more(30)
-        assert table.active_parts() >= parts + 30
+        wait_until("the number of parts grows while all workers are down", lambda: table.active_parts() >= parts + 30)
         for worker in WORKERS:
             worker.start_clickhouse()
         wait_until("the number of parts goes down under inserts", lambda: table.active_parts() <= 30)

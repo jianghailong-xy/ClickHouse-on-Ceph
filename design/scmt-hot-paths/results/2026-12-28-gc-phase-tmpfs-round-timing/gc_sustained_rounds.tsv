@@ -1,0 +1,4 @@
+observed_ms	generation	parts_collected	blobsets_deleted	objects_deleted	errors	loadavg_1m	selection_ms	collect_ms	object_deletion_ms	node_removal_ms	snapshot_truncation_ms	preparation_ms	horizon_ms	global_cleanup_ms	orphan_scan_ms	round_ms
+1798409621881	16	10000	10000	90000	0	2.47	35	222	9094	93	3	7	57	4	0	40103
+1798409649199	17	10000	10000	90000	0	2.46	33	225	9044	95	3	7	10	5	0	27270
+1798409652039	18	2000	2000	18000	0	2.50	4	79	1710	34	3	6	8	4	0	2868

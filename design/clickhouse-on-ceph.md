@@ -885,6 +885,27 @@ until shutdown once started, and starts it in the background at startup when `R/
 so GC keeps collecting dropped tables, abandoned attempts, and release records after the last table is dropped and
 after a restart without tables.
 
+Steps 1 and 2 use a bounded pool of `shared_catalog.gc.collection_threads` workers (default 16), each with its own Keeper
+session. These sessions belong to the round and close when it ends, including resignation and shutdown; they never belong
+to global-pool threads. The first phase removes the records and references of independent parts in batches of at most
+`shared_catalog.gc.remove_batch` (default 100). The second runs `M-GC-DELETE`, deletes the objects, journals and commit
+records, and writes the tombstones of the union of their blobsets; the third removes those blobset nodes. Workers join
+between phases, and each batch calls `sync` on the session from which it reads, so K9 covers every worker session. A blobset
+shared by several parts is never deleted concurrently with itself. The steps within one blobset stay in the order above,
+and every Keeper `multi` has `GC-FENCE`. A shared stop flag ends queued work after a latch, a lost fence or session, or a
+round-ending error, and is checked before each blobset's object and metadata removal. An ordinary item failure leaves its
+neighbours free to finish, and the item is not counted as collected.
+
+A part leaves the pending-removal list only after every one of its blobsets was deleted or was found still referenced. One
+pass over a table selects at most `shared_catalog.gc.max_parts_per_table` parts (default 10,000), including a table purge.
+Selection rotates after the last selected UUID, so permanent failures cannot starve later candidates, and reads the distinct removal
+entries of each bounded candidate chunk in one multi-read, preserving the `czxid` and `ctime` checks. The other tables still get their
+turns. A pass that reached the limit starts the next background round immediately only if it collected a part; a fully failing pass waits
+for `interval_ms`. GC uses the same batched `CatalogLogTailer` as inserts, with the same order and truncation checks. Horizon changes, snapshots, and
+pending-removal bookkeeping stay on the leader thread after the workers joined. The protocol model already quantifies over parts and blobsets in its GC actions. An atomic batch is a
+sequence of those actions with no other action in between, so its interleavings cover this pool without assuming one
+collector thread or changing a rule.
+
 1. **Removed parts.** A part removed from the catalog (consumed by a `REPLACE_PARTS`, covered by a `DROP_RANGE`, or
    carried in a snapshot's pending-removal list, section 5.8) is collectable when its removal position is below
    `gc_horizon` in the sense of section 5.9 (the group that removed it ends at or before the horizon). GC removes its
@@ -1533,7 +1554,12 @@ transactions):
   thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
-- **Limit: garbage collection.** One GC thread collects about 170 removed parts per second, enough for about 155 one-part inserts per second.
+- **Measured GC limit.** With the default 16 workers and batches of 100, three low-load repetitions on local NVMe sustained
+  **340.9–366.5 parts/s**. Object deletion took 29.0–31.3 s of each 32.7–35.3 s continuation measurement. Moving only the object store
+  to tmpfs raised the same real collector to **835.4 parts/s**, above the roughly 790 removed parts/s produced by the current 720 one-part
+  inserts/s, but still below the 1,000 parts/s target. The remaining gap is therefore specific to local object deletion; RADOS throughput
+  is unmeasured and has a [dedicated follow-up](orbit-task:35MCOso225OFnN7oNSN4P) after `P3.1` and `P3.2`. Phase timings and raw rows:
+  `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit".
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
 operations per commit: 12 for a one-part insert including its intent, `4 + 5k` for a `k`-part insert block, about 15
@@ -2094,6 +2120,40 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Verification**: gtests `CatalogSnapshotGc.Restore*`, which restore a Keeper in the middle of a round. New failpoints
   `scmt_m_gc_pass_before` and `scmt_m_gc_pass_after`.
 - **No commit check, fence, the `refs` rule (R1), or the GC horizon protocol was weakened.**
+
+### Changes in the `P1.25` follow-up (concurrent garbage collection, 2026-12-26)
+
+- **Independent parts and blobsets are collected concurrently and in batches** (section 5.6):
+  `shared_catalog.gc.collection_threads` defaults to 16. Every batch calls `sync` on its own reading session; the sessions
+  belong to the round, are reused by its phases, and close when it ends. GC first removes part records and references in
+  batches of at most `shared_catalog.gc.remove_batch` (default 100), then deduplicates the blobsets of those parts and
+  deletes each once with the same bound. Workers join between phases. GC uses the same batched `CatalogLogTailer` as
+  inserts. A shared stop flag prevents queued or paused workers from
+  deleting after a latch. Ordinary failures are isolated by part or blobset, while round-ending errors stop the whole round.
+  `shared_catalog.gc.max_parts_per_table` defaults to 10,000; selection rotates so permanent failures cannot starve later
+  candidates, and the next background round starts immediately after a capped pass.
+- **The safety rules are unchanged.** Every `multi` leads with `GC-FENCE`; each worker captures its table's `PASS-CHECK` version
+  after the last `PASS-MOVE` before the pool starts, and the leader joins the pool before horizon or truncation moves. Global release
+  and attempt processing uses the same per-table checks, with one check per live table in a multi-table release. A failed check ends
+  the round like a failed `GC-FENCE`. `M-GC-DELETE` still removes the `refs`
+  container with a plain `remove` (R1); the order of the transition, object, journal and commit-record removals, tombstone,
+  and node removal within one blobset is unchanged. A part leaves the pending-removal list only after all its blobsets finished or
+  were found still referenced. The existing model already chooses any part in `GCCollect` and any candidate blobset in
+  `GCDelete` / `GCDestroy`; an atomic batch is a sequence of those actions with no interleaving, so it covers the workers
+  without a one-collector assumption or a weakened check.
+- The `P1.27` GC harness has `GC_THREADS`, `GC_REMOVE_BATCH` and `GC_MAX_PARTS_PER_TABLE` inputs. Gtests cover independent
+  progress, a `sync` on every worker session, bounded live sessions over many rounds, ordinary and purge round bounds,
+  isolation of invalid part records and permanent journal failures, fair rotation, stopping other workers after a latch, a restore between
+  concurrent batches, and the request count per collected part. Negative controls deliberately break each property and make its assertion fail.
+- **Measured limit and storage attribution (updated 2026-12-28):** three low-load repetitions on the dedicated machine sustained
+  **340.9, 365.5 and 366.5 parts/s** on local NVMe. Object deletion took 31,308, 29,008 and 29,110 ms of the respective 35,205,
+  32,829 and 32,739 ms continuation measurements; the other phases were small. Moving only the object store to tmpfs collected the same
+  12,000 continuation parts in 14,365 ms, **835.4 parts/s**, above the roughly 790 removals/s of the current insert path. The default
+  configuration still misses the 1,000 parts/s target. The comparison isolates the gap to local object deletion; it does not measure RADOS,
+  whose [throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`. Phase timings and raw rows are in
+  `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit"; `design/keeper-capacity/sizing.md` records the result.
+- **No commit check, fence, `refs` container rule or GC horizon rule was weakened for these fixes.** Batched candidate reads retain both
+  removal-position identity checks, and an immediate retry now requires both a capped pass and actual progress.
 
 ### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
 

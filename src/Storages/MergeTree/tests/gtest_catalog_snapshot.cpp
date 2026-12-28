@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogChecker.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogSnapshot.h>
+#include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
@@ -7,7 +8,9 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <thread>
@@ -350,6 +353,107 @@ TYPED_TEST(CatalogSnapshotObjects, RetentionDeletesOnlyWhatNoKeptSnapshotUses)
 namespace
 {
 
+class PausingObjectStorage : public LocalObjectStorage
+{
+public:
+    PausingObjectStorage(LocalObjectStorageSettings settings, const UUID & paused_uuid_)
+        : LocalObjectStorage(std::move(settings)), paused_uuid(toString(paused_uuid_))
+    {
+    }
+
+    void removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects = nullptr) override
+    {
+        for (const auto & object : objects)
+        {
+            if (!object.remote_path.contains(paused_uuid))
+                continue;
+            std::unique_lock lock(mutex);
+            paused = true;
+            pause_cv.notify_all();
+            resume_cv.wait(lock, [&] { return resumed; });
+        }
+        LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
+    }
+
+    bool waitPaused()
+    {
+        std::unique_lock lock(mutex);
+        return pause_cv.wait_for(lock, std::chrono::seconds(10), [&] { return paused; });
+    }
+
+    void resume()
+    {
+        std::lock_guard lock(mutex);
+        resumed = true;
+        resume_cv.notify_all();
+    }
+
+private:
+    const String paused_uuid;
+    std::mutex mutex;
+    std::condition_variable pause_cv;
+    std::condition_variable resume_cv;
+    bool paused = false;
+    bool resumed = false;
+};
+
+class BlockingMetaStore final : public ICatalogMetaStore
+{
+public:
+    explicit BlockingMetaStore(std::shared_ptr<ICatalogMetaStore> store_) : store(std::move(store_)) { }
+
+    bool waitPaused(std::chrono::milliseconds timeout = std::chrono::seconds(10))
+    {
+        std::unique_lock lock(mutex);
+        return pause_cv.wait_for(lock, timeout, [&] { return paused; });
+    }
+
+    void resume()
+    {
+        std::lock_guard lock(mutex);
+        resumed = true;
+        resume_cv.notify_all();
+    }
+
+    std::optional<String> get(const String & key) override { return store->get(key); }
+    bool putIfAbsent(const String & key, const String & bytes) override { return store->putIfAbsent(key, bytes); }
+    String getRange(const String & key, UInt64 offset, UInt64 length) override { return store->getRange(key, offset, length); }
+    std::optional<UInt64> size(const String & key) override { return store->size(key); }
+    bool remove(const String & key) override { return store->remove(key); }
+    bool mapCreate(const String & key, const CatalogMap & map, const String & payload) override { return store->mapCreate(key, map, payload); }
+    void mapAppend(const String & key, const CatalogMap & map) override { store->mapAppend(key, map); }
+    CatalogMap mapRead(const String & key, const std::optional<VectorWithMemoryTracking<String>> & keys) override
+    {
+        {
+            std::unique_lock lock(mutex);
+            paused = true;
+            pause_cv.notify_all();
+            resume_cv.wait(lock, [&] { return resumed; });
+        }
+        return store->mapRead(key, keys);
+    }
+    size_t mapRemove(const String & key) override { return store->mapRemove(key); }
+    VectorWithMemoryTracking<String> listKeys(const String & directory) override { return store->listKeys(directory); }
+    ListedPage listPage(const String & directory, const String & cursor, size_t limit, bool with_time) override
+    {
+        return store->listPage(directory, cursor, limit, with_time);
+    }
+    bool hasNativeMaps() const override { return store->hasNativeMaps(); }
+    size_t removeDirectory(const String & directory) override { return store->removeDirectory(directory); }
+    void removeKeys(const VectorWithMemoryTracking<String> & keys) override { store->removeKeys(keys); }
+    String identity() const override { return store->identity(); }
+    void raiseMonotonic(const String & key, UInt64 value) override { store->raiseMonotonic(key, value); }
+    std::optional<UInt64> readMonotonic(const String & key) override { return store->readMonotonic(key); }
+
+private:
+    std::shared_ptr<ICatalogMetaStore> store;
+    std::mutex mutex;
+    std::condition_variable pause_cv;
+    std::condition_variable resume_cv;
+    bool paused = false;
+    bool resumed = false;
+};
+
 /// Rounds of the GC leader over a table whose parts have real records, references and objects.
 struct SnapshotEnv : OpEnv
 {
@@ -404,6 +508,30 @@ struct SnapshotEnv : OpEnv
     {
         auto part = makePart(seed, partition_id);
         part.manifest_blobset = committedBlobset(/*part_ref=*/ false);
+        part.blobsets = {part.manifest_blobset};
+        commit(makeHeader(CatalogLogGroupType::AddParts, seed), {part});
+        return part;
+    }
+
+    CatalogPartRecord addWithStorage(const String & seed, const String & storage_name, const String & partition_id = "202612")
+    {
+        auto session = getter()();
+        auto blobset = Blobset::create(*session, root, owner_registry, harness.table_uuid, "insert", storage_name, "");
+        const String blob = blobset.newBlobKey();
+        meta_store->mapAppend(blobset.journalKey(), {{blob, root}});
+        {
+            auto out = object_storage->writeObject(StoredObject(blob), WriteMode::Rewrite);
+            writeString("x", *out);
+            out->finalize();
+        }
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeSetRequest(CatalogPaths::blobsetPath(root, blobset.id()), blobset.recordWithState(BlobsetState::Committed), 0));
+        ops.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::nodeAttemptPath(root, owner_registry.nodeId(), blobset.id()), -1));
+        zk->multi(ops);
+        blobs[blobset.id()] = blob;
+
+        auto part = makePart(seed, partition_id);
+        part.manifest_blobset = blobset.id();
         part.blobsets = {part.manifest_blobset};
         commit(makeHeader(CatalogLogGroupType::AddParts, seed), {part});
         return part;
@@ -671,6 +799,355 @@ TYPED_TEST(CatalogSnapshotGc, NextLeaderCollectsThePartsWhoseRemovalWasTruncated
     EXPECT_FALSE(env.blobExists(part.manifest_blobset));
 }
 
+/// Independent blobsets make progress while one collection worker is paused. The second phase runs once per blobset,
+/// after the part records and references of the first phase were removed (protocol sections 8.6, 8.7 and 8.10).
+TYPED_TEST(CatalogSnapshotGc, CollectsIndependentBlobsetsConcurrently)
+{
+    SnapshotEnv env;
+    const auto first = env.add("parallel-first");
+    const auto second = env.add("parallel-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    const auto paused = std::min(first.manifest_blobset, second.manifest_blobset);
+    const auto other = std::max(first.manifest_blobset, second.manifest_blobset);
+    auto pausing = std::make_shared<PausingObjectStorage>(
+        LocalObjectStorageSettings("test_disk", env.dir.path.string(), false), paused);
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 1;
+    env.gc->resign();
+    env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(),
+        [pausing, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{pausing, meta}; },
+        [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+        settings, getLogger("CatalogSnapshotTest"));
+
+    auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
+    ASSERT_TRUE(pausing->waitPaused());
+    ASSERT_EQ(env.blobsetState(paused).first, static_cast<char>(BlobsetState::Deleting));
+
+    bool other_deleted = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (env.blobsetState(other).first == static_cast<char>(BlobsetState::Deleting) && !env.blobExists(other))
+        {
+            other_deleted = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    pausing->resume();
+
+    ASSERT_TRUE(other_deleted) << "The independent blobset did not delete its objects while the other worker was paused";
+    const auto stats = round.get();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 2u);
+    EXPECT_EQ(stats.blobsets_deleted, 2u);
+    EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, paused)));
+}
+
+/// A large table leaves rounds for the other tables. Both ordinary collection and a purge resume after the parts that
+/// completed earlier, including parts whose records and references are already gone (protocol sections 8.10 and 11.4).
+TYPED_TEST(CatalogSnapshotGc, LimitsPartsPerTableRound)
+{
+    SnapshotEnv env;
+    auto settings = env.gc->getSettings();
+    settings.max_parts_per_table = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    const auto first = env.add("bounded-first");
+    const auto second = env.add("bounded-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_TRUE(stats.backlog);
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_FALSE(stats.backlog);
+    EXPECT_EQ(env.gcRound().parts_collected, 0u);
+
+    env.add("purge-first");
+    env.add("purge-second");
+    env.drop();
+    size_t purge_rounds = 0;
+    UInt64 tables_purged = 0;
+    while (env.exists(env.paths.root) && purge_rounds < 4)
+    {
+        stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.parts_collected, 1u);
+        tables_purged += stats.tables_purged;
+        ++purge_rounds;
+    }
+    /// The final state also revalidates the second ordinary removal, which the last published snapshot still listed.
+    EXPECT_EQ(purge_rounds, 3u);
+    EXPECT_EQ(tables_purged, 1u);
+    EXPECT_FALSE(env.exists(env.paths.root));
+    EXPECT_EQ(env.gcRound().parts_collected, 0u);
+}
+
+/// A capped pass whose candidates all fail waits for the normal interval instead of spinning on the same storage failure.
+TYPED_TEST(CatalogSnapshotGc, BacklogWithoutProgressWaitsForInterval)
+{
+    SnapshotEnv env;
+    auto settings = env.gc->getSettings();
+    settings.max_parts_per_table = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (const auto * seed : {"failing-first", "failing-second", "failing-third"})
+        parts.push_back(env.add(seed));
+    UInt64 tip = 0;
+    for (const auto & part : parts)
+    {
+        tip = env.dropPart(part);
+        env.meta_store->mapAppend("journals/" + toString(part.manifest_blobset), {{"another-blobset/object", env.root}});
+    }
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 1u);
+        EXPECT_EQ(stats.parts_collected, 0u);
+        EXPECT_TRUE(stats.backlog);
+        EXPECT_FALSE(stats.shouldRunNextRoundImmediately());
+    }
+
+    auto progress = env.gcRound();
+    EXPECT_FALSE(progress.shouldRunNextRoundImmediately());
+    progress.backlog = true;
+    progress.parts_collected = 1;
+    EXPECT_TRUE(progress.shouldRunNextRoundImmediately());
+}
+
+/// K9: every worker synchronizes the session from which it reads, including when several items share a fenced write.
+TYPED_TEST(CatalogSnapshotGc, SynchronizesEveryWorkerSession)
+{
+    SnapshotEnv env;
+    const auto first = env.add("sync-first");
+    const auto second = env.add("sync-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    VectorWithMemoryTracking<std::shared_ptr<SpySessionControl>> sessions;
+    std::mutex sessions_mutex;
+    auto getter = [&]
+    {
+        auto [parent, control] = env.harness.newSession();
+        std::lock_guard lock(sessions_mutex);
+        sessions.push_back(control);
+        return std::make_shared<ZooKeeperWithFaultInjection>(parent);
+    };
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 2;
+    env.gc->resign();
+    env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), getter,
+        [storage = env.object_storage, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
+        [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+        settings, getLogger("CatalogSnapshotTest"));
+
+    const auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.parts_collected, 2u);
+    ASSERT_FALSE(sessions.empty());
+    for (const auto & session : sessions)
+        EXPECT_GT(session->syncCount(), 0u) << "A Keeper session read or wrote without its own sync";
+}
+
+/// Worker sessions belong to the round, not to global-pool threads that outlive it.
+TYPED_TEST(CatalogSnapshotGc, BoundsWorkerSessionsAcrossRounds)
+{
+    struct SessionCounts
+    {
+        std::atomic<size_t> live = 0;
+        std::atomic<size_t> created = 0;
+        std::atomic<size_t> peak = 0;
+    };
+    auto counts = std::make_shared<SessionCounts>();
+    SnapshotEnv env;
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (const auto * seed : {"session-first", "session-second", "session-third", "session-fourth"})
+        parts.push_back(env.add(seed));
+    UInt64 tip = 0;
+    for (const auto & part : parts)
+        tip = env.dropPart(part);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    auto getter = [&, counts]
+    {
+        auto parent = env.harness.newSession().first;
+        ++counts->created;
+        const size_t live = ++counts->live;
+        size_t peak = counts->peak.load();
+        while (peak < live && !counts->peak.compare_exchange_weak(peak, live))
+        {
+        }
+        return std::shared_ptr<ZooKeeperWithFaultInjection>(new ZooKeeperWithFaultInjection(parent), [counts](auto * session)
+        {
+            --counts->live;
+            delete session;
+        });
+    };
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 1;
+    env.gc->resign();
+    env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), getter,
+        [storage = env.object_storage, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
+        [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+        settings, getLogger("CatalogSnapshotTest"));
+
+    constexpr size_t rounds = 6;
+    for (size_t i = 0; i < rounds; ++i)
+    {
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_LE(counts->live.load(), 1u) << "Worker sessions outlived round " << i;
+        EXPECT_LE(counts->peak.load(), settings.collection_threads + 2);
+    }
+    EXPECT_LE(counts->created.load(), rounds + settings.collection_threads + 1);
+    env.gc->resign();
+    env.gc.reset();
+    EXPECT_EQ(counts->live.load(), 0u);
+}
+
+/// An invalid record affects only its part; the other part of the same fenced batch is still collected.
+TYPED_TEST(CatalogSnapshotGc, IsolatesInvalidPartRecord)
+{
+    SnapshotEnv env;
+    const auto first = env.add("invalid-first");
+    const auto second = env.add("invalid-second");
+    env.dropPart(first);
+    const UInt64 tip = env.dropPart(second);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+    const auto bad = std::min(first.part_uuid, second.part_uuid);
+    const auto good = bad == first.part_uuid ? second : first;
+    env.zk->set(env.paths.part(bad), "", 0);
+
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 2;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+    const auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 1u);
+    EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, good.manifest_blobset)));
+    EXPECT_FALSE(env.blobExists(good.manifest_blobset));
+    EXPECT_TRUE(env.exists(env.paths.part(bad)));
+}
+
+/// A permanently damaged journal does not block other blobsets or keep later candidates behind the round limit.
+TYPED_TEST(CatalogSnapshotGc, IsolatesPermanentBlobsetFailureAndRotatesCandidates)
+{
+    SnapshotEnv env;
+    VectorWithMemoryTracking<CatalogPartRecord> parts;
+    for (const auto * seed : {"failure-first", "failure-second", "failure-third"})
+        parts.push_back(env.add(seed));
+    UInt64 tip = 0;
+    for (const auto & part : parts)
+        tip = env.dropPart(part);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    const UUID bad = env.reference.pendingRemovals().begin()->second.blobsets.front();
+    env.meta_store->mapAppend("journals/" + toString(bad), {{"another-blobset/object", env.root}});
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 2;
+    settings.max_parts_per_table = 2;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    auto stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 1u);
+    EXPECT_TRUE(stats.backlog);
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.parts_collected, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 1u);
+    stats = env.gcRound();
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.parts_collected, 0u);
+
+    for (const auto & part : parts)
+    {
+        if (part.manifest_blobset == bad)
+            continue;
+        EXPECT_FALSE(env.exists(CatalogPaths::blobsetPath(env.root, part.manifest_blobset)));
+        EXPECT_FALSE(env.blobExists(part.manifest_blobset));
+    }
+    EXPECT_TRUE(env.exists(CatalogPaths::blobsetPath(env.root, bad)));
+    EXPECT_TRUE(env.blobExists(bad));
+}
+
+/// A worker that latches stops queued jobs and a worker that was paused before its object deletion.
+TYPED_TEST(CatalogSnapshotGc, StopsOtherWorkersWhenOneLatches)
+{
+    SnapshotEnv env;
+    const auto other = env.addWithStorage("latch-other", "test_disk");
+    const auto latching = env.addWithStorage("latch-generation", "latch");
+    env.dropPart(other);
+    const UInt64 tip = env.dropPart(latching);
+    env.setReader(/*applied=*/ tip, /*pinned=*/ tip);
+
+    TempDirGuard latch_dir{"scmt_gc_latch"};
+    auto latch_object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("latch", latch_dir.path.string(), false));
+    auto latch_store = createTestMetaStore(latch_object_storage);
+    GcMetaState(latch_store, env.root).getOrCreateClusterId(env.zk->get(CatalogPaths::clusterIdPath(env.root)));
+    GcMetaState(latch_store, env.root).raiseGeneration(100);
+    auto blocking_store = std::make_shared<BlockingMetaStore>(env.meta_store);
+
+    auto resolver = [&](const String & storage, const String &) -> BlobsetStorage
+    {
+        if (storage == "latch")
+            return {latch_object_storage, latch_store};
+        return {env.object_storage, blocking_store};
+    };
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 1;
+    env.gc->resign();
+    env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(), resolver,
+        [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+        settings, getLogger("CatalogSnapshotTest"));
+
+    auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
+    bool latch_seen = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        /// The other worker may be stopped before its job starts or while it waits in this read.
+        blocking_store->waitPaused(std::chrono::milliseconds(100));
+        if (env.exists(CatalogPaths::gcLatchPath(env.root)))
+        {
+            latch_seen = true;
+            break;
+        }
+    }
+    blocking_store->resume();
+    ASSERT_TRUE(latch_seen);
+    const auto stats = round.get();
+    EXPECT_TRUE(stats.latched);
+    EXPECT_TRUE(env.exists(CatalogPaths::blobsetPath(env.root, other.manifest_blobset)));
+    EXPECT_TRUE(env.blobExists(other.manifest_blobset));
+    EXPECT_TRUE(env.blobExists(latching.manifest_blobset));
+}
+
 /// An operation pins, or a reader registers, after GC listed them and before `M-TRUNCATE` (protocol section 10.2).
 TYPED_TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
 {
@@ -692,6 +1169,49 @@ TYPED_TEST(CatalogSnapshotGc, PinAfterTheListingMakesTheTruncationFail)
     EXPECT_EQ(op->pinnedPosition(), 2u);
     EXPECT_EQ(env.pointer().truncated_below, 2u);
     EXPECT_EQ(env.entries(), (Sequences{2, 3, 4, 5, 6}));
+}
+
+/// A failure after `M-TRUNCATE` must not leave the pre-truncation version for the global cleanup of the same table.
+TYPED_TEST(CatalogSnapshotGc, GlobalCleanupUsesThePassMovedBeforeALogDeleteFailure)
+{
+    SnapshotEnv env(/*snapshot_min_log_entries=*/ 1);
+    env.add("moved-pass-first");
+    env.add("moved-pass-second");
+    const UUID attempt = env.lostIntent(env.owner_registry);
+    const String attempt_path = CatalogPaths::nodeAttemptPath(env.root, env.owner_registry.nodeId(), attempt);
+    const String blobset_path = CatalogPaths::blobsetPath(env.root, attempt);
+    Coordination::Requests abandon;
+    abandon.emplace_back(zkutil::makeSetRequest(blobset_path, BlobsetRecord::withState(env.zk->get(blobset_path), BlobsetState::Abandoned, "test"), 0));
+    abandon.emplace_back(zkutil::makeRemoveRequest(CatalogPaths::blobsetRefsPath(env.root, attempt), -1));
+    env.zk->multi(abandon);
+
+    auto settings = env.gc->getSettings();
+    settings.max_retries = 0;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    bool failed_log_delete = false;
+    env.harness.writer_control->on_multi = [&, control = env.harness.writer_control](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        const auto removes_log_entry = [&](const auto & request)
+        {
+            const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(request.get());
+            return remove && request->getPath().starts_with(env.paths.log() + "/");
+        };
+        if (!std::ranges::any_of(requests, removes_log_entry))
+            return std::nullopt;
+        failed_log_delete = true;
+        control->on_multi = {};
+        return Coordination::Error::ZCONNECTIONLOSS;
+    };
+
+    const auto stats = env.gcRound();
+    EXPECT_TRUE(failed_log_delete);
+    EXPECT_GT(env.pointer().truncated_below, 0u);
+    EXPECT_EQ(stats.errors, 1u);
+    EXPECT_EQ(stats.blobsets_deleted, 1u);
+    EXPECT_EQ(env.blobsetState(attempt).first, '-');
+    EXPECT_FALSE(env.exists(attempt_path));
 }
 
 /// The outcome of each write is unknown, with and without the write applied, and a copy of it applies later (K12).
@@ -912,6 +1432,53 @@ TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheHorizonAndTheCollection)
     EXPECT_EQ(stats.parts_collected, 1u);
     EXPECT_FALSE(env.exists(env.paths.part(part.part_uuid)));
     EXPECT_FALSE(env.blobExists(part.manifest_blobset));
+}
+
+/// Two workers collect independent batches. A restore between them invalidates the second batch's captured pass, so it must not
+/// remove its part or its objects. Deliberately dropping `PASS-CHECK` makes this test fail on its own assertions.
+TYPED_TEST(CatalogSnapshotGc, RestoreBetweenConcurrentBatches)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto first = env.add("restore-first");
+    const auto second = env.add("restore-second");
+    const auto later = std::max(first.part_uuid, second.part_uuid);
+    const UInt64 first_tip = env.dropPart(first);
+    env.dropPart(second);
+
+    auto settings = env.gc->getSettings();
+    settings.collection_threads = 2;
+    settings.remove_batch = 1;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+
+    bool restored = false;
+    std::atomic<size_t> batches = 0;
+    env.harness.writer_control->on_multi = [&, control = env.harness.writer_control](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
+    {
+        if (std::ranges::any_of(requests, [&](const auto & request)
+        {
+            return dynamic_cast<const Coordination::SetRequest *>(request.get()) && request->getPath() == env.paths.gcHorizon();
+        }))
+            env.makeBackup();
+
+        const auto removes_part = [&](const auto & request)
+        {
+            const auto * remove = dynamic_cast<const Coordination::RemoveRequest *>(request.get());
+            return remove && request->getPath().starts_with(env.paths.parts() + "/");
+        };
+        if (!std::ranges::any_of(requests, removes_part))
+            return std::nullopt;
+        if (++batches == 1)
+            return std::nullopt;
+        env.restoreBackup();
+        env.setReader(/*applied=*/ first_tip, /*pinned=*/ first_tip);
+        restored = true;
+        control->on_multi = {};
+        return std::nullopt;
+    };
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(env.hasPart(later == first.part_uuid ? first : second));
 }
 
 /// GC listed the readers in the lost history, and a node registers in the restored Keeper before `M-HORIZON-ADVANCE`.
@@ -1209,8 +1776,9 @@ TYPED_TEST(CatalogSnapshotGc, RequestsPerCollectedPart)
         EXPECT_EQ(stats.blobsets_deleted, count);
         return env.harness.writer_control->requestCount() - before;
     };
-    /// `M-GC-COLLECT-PART`: `sync`, two reads and the `multi`; the removing entry; and step 2 for the blobset.
-    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 8 * 13u);
+    /// Selection also reads the distinct removing entries of a bounded batch in one multi-read. Every phase shares its
+    /// syncs, reads and fenced writes, so twelve parts versus four adds no Keeper request.
+    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 0u);
 }
 
 TYPED_TEST(CatalogSnapshotGc, FailureBetweenWriteAndPublicationLeavesGarbageOnly)
