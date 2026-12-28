@@ -75,13 +75,14 @@ ALTER TABLE scmt_size ATTACH PARTITION 2; -- { serverError TABLE_SIZE_LIMIT_EXCE
 SELECT count() FROM scmt_size;
 
 SELECT '-- lightweight update';
-CREATE TABLE scmt_size_data (x UInt64, s String) ENGINE = SharedCatalogMergeTree ORDER BY x
+-- `pad` does not compress, so fewer rows are a smaller part with any random settings.
+CREATE TABLE scmt_size_data (x UInt64, s String, pad String) ENGINE = SharedCatalogMergeTree ORDER BY x
     SETTINGS disk = 'local_disk_2', merges_executor = 'local', max_bytes_to_merge_at_max_space_in_pool = 1,
         enable_block_number_column = 1, enable_block_offset_column = 1;
-CREATE TABLE mt_size_data (x UInt64, s String) ENGINE = MergeTree ORDER BY x
+CREATE TABLE mt_size_data (x UInt64, s String, pad String) ENGINE = MergeTree ORDER BY x
     SETTINGS max_bytes_to_merge_at_max_space_in_pool = 1, enable_block_number_column = 1, enable_block_offset_column = 1;
-INSERT INTO scmt_size_data SELECT number, 'a' FROM numbers(1000);
-INSERT INTO mt_size_data SELECT number, 'a' FROM numbers(1000);
+INSERT INTO scmt_size_data SELECT number, 'a', randomPrintableASCII(100) FROM numbers(1000);
+INSERT INTO mt_size_data SELECT number, 'a', randomPrintableASCII(100) FROM numbers(1000);
 -- A patch adds no rows, but it takes space. (`MergeTree` checks the rows too when an update starts, because its sink is that of an insert.)
 UPDATE mt_size_data SET s = 'b' WHERE x = 1;
 ALTER TABLE scmt_size_data MODIFY SETTING max_table_size_rows = 1;
