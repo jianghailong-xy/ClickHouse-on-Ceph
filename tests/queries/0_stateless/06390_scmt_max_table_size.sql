@@ -4,7 +4,8 @@
 --
 -- P5.7: the settings `max_table_size_*` are checked for the parts of every commit, with the rule of `MergeTree`: a part is refused
 -- if the table, with the parts before it, is over a limit already. One commit is atomic here, so all its parts are refused then,
--- where `MergeTree` keeps the parts before the refused one. The tables `mt_*` get the same statements.
+-- where `MergeTree` keeps the parts before the refused one (`05229_max_table_size_rows_multiple_parts`). The tables `mt_*` get the
+-- statements for which both engines do the same.
 
 -- One block and one commit per insert, and synchronous statements. The deduplication of the retries below is tested.
 SET async_insert = 0, max_insert_threads = 1, optimize_on_insert = 0, deduplicate_insert = 'backward_compatible_choice', insert_deduplicate = 1;
@@ -22,11 +23,9 @@ CREATE TABLE scmt_size (p UInt8, x UInt64) ENGINE = SharedCatalogMergeTree PARTI
 CREATE TABLE mt_size (p UInt8, x UInt64) ENGINE = MergeTree PARTITION BY p ORDER BY x
     SETTINGS max_table_size_rows = 3, max_bytes_to_merge_at_max_space_in_pool = 1;
 INSERT INTO scmt_size SELECT number % 2, number FROM numbers(10); -- { serverError TABLE_SIZE_LIMIT_EXCEEDED }
-INSERT INTO mt_size SELECT number % 2, number FROM numbers(10); -- { serverError TABLE_SIZE_LIMIT_EXCEEDED }
-SELECT (SELECT count() FROM scmt_size), (SELECT count() FROM mt_size);
+SELECT count() FROM scmt_size;
 
 SELECT '-- rows: the last part may cross the limit';
-TRUNCATE TABLE mt_size;
 INSERT INTO scmt_size SELECT number % 2, number FROM numbers(6);
 INSERT INTO mt_size SELECT number % 2, number FROM numbers(6);
 INSERT INTO scmt_size VALUES (0, 100); -- { serverError TABLE_SIZE_LIMIT_EXCEEDED }

@@ -1,5 +1,5 @@
 -- rows: two partitions
-0	5
+0
 -- rows: the last part may cross the limit
 6	6
 -- compressed bytes: two partitions
