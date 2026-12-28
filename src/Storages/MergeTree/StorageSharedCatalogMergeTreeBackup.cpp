@@ -80,6 +80,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -449,12 +450,15 @@ private:
         /// The UUID of each new part.
         VectorWithMemoryTracking<UUID> part_uuids;
         VectorWithMemoryTracking<SharedCatalog::CatalogPartRecord> records;
+        /// For the `max_table_size_*` settings, aligned with `records`.
+        VectorWithMemoryTracking<std::optional<NewPartSize>> sizes;
         size_t parts_left = 0;
         bool committed = false;
     };
 
     SharedCatalog::BlobsetJournal getJournal(Batch & batch);
-    SharedCatalog::CatalogPartRecord writePart(const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid) const;
+    SharedCatalog::CatalogPartRecord writePart(
+        const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid, std::optional<NewPartSize> & size) const;
     void copyFiles(const String & part_path_in_backup, DataPartStorageFromManifest & storage_of_part) const;
     void referFiles(const SharedCatalog::CatalogPartRecord & source, DataPartStorageFromManifest & storage_of_part) const;
     void commitCompleteBatches();
@@ -550,6 +554,7 @@ StorageSharedCatalogMergeTree::RestoreSession::RestoreSession(
     for (auto & batch : batches)
     {
         batch.records.resize(batch.parts.size());
+        batch.sizes.resize(batch.parts.size());
         batch.parts_left = batch.parts.size();
         batch.part_uuids.reserve(batch.parts.size());
         for (size_t i = 0; i < batch.parts.size(); ++i)
@@ -669,7 +674,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::referFiles(
 }
 
 SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::writePart(
-    const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid) const
+    const PartToRestore & source, const SharedCatalog::BlobsetJournal & journal, const UUID & part_uuid, std::optional<NewPartSize> & size) const
 {
     using namespace SharedCatalog;
     const String part_dir = fmt::format("tmp_restore_{}_{}", source.name, part_uuid);
@@ -738,6 +743,7 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
     if (source.source && record.rows != source.source->rows)
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "Part {} of the in-place backup {} has {} rows, its record says {}",
             source.name, in_place_backup->id, record.rows, source.source->rows);
+    size.emplace(part);
     return record;
 }
 
@@ -750,9 +756,10 @@ void StorageSharedCatalogMergeTree::RestoreSession::restorePart(size_t index)
     const auto & source = batch.parts[part_index];
 
     SharedCatalog::CatalogPartRecord record;
+    std::optional<NewPartSize> size;
     try
     {
-        record = writePart(source, getJournal(batch), batch.part_uuids[part_index]);
+        record = writePart(source, getJournal(batch), batch.part_uuids[part_index], size);
     }
     catch (Exception & e)
     {
@@ -763,6 +770,7 @@ void StorageSharedCatalogMergeTree::RestoreSession::restorePart(size_t index)
     {
         std::lock_guard lock(mutex);
         batch.records[part_index] = std::move(record);
+        batch.sizes[part_index] = size;
         --batch.parts_left;
     }
     commitCompleteBatches();
@@ -803,6 +811,14 @@ void StorageSharedCatalogMergeTree::RestoreSession::commitBatch(size_t index)
     node.checkNotZombie();
     /// Nobody else uses a complete batch.
     auto & batch = batches[index];
+
+    TableSizeReservation size_reservation(*storage);
+    NewPartSizes sizes;
+    sizes.reserve(batch.sizes.size());
+    for (const auto & size : batch.sizes)
+        sizes.push_back(size.value());
+    if (auto message = storage->findExceededTableSizeLimitForNewParts(sizes, &size_reservation))
+        throw Exception(std::move(*message), ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED);
 
     AttachCommitRequest request{
         .root = node.root(),

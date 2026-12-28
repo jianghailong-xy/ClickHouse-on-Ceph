@@ -45,6 +45,7 @@ namespace MergeTreeSetting
 
 namespace ErrorCodes
 {
+    extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int TOO_MANY_PARTS;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
@@ -221,6 +222,17 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
 
             records.push_back(std::move(record));
             written.push_back(std::move(temp_part));
+        }
+
+        /// A patch adds no rows, but it takes space on the disk (`max_table_size_bytes_*`).
+        StorageSharedCatalogMergeTree::TableSizeReservation size_reservation(storage);
+        {
+            StorageSharedCatalogMergeTree::NewPartSizes sizes;
+            sizes.reserve(written.size());
+            for (const auto & temp_part : written)
+                sizes.emplace_back(temp_part->part);
+            if (auto message = storage.findExceededTableSizeLimitForNewParts(sizes, &size_reservation))
+                throw Exception(std::move(*message), ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED);
         }
 
         /// Between `P`, which the update was computed at, and `Q`, the position of its commit.
