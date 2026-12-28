@@ -2009,11 +2009,15 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
-### Objects that stay after a `kill -9` (follow-up of `P1.16`, 2026-12-28)
+### Objects that stay after the fault tests (follow-up of `P1.16`, 2026-12-28)
 
-- **What stays after the fault tests of `test_shared_catalog`.** With the whole bucket listed after every test, once all tables and
-  blobsets were purged, GC had deleted every blob, manifest, journal, commit record and snapshot. The only object found, in one of
-  the repetitions, was a probe of the S3 meta store (`probes/<uuid>`): the server was killed between the write and the removal.
+- **What stays after the fault tests of `test_shared_catalog`**, with the whole bucket listed after every test, once all tables and
+  blobsets were purged. Mostly nothing. Two kinds of objects were found:
+  - **A late writer**, as step 4 of section 5.6 expects. In the run that repeated the first report, the Keeper session of a node was closed
+    during an insert, GC abandoned its blobset, deleted it and wrote the tombstone, and the insert wrote 17 more objects (8 blobs, 8 journal
+    chunks, a manifest) in the 0.1 s before its commit failed. The orphan scan deletes them after `orphan_grace`.
+  - **A probe of the S3 meta store** (`probes/<uuid>`), in one of five repetitions of the `kill -9` tests: the server was killed between the
+    write and the removal. This is a defect.
 - **The defect.** No blobset, journal or tombstone leads to a probe, and the orphan scan did not list `probes`, so it stayed forever. The
   scan now lists it, and treats every probe as a candidate (section 5.6, step 4; protocol section 8.9): recorded, checked with
   `GC-FENCE`, and deleted after the unchanged `orphan_grace`. The rules for all other objects are the same. On RADOS there are no probes, and
