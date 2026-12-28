@@ -11,6 +11,7 @@
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStoreRados.h>
 #include <Core/UUID.h>
+#include <IO/WriteHelpers.h>
 
 #include <fcntl.h>
 #include <atomic>
@@ -162,7 +163,7 @@ std::shared_ptr<ICatalogMetaStore> makeRadosMetaStore()
     auto cluster = std::make_shared<RadosCluster>(RadosSettings{}, FakeRados::api());
     RadosCatalogMetaStoreSettings settings;
     settings.pool = "meta";
-    settings.nspace = "omap/" + toString(UUIDHelpers::generateV4());
+    settings.nspace = "omap/" + DB::toString(UUIDHelpers::generateV4());
     return createRadosCatalogMetaStore(std::move(cluster), std::move(settings));
 }
 
