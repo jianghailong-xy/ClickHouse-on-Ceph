@@ -162,6 +162,9 @@ Recurring sequences of operations, used by name in the operation lists:
   current round's `M-GC-GENERATION`), `check-absent R/gc/latch`.
 - **`PASS-CHECK`**: `check T/readers v<x>`, and **`PASS-MOVE`**: `set T/readers v<x>`, which makes the version `x + 1`. `x` is the
   version that GC's current pass over the table `T` read first or wrote last (section 8.5). Only GC writes `T/readers`.
+- **`PURGE-CHECK(E)`**: `CheckStat T/dropped {version: x, mzxid: z, mtime: t}`, with every other stat field unrestricted. `E` is
+  the identity returned by step 1 of `M-TABLE-PURGE`, or read when a round resumes a table already in `purging` (section 11.4).
+  The version alone is not the identity: after a restore to before step 1, `UNDROP` can produce the same version and `mzxid`.
 - **`SCHED-FENCE`**: `check T/leaders/scheduler/<c>`.
 
 An **owner** (of a blobset, an operation, an assignment) is the triple node ID, incarnation, and process ID: the
@@ -611,6 +614,8 @@ the restore commit and of in-place backups checks.
 - **I-PASS.** Every `multi` that GC sends because of something it read of a live table before (the horizon, the readers and operations,
   `truncated_below`, the log it applied) includes `PASS-CHECK` or `PASS-MOVE`. So Keeper applies it only in the history in which GC
   read it, also after a restore of Keeper that `GC-FENCE` does not notice.
+- **I-PURGE.** Every `multi` after step 1 of `M-TABLE-PURGE` includes `PURGE-CHECK`. A purge that continues after Keeper was restored
+  to before step 1 cannot remove anything of a table that `UNDROP` made live again, even if `UNDROP` reproduced the data version.
 - **I-LIVE.** A reader starts no `SELECT`, and an operation owner selects no sources and sends no write that uses them,
   from an applied state whose last log entry is absent or has another `czxid` or `ctime` in Keeper. The reader reloads
   the published snapshot and registers again; the operation stops and can be retried (`InvNoLostState` in the model).
@@ -1085,8 +1090,8 @@ A GC round runs on the GC leader (`M-LEADER-CANDIDATE`, design §5.16). Before a
    round does nothing with its tables and blobsets, and goes on with the others.
 4. `M-GC-CLOCK`, and again whenever a fresher Keeper time is needed.
 5. The writes of sections 8.6–8.9, 9.6, 9.7 (for abandoned backups), 10.1, 10.2, 10.5, 11.4, 11.6 (including
-   `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`, and those of the pass over a
-   table also `PASS-CHECK` or `PASS-MOVE` (below).
+   `M-DEDUP-CLEAR` when GC issues it), and `M-NODE-REMOVE`. Every one of them includes `GC-FENCE`, those of the pass over a
+   live table also `PASS-CHECK` or `PASS-MOVE` (below), and those of `M-TABLE-PURGE` after its step 1 also `PURGE-CHECK`.
 
 A background round leaves out step 5 for a table without changes: the last pass of the same leader left `gc_horizon` at the
 position it applied, no removed part, and the log truncated up to the latest snapshot; and the multi-read of step 1 found no further
@@ -1177,7 +1182,7 @@ applied position, which is then `r` itself.
 
 Operations, up to `shared_catalog.gc.remove_batch` independent parts per `multi` (default 100), many batches in parallel:
 
-1. `GC-FENCE`, and `PASS-CHECK` (not in `M-TABLE-PURGE`, which has no horizon condition).
+1. `GC-FENCE`, and `PASS-CHECK`; in `M-TABLE-PURGE`, `PURGE-CHECK` instead of `PASS-CHECK`, because the purge has no horizon condition.
 2. For each part `u` in the batch: if `T/parts/<u>` exists, `remove T/parts/<u> v0` (a part covered by a range drop), or
    `remove T/parts/<u> v1` (a detached part of a table being purged, section 11.4).
 3. For each part `u` in the batch and each `b` in its `blobsets` whose `refs/<u>` exists: `remove R/blobsets/<b>/refs/<u>`.
@@ -1730,7 +1735,7 @@ directory named by `S2` and the generation of the GC round, so no two attempts w
 
 Operations:
 
-1. `GC-FENCE`, `PASS-CHECK` (the purge of section 11.4 publishes without it).
+1. `GC-FENCE`, `PASS-CHECK` (the purge of section 11.4 publishes with `PURGE-CHECK` instead).
 2. `set T/snapshot v<w> {position: S2, root, checksum, truncated_below: T}` (`T` unchanged).
 
 On failure: 2, `ZBADVERSION`: a registration or truncation in between. Re-read, retry; the snapshot objects stay valid.
@@ -1758,7 +1763,7 @@ On failure: 1: stop the round. 2, `ZBADVERSION`: a registration or publication i
 
 After success, `M-LOG-DELETE`, in batches:
 
-1. `GC-FENCE`, `PASS-CHECK` (not in `M-TABLE-PURGE`).
+1. `GC-FENCE`, `PASS-CHECK` (`PURGE-CHECK` instead in `M-TABLE-PURGE`).
 2. `remove T/log/entry-<seq>` for every `seq` of the batch, all below `T'`.
 
 With `TRY_REMOVE` where available; otherwise, after a `ZNONODE`, the entries already removed are left out of the
@@ -2179,10 +2184,14 @@ On failure (`ZNODEEXISTS`, `ZBADVERSION`): another node wrote it meanwhile; re-r
 the state is `purging`.
 
 `M-TABLE-PURGE`, by GC, once `T/dropped` has `state: dropped` and its `mtime` is older than
-`database_atomic_delay_before_drop_table_sec` in Keeper time. Every `multi` includes `GC-FENCE`.
+`database_atomic_delay_before_drop_table_sec` in Keeper time. Every `multi` includes `GC-FENCE`. After step 1, every `multi`
+also includes `PURGE-CHECK(E)` immediately after that fence, including the `M-SNAPSHOT-PUBLISH`, `M-LOG-DELETE`,
+`M-GC-OP-ABANDON`, `M-GC-OP-CLEANUP`, backup-deletion, `M-GC-COLLECT-PART`, `M-GC-DELETE`, `M-GC-REMOVE-BLOBSET`, and
+subtree-removal requests issued for the purge. A failed `PURGE-CHECK` ends the round like a failed `GC-FENCE`.
 
-1. Point of no return: `set T/dropped v<x> {state: purging, entry}`. `ZBADVERSION`: an `UNDROP` (or a later `DROP`)
-   in between; re-read.
+1. Point of no return: `set T/dropped v<x> {state: purging, entry}`. Its `SetResponse` supplies `E = (x + 1, mzxid, mtime)`.
+   If the request's outcome is unknown, the read that resolves it supplies `E`. A round that finds the table already `purging`
+   reads `E` before its first purge write. `ZBADVERSION`: an `UNDROP` (or a later `DROP`) in between; re-read.
 2. No more commits: apply `T/log` to its tip and publish a snapshot at the tip (`M-SNAPSHOT-PUBLISH`), so that the
    snapshot and the records under `T/parts` describe every part even after the log is gone; then remove the entries
    (`M-LOG-DELETE`; `truncated_below` stays as it is, because no node may load a table that is purged) and
@@ -2196,9 +2205,16 @@ the state is `purging`.
    `DROP TABLE` entry yet may still run queries on the table; it stops serving when it sees the purge (section 10.6),
    and a query that reads a collected blob gets a retryable exception.
 5. `M-GC-DELETE` for their blobsets; blobsets shared with other tables stay referenced.
-6. The rest of the subtree, including `T/readers/*` of lagging nodes, with `REMOVE_RECURSIVE` where available; the
-   tombstone of the table (section 8.7), then the snapshots of the table in the meta store; finally `T`. `T/dropped` and `T/metadata` go last, with `T` in one `multi`: a later
+6. The rest of the subtree, including `T/readers/*` of lagging nodes, with `REMOVE_RECURSIVE` where available; check the fence and
+   `PURGE-CHECK` before writing the tombstone of the table (section 8.7), then delete the snapshots of the table in the meta store;
+   finally `T`. `T/dropped` and `T/metadata` go last, with `T` in one `multi`: a later
    round needs them to resume the purge and to find the disk of the snapshots. A round that finds no `T/snapshot` resumes here.
+
+The modification identity matters because a backup taken after `DROP` and before step 1 can be restored after the lost step 1.
+The restored `UNDROP` is then the same number of writes after the backup, so it can reproduce both the data version `x + 1` and the
+`mzxid` of the lost purge write. Its `mtime` is different; `CheckStat` rejects the old purge atomically before any operation of that
+`multi` applies. Checking only `v<x + 1>` is therefore insufficient (`mut_purge_checks_version_only`). The guard is one operation in
+an existing request, not a Keeper round trip per part or per blobset.
 
 A replica that replays the `CREATE` entry after the purge initializes an empty catalog for the UUID, and the
 following `DROP` entry purges it again. This is harmless.
@@ -2578,11 +2594,15 @@ For the model (`P0.2`–`P0.4`):
 
   Cost: one more operation in the `multi`s of a pass and no further request per part. Per pass over a table `M-GC-PASS` takes the place of the
   `sync` before a list. The last log entry is read in the request that reads the readers' data; only for a table without readers is it a request of its own.
-- Open, found with it: the same cause in two places that the pass over a table does not cover.
-  - `M-TABLE-PURGE`: a restore to a point before its step 1 makes the table `dropped` again, and `UNDROP TABLE` can bring it back. A purge that
-    goes on passes `GC-FENCE`, and removes what the live table has. The model does not show it, because its purge reads `T/dropped` in every step.
-  - A server that keeps running while Keeper is restored has the entries of the lost history in its applied state. Only GC compares its last
-    applied entry with the log. The model does not have a node that keeps serving such a state.
+- Found by the same restore analysis, closed on 2026-12-29: `M-TABLE-PURGE` could continue after a restore to before its step 1,
+  and `UNDROP TABLE` could make the table live again. The model now retains the purge decision in the round. `restore_b_purge_undrop`
+  restores after the lost step 1 and applies `UNDROP`; it passes because every later purge `multi` has `PURGE-CHECK` (section 11.4).
+  `mut_purge_no_drop_check` violates `InvR1R2`, and `mut_purge_checks_version_only` shows that the same-version case needs the
+  `CheckStat` modification identity rather than a numeric version check. The gtest `CatalogSnapshotGc.RestoreBeforePurgePointFollowedByUndrop`
+  restores `TestKeeper` at the next purge write and checks that the live table, its records, and its objects remain. Cost: one operation
+  in each existing `multi`; no additional Keeper request per purged part.
+- Open, found with it: a server that keeps running while Keeper is restored has the entries of the lost history in its applied state.
+  Only GC compares its last applied entry with the log. The model does not have a node that keeps serving such a state.
 - Found by `P0.4`: `M-OP-PIN` of a lagging node could apply after step 2 of `M-TABLE-PURGE`, escape the list of
   operations in step 3, and take sources that step 5 deletes (the "cannot happen" case of `M-OP-REF`). `M-OP-PIN` now
   checks `T_s/log` (section 9.2, operation 6), so every operation of a purged table is listed or fails to pin.

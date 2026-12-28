@@ -485,6 +485,12 @@ cfg("restore_b_stale_horizon", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b
     "a round in progress goes on in the restored Keeper with the horizon that it advanced before the restore: the check of the "
     "pass over the table stops it before it deletes the sources of a merge above the restored gc_horizon", lost=0,
     on=RECORD_ON + ["hzSteps", "gcMem"], lim=dict(gr=1), invariants=RESTORE_RECORD)
+cfg("restore_b_purge_undrop", ["q1"], {"cr": CREATE("t2"), "i1": AFTER("cr", INST("t2", "q1", "a")),
+                                      "dr": AFTER("i1", TDROP("t2", 1)), "ud": TUNDROP("t2", 2, after="dr")},
+    "a round remembers that it started M-TABLE-PURGE, Keeper is restored to before step 1, and UNDROP makes the table live with "
+    "the same T/dropped version that the lost step 1 produced; PURGE-CHECK stops the old purge before it changes the restored table",
+    lost=0, on=["gc", "rounds", "purge", "kbackup", "kB", "purgeMid", "undropAfterRestore"], lim=dict(gr=1),
+    tables=["t1", "t2"], invariants=RESTORE)
 cfg("restore_b_lost_removal", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "p1": DROPPART},
     "GC applied the removal of a part that the restore undoes, and new commits reach the position up to which it applied the log, "
     "before its next round: the last applied entry, read after M-GC-PASS, is another one, and GC deletes nothing", lost=0,
@@ -736,6 +742,12 @@ mutant3("mut_merge_keeps_assignment", "assign", "MERGE_KEEPS_ASSIGNMENT", "InvAs
         "M-MERGE of a worker does not remove its assignment")
 mutant3("mut_node_remove_recursive", "node", "NODE_REMOVE_RECURSIVE", "InvBlobsets",
         "M-NODE-REMOVE removes the attempts container with its entries: a writing attempt loses its entry")
+mutant3("mut_purge_no_drop_check", "restore_b_purge_undrop", "PURGE_NO_DROP_CHECK", "InvR1R2",
+        "M-TABLE-PURGE without PURGE-CHECK: a restore before step 1 and an UNDROP make the table live, and the old purge removes "
+        "the references of its active part")
+mutant3("mut_purge_checks_version_only", "restore_b_purge_undrop", "PURGE_CHECKS_VERSION_ONLY", "InvR1R2",
+        "PURGE-CHECK compares only the data version: UNDROP after the restore brings it back to the version that the lost step 1 "
+        "produced, so the old purge continues")
 mutant3("mut_purge_any_version", "lifecycle", "PURGE_ANY_VERSION", "InvLifecycle",
         "the point of no return of M-TABLE-PURGE sets T/dropped with any version: it purges a table undropped since "
         "GC read it")
