@@ -213,9 +213,11 @@ class Table:
                 node.query(f"SELECT status, skipped_groups FROM system.scmt_catalog WHERE {self.filter}")
                 == "running\t0\n"
             ), node.name
-            # Neither a broken invariant, nor a blob that GC deleted too early.
-            for error in ["LOGICAL_ERROR", "SCMT_BLOB_MISSING"]:
-                assert not node.contains_in_log(error), node.name
+            # Neither a broken invariant, nor a blob or a manifest that GC deleted too early. A journal is read only to delete its
+            # blobset: when the GC leader changes, the old and the new one can do this at the same time, and one finds it gone.
+            assert not node.contains_in_log("LOGICAL_ERROR"), node.name
+            missing = node.grep_in_log("SCMT_BLOB_MISSING").splitlines()
+            assert not [line for line in missing if f"{META_PREFIX}journals/" not in line], node.name
         for node in QUERY_NODES if self.merges_executor == "service" else WORKERS:
             node.query("SYSTEM FLUSH LOGS part_log")
             assert (
