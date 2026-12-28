@@ -2020,6 +2020,8 @@ Status and evidence of each: plan section 7, "Decision record".
   the scan does not list them. A GC leader without this change refuses a recorded list of candidates that names a probe.
 - **By design:** `test_zombie_node_after_last_table_drop` deletes a whole catalog root in Keeper, so the objects of its blobsets have neither
   a node nor a tombstone, and the scan never deletes them.
+- **Not of the catalog:** at the start of a server every object storage disk checks its access with an object under a random key, which it
+  removes at once. A `kill -9` in between leaves these 4 bytes, for every table engine. The orphan scan does not know the object and leaves it.
 - **A new GC leader** scans only the disks that it met through a table or a blobset. Orphans on a disk that no table uses wait until one does.
 - **Verification:** `06389_scmt_orphan_probe`; `test_shared_catalog::test_orphan_scan`, which finds nothing left of the tests before it, makes a late
   writer and a killed probe, and shows that the scan finds exactly their objects and that the storage is empty afterwards. Both fail without the listing.

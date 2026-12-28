@@ -1004,9 +1004,10 @@ def test_orphan_scan(started_cluster):
         victim.query("SYSTEM WAIT FAILPOINT scmt_meta_store_pause_after_probe PAUSE", timeout=120)
         victim.stop_clickhouse(kill=True)
         create.result(timeout=120)
+        # Before the start of the server, whose disks check their storage with objects of their own.
+        orphans = objects_without_table()
         victim.start_clickhouse()
 
-    orphans = objects_without_table()
     probes = {key for key in orphans if key.startswith(f"{META_PREFIX}probes/")}
     assert len(probes) == 1, orphans
     late = orphans - probes
