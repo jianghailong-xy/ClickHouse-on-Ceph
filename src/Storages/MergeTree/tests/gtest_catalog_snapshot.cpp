@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MutationCommit.h>
+#include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
 
 #include <fmt/ranges.h>
@@ -1392,6 +1393,52 @@ private:
 
 }
 
+/// The backup predates the point of no return but was taken in the same GC round. `UNDROP` after the restore gives `T/dropped`
+/// the version that the lost purge write had, with a different modification identity. The continuing purge must stop at its next
+/// `multi`, leaving the live table and every object intact. Deliberately removing `PURGE-CHECK` makes this test fail on these assertions.
+TYPED_TEST(CatalogSnapshotGc, RestoreBeforePurgePointFollowedByUndrop)
+{
+    RestoreEnv env(/*snapshot_min_log_entries=*/ 1000);
+    const auto part = env.add("p1");
+
+    auto settings = env.gc->getSettings();
+    settings.drop_delay_ms = 0;
+    env.gc->resign();
+    env.gc = env.makeGc(env.gc_registry, settings);
+    TableLifecycle::markDropped(env.getter(), env.paths, "query-0000000001", /*max_retries=*/ 3, getLogger("CatalogSnapshotTest"));
+
+    bool restored = false;
+    env.beforeSet(env.paths.dropped(), [&]
+    {
+        env.makeBackup();
+        env.beforeRemove(env.paths.log(), [&]
+        {
+            Coordination::Stat lost;
+            env.zk->get(env.paths.dropped(), &lost);
+            ASSERT_EQ(CatalogDroppedRecord::parse(env.zk->get(env.paths.dropped())).state, CatalogTableDropState::Purging);
+
+            env.restoreBackup();
+            TableLifecycle::markUndropped(
+                env.getter(), env.paths, "query-0000000002", /*max_retries=*/ 3, getLogger("CatalogSnapshotTest"));
+
+            Coordination::Stat current;
+            const auto record = CatalogDroppedRecord::parse(env.zk->get(env.paths.dropped(), &current));
+            ASSERT_EQ(record.state, CatalogTableDropState::Live);
+            ASSERT_EQ(current.version, lost.version);
+            ASSERT_NE(current.mtime, lost.mtime);
+            restored = true;
+        });
+    });
+
+    EXPECT_EQ(errorCodeOf([&] { env.gcRound(); }), ErrorCodes::ABORTED);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(env.exists(env.paths.root));
+    EXPECT_TRUE(env.exists(env.paths.log()));
+    EXPECT_TRUE(env.hasPart(part));
+    EXPECT_TRUE(env.blobExists(part.manifest_blobset));
+    EXPECT_EQ(CatalogDroppedRecord::parse(env.zk->get(env.paths.dropped())).state, CatalogTableDropState::Live);
+}
+
 /// The round advanced the horizon in the lost history. In the restored Keeper it is lower, and a node registers with an applied
 /// state that still has the part. The registration brings the version of `T/gc_horizon` back to the one after the advance.
 TYPED_TEST(CatalogSnapshotGc, RestoreBetweenTheHorizonAndTheCollection)
@@ -1778,6 +1825,33 @@ TYPED_TEST(CatalogSnapshotGc, RequestsPerCollectedPart)
     };
     /// Selection also reads the distinct removing entries of a bounded batch in one multi-read. Every phase shares its
     /// syncs, reads and fenced writes, so twelve parts versus four adds no Keeper request.
+    EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 0u);
+}
+
+/// `PURGE-CHECK` is one more operation in the existing fenced writes, not another Keeper request for every purged part.
+TYPED_TEST(CatalogSnapshotGc, RequestsPerPurgedPart)
+{
+    const auto requests_of_round = [](size_t count)
+    {
+        SnapshotEnv env(/*snapshot_min_log_entries=*/ 1000);
+        for (size_t i = 0; i < count; ++i)
+            env.add("p" + toString(i));
+
+        auto settings = env.gc->getSettings();
+        settings.drop_delay_ms = 0;
+        env.gc->resign();
+        env.gc = env.makeGc(env.gc_registry, settings);
+        TableLifecycle::markDropped(env.getter(), env.paths, "query-0000000001", /*max_retries=*/ 3, getLogger("CatalogSnapshotTest"));
+
+        const size_t before = env.harness.writer_control->requestCount();
+        const auto stats = env.gcRound();
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.parts_collected, count);
+        EXPECT_EQ(stats.blobsets_deleted, count);
+        EXPECT_EQ(stats.tables_purged, 1u);
+        return env.harness.writer_control->requestCount() - before;
+    };
+    /// All three bounded collection phases and the log-entry removal stay in one batch at both sizes.
     EXPECT_EQ(requests_of_round(12) - requests_of_round(4), 0u);
 }
 

@@ -134,6 +134,7 @@ restore_b_open_orphan	pass	the same with a second insert, which can commit befor
 restore_b_open_dedup	pass	the same with an insert that is deduplicated, in whole or in part, against another one whose committer may never have written its record: it writes the record itself before it reports the duplicate
 restore_b_open_merge	pass	the same with a merge, which writes no record: its blobset can be abandoned after the restore, and then its sources are in the restored catalog with their objects, because a round collects only what was removed before it began
 restore_b_stale_horizon	pass	a round in progress goes on in the restored Keeper with the horizon that it advanced before the restore: the check of the pass over the table stops it before it deletes the sources of a merge above the restored gc_horizon
+restore_b_purge_undrop	pass	a round remembers that it started M-TABLE-PURGE, Keeper is restored to before step 1, and UNDROP makes the table live with the same T/dropped version that the lost step 1 produced; PURGE-CHECK stops the old purge before it changes the restored table
 restore_b_lost_removal	pass	GC applied the removal of a part that the restore undoes, and new commits reach the position up to which it applied the log, before its next round: the last applied entry, read after M-GC-PASS, is another one, and GC deletes nothing
 restore_b_horizon_reader	pass	the same with a reader that registers before and after the restore, below a horizon that the lost history set or was about to set, and brings the version of gc_horizon back to the one that GC read
 restore_b_horizon_op	pass	the same with a multi-step operation that pins the table after the restore
@@ -197,6 +198,8 @@ mut_sched_fence_by_owner	InvLeaderTerms	mutant of configuration sched_drop: SCHE
 mut_sched_fence_none	InvLeaderTerms	mutant of configuration sched_drop: the scheduler's multis and the interim path without SCHED-FENCE
 mut_merge_keeps_assignment	InvAssign	mutant of configuration assign: M-MERGE of a worker does not remove its assignment
 mut_node_remove_recursive	InvBlobsets	mutant of configuration node: M-NODE-REMOVE removes the attempts container with its entries: a writing attempt loses its entry
+mut_purge_no_drop_check	InvR1R2	mutant of configuration restore_b_purge_undrop: M-TABLE-PURGE without PURGE-CHECK: a restore before step 1 and an UNDROP make the table live, and the old purge removes the references of its active part
+mut_purge_checks_version_only	InvR1R2	mutant of configuration restore_b_purge_undrop: PURGE-CHECK compares only the data version: UNDROP after the restore brings it back to the version that the lost step 1 produced, so the old purge continues
 mut_purge_any_version	InvLifecycle	mutant of configuration lifecycle: the point of no return of M-TABLE-PURGE sets T/dropped with any version: it purges a table undropped since GC read it
 mut_drop_ignores_entry	InvLifecycle	mutant of configuration lifecycle: M-TABLE-DROP ignores the entry that set T/dropped: a lagging node drops a table that a later UNDROP made live
 mut_drop_no_attach_version	InvAttachments	mutant of configuration attachments: the last-user drop without the version guard of T/attachments: a registration between the read and the multi is missed

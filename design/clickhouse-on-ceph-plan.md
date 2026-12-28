@@ -46,13 +46,13 @@ Exit:
       `utils/scmt-model/README.md`. For adversary 5 (Keeper restored from an older snapshot) this holds without the runbook rule of the
       protocol specification's section 14: a restore point before the last `gc_generation` bump (`restore_a*`), after it, inside a GC round or between
       rounds (`restore_b*`), with blobsets that were `writing` (`restore_b_open*`, the commit records), and with a round that goes on in the
-      restored Keeper (`restore_b_stale_horizon`, `restore_b_horizon_*`, `restore_b_trunc`, `restore_b_lost_removal`), and with a reader or
+      restored Keeper (`restore_b_stale_horizon`, `restore_b_horizon_*`, `restore_b_trunc`, `restore_b_lost_removal`,
+      `restore_b_purge_undrop`), and with a reader or
       operation owner that keeps its applied log across the restore (`restore_live_reader`, `restore_live_op`, and their no-check mutants).
       By definition, a restore loses what was
       committed after the restore point; for the invariants that compare with the lost history the restore configurations check the
       statements for a restored Keeper instead (`InvAckedKept`, `InvRestoreSafe`, `InvNoLostState`; the README lists them). A commit that nobody was told about can
-      still be lost, and the runbook rule stays as a second protection. Complete run: 2026-12-28, all 325 configurations as expected (results in the README).
-      Not in the model, and open in section 14 of the specification: a table purge that goes on in a restored Keeper.
+      still be lost, and the runbook rule stays as a second protection. Complete run: 2026-12-29, all 328 configurations as expected (results in the README).
 - [x] Model sources and the check configuration committed; the run is reproducible with one command.
       `utils/scmt-model/run.sh` (`P0.2`–`P0.4`).
 - [x] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done
@@ -514,7 +514,7 @@ changed.
 | Decision | Status | Evidence at sign-off | Still to come |
 |----------|--------|----------------------|---------------|
 | D1 | Accepted, provisional until the P1R exit | Owner decision of 2026-12-04: in-process C API, `rados` disk only in `-DUSE_MUSL=OFF` glibc builds, no sidecar. `P1R.1` on x86_64 (release and ASan) and the export list of a full binary ([load spike](clickhouse-on-ceph-load-spike.md)); `P1R.12` smoke tests on a release build | aarch64 run; ASan run of the RADOS tests (both open in section 2, P1R exit) |
-| D2 | Accepted | Specification reviewed (`P0.1`); model: all 325 configurations as expected on 2026-12-28, adversary 5 without the runbook rule | Defence of `P1.16` (tombstones, and commit records for blobsets that were `writing` at the restore point: owner's decision of 2026-12-26); the runbook rule in `P6.3` stays as a second protection |
+| D2 | Accepted | Specification reviewed (`P0.1`); model: all 328 configurations as expected on 2026-12-29, adversary 5 without the runbook rule | Defence of `P1.16` (tombstones, and commit records for blobsets that were `writing` at the restore point: owner's decision of 2026-12-26); the runbook rule in `P6.3` stays as a second protection |
 | D3 | Accepted, provisional until `P4.1` | None of the gate evidence: the benchmark has not run. `bucket_count` = 16 is the engine default (`P1.1`) | `P4.1` report, with the decision rule fixed before the run (R6); fallback: logical ranges, `bucket_count = 1` |
 | D4 | Accepted | Review of design section 8.1; `P2.1` implemented the role | Revisit at the P2 exit with the memory footprint of an idle merge node |
 | D5 | Accepted | Model: `InvNoDeleteReachable`, `InvNoDeleteReadable`, `InvBlobsets`, `InvR1R2`, `InvNoCommitAfterAbandon` | - |

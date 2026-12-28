@@ -141,6 +141,42 @@ struct GcWorkerSessions
 
 }
 
+struct GcTablePurge
+{
+    GcTablePurge(const CatalogTablePaths & paths, const Coordination::Stat & stat)
+        : dropped_path(paths.dropped()), version(stat.version), mzxid(stat.mzxid), mtime(stat.mtime)
+    {
+    }
+
+    bool matches(const Coordination::Stat & stat) const
+    {
+        return stat.version == version && stat.mzxid == mzxid && stat.mtime == mtime;
+    }
+
+    Coordination::RequestPtr check() const
+    {
+        Coordination::Stat identity{
+            .czxid = -1,
+            .mzxid = mzxid,
+            .ctime = -1,
+            .mtime = mtime,
+            .version = version,
+            .cversion = -1,
+            .aversion = -1,
+            .ephemeralOwner = -1,
+            .dataLength = -1,
+            .numChildren = -1,
+            .pzxid = -1,
+        };
+        return zkutil::makeCheckRequest(dropped_path, version, /*not_exists=*/ false, identity);
+    }
+
+    String dropped_path;
+    int32_t version;
+    Int64 mzxid;
+    Int64 mtime;
+};
+
 struct GarbageCollector::Round
 {
     bool skip_unchanged_tables = false;
@@ -169,6 +205,8 @@ struct GarbageCollector::Round
     SetWithMemoryTracking<UUID> skipped_tables;
     /// The pass over the current table, and the last version completed for each table of this round.
     std::optional<GcTablePass> pass;
+    /// `PURGE-CHECK`: the identity of `T/dropped` established by step 1 of this purge, or read when this round resumed it.
+    std::optional<GcTablePurge> purge;
     MapWithMemoryTracking<UUID, GcTablePass> table_passes;
     /// `probeTables`: `T/dropped` does not exist and `T/log` has the last entry that GC applied.
     SetWithMemoryTracking<UUID> tables_with_known_log_end;
@@ -251,6 +289,12 @@ void GarbageCollector::resign() noexcept
 
 Coordination::Requests GarbageCollector::fence(const Round & round) const
 {
+    if (round.purge)
+    {
+        auto ops = leaderFence(round);
+        ops.emplace_back(round.purge->check());
+        return ops;
+    }
     return round.pass ? round.pass->check() : leaderFence(round);
 }
 
@@ -338,9 +382,9 @@ Coordination::Error GarbageCollector::fencedMultiForTables(
     {
         stopRound(round);
         throw Exception(ErrorCodes::ABORTED,
-            "GC-FENCE failed on `{}` ({}) in {}: this process is no longer the GC leader of this round, another round "
-            "moved `gc_generation`, `gc/latch` is set, or Keeper was restored from an older state during the pass over the "
-            "table; the round stops",
+            "GC-FENCE, PASS-CHECK, or PURGE-CHECK failed on `{}` ({}) in {}: this process is no longer the GC leader of this round, "
+            "another round moved `gc_generation`, `gc/latch` is set, or Keeper was restored from an older state during the pass or purge "
+            "over the table; the round stops",
             all[index]->getPath(), code, catalogWriteName(write_id));
     }
     failed = index - fence_size;
@@ -357,14 +401,16 @@ void GarbageCollector::checkFence(Round & round)
     checkRoundRunning(round);
     round.zk->sync(root);
     Coordination::Stat generation_stat;
+    Coordination::Stat dropped_stat;
     const bool fence_holds = round.zk->exists(round.leader_fence->getPath())
         && round.zk->exists(CatalogPaths::gcGenerationPath(root), &generation_stat)
         && generation_stat.version == round.generation_version
-        && !round.zk->exists(CatalogPaths::gcLatchPath(root));
+        && !round.zk->exists(CatalogPaths::gcLatchPath(root))
+        && (!round.purge || (round.zk->exists(round.purge->dropped_path, &dropped_stat) && round.purge->matches(dropped_stat)));
     if (!fence_holds)
     {
         stopRound(round);
-        throw Exception(ErrorCodes::ABORTED, "GC-FENCE no longer holds; the round stops");
+        throw Exception(ErrorCodes::ABORTED, "GC-FENCE or PURGE-CHECK no longer holds; the round stops");
     }
 }
 
@@ -921,13 +967,13 @@ void GarbageCollector::collectTable(Round & round, const UUID & table_uuid)
         const auto dropped = CatalogDroppedRecord::parse(nodes[1].data);
         if (dropped.state == CatalogTableDropState::Purging)
         {
-            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat.version, /*already_purging=*/ true);
+            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat, /*already_purging=*/ true);
             return;
         }
         /// The age of the drop in Keeper time (protocol section 11.4).
         if (dropped.state == CatalogTableDropState::Dropped && round.clock_ms - nodes[1].stat.mtime >= settings.drop_delay_ms)
         {
-            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat.version, /*already_purging=*/ false);
+            purgeTable(round, table_uuid, nodes[1].data, nodes[1].stat, /*already_purging=*/ false);
             return;
         }
     }
@@ -2623,7 +2669,7 @@ void GarbageCollector::collectAttempt(Round & round, const String & node_id, con
     });
 }
 
-void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging)
+void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, Coordination::Stat dropped_stat, bool already_purging)
 {
     const CatalogTablePaths paths(CatalogPaths::tablePath(root, table_uuid));
     auto & zk = *round.zk;
@@ -2644,17 +2690,24 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
                 return false;
             const auto current_record = CatalogDroppedRecord::parse(current);
             if (current_record.state == CatalogTableDropState::Purging)
+            {
+                dropped_stat = stat;
                 return true;
+            }
             /// An `UNDROP` or a later `DROP` in between: decide again in a later round.
-            if (stat.version != dropped_version || current_record != CatalogDroppedRecord::parse(dropped_data))
+            if (stat.version != dropped_stat.version || current_record != CatalogDroppedRecord::parse(dropped_data))
                 return false;
 
             Coordination::Requests ops;
-            ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), record.serialize(), dropped_version));
+            ops.emplace_back(zkutil::makeSetRequest(paths.dropped(), record.serialize(), dropped_stat.version));
             size_t failed = 0;
-            const auto code = fencedMulti(round, CatalogWriteId::MTablePurge, ops, failed);
+            Coordination::Responses responses;
+            const auto code = fencedMulti(round, CatalogWriteId::MTablePurge, ops, failed, &responses);
             if (code == Coordination::Error::ZOK)
+            {
+                dropped_stat = dynamic_cast<const Coordination::SetResponse &>(*responses.at(0)).stat;
                 return true;
+            }
             if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
                 return false;
             throw zkutil::KeeperException::fromPath(code, paths.dropped());
@@ -2663,6 +2716,9 @@ void GarbageCollector::purgeTable(Round & round, const UUID & table_uuid, const 
             return;
         LOG_INFO(log, "Purging dropped table {}", table_uuid);
     }
+
+    round.purge.emplace(paths, dropped_stat);
+    SCOPE_EXIT({ round.purge.reset(); });
 
     fiu_do_on(FailPoints::scmt_table_purge_between_steps,
     {
