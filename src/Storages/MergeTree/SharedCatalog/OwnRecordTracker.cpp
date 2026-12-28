@@ -105,10 +105,12 @@ void OwnRecordTracker::untrack(const Handle & handle)
             attempts.erase(handle.blobset);
             break;
         case Handle::Kind::Operation:
-            operations.erase(std::make_pair(handle.table_root, handle.op_id));
+            if (const auto it = operations.find(PairLess::KeyView{handle.table_root, handle.op_id}); it != operations.end())
+                operations.erase(it);
             break;
         case Handle::Kind::Claim:
-            claims.erase(std::make_pair(handle.table_root, handle.op_id));
+            if (const auto it = claims.find(PairLess::KeyView{handle.table_root, handle.op_id}); it != claims.end())
+                claims.erase(it);
             break;
     }
 }
@@ -122,13 +124,13 @@ bool OwnRecordTracker::isAttemptTracked(const UUID & blobset) const
 bool OwnRecordTracker::isOperationTracked(const String & table_root, const String & op_id) const
 {
     std::lock_guard lock(mutex);
-    return operations.contains(std::make_pair(table_root, op_id));
+    return operations.contains(PairLess::KeyView{table_root, op_id});
 }
 
 bool OwnRecordTracker::isClaimTracked(const String & table_root, const String & assignment) const
 {
     std::lock_guard lock(mutex);
-    return claims.contains(std::make_pair(table_root, assignment));
+    return claims.contains(PairLess::KeyView{table_root, assignment});
 }
 
 VectorWithMemoryTracking<String> OwnRecordTracker::claimTables() const

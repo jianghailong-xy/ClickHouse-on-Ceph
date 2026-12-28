@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 namespace DB::SharedCatalog
@@ -97,11 +98,24 @@ private:
 
     void untrack(const Handle & handle);
 
+    struct PairLess
+    {
+        using is_transparent = void;
+        using KeyView = std::pair<std::string_view, std::string_view>;
+        static KeyView toView(const std::pair<String, String> & p) noexcept { return {p.first, p.second}; }
+        static KeyView toView(const KeyView & p) noexcept { return p; }
+        template <typename A, typename B>
+        bool operator()(const A & a, const B & b) const noexcept
+        {
+            return toView(a) < toView(b);
+        }
+    };
+
     mutable std::mutex mutex;
     SetWithMemoryTracking<UUID> attempts;
-    SetWithMemoryTracking<std::pair<String, String>> operations;
+    SetWithMemoryTracking<std::pair<String, String>, PairLess> operations;
     SetWithMemoryTracking<String> operation_tables;
-    SetWithMemoryTracking<std::pair<String, String>> claims;
+    SetWithMemoryTracking<std::pair<String, String>, PairLess> claims;
     SetWithMemoryTracking<String> claim_tables;
 
     mutable std::mutex callback_mutex;

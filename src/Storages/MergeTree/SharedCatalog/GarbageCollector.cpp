@@ -1039,12 +1039,14 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
     /// Every worker captures this version by value after the last `PASS-MOVE` before its pool starts. The next moves of this
     /// table happen only after all its workers have joined.
     round.table_passes.erase(table_uuid);
-    round.table_passes.emplace(table_uuid, *round.pass);
+    const auto [pass_it, inserted] = round.table_passes.emplace(table_uuid, *round.pass);
     SCOPE_EXIT({
         /// Truncation can move the pass before an ordinary error leaves this function. Global cleanup needs that moved version.
-        round.table_passes.erase(table_uuid);
         if (round.pass)
-            round.table_passes.emplace(table_uuid, *round.pass);
+        {
+            static_assert(std::is_nothrow_move_assignable_v<GcTablePass>);
+            pass_it->second = std::move(*round.pass);
+        }
     });
     collectRemovedParts(round, table_uuid, *table, collect_below);
 

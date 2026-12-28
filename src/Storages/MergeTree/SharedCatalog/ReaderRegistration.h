@@ -517,8 +517,8 @@ public:
     void confirmLog() { log_confirmed = true; }
 
 private:
-    const String readers_path;
-    const Coordination::Requests fence_ops;
+    String readers_path;
+    Coordination::Requests fence_ops;
     int32_t version;
     bool log_confirmed = false;
 };
