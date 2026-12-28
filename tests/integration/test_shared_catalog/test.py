@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
+from minio.error import S3Error
 
 from helpers.cluster import ClickHouseCluster
 from helpers.keeper_utils import send_4lw_cmd
@@ -60,6 +61,12 @@ LONG_MERGE_SECONDS = 600
 # One GC round deletes everything that it finds, one blobset after another, and GC may have fallen behind the inserts. How fast
 # it is depends on the machine; what must hold is that it gets there.
 GC_TIMEOUT = 900
+
+# What a scan needs with the settings `orphan_*` in `configs/config.xml`, with a large reserve.
+ORPHAN_TIMEOUT = 180
+
+# Where the disk `shared` has the objects of the meta store.
+META_PREFIX = "data/scmt/meta/"
 
 
 @pytest.fixture(scope="module")
@@ -917,6 +924,102 @@ def test_gc_after_last_table_drop(started_cluster):
         lambda: not remaining_objects_for(table2_uuids),
         timeout=60,
     )
+
+
+def bucket_objects():
+    """The keys of all objects in the bucket, except those that GC keeps for itself: its state, the tombstones, and the lists of
+    the orphan scan. The blobs are at the root of the bucket, and the objects of the meta store below `META_PREFIX`."""
+    keys = {
+        obj.object_name for obj in cluster.minio_client.list_objects(cluster.minio_bucket, prefix="", recursive=True)
+    }
+    return {
+        key
+        for key in keys
+        if not key.startswith(tuple(f"{META_PREFIX}{directory}/" for directory in ["gc_state", "tombstones", "orphans"]))
+    }
+
+
+def orphan_candidates():
+    """What each recorded orphan scan found (protocol specification, appendix A): scan -> keys of the objects in the bucket."""
+    scans = {}
+    for obj in cluster.minio_client.list_objects(cluster.minio_bucket, prefix=f"{META_PREFIX}orphans/", recursive=True):
+        directory, name = obj.object_name.rsplit("/", 1)
+        if name == "done":
+            continue
+        try:
+            data = cluster.minio_client.get_object(cluster.minio_bucket, obj.object_name).read()
+        except S3Error as e:
+            # The grace of this scan has passed, and its candidates are deleted.
+            assert e.code == "NoSuchKey", e
+            continue
+        keys = scans.setdefault(directory, set())
+        position = 1
+        while position < len(data):
+            # The place, the length of the key in one byte (all keys are shorter than 128), and the key.
+            place, length = data[position : position + 1], data[position + 1]
+            assert place in (b"B", b"M") and length < 128
+            key = data[position + 2 : position + 2 + length].decode()
+            keys.add(key if place == b"B" else META_PREFIX + key)
+            position += 2 + length
+    return scans
+
+
+def test_orphan_scan(started_cluster):
+    """GC leaves only objects that no node in Keeper leads to, and the orphan scan deletes exactly those."""
+    zk = started_cluster.get_kazoo_client("zoo1")
+    # Also so that the GC leader knows the disk: a new leader learns of it from a table or a blobset.
+    table = Table("orphans", "k UInt64", merges_executor="local")
+
+    def objects_without_table():
+        return {key for key in bucket_objects() if table.uuid not in key}
+
+    # The tests above killed servers in the middle of everything. All their tables are purged, and nothing is left of them.
+    wait_until("nothing is left of the previous tests", lambda: not objects_without_table(), timeout=ORPHAN_TIMEOUT)
+
+    leader = wait_until("GC has a leader", gc_leader)
+    [writer, victim] = [node for node in QUERY_NODES if node is not leader]
+    with ThreadPoolExecutor() as executor:
+        # 1. A writer that GC declares dead goes on after GC has deleted its blobset.
+        writer.query("SYSTEM ENABLE FAILPOINT scmt_insert_pause_before_blob_write")
+        insert = executor.submit(writer.query_and_get_error, f"INSERT INTO {table.name} SELECT number FROM numbers(10)")
+        writer.query("SYSTEM WAIT FAILPOINT scmt_insert_pause_before_blob_write PAUSE", timeout=120)
+        [blobset] = table.blobsets()
+        with PartitionManager() as partition:
+            partition.drop_instance_zk_connections(writer)
+            wait_until("GC deletes the blobset of the writer", lambda: not table.blobsets(node=leader))
+        # GC waits, so that the scan does not delete one orphan before the other one exists.
+        latch = f"{CATALOG_ROOT}/gc/latch"
+        zk.create(latch, b"test pause")
+        writer.query("SYSTEM DISABLE FAILPOINT scmt_insert_pause_before_blob_write")
+        assert insert.result(timeout=120) != ""
+
+        # 2. A server is killed while it checks the storage with an object that it removes at once.
+        victim.query("SYSTEM ENABLE FAILPOINT scmt_meta_store_pause_after_probe")
+        create = executor.submit(
+            victim.query_and_get_answer_with_error,
+            "CREATE TABLE default.killed (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
+        )
+        victim.query("SYSTEM WAIT FAILPOINT scmt_meta_store_pause_after_probe PAUSE", timeout=120)
+        victim.stop_clickhouse(kill=True)
+        create.result(timeout=120)
+        victim.start_clickhouse()
+
+    orphans = objects_without_table()
+    probes = {key for key in orphans if key.startswith(f"{META_PREFIX}probes/")}
+    assert len(probes) == 1, orphans
+    late = orphans - probes
+    assert any(key.startswith(f"{blobset}/") for key in late), orphans
+    assert all(blobset in key for key in late), orphans
+
+    zk.delete(latch)
+    wait_until(
+        f"a scan finds exactly {orphans}", lambda: orphans in orphan_candidates().values(), timeout=ORPHAN_TIMEOUT
+    )
+    wait_until("the orphans are deleted", lambda: not objects_without_table(), timeout=ORPHAN_TIMEOUT)
+    assert not zk.exists(latch)
+    table.check()
+    table.drop()
+    wait_until("the storage is empty", lambda: not bucket_objects(), timeout=ORPHAN_TIMEOUT)
 
 
 def test_zombie_node_after_last_table_drop(started_cluster):

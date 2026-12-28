@@ -22,6 +22,9 @@
             <blobset_owner_timeout_ms>30000</blobset_owner_timeout_ms>
             <old_parts_lifetime_ms>5000</old_parts_lifetime_ms>
             <drop_delay_sec>0</drop_delay_sec>
+            <!-- `test_orphan_scan` waits for a scan, and for the deletion of what it found. -->
+            <orphan_scan_interval_ms>5000</orphan_scan_interval_ms>
+            <orphan_grace_ms>20000</orphan_grace_ms>
         </gc>
     </shared_catalog>
 
