@@ -1753,14 +1753,19 @@ GCCollect(g, t, u) ==
 \* released records (the parts that any GC process collected).
 Col == UNION {gc[g].col : g \in GCs}
 DelCands == UNION {UNION {RecBssT(t, u) : t \in Tables} : u \in Col} \cup UNION {zk[n].d.bss : n \in RelNodes}
+PurgeBlobTables(g, b) == {t \in Tables : PurgeActive(g, t) /\ \E u \in gc[g].col : b \in RecBssT(t, u)}
+PurgeBlobCheck(g, b) ==
+    LET T == PurgeBlobTables(g, b)
+    IN IF T = {} THEN <<>> ELSE PurgeCheck(g, CHOOSE t \in T : TRUE)
 
-\* M-GC-DELETE: GC-FENCE, set v1 deleting, a plain remove of refs (mutant
+\* M-GC-DELETE: GC-FENCE, PURGE-CHECK when this candidate belongs to a table
+\* purge, set v1 deleting, a plain remove of refs (mutant
 \* GC_DELETE_TRY_REMOVE: TRY_REMOVE, K8).  ZNOTEMPTY: still referenced,
 \* nothing changes (the step is not taken).
 GCDelete(g, b) ==
     /\ GCRun(g) /\ b \in DelCands /\ BsSt(b) = "committed"
     /\ LET rm  == IF "GC_DELETE_TRY_REMOVE" \in Bugs THEN "tryrm" ELSE "remove"
-           res == Multi(GCFence(g) \o << Op("set", <<"bs", b>>, 1, [st |-> "deleting"], "state"),
+           res == Multi(GCFence(g) \o PurgeBlobCheck(g, b) \o << Op("set", <<"bs", b>>, 1, [st |-> "deleting"], "state"),
                                          Op(rm, <<"refs", b>>, -1, "", "refs") >>, zk, LR)
        IN /\ res.ok \/ res.err # "ZNOTEMPTY"
           /\ IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
@@ -1784,14 +1789,14 @@ TombWrite(b) ==
 
 \* The objects of a deleting or abandoned blobset (those listed in its
 \* journal, and any that a zombie wrote before) are deleted, then
-\* M-GC-REMOVE-BLOBSET (8.7, 8.8): GC-FENCE, remove the node v2 or v1, and
-\* for an abandoned one its attempt entry.  The objects go before the
+\* M-GC-REMOVE-BLOBSET (8.7, 8.8): GC-FENCE, PURGE-CHECK for a purge candidate,
+\* remove the node v2 or v1, and for an abandoned one its attempt entry.  The objects go before the
 \* fenced write, so a failed fence does not undo their deletion.
 GCDestroy(g, b) ==
     /\ GCRun(g) /\ BsSt(b) \in {"deleting", "abandoned"}
     /\ RecOn /\ BsSt(b) = "abandoned" /\ "RECORD_NOT_CHECKED" \notin Bugs => b \in gc[g].ck
     /\ LET ab  == BsSt(b) = "abandoned"
-           res == Multi(GCFence(g) \o << Op("remove", <<"bs", b>>, IF ab THEN 1 ELSE 2, "", "blobset") >>
+           res == Multi(GCFence(g) \o PurgeBlobCheck(g, b) \o << Op("remove", <<"bs", b>>, IF ab THEN 1 ELSE 2, "", "blobset") >>
                                    \o (IF ab THEN << Op("remove", <<"att", b>>, -1, "", "attempt") >> ELSE <<>>),
                         zk, LR)
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
@@ -1994,11 +1999,11 @@ RecT(o, fam) == IF fam = "cop" THEN TgtT(o) ELSE SrcT(o)
 \* the length of the log when a running operation or restore was abandoned,
 \* for InvOps.
 GCOpAbandon(g, o, fam) ==
-    /\ GCRun(g) /\ ("opZombie" \in On \/ Purging(RecT(o, fam)))
+    /\ GCRun(g) /\ ("opZombie" \in On \/ PurgeActive(g, RecT(o, fam)))
     /\ <<fam, o>> \in DOMAIN zk /\ zk[<<fam, o>>].d.st \in {"running", "committed"}
     /\ LET n   == <<fam, o>>
            T   == RecT(o, fam)
-           res == Multi(GCFence(g) \o << Op("set", n, zk[n].v, [zk[n].d EXCEPT !.st = "abandoned"], "op") >>, zk, log[T])
+           res == Multi(GCFence(g) \o PurgeCheckIf(g, T) \o << Op("set", n, zk[n].v, [zk[n].d EXCEPT !.st = "abandoned"], "op") >>, zk, log[T])
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv, op>>
           ELSE /\ zk' = res.zk
                /\ op' = IF ~res.ok \/ zk[n].d.st # "running" THEN op
@@ -2028,7 +2033,7 @@ GCOpCleanup(g, o, fam) ==
        IN IF fam = "op" /\ OpBatchNodes(o) # {}
           THEN \E bn \in OpBatchNodes(o) :
                   LET B   == {b \in zk[bn].d.bss : <<"ref", b, OpRef(o)>> \in DOMAIN zk}
-                      ops == GCFence(g) \o << Op("check", n, wa, "", "op") >>
+                      ops == GCFence(g) \o PurgeCheckIf(g, T) \o << Op("check", n, wa, "", "op") >>
                              \o MapCat(SeqOf(B), LAMBDA b : << Op("remove", <<"ref", b, OpRef(o)>>, -1, "", "ref") >>)
                              \o << Op("remove", bn, -1, "", "batch") >>
                              \o (IF B = {} THEN <<>>
@@ -2039,7 +2044,7 @@ GCOpCleanup(g, o, fam) ==
                           /\ hv' = IF res.ok THEN TermGC(g) ELSE hv
                           /\ gc' = IF ~res.ok THEN Viol(g, "opcleanup")
                                    ELSE [gc EXCEPT ![g].fl = @ \cup (IF B = {} THEN {} ELSE {"opcleanup"})]
-          ELSE fin(Multi(GCFence(g)
+          ELSE fin(Multi(GCFence(g) \o PurgeCheckIf(g, T)
                          \o (IF fam = "op" THEN << Op("remove", <<"opb", o>>, -1, "", "batches") >> ELSE <<>>)
                          \o << Op("remove", n, wa, "", "op") >>, zk, log[T]))
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
@@ -2063,7 +2068,7 @@ GCBackupDelete(g, o) ==
     /\ <<"bk", o>> \in DOMAIN zk /\ zk[<<"bk", o>>].d.st = "writing"
     /\ ~(OpRec(o) \in DOMAIN zk /\ zk[OpRec(o)].d.st # "abandoned")
     /\ LET n   == <<"bk", o>>
-           res == Multi(GCFence(g) \o << Op("set", n, zk[n].v, [st |-> "deleting", by |-> "gc"], "backup") >>, zk, LR)
+           res == Multi(GCFence(g) \o PurgeCheckIf(g, SrcT(o)) \o << Op("set", n, zk[n].v, [st |-> "deleting", by |-> "gc"], "backup") >>, zk, LR)
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
           ELSE /\ zk' = res.zk
                /\ gc' = IF res.ok THEN gc ELSE Viol(g, "backup delete")

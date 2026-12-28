@@ -2009,6 +2009,23 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### A purge that continues after `UNDROP` in a restored Keeper (follow-up of `P1.16`, 2026-12-29)
+
+- **A table purge stops when Keeper no longer has the `T/dropped` modification that its step 1 wrote** (section 5.12; protocol sections
+  3.4 and 11.4). A backup taken before that step can be restored in the same GC round, and `UNDROP TABLE` can then make the table live
+  while the old round still remembers the purge. Every later `multi` of the purge now has `PURGE-CHECK`, a `CheckStat` of the version,
+  `mzxid`, and `mtime` returned by step 1 or read when a later round resumes the purge.
+- **A numeric version check is insufficient.** The restored `UNDROP` can be the same number of writes after the backup as the lost step 1,
+  reproducing both its version and `mzxid`; its `mtime` distinguishes it. Worker rounds copy the identity, so part and blobset batches have
+  the same guard without another read.
+- **Model:** `restore_b_purge_undrop` retains the decision across the restore and passes; `mut_purge_no_drop_check` and
+  `mut_purge_checks_version_only` violate `InvR1R2`. Existing purge configurations keep their expected results.
+- **Verification:** `CatalogSnapshotGc.RestoreBeforePurgePointFollowedByUndrop` restores `TestKeeper` between the point of no return and
+  the next purge write, executes `UNDROP`, and checks that no table record or object is removed; deliberately dropping the guard makes the
+  test fail on those assertions.
+- **Cost:** one operation in each existing `multi`, with no additional Keeper round trip per purged part. No commit check, fence, the `refs`
+  rule (R1), or the GC horizon protocol was weakened.
+
 ### Objects that stay after the fault tests (follow-up of `P1.16`, 2026-12-28)
 
 - **What stays after the fault tests of `test_shared_catalog`**, with the whole bucket listed after every test, once all tables and

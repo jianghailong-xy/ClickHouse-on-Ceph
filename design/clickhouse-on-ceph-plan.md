@@ -46,13 +46,13 @@ Exit:
       `utils/scmt-model/README.md`. For adversary 5 (Keeper restored from an older snapshot) this holds without the runbook rule of the
       protocol specification's section 14: a restore point before the last `gc_generation` bump (`restore_a*`), after it, inside a GC round or between
       rounds (`restore_b*`), with blobsets that were `writing` (`restore_b_open*`, the commit records), and with a round that goes on in the
-      restored Keeper (`restore_b_stale_horizon`, `restore_b_horizon_*`, `restore_b_trunc`, `restore_b_lost_removal`), and with a reader or
+      restored Keeper (`restore_b_stale_horizon`, `restore_b_horizon_*`, `restore_b_trunc`, `restore_b_lost_removal`,
+      `restore_b_purge_undrop`), and with a reader or
       operation owner that keeps its applied log across the restore (`restore_live_reader`, `restore_live_op`, and their no-check mutants).
       By definition, a restore loses what was
       committed after the restore point; for the invariants that compare with the lost history the restore configurations check the
       statements for a restored Keeper instead (`InvAckedKept`, `InvRestoreSafe`, `InvNoLostState`; the README lists them). A commit that nobody was told about can
       still be lost, and the runbook rule stays as a second protection. Complete run: 2026-12-28, all 325 configurations as expected (results in the README).
-      Not in the model, and open in section 14 of the specification: a table purge that goes on in a restored Keeper.
 - [x] Model sources and the check configuration committed; the run is reproducible with one command.
       `utils/scmt-model/run.sh` (`P0.2`–`P0.4`).
 - [x] `MAX_BLOCK_NUMBER` audit merged: every use listed, the constant raised for this engine, odd-number audit done

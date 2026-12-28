@@ -218,7 +218,7 @@ private:
 
     /// `GC-FENCE`.
     Coordination::Requests leaderFence(const Round & round) const;
-    /// Leads every `multi` of the round: `GC-FENCE`, and `PASS-CHECK` within a pass over a table.
+    /// Leads every `multi` of the round: `GC-FENCE`, `PASS-CHECK` within a pass over a live table, or `PURGE-CHECK` within a purge.
     Coordination::Requests fence(const Round & round) const;
     /// Issues `ops` after `fence`. Returns the error and, on failure, the index in `ops` of the failing operation.
     /// Throws `ABORTED` if the fence failed or a stop was requested, and the Keeper exception of a hardware error.
@@ -337,8 +337,9 @@ private:
     void collectAttempts(Round & round);
     void collectAttempt(Round & round, const String & node_id, const String & attempt);
 
-    /// `M-TABLE-PURGE` (protocol section 11.4).
-    void purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, int32_t dropped_version, bool already_purging);
+    /// `M-TABLE-PURGE` (protocol section 11.4). `dropped_stat` identifies the record read for step 1, or the already-purging record
+    /// that this round resumes; a successful step 1 replaces it with the identity from its `SetResponse`.
+    void purgeTable(Round & round, const UUID & table_uuid, const String & dropped_data, Coordination::Stat dropped_stat, bool already_purging);
     /// Step 2 of the purge: removes `T/log` and returns the final state of the table.
     CatalogState purgeLog(Round & round, const CatalogTablePaths & paths, const UUID & table_uuid);
     void applyLogEntries(Round & round, const std::vector<std::pair<UInt64, String>> & entries, CatalogState & state);

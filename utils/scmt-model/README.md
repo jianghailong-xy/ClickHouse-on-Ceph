@@ -257,6 +257,7 @@ as well.
 | `single`, `dropPatches`, `ttl`, `ttlEmpty` | what may be assigned or happen: a merge of one part that applies patch parts, `DROP_PATCHES`, whole-part TTL drops, a TTL merge without rows |
 | `maxAtt` | `M-CANCEL` of an unclaimed assignment after its first failed attempt (`max_merge_attempts`) |
 | `kbackup`, `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch` | a Keeper backup taken at any time and restored later (adversary 5): the restore point before the last `M-GC-GENERATION` (`kA`) or after it (`kB`); `kNoOpen` leaves out the restore points at which a blobset was `writing` that was committed later (those are the points that need `rec`); `kIdle` restores only while no GC round is in progress; `kQuiet` restricts `kB` to the points that the snapshot check detects; `kLatch` adds the runbook rule |
+| `purgeMid`, `undropAfterRestore` | the backup is between `PurgeRead` and `PurgePoint`, the restore follows the lost `PurgePoint`, and `UNDROP` starts only after that restore |
 | `liveNodes` | readers and operation owners keep their session and the log they applied across `KRestore`; before a query, source selection or a write using the sources, the last applied entry must still identify a prefix of Keeper's log; a reader reloads and registers again, and an operation stops |
 | `rec` | the commit records of 8.11: an insert or an update writes the record of its blobset (`ms.rec`) after the commit and before the acknowledgement, and then reads the blobset again; a deduplicated insert also writes the record of the insert that it repeats; GC looks for the record of an `abandoned` blobset before it deletes the first object, and collects only parts that were removed before its round began |
 | `purge` | `M-TABLE-PURGE` by GC |
@@ -286,7 +287,7 @@ clusters.
 | `M-TABLE-CREATE` attachment registration, `M-TABLE-DROP` | 11.4 | `TableAttach`, `TableDrop`: the same-value `set` of `T/attachments` serializes registration with the final-owner drop; `T/dropped` is checked before activation and on every retry. `InvAttachments` requires no registered owner in `dropped` or `purging` state |
 | attachment move | 11.4 | `TableMove`: one `multi` with the same-value `set` of `T/attachments`, the `create` of the destination, the `remove` of the source, and the check of `T/dropped`. `InvLastOwner` requires that a live catalog keeps an owner |
 | `M-TABLE-UNDROP` | 11.4 | `TableUndrop`: executing entry `e` sets `T/dropped` to `live`; activation registers the owner again |
-| `M-TABLE-PURGE` | 11.4 | step 1: read `T/dropped` (`x`), later `GC-FENCE`, `set v<x> {purging}`; step 2: `GC-FENCE`, the snapshot at the tip, `remove T/log` (one step); step 3: list the operations of the table, then `M-GC-OP-ABANDON` and `M-GC-OP-CLEANUP` of each; step 4, once every listed operation is abandoned: `M-GC-COLLECT-PART` of every part of the final state without the horizon condition; step 5: `M-GC-DELETE`; step 6, once no part or operation record is left: the rest of the subtree and `T` |
+| `M-TABLE-PURGE` | 11.4 | the round retains the purge decision and the `T/dropped` modification identity in `pm`, including across `KRestore`; step 1: read `T/dropped` (`x`), later `GC-FENCE`, `set v<x> {purging}`; every later step also has `PURGE-CHECK` (`CheckStat` of the version, `mzxid`, and `mtime`, abstracted by `chkid`); step 2 publishes the final snapshot and removes the log; step 3 abandons and cleans the listed operations; steps 4–5 collect every final part and delete unreferenced blobsets; step 6 removes the subtree; `PurgeResume` starts a later round over a table already `purging` |
 | `M-DEDUP-CLEANUP` | 11.6 | `GC-FENCE`, `remove` of any hash or of an empty `T/dedup/<q>` (`ZNOTEMPTY`: the node stays) |
 | `M-BUCKET-MAP` | 11.7 | `set T/bucket_map v<x>`; `ZBADVERSION` fails the rebalance |
 | `M-OP-START` (copy record), `M-ATTACH-COPY`, `M-OP-DONE` | 9.4, 9.5 | below ("Operations across tables and clusters") |
@@ -850,6 +851,7 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 | `restore_b_open_merge` | 2 × insert, merge | as `restore_b_open` without `orphan` | `gr`=1 | 0 | 19,997,405 | 37 | 2616 |
 | `restore_b_open_update` | insert, lightweight update | as `restore_b_open` without `orphan` | `gr`=2 | 0 | 1,596,970 | 30 | 148 |
 | `restore_b_stale_horizon` | 2 × insert, merge | as `restore_b_open_merge`, `hzSteps`, `gcMem` | `gr`=1 | 0 | 82,310,523 | 40 | 8824 |
+| `restore_b_purge_undrop` | `M-TABLE-CREATE`, insert, `DROP TABLE`, `UNDROP TABLE` | `gc`, `rounds`, `purge`, `kbackup`, `kB`, `purgeMid`, `undropAfterRestore` | 2 tables; `gr`=1 | 0 | 761 | 22 | 1 |
 | `restore_b_horizon_reader` | insert, `DROP PART` | `gc`, `rounds`, `kbackup`, `kB`, `rec`, `hzSteps`, `rdUpdate` | 1 reader; `gr`=1, `reg`=2, `q`=1 | 0 | 2,358,481 | 35 | 188 |
 | `restore_b_horizon_op` | insert, `DROP PART`, operation `attach` | `gc`, `rounds`, `kbackup`, `kB`, `rec`, `hzSteps` | `gr`=1 | 0 | 1,877,668 | 31 | 242 |
 | `restore_b_trunc` | 2 × insert | `gc`, `rounds`, `snap`, `trunc`, `kbackup`, `kB`, `hzSteps`, `rdUpdate` | 1 reader; `gr`=1, `reg`=2 | 0 | 4,389,824 | 30 | 436 |
@@ -895,6 +897,8 @@ The mutants and the witnesses of part 3: TLC reported the expected invariant as 
 | `mut_trunc_keeps_pass` | `InvT1Log` | 49,049 |
 | `mut_log_delete_no_pass_check` | `InvT1Log` | 36,076 |
 | `mut_pass_no_log_check` | `InvR1R2` | 1,136,547 |
+| `mut_purge_no_drop_check` | `InvR1R2` | 495 |
+| `mut_purge_checks_version_only` | `InvR1R2` | 486 |
 | `mut_live_reader_no_log_check` | `InvNoLostState` | 1,700 |
 | `mut_live_op_no_log_check` | `InvNoLostState` | 1,461 |
 | `mut_orphan_no_tombstone` | `InvRestoreSafe` | 6,224 |
@@ -1083,6 +1087,9 @@ backup and one restore at any points):
   could collect a part whose removal the restore undid: its rows would be lost. So GC reads the last entry that it applied after `M-GC-PASS`
   (`restore_b_lost_removal`, `mut_pass_no_log_check`). The model compares the whole log up to that entry; the code compares the `czxid` and the `ctime`
   of the entry, which tell its history.
+- `restore_b_purge_undrop` takes its backup after `PurgeRead`, loses `PurgePoint` in the restore, and then applies `UNDROP`. The restored
+  record has the version of the lost purge write, but not its modification identity. `PURGE-CHECK` stops the round and every invariant
+  passes; `mut_purge_no_drop_check` and `mut_purge_checks_version_only` remove the references of the live part and violate `InvR1R2`.
 - `restore_live_reader` and `restore_live_op` explicitly model a node that keeps running and retains its applied log across the
   restore. The identity check makes them pass; `mut_live_reader_no_log_check` serves rows of the lost log, and
   `mut_live_op_no_log_check` references or commits sources from it, both violating `InvNoLostState`. The operation case also
@@ -1267,7 +1274,7 @@ Garbage collection, operations, and readers:
 | `M-SNAPSHOT-PUBLISH` | `GarbageCollector::publishSnapshot` | `GCSnapshot`; `PurgeLog` for a purged table | `trunc`, `op_trunc`, `reader`; `lifecycle` |
 | `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncPass`, `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2`, `restore_b_trunc` |
 | `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
-| `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeLog`, `PurgeOpsList`, `PurgeRest` | `lifecycle`, `purge_shared` |
+| `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeResume`, `PurgeLog`, `PurgeOpsList`, `PurgeRest`; `PurgeCheck` in the operation, part, blobset, and subtree writes | `lifecycle`, `purge_shared`, `restore_b_purge_undrop`, `mut_purge_no_drop_check`, `mut_purge_checks_version_only` |
 | `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`, `OpCurrent`; backup | `op_*`, `purge_shared`, `restore_live_op` |
 | `M-OP-START` | `doStart` | `OpCopyStart`, `OpRestoreStart`; backup | `op_copy`, `backup` |
 | `M-OP-REF` | `reference` | `OpRefBatch`, `OpSourceGuard`; backup | `op_*`, `restore_live_op` |
@@ -1371,7 +1378,7 @@ added). Each is modelled, in the configurations named:
 | 2 | stale Keeper reads on followers | reads of the log without `sync` are a lagging applied state; the reads that the specification makes after `sync` are exact (K9) | every configuration |
 | 3 | a zombie writer that continues after abandonment | `zombie` | `gc_zombie`, `gc_intent`, `node`, `op_copy`, `assign`, `assign_drop`, `assign_empty` |
 | 4 | a Keeper session loss during a `multi` whose outcome is unknown | `ConnLoss` and the late application of lost requests (K12); part 3 also loses candidate creates, heartbeats, and claims | every configuration with lost responses |
-| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch`, `rec` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_b_zombie`, `restore_b_open` and the other `restore_b_open_*` (`rec`), `restore_b_stale_horizon`, `restore_b_horizon_reader`, `restore_b_horizon_op`, `restore_b_trunc`, `restore_b_lost_removal`, `restore_quiet`, `restore_latched`, and `restore_a_zombie`, `restore_quiet_zombie`, `restore_latched_zombie` |
+| 5 | Keeper restored from an older snapshot | `kbackup` with `kA`, `kB`, `kIdle`, `kQuiet`, `kNoOpen`, `kLatch`, `rec` | `restore_a`, `restore_b`, `restore_b_idle`, `restore_b_zombie`, `restore_b_open` and the other `restore_b_open_*` (`rec`), `restore_b_stale_horizon`, `restore_b_horizon_reader`, `restore_b_horizon_op`, `restore_b_trunc`, `restore_b_lost_removal`, `restore_b_purge_undrop`, `restore_quiet`, `restore_latched`, and `restore_a_zombie`, `restore_quiet_zombie`, `restore_latched_zombie` |
 | 6 | a node restart during an attempt | `node` (`Lim.rst`) | `node` |
 | 7 | a GC round that listed `readers/*` before a reader registered | `M-HORIZON-ADVANCE` and `M-TRUNCATE` list and write in different steps | `reader`, `reader_loss`, `trunc`, `readers2`, `live_stale` |
 | 8 | a zombie owner of a multi-step operation | `opZombie` | `op_attach`, `backup`, `op_cross`, `op_copy` |
@@ -1418,6 +1425,7 @@ are two configurations because one with both passed 2 million distinct states wi
 | whether operation pins must hold back log truncation | answered by `P0.3`: no (see above) |
 | a Keeper restore inside a GC round | answered by `P0.4`; safe without the runbook rule since `P1.16` (tombstones) and its follow-up (commit records) for every acknowledged commit (see above) |
 | a GC round that goes on in a restored Keeper with its old horizon | closed on 2026-12-27 by the pass over a table (see above); `restore_b_stale_horizon` and the four configurations named there pass |
+| a purge that goes on after a restore and `UNDROP` | closed on 2026-12-29 by `PURGE-CHECK`; `restore_b_purge_undrop` passes and its no-check and version-only mutants violate `InvR1R2` |
 | the data versions of merges that apply patch parts, the version check of `M-ASSIGN`, and planning at the tip after the listing | answered by `P2.9`: all of them are needed (see "Planning in steps") |
 | the `int32` `cversion` wrap | `P0.6`; the model does not read `cversion`, as the protocol does not (K-list of section 2) |
 | `TRY_REMOVE` behaviour | `P0.6` confirmed K8; `KeeperMulti.tla` implements it, and the mutant `mut_gc_delete_try_remove` shows why `M-GC-DELETE` must not use it |
