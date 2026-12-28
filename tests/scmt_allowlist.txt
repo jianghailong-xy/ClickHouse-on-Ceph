@@ -1054,7 +1054,7 @@
 05228_mutation_table_database_virtual_columns_replicated  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 05228_table_disk_drop_keeps_mutations_until_parts_removed  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05229_fetch_entry_for_local_part_missing_in_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05229_max_table_size_rows_multiple_parts  # [non-goal | atomic-insert] NOT an accepted limit: max_table_size_rows is checked only when the INSERT starts, so one INSERT can pass it (follow-up task)
+05229_max_table_size_rows_multiple_parts  # [non-goal | atomic-insert] an INSERT over max_table_size_rows is refused as a whole, because its parts are committed together (design sections 1 and 5.5); the test expects the parts before the limit to stay
 05229_replace_partition_covers_outdated_parts  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 05230_merge_entry_for_local_part_missing_in_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05231_ast_json_storage_argumentless_function_dialect  # [non-goal | deprecated-syntax] test checks the deprecated syntax of MergeTree itself, or what is refused only with it; SharedCatalogMergeTree has only the extended syntax

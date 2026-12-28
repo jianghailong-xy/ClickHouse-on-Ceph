@@ -47,6 +47,9 @@ What a user can see:
   commits are checked against the state of the table, and no lock spans the nodes.
 - **Disks on Azure Blob Storage** are refused: catalog and GC are built for S3 and RADOS (section 5.15).
 - **Identical inserts are deduplicated** by default, as with `ReplicatedMergeTree`, so that a retried insert adds nothing.
+- **An `INSERT` that would pass a `max_table_size_*` limit adds nothing** of the commit that is refused, where `MergeTree` keeps the
+  parts before the limit: the parts of a block are committed together (section 5.5). Follows from that section; added on 2026-12-28,
+  after the decision above.
 - **`ATTACH TABLE` without a live catalog** (also with the UUID of a dropped table), **`table_disk`,
   `plain_rewritable` and read-only disks** are refused: the catalog, not the files of a disk, defines the table.
 - **`FETCH PARTITION`, `FORGET PARTITION`, the conversion of the engine, `leader_election`, `SYSTEM SCHEDULE MERGE`**
@@ -763,6 +766,16 @@ but large `multi`s hurt Keeper latency, so the engine caps a commit at `max_part
 block with more parts (the defaults allow 100 user partitions × 16 buckets) is committed in several commits, each with
 its own blobset, split between user partitions where possible; a block is therefore atomic up to
 `max_parts_per_commit` parts. `max_partitions_per_insert_block` counts **user** partitions, before bucket splitting.
+
+**Size limits of a table** (`max_table_size_rows`, `max_table_size_bytes_*`). The rule is that of `MergeTree`: a part is refused if
+the table, with the parts before it, is over a limit already, so the last part of a table can cross it. As a commit is atomic, all its
+parts are refused then. The check is made before the first `multi` and is not a part of it: it counts the working set of the node and
+the parts that other inserts and updates of the node are committing. Inserts on different nodes at the same time can each pass it, so the
+limits are exact per node only. Duplicates add nothing: if there is no room for all parts, the hashes are read and the duplicates
+dropped before an insert is refused. Lightweight updates (a patch adds bytes but no rows, so a table over the row limit can be updated;
+`MergeTree` refuses that at the start of the update) and `RESTORE` use the same check, the `ATTACH` of detached parts too
+(without counting its own parts for others), and the result of a merge or a mutation is refused only if it is larger than its source
+parts and the table is over a limit.
 
 **Merge / mutation result.**
 
@@ -2009,6 +2022,15 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### Size limits of a table at every commit (follow-up of `P5.7`, 2026-12-28)
+
+- **Fixed:** `max_table_size_rows` and `max_table_size_bytes_*` were checked only when an `INSERT` started, so one `INSERT` of several
+  partitions, blocks or threads could pass them by any amount. Now every commit that adds parts is checked (section 5.5), also
+  lightweight updates, merges and mutations, the `ATTACH` of detached parts, and `RESTORE`, which had no check at all.
+- **Remaining difference** (section 1): `05229_max_table_size_rows_multiple_parts` expects the 5 rows of the first part, and the table has none.
+- **No Keeper operation changed.** The check comes before the first `multi`, so no commit check, fence or rule (R1) is involved.
+- Tests: `06390_scmt_max_table_size`, `06391_scmt_max_table_size_concurrent_inserts`.
+
 ### Objects that stay after the fault tests (follow-up of `P1.16`, 2026-12-28)
 
 - **What stays after the fault tests of `test_shared_catalog`**, with the whole bucket listed after every test, once all tables and
@@ -2083,7 +2105,7 @@ Status and evidence of each: plan section 7, "Decision record".
   - *Scheduled* (146): asynchronous inserts (`P1.10`, 33), parallel replicas and distributed inserts (`P4`, 86), `MOVE PARTITION TO TABLE` (27, a
     follow-up of this item).
   - *Non-goals named before the decision* (156): storage policies with several volumes, local disks and `FREEZE` (101), transactions (55).
-  - *Differences a user can see* (411; accepted by the owner on 2026-12-27, named in section 1):
+  - *Differences a user can see* (412; 411 accepted by the owner on 2026-12-27; all named in section 1):
     - `STREAM` queries are refused (61);
     - `Ordinary` and `Memory` databases are refused: the table needs a UUID (52);
     - `UNIQUE KEY` is refused (40);
@@ -2102,14 +2124,13 @@ Status and evidence of each: plan section 7, "Decision record".
     - `CREATE TABLE ... AS SELECT` in a `Replicated` database, and `MODIFY ORDER BY` that removes a column of an engine that collapses rows (3);
     - `DROP TABLE` cancels the running reads; `DROP DATABASE ... SYNC` does not wait for the deletion of the data; a table that is not loaded is
       loaded to move it between databases (5);
-    - `system.parts` shows fewer inactive and empty parts, and the limits on inactive parts do not fire (16).
+    - `system.parts` shows fewer inactive and empty parts, and the limits on inactive parts do not fire (16);
+    - an `INSERT` refused by `max_table_size_*` adds nothing, where `MergeTree` keeps the parts before the limit (1, added on 2026-12-28).
   - *Part names* (266; accepted, section 1): `all_1_1_0` has other numbers here, because block numbers come from the log. The names are visible in the system tables,
     `_part` and the names of mutations; the data is the same.
   - *The test itself* (510; accepted, section 1): it checks something that only the other engine has, and queries give the same data: the replication queue, the replicas
     and the Keeper nodes of `ReplicatedMergeTree` (267), the files of a part on a local disk (55), the read pipeline and the counters of a local disk
     (tag `no-object-storage`) (54), the name of the engine in the output (39), failpoints in the code of the other engines (39), and others (56).
-  - *Not accepted, a defect* (1): `max_table_size_rows` and the byte limits are checked only when an `INSERT` starts, so one
-    `INSERT` can pass them (`05229_max_table_size_rows_multiple_parts`); it has a follow-up task.
 - **The owner accepted these groups** as permanent limits on 2026-12-27, and section 1 names them. A follow-up corrected
   four reasons whose entries it checked on a server: `01709` (no inactive parts stay), `03254` (part names), `05840` (the
   UUID of a dropped table is refused), and `05979` (the writer's primary index is not kept; `P4.5` is done).
