@@ -1554,11 +1554,11 @@ transactions):
   thousand requests per second, 4% of what one server answers (0.65 million). Before the follow-up of `P1.25` it was 2.6 per second and
   table, 1.3 million together. In the 120 s of the `engine` scenario, which contain a complete GC pass of each new table (about 12 requests):
   0.14 per second and table with 100 tables, 0.06 with 500; before, 3.2 and 2.8 on the same machine.
-- **Measured GC limit.** With the default 16 workers and batches of 100, two capped continuation rounds collected 12,000 parts in
-  26,367 ms, a sustained **455.1 parts/s**, or about **414 one-part inserts/s** at 1.1 removed parts per insert. That is above the original
-  155 inserts/s threshold but below the current table's roughly 720 inserts/s with 32 clients and the 1,000 parts/s target. A profile of the
-  same collection pipeline identifies leader waits for the pool, tombstone finalization and `fsync`, exclusive local removal locks, and
-  metadata reads as the remaining costs. This capacity gap is open. Raw measurements, environment and profile:
+- **Measured GC limit.** With the default 16 workers and batches of 100, three low-load repetitions on local NVMe sustained
+  **340.9–366.5 parts/s**. Object deletion took 29.0–31.3 s of each 32.7–35.3 s continuation measurement. Moving only the object store
+  to tmpfs raised the same real collector to **835.4 parts/s**, above the roughly 790 removed parts/s produced by the current 720 one-part
+  inserts/s, but still below the 1,000 parts/s target. The remaining gap is therefore specific to local object deletion; RADOS throughput
+  is unmeasured and has a [dedicated follow-up](orbit-task:35MCOso225OFnN7oNSN4P) after `P3.1` and `P3.2`. Phase timings and raw rows:
   `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit".
 
 Commit rate = insert blocks + merges + mutations + drops; the protocol specification (section 12.3) counts the
@@ -2145,12 +2145,15 @@ Status and evidence of each: plan section 7, "Decision record".
   progress, a `sync` on every worker session, bounded live sessions over many rounds, ordinary and purge round bounds,
   isolation of invalid part records and permanent journal failures, fair rotation, stopping other workers after a latch, a restore between
   concurrent batches, and the request count per collected part. Negative controls deliberately break each property and make its assertion fail.
-- **Measured limit and open gap:** with the default 16 workers and batches of 100, the two continuation rounds after the first cap
-  collected 12,000 parts in 26,367 ms, a sustained 455.1 parts/s, or about 414 one-part inserts/s at 1.1 removed parts per insert. The
-  original threshold was 155 inserts/s, but one table now reaches about 720 with 32 clients. GC therefore does not keep up with the current
-  insert path. The profile identifies tombstone finalization and `fsync`, exclusive local removal locks and metadata work as the remaining
-  costs. Raw measurements and the full result are in `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit";
-  `design/keeper-capacity/sizing.md` records the same gap.
+- **Measured limit and storage attribution (updated 2026-12-28):** three low-load repetitions on the dedicated machine sustained
+  **340.9, 365.5 and 366.5 parts/s** on local NVMe. Object deletion took 31,308, 29,008 and 29,110 ms of the respective 35,205,
+  32,829 and 32,739 ms continuation measurements; the other phases were small. Moving only the object store to tmpfs collected the same
+  12,000 continuation parts in 14,365 ms, **835.4 parts/s**, above the roughly 790 removals/s of the current insert path. The default
+  configuration still misses the 1,000 parts/s target. The comparison isolates the gap to local object deletion; it does not measure RADOS,
+  whose [throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`. Phase timings and raw rows are in
+  `design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit"; `design/keeper-capacity/sizing.md` records the result.
+- **No commit check, fence, `refs` container rule or GC horizon rule was weakened for these fixes.** Batched candidate reads retain both
+  removal-position identity checks, and an immediate retry now requires both a capped pass and actual progress.
 
 ### Changes in the tailing of the catalog log (follow-up of `P1.27`, 2026-12-26)
 

@@ -17,7 +17,7 @@ generator: `utils/keeper-bench/scmt/` (`sizing.py`, `scmt_keeper_bench.cpp`). It
 | Reader updates at 10,000 tables × 50 nodes, every 60 s | 1,667 operations/s, 1.8–2.4% of the capacity: the 10% rule passes. Every 30 s would pass too (3.6–4.9%) |
 | Idle tables | about 0.05 requests/s per table and node, about 25,000/s at 10,000 tables × 50 nodes. One server answered 655,000/s at most. It was 2.6 per table, 1.3 million/s, when this report was written (fixed on 2026-12-26) |
 | Garbage collection by one thread | about **170 removed parts/s**, enough for about 155 one-part inserts/s |
-| Real GC after the follow-up, 16 workers | **455.1 removed parts/s** over two capped continuation rounds, about 414 one-part inserts/s; below the current table rate, see below |
+| Real GC after the follow-up, 16 workers | **340.9–366.5 removed parts/s** on local NVMe; **835.4 parts/s** with only the object store on tmpfs, above the current roughly 790 removals/s but below the 1,000 parts/s target |
 
 **Does the 10,000-table, 50-node deployment fit one Keeper cluster?** Yes: its memory, its writes, and since 2026-12-26 also the reads of its
 idle tables, by extrapolation from one server with 500 tables.
@@ -182,19 +182,25 @@ One thread, as the engine had before the follow-up (`collector` scenario): the K
 (about 220 removed parts/s) it reached 171 parts/s and fell behind. The real GC also deletes the objects and writes tombstones, so its limit is lower.
 With 128 collectors the same Keeper collected over 3,000 parts/s, so Keeper is not the limit. A follow-up task covers it.
 
-The final follow-up measured the real collector on the `P1.27` harness on `workstation` at commit `3c20ff142f1b`, with the default 16
-workers, batches of 100, one blobset per part, local object storage and embedded Keeper, and no profiler. At 500, 1,000 and 2,000 parts the
-medians of three repetitions were **416.0, 490.7 and 573.6 parts/s** respectively; `loadavg_1m` was 8.55–25.23. The ranges were
-413.6–416.3, 73.2–549.8 and 293.6–623.1. Every repetition collected every part, blobset and nine objects, including the journal, commit
-record, tombstone work, and per-table `PASS-CHECK`s in the fenced writes.
+The final follow-up measured the real collector on the `P1.27` harness on the dedicated `ch-ceph-bench` machine at commit
+`a0295f737037`, including project tip `abfe04810aef`. It used the default 16 workers, batches of 100, one blobset per part, local object
+storage and embedded Keeper, and no profiler. Sixteen clients prepared 22,000 parts per run; collection started after `loadavg_1m` fell below
+4. Every run removed every part, blobset and nine objects per part, including journals, commit records and tombstones, with zero errors.
+The measured path retained the per-table `PASS-CHECK`s in the fenced writes.
 
-A separate background run collected rounds of 10,000, 10,000 and 2,000 parts. The two continuation rounds after the first cap collected
-12,000 parts in 26,367 ms, a sustained **455.1 parts/s**, about **414 one-part inserts/s** at 1.1 removed parts per insert. This is above
-the original 155 inserts/s threshold, but it is below the current table's roughly 720 inserts/s with 32 clients and the 1,000 parts/s target.
-**The capacity gap remains open.** A global profile of the same collection pipeline shows leader waits for the pool, tombstone finalization
-and `fsync`, the exclusive local removal lock, and metadata reads as the main remaining costs; profiling every worker itself slowed
-collection, so the timing above used a separate unprofiled run. Raw rows, environment, sustained timestamps and profile:
-`design/scmt-hot-paths/README.md`, section "Concurrent GC and its measured limit".
+Three low-load repetitions on local NVMe collected the 12,000 parts of two continuation rounds in **35,205, 32,829 and 32,739 ms**:
+**340.9, 365.5 and 366.5 parts/s**. Object deletion took **31,308, 29,008 and 29,110 ms**, respectively; selection took 39, 40 and 35 ms,
+collection 301, 271 and 277 ms, and node removal 112, 106 and 100 ms. This misses the 1,000 parts/s target and the current insert path's
+roughly 790 removals/s.
+
+Moving only the object store to tmpfs, with the same collector and Keeper, collected 12,000 continuation parts in **14,365 ms**: **835.4
+parts/s**, about **759.5 one-part inserts/s** at 1.1 removed parts per insert. Object deletion fell to 10,711 ms, while selection, collection
+and node removal took 41, 277 and 108 ms. This exceeds the current roughly 790 removals/s and isolates the remaining gap to local object
+deletion. It does not show that the default configuration reaches 1,000 parts/s, and it does not measure RADOS. The [RADOS throughput
+follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
+
+Complete phase totals, per-round timestamps, raw rows and environments: `design/scmt-hot-paths/README.md`, section "Concurrent GC and its
+measured limit", and its `2026-12-28-gc-phase-*` result directories.
 
 An insert costs about 32 write operations over its life: 12 for the insert itself, 14 for the collection of the parts, the rest for merges, truncation and
 deduplication cleanup.
