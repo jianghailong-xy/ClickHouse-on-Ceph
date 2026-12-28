@@ -931,6 +931,9 @@ collector thread or changing a rule.
      is counted (`orphan_objects_unattributed` in `system.scmt_gc`) and never deleted. Tombstones expire after
      `tombstone_lifetime` (default 7 days); a zombie that writes even later sets the latch, although nothing is lost, or, if it
      only used keys that it had recorded before GC deleted the journal, leaves objects that are counted as unattributed.
+   - **Probes need no proof.** `probes/<uuid>` is the object with which the S3 meta store checks the storage (section 5.15). It
+     holds no data, belongs to no blobset and lives for milliseconds, so one that is still there after `orphan_grace` was left
+     by a process that was killed. It is recorded, counted for the latch and deleted after `orphan_grace` as every candidate is.
    - **Linearizable checks.** The scanner calls `sync` on its Keeper session after listing each batch and before
      the existence checks, so a blobset created just before the blob was listed is visible.
    - **Two-phase deletion.** Candidates are recorded (`orphans/<root>/<scan_id>` in the meta store), re-checked
@@ -1464,7 +1467,8 @@ table's disk: the RADOS layout for `rados` (`P1R.14`), otherwise the plain one, 
 
 Keys live under `<root>/meta/` in the same bucket for S3 and `local_blob_storage`, and in the meta pool (tenant
 namespace) for RADOS. Whether the MinIO version used in CI honours `If-None-Match` on `PutObject` is verified in P1;
-the S3 meta store refuses to start if a probe write shows it is ignored.
+the S3 meta store refuses to start if a probe write shows it is ignored. The probe is the object `probes/<uuid>`, which is removed at
+once; what a killed process leaves of it is deleted by the orphan scan (section 5.6).
 
 **RADOS layout** (`P1R.14`). A key is the name of one RADOS object, without a prefix; the bytes are its payload, the entries of a map its
 omap. Creation is one atomic operation (exclusive create, payload, omap, xattr `ch.id`). Three points differ from the plain layout:
@@ -2004,6 +2008,22 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Objects that stay after a `kill -9` (follow-up of `P1.16`, 2026-12-28)
+
+- **What stays after the fault tests of `test_shared_catalog`.** With the whole bucket listed after every test, once all tables and
+  blobsets were purged, GC had deleted every blob, manifest, journal, commit record and snapshot. The only object found, in one of
+  the repetitions, was a probe of the S3 meta store (`probes/<uuid>`): the server was killed between the write and the removal.
+- **The defect.** No blobset, journal or tombstone leads to a probe, and the orphan scan did not list `probes`, so it stayed forever. The
+  scan now lists it, and treats every probe as a candidate (section 5.6, step 4; protocol section 8.9): recorded, checked with
+  `GC-FENCE`, and deleted after the unchanged `orphan_grace`. The rules for all other objects are the same. On RADOS there are no probes, and
+  the scan does not list them. A GC leader without this change refuses a recorded list of candidates that names a probe.
+- **By design:** `test_zombie_node_after_last_table_drop` deletes a whole catalog root in Keeper, so the objects of its blobsets have neither
+  a node nor a tombstone, and the scan never deletes them.
+- **A new GC leader** scans only the disks that it met through a table or a blobset. Orphans on a disk that no table uses wait until one does.
+- **Verification:** `06389_scmt_orphan_probe`; `test_shared_catalog::test_orphan_scan`, which finds nothing left of the tests before it, makes a late
+  writer and a killed probe, and shows that the scan finds exactly their objects and that the storage is empty afterwards. Both fail without the listing.
+- **No commit check, fence, the `refs` rule (R1), the GC horizon protocol or the grace period was weakened.**
 
 ### Nodes that keep running across a Keeper restore (follow-up of `P1.16`, 2026-12-27)
 

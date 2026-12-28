@@ -1289,6 +1289,8 @@ recorded that it ended the blobset:
 
 Every entry of a journal names the catalog root of its writer, so that several roots can share an object storage. Snapshot
 objects are treated the same way with the node `T` and the tombstone of the table, but a table without either is only counted.
+An object `probes/<uuid>` of the S3 meta store (design §5.15) has no node and holds no data: it is always a candidate, and operation 2
+below has nothing to check for it. The RADOS meta store writes none, so the scan does not list them there.
 
 Candidates are recorded in the meta store (`orphans/<root>/<scan_id>`). More of them than `orphan_max_fraction` of the
 objects (once they are more than `orphan_fraction_min_count`: in a small storage one zombie exceeds any fraction) or than `orphan_max_count` trip `M-GC-LATCH` (design §5.6). After `orphan_grace`, per batch of candidates:
