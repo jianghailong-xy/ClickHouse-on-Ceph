@@ -110,7 +110,9 @@ SeqChild(n, k) == IF n[1] = "lead" THEN <<"cand", n[2], k>> ELSE <<"asg", n[2], 
 (*        "cseqc" (create-seq of a child of n numbered by n's counter:     *)
 (*        a leader candidate or a merge assignment) |                      *)
 (*        "chkown" (a mutant's check, not a Keeper operation: some         *)
-(*        candidate of role n[1] belongs to process n[2])                  *)
+(*        candidate of role n[1] belongs to process n[2]);                 *)
+(*        "chkid" (CheckStat of a node's modification identity, abstracted *)
+(*        by its version and data in the bounded lifecycle histories)      *)
 (*   n    node identifier                                                  *)
 (*   v    expected version (-1: any)                                       *)
 (*   d    data of a create or a set; the log entry of a "cseq"             *)
@@ -147,6 +149,10 @@ Step(op, zk, lg) ==
          [] op.o = "check" ->
               IF n \notin DOMAIN zk THEN no("ZNONODE")
               ELSE IF ~VerOK(zk, n, op.v) THEN no("ZBADVERSION")
+              ELSE ok(zk, lg)
+         [] op.o = "chkid" ->
+              IF n \notin DOMAIN zk THEN no("ZNONODE")
+              ELSE IF ~VerOK(zk, n, op.v) \/ zk[n].d # op.d THEN no("ZBADVERSION")
               ELSE ok(zk, lg)
          [] op.o = "chkabs" ->
               IF n \in DOMAIN zk THEN no("ZNODEEXISTS") ELSE ok(zk, lg)

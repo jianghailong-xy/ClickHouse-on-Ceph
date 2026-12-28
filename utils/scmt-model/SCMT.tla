@@ -1220,6 +1220,7 @@ CanStart(c) ==
     /\ W[c].t \in {"boot", "create"} \/ Live(TB(c))
     /\ "node" \in On => nd.ph = "run"
     /\ "after" \in DOMAIN W[c] => cl[W[c].after].ph = "done"
+    /\ ((W[c].t = "tundrop" /\ "undropAfterRestore" \in On) => ks.ph = "restored")
 
 Start(c) ==
     /\ CanStart(c)
@@ -1500,6 +1501,8 @@ RecConfirm(c) ==
 (*   wg, rd, nr  part 3 ("rounds"): w_gen of the current round, whether a  *)
 (*          round runs, rounds started                                     *)
 (*   pg     pg[t]: part 3, the version of T/dropped read by M-TABLE-PURGE  *)
+(*   pm     pm[t]: the purge decision of this round: PM0 before step 1,    *)
+(*          then the version and data identifying the T/dropped write      *)
 (*   pl     pl[t]: part 3, step 3 of M-TABLE-PURGE: <<>> before GC listed  *)
 (*          the operations of the table, then <<the operations listed>>    *)
 (* A write whose reads after sync are exact, because only GC changes what  *)
@@ -1517,6 +1520,7 @@ GCOn == "gc" \in On
 Elect == "elect" \in On      \* part 3: GC leader elections (GC-FENCE with the candidate)
 Rounds == "rounds" \in On    \* part 3: GC rounds with M-GC-GENERATION and the regression checks
 NoPass == -1
+PM0 == [v |-> -1, d |-> ""]
 HZ0 == [ph |-> "idle", H |-> 0, u |-> 0, M |-> 0]
 TR0 == [ph |-> "idle", w |-> 0, S |-> 0, T |-> 0]
 \* With "gcMem": what GC's own applier of a table holds, across its rounds: the
@@ -1533,6 +1537,7 @@ GC0 == [pos |-> [t \in Tables |-> 0], H |-> [t \in Tables |-> 0], x |-> [t \in T
         hz |-> [t \in Tables |-> HZ0],
         tr |-> [t \in Tables |-> TR0], col |-> {}, orph |-> OR0(0), viol |-> {}, fl |-> {},
         wg |-> 0, rd |-> "idle", nr |-> 0, pg |-> [t \in Tables |-> -1], pl |-> [t \in Tables |-> <<>>],
+        pm |-> [t \in Tables |-> PM0],
         bp |-> [t \in Tables |-> 0], ck |-> {}, np |-> 0,
         ap |-> [t \in Tables |-> AP0], vf |-> [t \in Tables |-> FALSE]]
 GCRun(g) == GCOn /\ gc[g].viol = {} /\ (Elect => sc[g].ld) /\ (Rounds => gc[g].rd = "round")
@@ -1564,11 +1569,26 @@ GCFence(g) ==
 \* failed GC-FENCE, and the round ends.
 PassCheck(g, t) == << Op("check", <<"rdrs", t>>, gc[g].x[t], "", "gcfence") >>
 PassMove(g, t) == << OpKeep("set", <<"rdrs", t>>, gc[g].x[t], "gcfence") >>
+
+\* What this round decided about a table purge, retained across KRestore.
+\* PURGE-CHECK is CheckStat T/dropped {version, mzxid, mtime} in the
+\* implementation. The model abstracts the modification identity by the
+\* version and data: every lifecycle transition changes the data. In
+\* particular UNDROP after a restore can restore the version but not the
+\* identity. Mutants omit the check or retain only its version.
+PurgeActive(g, t) == gc[g].pm[t].v # -1
+PurgeCheck(g, t) ==
+    IF "PURGE_NO_DROP_CHECK" \in Bugs THEN <<>>
+    ELSE IF "PURGE_CHECKS_VERSION_ONLY" \in Bugs
+         THEN << Op("check", <<"dropped", t>>, gc[g].pm[t].v, "", "gcfence") >>
+         ELSE << Op("chkid", <<"dropped", t>>, gc[g].pm[t].v, gc[g].pm[t].d, "gcfence") >>
+PurgeCheckIf(g, t) == IF PurgeActive(g, t) THEN PurgeCheck(g, t) ELSE <<>>
 FenceFail(res) == ~res.ok /\ res.lb = "gcfence"
 \* A failed GC-FENCE ends the round: the process lost its leadership, a newer
 \* round bumped the generation, the latch is set, or Keeper was restored.
 Fenced(g) == [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.x = [t \in Tables |-> NoPass], !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
-                                         !.np = 0, !.vf = [t \in Tables |-> FALSE],
+                                         !.np = 0, !.vf = [t \in Tables |-> FALSE], !.pg = [t \in Tables |-> -1],
+                                         !.pl = [t \in Tables |-> <<>>], !.pm = [t \in Tables |-> PM0],
                                          !.orph = OR0(@.n), !.ck = {}, !.fl = @ \cup {"fenced"}]]
 \* A successful fenced write records the leader term it ran in (InvLeaderTerms).
 TermGC(g) == IF Elect THEN [Term(hv, "gc", sc[g].k) EXCEPT !.gcw = @ \cup {g}] ELSE hv
@@ -1692,7 +1712,7 @@ Collectable(g, t, u) ==
           \* that a restore to a point before the removal is before the last bump of
           \* the generation and the regression check finds it.
           /\ RecOn /\ "COLLECT_SAME_ROUND" \notin Bugs => r <= gc[g].bp[t]
-PurgeParts(t) == IF Purging(t) /\ ~HasLog(t) THEN DOMAIN st[t].act \cup DOMAIN st[t].det \cup DOMAIN st[t].rem ELSE {}
+PurgeParts(g, t) == IF PurgeActive(g, t) /\ ~HasLog(t) THEN DOMAIN st[t].act \cup DOMAIN st[t].det \cup DOMAIN st[t].rem ELSE {}
 \* Step 4 of M-TABLE-PURGE follows step 3: GC listed the operations of the
 \* table (PurgeOpsList) and each of them is abandoned or gone.
 PurgeOpsDone(g, t) ==
@@ -1702,22 +1722,24 @@ RecBssT(t, u) == IF u \in DOMAIN st[t].act THEN st[t].act[u].bss
                  ELSE IF u \in DOMAIN st[t].det THEN st[t].det[u].bss
                  ELSE IF u \in DOMAIN st[t].rem THEN st[t].rem[u].bss ELSE {}
 
-\* M-GC-COLLECT-PART: GC-FENCE, PASS-CHECK (not in M-TABLE-PURGE, which has no
-\* horizon condition), remove the record v0 if it still exists (a part covered
-\* by a range drop; in M-TABLE-PURGE v0 or v1), remove the references that
-\* exist.  Mutant COLLECT_NO_PASS_CHECK: a round that goes on in a restored
-\* Keeper collects by the horizon that it remembers.  Mutant
+\* M-GC-COLLECT-PART: GC-FENCE, PASS-CHECK, or PURGE-CHECK in M-TABLE-PURGE,
+\* which has no horizon condition. Remove the record v0 if it still exists (a
+\* part covered by a range drop; in M-TABLE-PURGE v0 or v1), remove the
+\* references that exist. Mutant COLLECT_NO_PASS_CHECK: a round that goes on
+\* in a restored Keeper collects by the horizon that it remembers. Mutant
 \* COLLECT_CHECKS_HORIZON: the version of gc_horizon instead, which
 \* registrations move too.
 GCCollect(g, t, u) ==
-    /\ GCRun(g) /\ (Collectable(g, t, u) \/ (u \in PurgeParts(t) /\ u \notin gc[g].col /\ PurgeOpsDone(g, t)))
+    /\ GCRun(g) /\ (Collectable(g, t, u) \/ (u \in PurgeParts(g, t) /\ u \notin gc[g].col /\ PurgeOpsDone(g, t)))
     /\ LET rec  == <<"part", u>>
            refs == {b \in RecBssT(t, u) : <<"ref", b, u>> \in DOMAIN zk}
+           purging == u \in PurgeParts(g, t)
            ops  == GCFence(g)
-                   \o (IF u \in PurgeParts(t) \/ "COLLECT_NO_PASS_CHECK" \in Bugs THEN <<>>
+                   \o (IF purging THEN PurgeCheck(g, t)
+                       ELSE IF "COLLECT_NO_PASS_CHECK" \in Bugs THEN <<>>
                        ELSE IF "COLLECT_CHECKS_HORIZON" \in Bugs THEN << Op("check", <<"gch", t>>, gc[g].hu[t], "", "gcfence") >>
                        ELSE PassCheck(g, t))
-                   \o (IF rec \in DOMAIN zk THEN << Op("remove", rec, IF Purging(t) THEN zk[rec].v ELSE 0, "", "record") >>
+                   \o (IF rec \in DOMAIN zk THEN << Op("remove", rec, IF purging THEN zk[rec].v ELSE 0, "", "record") >>
                        ELSE <<>>)
                    \o MapCat(SeqOf(refs), LAMBDA b : << Op("remove", <<"ref", b, u>>, -1, "", "ref") >>)
            res  == Multi(ops, zk, log[t])
@@ -2101,7 +2123,8 @@ GCRoundStart(g) ==
 GCRoundEnd(g) ==
     /\ Rounds /\ gc[g].rd = "round"
     /\ gc' = [gc EXCEPT ![g] = [@ EXCEPT !.rd = "idle", !.x = [t \in Tables |-> NoPass], !.hz = [t \in Tables |-> HZ0], !.tr = [t \in Tables |-> TR0],
-                                         !.np = 0, !.vf = [t \in Tables |-> FALSE],
+                                         !.np = 0, !.vf = [t \in Tables |-> FALSE], !.pg = [t \in Tables |-> -1],
+                                         !.pl = [t \in Tables |-> <<>>], !.pm = [t \in Tables |-> PM0],
                                          !.orph = OR0(@.n), !.ck = {}]]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
@@ -2151,30 +2174,38 @@ GCDedupCleanup(g, n) ==
 \* DROP) in between; read again.  hv.lbad records a purge of a table that
 \* a later UNDROP entry had made live (InvLifecycle).
 PurgeRead(g, t) ==
-    /\ GCRun(g) /\ "purge" \in On /\ DropSt(t) = "dropped" /\ gc[g].pg[t] = -1
+    /\ GCRun(g) /\ "purge" \in On /\ DropSt(t) = "dropped" /\ gc[g].pg[t] = -1 /\ ~PurgeActive(g, t)
     /\ gc' = [gc EXCEPT ![g].pg[t] = zk[<<"dropped", t>>].v]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 PurgePoint(g, t) ==
-    /\ GCRun(g) /\ gc[g].pg[t] # -1 /\ <<"dropped", t>> \in DOMAIN zk
+    /\ GCRun(g) /\ gc[g].pg[t] # -1 /\ ~PurgeActive(g, t) /\ <<"dropped", t>> \in DOMAIN zk
     /\ LET n   == <<"dropped", t>>
            x   == IF "PURGE_ANY_VERSION" \in Bugs THEN -1 ELSE gc[g].pg[t]
            res == Multi(GCFence(g) \o << Op("set", n, x, [st |-> "purging", e |-> zk[n].d.e], "purge") >>, zk, log[t])
            ud  == {c \in Clients : W[c].t = "tundrop" /\ TB(c) = t /\ cl[c].out = "applied" /\ W[c].e > zk[n].d.e}
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv>>
           ELSE /\ zk' = res.zk
-               /\ gc' = [gc EXCEPT ![g].pg[t] = -1]
+               /\ gc' = [gc EXCEPT ![g].pg[t] = -1,
+                                   ![g].pm[t] = IF res.ok THEN [v |-> res.zk[n].v, d |-> res.zk[n].d] ELSE @]
                /\ hv' = IF ~res.ok THEN hv
                         ELSE [TermGC(g) EXCEPT !.lbad = @ \cup (IF ud = {} /\ zk[n].d.st = "dropped" THEN {} ELSE {t})]
     /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
+\* A new round resumes a purge that an earlier round started.
+PurgeResume(g, t) ==
+    /\ GCRun(g) /\ "purge" \in On /\ DropSt(t) = "purging" /\ ~PurgeActive(g, t)
+    /\ gc' = [gc EXCEPT ![g].pm[t] = [v |-> zk[<<"dropped", t>>].v, d |-> zk[<<"dropped", t>>].d]]
+    /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
 \* Step 2: GC applies the log to its tip, publishes a snapshot at the tip,
-\* removes the entries and T/log, with GC-FENCE (one step: a commit after
+\* removes the entries and T/log, with GC-FENCE and PURGE-CHECK (one step: a commit after
 \* the read would make the removal fail with ZNOTEMPTY, and GC repeat it).
 \* Once T/log is gone every commit fails (ZNONODE on its GROUP).
 PurgeLog(g, t) ==
-    /\ GCRun(g) /\ Purging(t) /\ HasLog(t)
+    /\ GCRun(g) /\ PurgeActive(g, t) /\ HasLog(t)
     /\ LET sn  == zk[<<"snap", t>>]
-           res == Multi(GCFence(g) \o << Op("set", <<"snap", t>>, sn.v, [S |-> Tip(t), T |-> sn.d.T], "snapshot"),
+           res == Multi(GCFence(g) \o PurgeCheck(g, t)
+                                   \o << Op("set", <<"snap", t>>, sn.v, [S |-> Tip(t), T |-> sn.d.T], "snapshot"),
                                          Op("remove", <<"logn", t>>, -1, "", "log") >>, zk, log[t])
        IN IF FenceFail(res) THEN /\ gc' = Fenced(g) /\ UNCHANGED <<zk, hv, ldel, ms>>
           ELSE /\ res.ok
@@ -2189,38 +2220,39 @@ PurgeLog(g, t) ==
 \* made later misses nothing, because every M-OP-PIN checks T_s/log);
 \* GCOpAbandon and GCOpCleanup above abandon and clean them up.
 PurgeOpsList(g, t) ==
-    /\ GCRun(g) /\ Purging(t) /\ ~HasLog(t) /\ gc[g].pl[t] = <<>>
+    /\ GCRun(g) /\ PurgeActive(g, t) /\ ~HasLog(t) /\ gc[g].pl[t] = <<>>
     /\ gc' = [gc EXCEPT ![g].pl[t] = << {o \in Ops : OpRec(o) \in DOMAIN zk /\ SrcT(o) = t} >>]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* Steps 3-6: once no part record and no operation record of the table is
 \* left (steps 3-5 are GCOpAbandon, GCOpCleanup, GCCollect, GCDelete above),
 \* remove the rest of the subtree (the queue, deduplication nodes, fences,
-\* T/dropped, ...) and finally T, with GC-FENCE (one step; a lagging node's
+\* T/dropped, ...) and finally T, with GC-FENCE and PURGE-CHECK (one step; a lagging node's
 \* write in between fails on a removed node).
 TableNode(n, t) == n[1] \in {"meta", "lay", "mf", "tf", "logn", "fen", "pfen", "dq", "dh", "gch", "rdrs", "snap", "aq", "asg",
                              "bmap", "dropped", "attachments", "attachment", "T"} /\ n[2] = t
 PurgeRest(g, t) ==
-    /\ GCRun(g) /\ Purging(t) /\ ~HasLog(t)
-    /\ ~\E u \in PurgeParts(t) : <<"part", u>> \in DOMAIN zk
+    /\ GCRun(g) /\ PurgeActive(g, t) /\ ~HasLog(t)
+    /\ ~\E u \in PurgeParts(g, t) : <<"part", u>> \in DOMAIN zk
     /\ ~\E o \in Ops : \/ <<"op", o>> \in DOMAIN zk /\ SrcT(o) = t
                        \/ <<"rop", o>> \in DOMAIN zk /\ SrcT(o) = t
                        \/ <<"cop", o>> \in DOMAIN zk /\ TgtT(o) = t
-    /\ Multi(GCFence(g), zk, LR).ok
+    /\ Multi(GCFence(g) \o PurgeCheck(g, t), zk, LR).ok
     /\ zk' = [n \in {m \in DOMAIN zk : ~TableNode(m, t) /\ ~(m[1] = "cand" /\ m[2] = SR(t))
                                        /\ m # <<"lead", SR(t)>>} |-> zk[n]]
+    /\ gc' = [gc EXCEPT ![g].pm[t] = PM0, ![g].pl[t] = <<>>]
     /\ hv' = [TermGC(g) EXCEPT !.purged = @ \cup {t}]
-    /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
+    /\ UNCHANGED <<log, st, net, cl, lost, rd, op, objs, del, ldel, dead, sc, ms, ks, nd>>
 
 GCNext(g) ==
     \/ GCOrphanList(g) \/ GCOrphanCheck(g) \/ GCRoundStart(g) \/ GCRoundEnd(g) \/ GCNodeRemove(g)
     \/ \E t \in Tables :
           \/ GCPassStart(g, t) \/ GCHzPass(g, t) \/ GCHzList(g, t) \/ GCHzWrite(g, t) \/ GCSnapshot(g, t)
           \/ GCTruncPass(g, t) \/ GCTruncList(g, t) \/ GCTruncWrite(g, t)
-          \/ GCLogDelete(g, t) \/ PurgeRead(g, t) \/ PurgePoint(g, t) \/ PurgeLog(g, t) \/ PurgeOpsList(g, t)
+          \/ GCLogDelete(g, t) \/ PurgeRead(g, t) \/ PurgePoint(g, t) \/ PurgeResume(g, t) \/ PurgeLog(g, t) \/ PurgeOpsList(g, t)
           \/ PurgeRest(g, t)
           \/ GCApply(g, t)
-          \/ \E u \in DOMAIN Removed(g, t) \cup PurgeParts(t) : GCCollect(g, t, u)
+          \/ \E u \in DOMAIN Removed(g, t) \cup PurgeParts(g, t) : GCCollect(g, t, u)
     \/ \E b \in NodeBs : GCDelete(g, b) \/ GCDestroy(g, b) \/ GCAbandon(g, b) \/ GCRecordCheck(g, b)
     \/ \E b \in gc[g].orph.C : GCOrphanDelete(g, b)
     \/ \E o \in Ops : \/ GCOpAbandon(g, o, "op") \/ GCOpAbandon(g, o, "rop") \/ GCOpAbandon(g, o, "cop")
@@ -3428,11 +3460,13 @@ Carriers ==
     \cup UNION {{<<r, cl[c].bs>> : r \in InsRows(c)} : c \in {x \in Clients : W[x].t = "insert" /\ InLog(x)}}
 KBackup ==
     /\ "kbackup" \in On /\ ks.ph = "none"
+    /\ "purgeMid" \in On => \E g \in GCs, t \in Tables : gc[g].pg[t] # -1 /\ DropSt(t) = "dropped"
     /\ ks' = [ks EXCEPT !.ph = "taken", !.zk = zk, !.log = log, !.st = st, !.ldel = ldel, !.gen = zk[<<"gen">>].d.g,
                         !.bir = \E g \in GCs : gc[g].rd = "round"]
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, op, objs, del, ldel, dead, sc, ms, hv, nd>>
 KRestore ==
     /\ ks.ph = "taken"
+    /\ "purgeMid" \in On => \E g \in GCs, t \in Tables : PurgeActive(g, t)
     /\ "kA" \in On => zk[<<"gen">>].d.g > ks.gen
     /\ "kB" \in On => zk[<<"gen">>].d.g = ks.gen
     /\ "kIdle" \in On \/ "kQuiet" \in On => \A g \in GCs : gc[g].rd = "idle"
@@ -3723,11 +3757,12 @@ InvDedup ==
 \* whose record still exists, as M-GC-COLLECT-PART removes the record and
 \* its references in one multi.
 RecBss(u) == UNION {RecBssT(t, u) : t \in Tables}
+PurgeException(t) == Purging(t) \/ \E g \in GCs : PurgeActive(g, t) /\ DropSt(t) # "live"
 InvR1R2 ==
     /\ \A n \in DOMAIN zk : n[1] = "bs" =>
           ((<<"refs", n[2]>> \in DOMAIN zk) <=> zk[n].d.st \in {"writing", "committed"})
     /\ \A t \in Tables : \A u \in DOMAIN st[t].act \cup DOMAIN st[t].det :
-          ((~Purging(t) /\ t \notin hv.purged) \/ <<"part", u>> \in DOMAIN zk) =>
+          ((~PurgeException(t) /\ t \notin hv.purged) \/ <<"part", u>> \in DOMAIN zk) =>
               \A b \in RecBssT(t, u) : <<"ref", b, u>> \in DOMAIN zk /\ BsSt(b) = "committed"
     /\ \A n \in DOMAIN zk : n[1] = "part" => \A b \in RecBss(n[2]) : <<"ref", b, n[2]>> \in DOMAIN zk
 
@@ -3781,7 +3816,7 @@ InvNoCommitAfterAbandon ==
 \* No blob deleted while reachable (design 10): no blobset whose objects were
 \* deleted is read by an active or detached part of any table, is
 \* referenced, or belongs to a backup that is writing or active.
-Gone(t) == Purging(t) \/ t \in hv.purged     \* the exception of M-TABLE-PURGE (11.4, step 4)
+Gone(t) == PurgeException(t) \/ t \in hv.purged     \* the exception of M-TABLE-PURGE (11.4, step 4)
 LiveBss == UNION {Bss(st[t].act) \cup Bss(st[t].det) : t \in {t2 \in Tables : ~Gone(t2)}}
 RefBss == {n[2] : n \in {m \in DOMAIN zk : m[1] = "ref"}}
 BackupBss == UNION {zk[n].d.bss : n \in {m \in DOMAIN zk : m[1] = "bkbk"

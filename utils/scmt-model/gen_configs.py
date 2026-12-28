@@ -485,6 +485,12 @@ cfg("restore_b_stale_horizon", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b
     "a round in progress goes on in the restored Keeper with the horizon that it advanced before the restore: the check of the "
     "pass over the table stops it before it deletes the sources of a merge above the restored gc_horizon", lost=0,
     on=RECORD_ON + ["hzSteps", "gcMem"], lim=dict(gr=1), invariants=RESTORE_RECORD)
+cfg("restore_b_purge_undrop", ["q1"], {"cr": CREATE("t2"), "i1": AFTER("cr", INST("t2", "q1", "a")),
+                                      "dr": AFTER("i1", TDROP("t2", 1)), "ud": TUNDROP("t2", 2, after="dr")},
+    "pre-fix: a round remembers that it started M-TABLE-PURGE, Keeper is restored to before step 1, and UNDROP makes the table "
+    "live with the same T/dropped version that the lost step 1 produced; the continuing purge deletes its log, parts and objects",
+    bugs=["PURGE_NO_DROP_CHECK"], lost=0, on=["gc", "rounds", "purge", "kbackup", "kB", "purgeMid", "undropAfterRestore"], lim=dict(gr=1),
+    tables=["t1", "t2"], invariants=RESTORE, expect="InvR1R2")
 cfg("restore_b_lost_removal", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "p1": DROPPART},
     "GC applied the removal of a part that the restore undoes, and new commits reach the position up to which it applied the log, "
     "before its next round: the last applied entry, read after M-GC-PASS, is another one, and GC deletes nothing", lost=0,
