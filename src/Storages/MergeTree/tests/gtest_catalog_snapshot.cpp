@@ -1452,7 +1452,7 @@ TYPED_TEST(CatalogSnapshotGc, RestoreBetweenConcurrentBatches)
     env.gc = env.makeGc(env.gc_registry, settings);
 
     bool restored = false;
-    size_t batches = 0;
+    std::atomic<size_t> batches = 0;
     env.harness.writer_control->on_multi = [&, control = env.harness.writer_control](std::span<const Coordination::RequestPtr> requests) -> std::optional<Coordination::Error>
     {
         if (std::ranges::any_of(requests, [&](const auto & request)
