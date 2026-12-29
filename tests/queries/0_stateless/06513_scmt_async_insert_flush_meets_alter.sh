@@ -74,9 +74,10 @@ flush flush_alter "(5, 4, 50)" "(6, 4, 60)"
 flush_with $before_commit "ALTER TABLE flush_alter MODIFY COLUMN d UInt32" -- flush_alter "(5, 4, 50)" "(6, 4, 60)"
 show flush_alter
 
+# `UInt64` and not `Int32`, which has the same bytes as `UInt32` and so the same hash.
 echo "-- the type of a column in the hashes changes twice: the duplicate of a row from before the ALTERs is still found"
 $CLICKHOUSE_CLIENT "${sync_settings[@]}" -q "INSERT INTO flush_alter VALUES (8, 6, 80)"
-flush_with $before_commit "ALTER TABLE flush_alter MODIFY COLUMN n String" "ALTER TABLE flush_alter MODIFY COLUMN n Int32" -- flush_alter "(8, 6, 80)" "(9, 6, 90)"
+flush_with $before_commit "ALTER TABLE flush_alter MODIFY COLUMN n String" "ALTER TABLE flush_alter MODIFY COLUMN n UInt64" -- flush_alter "(8, 6, 80)" "(9, 6, 90)"
 show flush_alter
 
 echo "-- nobody waits for the flush"
