@@ -300,8 +300,8 @@ one shuffled stream. More clients: 8 short rounds per mode, in random order. "Ad
 - **The upper bound is the PUT itself.** It would show if the wait after the commit became shorter than the PUT. A real network and
   replicated pools make both longer.
 - **`m2` is not better than `m1`** for the same reason, so the simple sequence is enough.
-- **RADOS without RGW**: a write of 64 bytes with `rados bench` took 1.4 ms on average (maximum 15.4 ms). The engine does not run on a `rados` disk yet
-  (`P3.1`), so the insert itself could not be measured there.
+- **RADOS without RGW**: a write of 64 bytes with `rados bench` took 1.4 ms on average (maximum 15.4 ms). The engine did not run on a `rados` disk
+  when this was measured (it does since `P3.1`, 2026-12-30), so the insert itself was not measured there.
 - **Not explained here**: an insert on RGW takes 96 ms with almost no spread, of which its storage requests are about 33 ms. The record does not change it.
 - The same benchmark on the shared workstation (job `bgj_9a0f0d04192d`) gave +0.2 ms (-1.9..+0.9) on MinIO with one client. Its RGW numbers were
   too noisy to use (with one client, the medians of the rounds were between 0.1 and 0.8 s).
@@ -326,5 +326,5 @@ For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and 
 
 - **Sustained GC throughput**: three final NVMe repetitions sustained 340.9–366.5 removed parts/s, below the current roughly 790 removals/s and the 1,000 parts/s target. Moving only the object store to tmpfs reached 835.4 parts/s, above the current insert path's removal rate; object deletion accounts for the difference. The default-storage target remains unmet.
 - **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` rejected flushes with multiple sub-inserts per part when this was measured; since `P1.10` (2026-12-29) it commits them. Only `async_insert = 0` was measured.
-- **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`. The [RADOS GC throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
+- **`rados` / Ceph storage**: `SharedCatalogMergeTree` did not support the `rados` disk when this was measured (it does since `P3.1`, 2026-12-30); measurements used `local_blob_storage`. The [RADOS GC throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.2`.
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).
