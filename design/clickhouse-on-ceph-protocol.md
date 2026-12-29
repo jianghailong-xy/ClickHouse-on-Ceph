@@ -660,7 +660,12 @@ On failure:
   is `writing` (section 3.5): the deduplication node is the one check that does not only grow, and a lost copy of the
   first `multi` could apply later and bring the dropped rows back.
 - 3, `ZBADVERSION`: a layout-changing `ALTER` committed after the basis. Definitive; retryable exception to the
-  client, and to all clients of a flush of asynchronous inserts (design §5.5).
+  client. A flush of asynchronous inserts is repeated by the server, which still has the rows (design §5.11). The repetition is a new
+  insert, not a retry of this commit: `M-ABANDON-OWN(b)` comes first and must succeed, so no copy of the first `multi` can apply any
+  more; then the log is applied to its tip, and the rows are written with the new structure into a new blobset `b'`, with a new basis,
+  a new `commit_id`, and the same deduplication hashes. If `M-ABANDON-OWN(b)` finds `b` `committed`, the insert succeeded, and nothing is repeated; if
+  its own outcome stays unknown, the flush fails with `UNKNOWN_STATUS_OF_INSERT`. The server makes at most 5 attempts, and none if
+  another commit of the same flush succeeded.
 - 4: `ZNODEEXISTS` on `T/parts/<u_i>` (UUID collision) or `ZNONODE` on a reference (`b` is committed by operation 1
   of the same `multi`, so `refs` exists): violation.
 - 5, `ZNONODE`: `T/log` is gone, the table was purged. Definitive.
