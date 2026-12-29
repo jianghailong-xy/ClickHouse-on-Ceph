@@ -49,6 +49,7 @@ namespace FailPoints
 {
     extern const char database_atomic_fail_before_table_commit[];
     extern const char rename_database_after_dependency_check[];
+    extern const char exchange_databases_pause_before_renaming_tables[];
 }
 
 namespace ErrorCodes
@@ -1236,6 +1237,9 @@ void DatabaseAtomic::exchangeDatabase(ContextPtr query_context, IDatabase & othe
         other.tryCreateMetadataSymlink();
         throw;
     }
+
+    /// Lets a test look at a table that still has the old name of its database, which is the name of the other database already.
+    FailPointInjection::pauseFailPoint(FailPoints::exchange_databases_pause_before_renaming_tables);
 
     renameInMemoryUnlocked(other_name);
     other.renameInMemoryUnlocked(name);

@@ -84,6 +84,7 @@
 
 namespace DB::FailPoints
 {
+    extern const char scmt_activation_pause_before_attachment[];
     extern const char scmt_merge_executor_idle[];
 }
 
@@ -614,6 +615,7 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     }
     if (!bucket_map)
         loadBucketMap(nullptr);
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_activation_pause_before_attachment);
     ensureAttachmentInCatalog(catalog_node);
 
     try
@@ -1674,11 +1676,21 @@ std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::m
     return SharedCatalog::makeCatalogZooKeeperGetter(node, query_context ? query_context : getContext(), name, log.load());
 }
 
+/// The table is activated without a DDL lock, and `EXCHANGE DATABASES` gives the names of two databases to each other before it
+/// gives their tables the new names: by the name, the table would get the other database as its owner.
+static DatabasePtr getDatabaseOfTable(const StorageID & table_id)
+{
+    if (auto database = DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first)
+        return database;
+    /// The database does not have the table yet, or not any more.
+    return DatabaseCatalog::instance().getDatabase(table_id.database_name);
+}
+
 void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(
     const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ZooKeeperMetadataTransactionPtr & initial_replicated_txn)
 {
     node->checkNotZombie();
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     std::function<bool()> can_register;
     if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
     {
@@ -1695,7 +1707,7 @@ void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(
 
 void StorageSharedCatalogMergeTree::ensureAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node)
 {
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     if (!typeid_cast<const DatabaseReplicated *>(database.get()))
     {
         registerAttachmentInCatalog(node);
@@ -1714,7 +1726,7 @@ void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::markDroppedInCatalog");
     const auto node = getCatalogNodeForDdl();
     node->checkNotZombie();
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths,

@@ -1,0 +1,13 @@
+a	1 owners	live
+b	1 owners	live
+-- a table is activated in the background in the middle of the exchange
+a	5
+b	3
+a	1 owners	live
+b	1 owners	live
+-- the exchanged databases are attached again, and dropped one after the other
+b	7
+a	0 owners	dropped
+b	1 owners	live
+a	5
+b	0 owners	dropped

@@ -768,6 +768,7 @@ namespace DB
     ONCE(drop_table_fail_before_metadata_drop) \
     ONCE(drop_table_fail_after_metadata_drop) \
     PAUSEABLE_ONCE(rename_database_after_dependency_check) \
+    PAUSEABLE_ONCE(exchange_databases_pause_before_renaming_tables) \
     PAUSEABLE_ONCE(rename_table_pause_after_locks) \
     PAUSEABLE_ONCE(create_or_replace_before_rename) \
     REGULAR(atomic_populate_fail_before_subscription) \
@@ -912,6 +913,7 @@ namespace DB
     PAUSEABLE_ONCE(intersect_or_except_transform_pause) \
     PAUSEABLE_ONCE(intersect_or_except_transform_counts_pause) \
     PAUSEABLE_ONCE(scmt_node_start_before_snapshot_read) \
+    PAUSEABLE_ONCE(scmt_activation_pause_before_attachment) \
     PAUSEABLE_ONCE(scmt_gc_after_listing_readers) \
     PAUSEABLE_ONCE(scmt_gc_before_truncate) \
     PAUSEABLE(scmt_catalog_tailer_pause_background_apply) \
