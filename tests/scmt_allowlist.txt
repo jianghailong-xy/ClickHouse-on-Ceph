@@ -955,6 +955,7 @@
 05043_distributed_alias_column_window_order  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05044_clear_column_materialized_by_merge  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+05045_distributed_plan_fallback_to_local  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 05045_leader_election_shared_snapshot_and_dry_run  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05045_merge_tree_analyze_indexes_unknown_optimization  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 05045_parallel_replicas_join_runtime_filter_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1529,6 +1530,7 @@
 06251_system_parts_ttl_info_access  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06252_explain_whatif_full_report  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 06252_optimize_final_wait_respects_concurrent_alter  # [non-goal | retry-after-alter] an INSERT or OPTIMIZE concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
+06252_parallel_replicas_description_hides_secrets  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06254_backup_of_many_small_replicated_tables_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06254_unique_key_outdated_parts_leave_the_part_set  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06264_projection_parts_frozen_and_remove_time  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)

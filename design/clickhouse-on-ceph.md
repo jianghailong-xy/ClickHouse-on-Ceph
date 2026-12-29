@@ -2079,6 +2079,18 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Upstream's `EXCHANGE DATABASES`** keeps the owners of the catalogs, which are databases by UUID (section 5.12). A table looks its database
   up by its own UUID now, because the names of the databases change before those of their tables (`06508_scmt_exchange_databases`).
 - **Upstream's spill of serialized data to the disk of the part** is not used (section 5.3; `06507_scmt_serialization_spill`).
+- **Upstream's check of `SimpleAggregateFunction` when a detached part is attached** is made here too (`06509_scmt_attach_simple_aggregate_function`).
+- **The allow-list has 1,564 entries, and before this change 1,472.** Of the 92 added entries, 80 are for tests that are
+  new in upstream, 5 for tests that upstream changed, and 7 for tests that failed only now, some of them only with some of the randomized settings.
+  17 of the 92 are scheduled: parallel replicas (`P4`, 15) and `MOVE PARTITION TO TABLE` (2). 67 belong to groups that section 1 names already,
+  or test the internals of the other engines. **The owner has not accepted these three groups yet** (8 entries):
+  - `serialization-spill-part-disk` (6): the spill uses only the temporary storage of the server, so a part whose serialized data does not
+    fit there cannot be written; `MergeTree` can use the disk of the part;
+  - `optimize-cancel-between-partitions` (1): `OPTIMIZE ... FINAL` that was cancelled goes on with the next partition;
+  - `cancelled-assignment-between-steps` (1): a merge whose assignment `REPLACE PARTITION` cancelled notices it between two steps, not
+    inside one. Its commit is refused in any case.
+- **Found, and older than this merge:** GC needs the Keeper feature `CHECK_STAT`, but a server starts without it, and then GC fails in every round.
+  The integration tests switch Keeper features at random and require only the other two, so tests that wait for GC sometimes fail.
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
 ### Async insert deduplication (`P1.10`, 2026-12-29)
