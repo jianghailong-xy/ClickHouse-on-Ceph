@@ -133,7 +133,9 @@ Exit:
 - [x] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados` (`P1R.9`:
       `tests/queries/0_stateless/object_storage_conformance.lib`, tests `05977`–`05979` with one reference; glibc
       release build, 2026-12-10).
-- [ ] Manifest conformance suite passes on the omap layout.
+- [x] Manifest conformance suite passes on the omap layout (`P1R.13`:
+      `PartManifestStores/ManifestConformance` with `RadosOmap`, plus `PartManifestOmap`; glibc
+      release build, 2026-12-29).
 - [x] Catalog meta store conformance suite passes on `s3`, `local_blob_storage`, and `rados` (`P1R.14`).
 - [x] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
       erasure-coded data pool without `allow_ec_overwrites` (`P1R.12`: `tests/integration/test_rados_disk`, full and
