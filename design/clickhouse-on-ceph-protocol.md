@@ -2390,8 +2390,8 @@ hash is older than the window by 1/60 of it, and a table without changes waits f
 
 `ZNONODE`: removed meanwhile, by an attempt whose response was lost or by `M-DEDUP-CLEAR`; retry without it. For an empty partition:
 `GC-FENCE`, `PASS-CHECK`, `remove T/dedup/<q>`; `ZNOTEMPTY` means a new hash appeared, and the node stays. A late copy of a batch
-can remove only the hashes it names. One of them exists again only if a range drop removed it and the same data was inserted
-once more, all in one round of GC; that hash is then forgotten early, as if it had left the window.
+can remove only the hashes it names. One of them exists again only if `M-DEDUP-CLEAR` (of a range drop, a detach, or a move) removed it and
+the same data was inserted once more, all in one round of GC; that hash is then forgotten early, as if it had left the window.
 Nothing else depends on deduplication nodes: outcome resolution uses the blobset (section 3.6).
 
 `M-DEDUP-CLEAR`, by the issuer of `M-DROP-RANGE` (and of `M-OP-COMMIT-REPLACE`, `M-ATTACH-COPY` with a drop) right

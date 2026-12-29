@@ -27,35 +27,35 @@ c	10	245
 old	5	5010
 updated	5	10
 -- the source does not deduplicate the moved data any more, and other partitions still do
-0	20	490
-1	20	2090
+0	10	245
+1	10	1045
 -- the hashes are not moved
 c	20
 -- there and back
-0	85
-65	20
+0	65
+55	10
 -- an empty partition, or the same table: nothing is committed
 0
 -- updates that are not applied are refused, and nothing is moved
-d	10
-patched	10
+d	5
+patched	5
 0
 0
-d	10
-patched	10
+d	5
+patched	5
 -- the operations do not pin the source any more
 0
 -- another disk: the data is copied
-0	20
+0	10
 -- after a restart of the tables
 0
 0	a	5	35
 0	b	10	145
-0	c	40	980
+0	c	30	735
 0	old	5	5010
 0	updated	5	10
-1	d	10	1070
-1	patched	10	1020
+1	d	5	535
+1	patched	5	510
 1
 1
 -- a more granular partition key, also with an empty part
