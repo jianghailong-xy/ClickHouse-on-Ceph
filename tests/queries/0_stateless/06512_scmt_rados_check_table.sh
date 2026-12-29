@@ -42,11 +42,13 @@ for p in 1 2 3 4 5 6 7; do
 done
 
 # The error code of the exception, or the results of the check.
+# Which request Ceph refuses first is not fixed: the read of a manifest or a request for a blob, which are in different pools.
 function check_fails()
 {
     local single_value
     for single_value in 0 1; do
-        node "$2 CHECK TABLE d.t SETTINGS check_query_single_value_result = ${single_value}" 2>&1 | grep -oE '^blocklisting|^[01]$|^[0-9]+_[0-9_]+\s[01]|\([A-Z_]+\)|'"$1" | sort -u
+        node "$2 CHECK TABLE d.t SETTINGS check_query_single_value_result = ${single_value}" 2>&1 | grep -oE '^blocklisting|^[01]$|^[0-9]+_[0-9_]+\s[01]|\([A-Z_]+\)|'"$1" \
+            | sed -E 's/^RADOS [a-z ]+ of$/a refused RADOS request/' | sort -u
     done
 }
 

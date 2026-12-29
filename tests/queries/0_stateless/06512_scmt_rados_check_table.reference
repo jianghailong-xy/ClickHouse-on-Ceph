@@ -9,10 +9,10 @@ Operation not permitted
 -- Ceph puts the client on its blocklist
 blocklisting
 (RADOS_ERROR)
-RADOS omap read of
+a refused RADOS request
 blocklisting
 (RADOS_ERROR)
-RADOS omap read of
+a refused RADOS request
 1
 -- the disk has another data pool than the one the parts were written to
 (ABORTED)
