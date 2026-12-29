@@ -864,7 +864,7 @@ mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "In
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
         "M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of "
-        "step 3, and the purge deletes the sources of a pinned operation")
+        "step 3, and the purge deletes the sources of a pinned operation", without=["InvOps"])
 mutant3("mut_boot_if_absent", "boot", "BOOT_IF_ABSENT", "InvBoot",
         "M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster")
 mutant3("mut_bmap_any_version", "bucket_map", "BMAP_ANY_VERSION", "InvBucketMap",
