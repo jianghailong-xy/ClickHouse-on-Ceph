@@ -339,6 +339,7 @@
 02916_replication_protocol_wait_for_part  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02919_alter_temporary_table_with_nondefault_engine  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 02919_insert_meet_eternal_hardware_error  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+02931_max_num_to_warn  # [non-goal | replicated-mergetree-internals] test expects a warning about the number of ReplicatedMergeTree tables, and the harness replaces these tables
 02932_query_settings_max_size_drop  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 02932_refreshable_materialized_views_1  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 02932_refreshable_materialized_views_2  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
@@ -956,6 +957,7 @@
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05045_leader_election_shared_snapshot_and_dry_run  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05045_merge_tree_analyze_indexes_unknown_optimization  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
+05045_parallel_replicas_join_runtime_filter_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05046_lwu_patch_partition_detach_attach  # [non-goal | detach-patch-partition] DETACH PARTITION of a partition of patch parts is refused: it would undo a lightweight update (protocol section 7.4)
 05047_attach_table_checks_merge_tree_settings  # [non-goal | attach-without-catalog] ATTACH TABLE without an existing catalog entry in Keeper is unsupported (design section 5.2)
 05047_lwu_patch_part_packed_storage_read  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
@@ -1120,6 +1122,7 @@
 05292_part_files_use_query_write_settings  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05293_incremental_refreshable_mv_source_drop_database  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
 05294_incremental_refreshable_mv_source_rename_database  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
+05300_json_shared_typed_paths_merges_mutations  # [non-goal | removed-parts-leave-no-part] test counts the part that a mutation left without rows; this engine removes such a part in the background, sometimes before the test looks
 05301_json_shared_typed_paths_alter  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05301_storage_key_alias_stored_definition  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05302_json_shared_typed_paths_parts  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
@@ -1176,6 +1179,7 @@
 05366_packed_part_spill_to_temporary_data  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05366_pr_local_plan_computed_output_condition  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05367_packed_part_spill_s3_requests  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Packed S3/local parts
+05367_qualify_subquery_predicate_pushdown  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05368_compact_part_read_columns_in_storage_order  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05368_packed_part_spill_temporary_projection_part  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05368_parallel_replicas_group_by_limit_top_k  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1211,6 +1215,7 @@
 05441_clear_column_behind_unfinished_mutation_reading_it  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 05441_deep_refresh_cursor  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
 05441_mutation_skips_source_txn_version_files  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
+05441_streaming_queries_deep_refresh_cursor  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
 05442_mergetree_part_write_cancellation  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05443_async_insert_mv_dedup_empty_partition_block  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree; the test passes with replicated_deduplication_window = 0
 05443_incremental_refreshable_mv_max_rows_per_round  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
