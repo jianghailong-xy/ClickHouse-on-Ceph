@@ -159,6 +159,7 @@ db_catalogs	pass	the cleanup of a removed Replicated database finds its catalogs
 db_given_up	pass	a query of a Replicated database goes on after another replica gave up waiting for it, while later queries commit the same table and drop it, and the database is removed; another database keeps the catalog live
 purge_shared	pass	M-TABLE-PURGE of a table whose part ATTACH PARTITION FROM attached into another table: the operation abandoned and cleaned up (step 3), the shared blobset still referenced from the other table (step 5)
 dedup_cleanup	pass	M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its hash is gone, the removal of T/dedup/<q> failing on a new hash
+dedup_cleanup_async	pass	an asynchronous insert that is rewritten without a duplicated sub-insert, while M-DEDUP-CLEANUP removes the hash it conflicted with: the copy of its first multi whose response was lost applies late, before or after the rewritten one
 bucket_map	pass	two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version
 boot	pass	two nodes bootstrapping one Keeper cluster (M-BOOTSTRAP) with lost responses
 live_stale	pass	liveness, with weak fairness of the server closing a re-registered session: a reader node that a late registration of a closed session created (K11) is eventually removed, so it cannot hold the GC horizon back forever
@@ -281,6 +282,7 @@ w_attach_given_up	WitAttachGivenUp	reachability in configuration db_given_up: a 
 w_purge_shared	WitPurgeShared	reachability in configuration purge_shared: a blobset shared with another table survives the purge
 w_pin_purged	WitPinPurged	reachability in configuration purge_shared: M-OP-PIN fails on the log check of a table being purged
 w_dedup_cleaned	WitDedupCleaned	reachability in configuration dedup_cleanup: the same data is inserted again after its hash is gone
+w_dedup_old_copy	WitDedupOldCopy	reachability in configuration dedup_cleanup_async: the copy with the duplicated sub-insert applies although the part was rewritten without it
 w_bmap_conflict	WitBmapConflict	reachability in configuration bucket_map: a rebalance fails on the version
 w_boot_race	WitBootRace	reachability in configuration boot: the second M-BOOTSTRAP finds the cluster bootstrapped
 w_live_stale_node	WitStaleNode	reachability in configuration live_stale: a late registration creates a node of a closed session
