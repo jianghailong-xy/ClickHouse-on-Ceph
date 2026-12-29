@@ -2156,7 +2156,9 @@ same reason step 3 also removes the owner from a catalog that stays `live` by th
 
 The replica that is dropped can be overtaken in the same way before step 1. It removes `<z>/replicas/<replica>` only if the
 `czxid` is that of the node it marked `DROPPED`, with the version of that node, and starts step 1 only if the `czxid` of `<z>`
-is that of the database it read first.
+is that of the database it read first. The `multi` that marks the replica checks the `czxid` too, as the one that removes the node
+does. A `DROP DATABASE` that finds its replica gone, or the node of a replica of another database there, does not touch that node: it
+repeats steps 2 to 4 if `<z>` is still `DROPPED` with a tombstone, and drops the local database.
 
 With `x` the version read:
 
