@@ -583,7 +583,8 @@ the reader has.
 - Not modelled because they add no new `multi` or check: an insert block above `max_parts_per_commit` (several
   `M-INSERT`s, each modelled), `DETACH PARTITION`, `ATTACH PARTITION`, and `DROP DETACHED PARTITION` above it or of several parts
   (several `multi`s, each modelled), `DETACH PARTITION ALL` (the detaches of its partitions), TTL (rows
-  expiring in a merge; the commits of TTL drops and of TTL merges without rows are modelled), the asynchronous insert rewritten after a layout conflict (a new insert).
+  expiring in a merge; the commits of TTL drops and of TTL merges without rows are modelled), the asynchronous insert repeated after a layout conflict (a new insert,
+  after `M-ABANDON-OWN` of the first one).
 - Rows are abstract: an `UPDATE` touches every row of the partition, a mutation every row of its partitions; values
   are the sets of operations applied, ordered by version, which is how both the reference and the parts order them.
 

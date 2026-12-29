@@ -7,6 +7,7 @@
 #include <Interpreters/InsertDeduplication.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
+#include <Storages/InsertMetadataOutdatedException.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/SharedCatalogPartsCollector.h>
 #include <Storages/MergeTree/DataPartStorageFromManifest.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
@@ -57,6 +58,7 @@ namespace FailPoints
 {
     extern const char scmt_insert_before_intent[];
     extern const char scmt_insert_after_intent[];
+    extern const char scmt_insert_pause_before_commit[];
     extern const char scmt_insert_before_ack[];
 }
 
@@ -148,6 +150,36 @@ void SharedCatalogMergeTreeSink::onStart()
 
 void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 {
+    const auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
+    try
+    {
+        writeAndCommit(chunk, deduplication_info);
+    }
+    catch (InsertMetadataOutdatedException & e)
+    {
+        /// The refused commit itself left nothing. A block can have several commits, and an `INSERT` several blocks. The rows reach the
+        /// views only after this sink, but this can be the sink of a view, and then the source table has the rows already.
+        const bool is_table_of_insert = deduplication_info->getVisitedViews().size() == 1;
+        if (deduplication_info->isAsyncInsert() && is_table_of_insert && !has_committed_parts)
+        {
+            e.allowRepeat(deduplication_info->getDataHashes());
+            /// The repetition must not start with the same metadata again.
+            try
+            {
+                auto component_guard = Coordination::setCurrentComponent("SharedCatalogMergeTreeSink::consume");
+                storage.syncReplica();
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Cannot read the ALTER that refused the insert; a repetition may be refused as well");
+            }
+        }
+        throw;
+    }
+}
+
+void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const DeduplicationInfo::Ptr & deduplication_info)
+{
     using namespace SharedCatalog;
     /// On a thread of the insert pipeline, not on the one that created the sink.
     auto component_guard = Coordination::setCurrentComponent("SharedCatalogMergeTreeSink::consume");
@@ -161,7 +193,6 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
     storage.syncWorkingSetForQuery();
 
     auto block = getHeader().cloneWithColumns(chunk.getColumns());
-    auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
 
     /// Every user partition is one part while there is one bucket (`P4.2` adds the bucket to the partition).
     IColumn::Selector partition_selector;
@@ -211,9 +242,10 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 storage.getStorageID().getNameForLogs(), static_cast<int>(tailer.status()));
 
         /// The commit checks that the layout version is still that of the basis, so the parts must be written with the metadata
-        /// of it. After a concurrent `ALTER` the header of the insert no longer matches the table: only the client can retry.
+        /// of it. After a concurrent `ALTER` the header of the insert no longer matches the table: only who has the rows can retry, the
+        /// client or the queue of asynchronous inserts.
         if (const UInt64 layout = storage.layoutVersionOf(*metadata_snapshot); layout != basis->layout_version)
-            throw Exception(ErrorCodes::ABORTED,
+            throw InsertMetadataOutdatedException(ErrorCodes::ABORTED,
                 "A layout-changing ALTER of table {} was applied after the INSERT took the metadata of the table (layout version {}, now {}); "
                 "retry the INSERT", storage.getStorageID().getNameForLogs(), layout, basis->layout_version);
 
@@ -461,9 +493,14 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 unfinished.clear();
                 return entry.versions.back().commit_part;
             };
+            /// Pauseable point between the write of the parts and their commit, in every commit until it is disabled.
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_insert_pause_before_commit);
+
             InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries, check_size_limits, rewrite_part);
             const auto result = commit.run();
             committed = true;
+            if (result.position)
+                has_committed_parts = true;
 
             /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the data (protocol section 8.11).
             auto acknowledged_blobsets = result.duplicated_blobsets;

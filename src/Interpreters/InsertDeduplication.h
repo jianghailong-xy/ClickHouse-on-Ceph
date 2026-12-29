@@ -148,6 +148,14 @@ public:
     };
     void cacheDataHashes(DataHashCache & cache) const;
 
+    /// The data hash of every token, as far as they were computed.
+    using DataHashes = std::vector<std::optional<UInt128>>;
+    DataHashes getDataHashes() const;
+
+    /// Take the hashes of the same rows from before they were converted to a changed structure of the table: the hashes of the
+    /// converted rows would not match those of the first attempt.
+    void adoptDataHashes(const DataHashes & data_hashes);
+
     const std::vector<StorageIDMaybeEmpty> & getVisitedViews() const;
 
 private:

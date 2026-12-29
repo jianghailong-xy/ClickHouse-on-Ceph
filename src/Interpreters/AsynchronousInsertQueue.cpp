@@ -46,6 +46,8 @@
 #include <QueryPipeline/Pipe.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/IStorage.h>
+#include <Storages/InsertMetadataOutdatedException.h>
+#include <Storages/StorageProxy.h>
 #include <Common/CurrentThread.h>
 #include <Common/QueryScope.h>
 #include <Common/DateLUT.h>
@@ -79,6 +81,7 @@ namespace ProfileEvents
     extern const Event AsyncInsertBytes;
     extern const Event AsyncInsertRows;
     extern const Event AsyncInsertFlush;
+    extern const Event AsyncInsertFlushRepeated;
     extern const Event FailedAsyncInsertQuery;
 }
 
@@ -132,6 +135,9 @@ namespace ErrorCodes
     extern const int USER_EXPIRED;
     extern const int UNSUPPORTED_PARAMETER;
 }
+
+/// How often a flush is tried at most if an `ALTER` changes the structure of the table each time before the data is committed.
+static constexpr size_t MAX_FLUSH_ATTEMPTS = 5;
 
 [[clang::no_destroy]] static const NameSet settings_to_skip
 {
@@ -1610,11 +1616,8 @@ try
         }
     };
 
-    try
+    auto build_pipeline = [&]
     {
-        if (identity_exception)
-            std::rethrow_exception(identity_exception);
-
         interpreter = std::make_unique<InterpreterInsertQuery>(
             key.query,
             insert_context,
@@ -1631,6 +1634,14 @@ try
         /// system.processors_profile_log for async insert flushes). The normal query path does
         /// this in executeQuery, but the flush builds and runs the pipeline directly.
         pipeline.setProcessListElement(insert_context->getProcessListElement());
+    };
+
+    try
+    {
+        if (identity_exception)
+            std::rethrow_exception(identity_exception);
+
+        build_pipeline();
 
         query_log_elem = logQueryStart(
             query_start_time,
@@ -1723,12 +1734,58 @@ try
         size_t num_rows = chunk.getNumRows();
         size_t num_bytes = chunk.bytes();
 
-        auto source = std::make_shared<SourceFromSingleChunk>(header, std::move(chunk));
-        pipeline.complete(Pipe(std::move(source)));
-
+        /// The rows as the clients sent them and their deduplication tokens, for a repetition of the flush. Not kept for other tables:
+        /// the pipeline can release or change in place only columns that nobody else holds.
+        Columns columns_to_repeat;
+        DeduplicationInfo::Ptr deduplication_info_to_repeat;
+        if (insert_query.table_id)
         {
-            CompletedPipelineExecutor completed_executor(pipeline);
-            completed_executor.execute();
+            /// The table can be renamed or detached meanwhile: the pipeline has it, only a repetition would not find it.
+            const auto table = DatabaseCatalog::instance().tryGetTable(insert_query.table_id, insert_context);
+            if (table && resolveStorageProxyLoading(table)->refusesInsertWithOutdatedMetadata())
+            {
+                columns_to_repeat = chunk.getColumns();
+                deduplication_info_to_repeat = chunk.getChunkInfos().getSafe<DeduplicationInfo>()->cloneSelf();
+            }
+        }
+
+        for (size_t attempt = 1;; ++attempt)
+        {
+            pipeline.complete(Pipe(std::make_shared<SourceFromSingleChunk>(pipeline.getSharedHeader(), std::move(chunk))));
+
+            try
+            {
+                CompletedPipelineExecutor completed_executor(pipeline);
+                completed_executor.execute();
+                break;
+            }
+            catch (const InsertMetadataOutdatedException & e)
+            {
+                /// Only if the table says that nothing was written. After an unknown outcome, a repetition could insert the rows twice.
+                if (!deduplication_info_to_repeat || !e.canRepeat() || attempt == MAX_FLUSH_ATTEMPTS)
+                    throw;
+
+                LOG_INFO(log, "Repeating the flush of {} async inserts with the new structure of the table (attempt {} of {}): {}",
+                    data->entries.size(), attempt + 1, MAX_FLUSH_ATTEMPTS, e.message());
+                deduplication_info_to_repeat->adoptDataHashes(e.getDataHashes());
+            }
+
+            ProfileEvents::increment(ProfileEvents::AsyncInsertFlushRepeated);
+            if (auto process_list_element = insert_context->getProcessListElement())
+                process_list_element->checkTimeLimit();
+
+            /// Like a flush that starts after the `ALTER`: the same query with the new metadata. The old pipeline goes first, with its
+            /// lock of the table.
+            pipeline.reset();
+            build_pipeline();
+
+            /// Always from the rows of the clients, so that several conversions do not add up.
+            auto block = header->cloneWithColumns(columns_to_repeat);
+            const auto new_header = pipeline.getSharedHeader();
+            if (!isCompatibleHeader(block, *new_header))
+                convertBlockToHeader(block, *new_header, insert_context);
+            chunk = Chunk(block.getColumns(), num_rows);
+            chunk.getChunkInfos().add(deduplication_info_to_repeat->cloneSelf());
         }
 
         finish_entries(std::move(pipeline), num_rows, num_bytes);

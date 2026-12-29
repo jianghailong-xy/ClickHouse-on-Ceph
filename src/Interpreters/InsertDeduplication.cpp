@@ -585,6 +585,27 @@ void DeduplicationInfo::cacheDataHashes(DataHashCache & cache) const
 }
 
 
+DeduplicationInfo::DataHashes DeduplicationInfo::getDataHashes() const
+{
+    DataHashes result;
+    result.reserve(tokens.size());
+    for (const auto & token : tokens)
+        result.push_back(token.data_hash_batch);
+    return result;
+}
+
+
+void DeduplicationInfo::adoptDataHashes(const DataHashes & data_hashes)
+{
+    if (data_hashes.size() != tokens.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot take the hashes of another block: it has {} tokens, this one has {}",
+            data_hashes.size(), tokens.size());
+
+    for (size_t offset = 0; offset < tokens.size(); ++offset)
+        tokens[offset].data_hash_batch = data_hashes[offset];
+}
+
+
 void DeduplicationInfo::prewarmDataHashes() const
 {
     /// When disabled the hashes are never consumed (deduplicateSelf/getDeduplicationHashes

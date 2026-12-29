@@ -8,6 +8,7 @@
 namespace DB
 {
 
+class DeduplicationInfo;
 class StorageSharedCatalogMergeTree;
 
 struct StorageSnapshot;
@@ -27,6 +28,8 @@ using StorageSnapshotPtr = std::shared_ptr<StorageSnapshot>;
   *  4. the block number of each part is `2 · seq` of its part node, from `path_created`;
   *  5. the insert is acknowledged only after the node applied its own group, and the parts join the working set.
   * A commit that fails before it applies abandons its blobset (`M-ABANDON-OWN`), so the owner ends every attempt.
+  * If a layout-changing `ALTER` refused the first commit of a flush of asynchronous inserts, the exception tells the queue that it can
+  * repeat the flush from its buffer (`InsertMetadataOutdatedException`). The repetition is a new insert with the same hashes.
   */
 class SharedCatalogMergeTreeSink : public SinkToStorage
 {
@@ -44,6 +47,8 @@ public:
     void consume(Chunk & chunk) override;
 
 private:
+    void writeAndCommit(Chunk & chunk, const std::shared_ptr<DeduplicationInfo> & deduplication_info);
+
     StorageSharedCatalogMergeTree & storage;
     StorageMetadataPtr metadata_snapshot;
     const size_t max_parts_per_block;
@@ -52,6 +57,8 @@ private:
     LoggerPtr log;
     std::exception_ptr too_many_parts_exception;
     size_t num_blocks_processed = 0;
+    /// Some rows of the `INSERT` are in the table, so it must not be repeated.
+    bool has_committed_parts = false;
 };
 
 }

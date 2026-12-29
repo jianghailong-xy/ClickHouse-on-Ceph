@@ -399,6 +399,10 @@ public:
     /// because those are internally translated into 'ALTER UDPATE' mutations.
     virtual bool supportsDelete() const { return false; }
 
+    /// Whether an `INSERT` into the table is refused with `InsertMetadataOutdatedException` if an `ALTER` changed the structure of the
+    /// table meanwhile. The queue of asynchronous inserts keeps the rows of a flush until its end then, to repeat it.
+    virtual bool refusesInsertWithOutdatedMetadata() const { return false; }
+
     /// Returns true if storage can store columns in sparse serialization.
     virtual bool supportsSparseSerialization() const { return false; }
 

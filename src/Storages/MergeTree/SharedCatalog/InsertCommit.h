@@ -97,7 +97,8 @@ struct InsertCommitRequest
 /// Reactions (section 7.1): a duplicate (`ZNODEEXISTS` on a dedup node) drops the parts whose hashes all exist, rewrites the
 /// parts of which only some exist without the duplicated sub-inserts (`PartRewriter`), and
 /// retries with the same blobset, or abandons the blobset (`M-ABANDON-OWN`) if nothing remains; a changed layout is
-/// definitive: the blobset is abandoned and a retryable exception is thrown; `ZNONODE` on `T/log` or on
+/// definitive: the blobset is abandoned and a retryable exception is thrown (`InsertMetadataOutdatedException`, by which the queue
+/// of asynchronous inserts knows that it can repeat the flush as a new insert); `ZNONODE` on `T/log` or on
 /// `T/layout_version` means the table is being purged: definitive; a collision of part UUIDs or a missing reference
 /// container is a violation (`LOGICAL_ERROR`). An unknown outcome (a Keeper hardware error, or an exception thrown by
 /// the request) is resolved by section 3.6: after `sync`, read the guard; unchanged means re-issue the identical
@@ -188,6 +189,8 @@ private:
     /// A definitive failure: abandons the blobset and throws. Returns the result instead if the abandonment found the
     /// blobset `committed`, because a lost copy of the commit applied in between.
     InsertCommitResult failDefinitively(int code, const String & message);
+    /// The first half of `failDefinitively`: returns the result if the commit applied after all, nothing if the blobset is abandoned.
+    std::optional<InsertCommitResult> abandonOrFindApplied(const String & message);
 
     enum class GuardState : UInt8
     {

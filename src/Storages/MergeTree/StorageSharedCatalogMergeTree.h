@@ -175,6 +175,7 @@ public:
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
     void checkInsertIsAllowed(ContextPtr context) const override;
+    bool refusesInsertWithOutdatedMetadata() const override { return true; }
     std::string getPostfixForTempPartName() const override;
 
     /// A snapshot of the working set at a pinned catalog position (work item `P1.13`): see the class comment. The
