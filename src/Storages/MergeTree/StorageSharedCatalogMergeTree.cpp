@@ -165,6 +165,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
     extern const MergeTreeSettingsBool remove_empty_parts;
     extern const MergeTreeSettingsBool remove_unused_patch_parts;
+    extern const MergeTreeSettingsBool serialization_spill_to_part_disk_only;
     extern const MergeTreeSettingsSeconds session_loss_query_grace;
     extern const MergeTreeSettingsString shared_bucket_map;
     extern const MergeTreeSettingsBool table_readonly;
@@ -278,6 +279,12 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The `leader_election` setting is only supported on the `MergeTree` engine, not on {}: the nodes of its tables coordinate "
             "through the shared catalog", getName());
+
+    /// A table that exists is loaded, whatever the defaults of the server are now: a write that would need the disk fails.
+    if (!expectsExistingState(mode) && (*getSettings())[MergeTreeSetting::serialization_spill_to_part_disk_only])
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The `serialization_spill_to_part_disk_only` setting is not supported by {}: its parts are objects of the shared catalog, "
+            "and temporary files next to them would not be removed after a crash. Writes spill to the temporary storage of the server", getName());
 
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");

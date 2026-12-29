@@ -143,7 +143,10 @@ MergedBlockOutputStream::MergedBlockOutputStream(
 
     writer_settings.stream_base_manifest = std::move(stream_base_manifest);
     writer_settings.temporary_data_scope = data_part->storage.getContext()->getSerializationSpillsParentScope();
-    if (auto disk = data_part->storage.getStoragePolicy()->tryGetDiskByName(data_part_storage->getDiskName()))
+    /// A table whose parts are not directories of a disk has no directory for temporary data either, and nothing would remove
+    /// what a crash leaves there.
+    if (auto disk = data_part->storage.removesPartsFromDisks()
+            ? data_part->storage.getStoragePolicy()->tryGetDiskByName(data_part_storage->getDiskName()) : nullptr)
     {
         writer_settings.create_part_disk_temporary_data_scope = [&storage = data_part->storage, disk](const TemporaryDataOnDiskSettings & settings)
         {
