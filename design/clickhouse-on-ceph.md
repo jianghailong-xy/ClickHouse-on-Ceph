@@ -2085,7 +2085,8 @@ Status and evidence of each: plan section 7, "Decision record".
   a `Replicated` database does not log (2), and the engine in a shell variable (1).
 - **Tests:** `06397` to `06399` (`scmt_move_partition_to_table*`), and the gtests `SharedCatalogMoveCommit.*` and `CatalogState.MoveGroup`. Each check, the new choice, the clearing of
   the hashes, and the entries of `system.part_log` were removed one at a time, and a test failed each time.
-- **The model** has 14 new configurations, 8 mutants, and 7 witnesses (`utils/scmt-model/README.md`, "Moves between tables").
+- **The model** has 15 new configurations, 8 mutants, and 7 witnesses (`utils/scmt-model/README.md`, "Moves between tables"). In the complete run all 360
+  configurations gave the expected result, and those that were there before have the same number of states as before.
 
 ### Async insert deduplication (`P1.10`, 2026-12-29)
 
