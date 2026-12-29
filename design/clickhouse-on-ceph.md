@@ -770,8 +770,8 @@ block by block, so its parts become visible to merges and to `parts_to_throw_ins
    duplicated parts are dropped from the commit, and if nothing remains the owner abandons the attempt's blobset);
 2. `check layout_version` (versioned `check` of the `layout_version` node) equals the layout version from the
    applied state when the block was written (fails →
-   retryable exception to the client: the source block cannot be re-read; a flush of asynchronous inserts still has its
-   buffer, but it is not repeated yet: all its clients get the exception);
+   retryable exception to the client: the source block cannot be re-read. A flush of asynchronous inserts still has the rows of its
+   clients, so the queue repeats it with the new structure, section 5.11);
 3. `create parts/<part_uuid>` for every part;
 4. for the attempt's blobset: versioned `set` of its state to `committed` and `create refs/<part_uuid>`;
 5. `create` the header and part nodes of the `ADD_PARTS` group.
@@ -1222,6 +1222,21 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
     blobset until GC deletes it: after an unknown outcome, a late copy of the `multi` with the previous version can still apply,
     when the hash it conflicted with was removed meanwhile. The commit then reports the version that is in the catalog.
   - An attempt that found duplicates does not count against `insert_keeper_max_retries`.
+  - **A flush that meets a layout-changing `ALTER`** is repeated by the queue of asynchronous inserts, not by the sink: only the whole
+    pipeline of the `INSERT` can compute the defaults and the materialized columns of the new structure. The sink abandons its blobset,
+    applies the log up to the `ALTER`, and reports in its exception (`InsertMetadataOutdatedException`) that nothing was written. The
+    queue then runs the same query again with the new metadata, as a flush that starts after the `ALTER`: a new basis, a new blobset, a
+    new `M-INSERT`. It converts the parsed rows of the clients to the new types by the names of the columns. If a column of the inserts was
+    dropped or renamed, the flush fails like every insert that names it after the `ALTER`.
+  - The repetition has the deduplication hashes of the first attempt. A changed type changes the hash of the same rows, and then a
+    duplicate of an insert from before the `ALTER` would not be found.
+    For the same reason, rows that a client sends again only after such an `ALTER` are not found, as with any insert from before it.
+  - There are at most 5 attempts (`MAX_FLUSH_ATTEMPTS`). If each of them meets an `ALTER`, all clients get the retryable exception.
+  - A flush is repeated only if the failure is definitive and none of its rows is in a table. So it is not repeated after an unknown outcome
+    that cannot be resolved, if another commit of the same block (more than `max_parts_per_commit` parts) succeeded, or if the refused table is the target
+    of a materialized view, because the source table has the rows by then. In these cases all clients get the exception, as before.
+  - A client with `wait_for_async_insert = 0` is not told when a flush is not repeated or fails after the 5 attempts, and its rows that are not
+    committed are lost, as before. A client that must know that its rows are in the table needs `wait_for_async_insert = 1`.
   - There is no cache of the hashes on the node, and `async_insert_use_deduplication_cache` has no effect. In
     `ReplicatedMergeTree` the cache saves a failed request, not the write of the part, and it can report a hash that a `DROP
     PARTITION` on another replica removed. Here Keeper alone decides, and a duplicate costs one failed `multi`.
@@ -2088,6 +2103,20 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
 
 ## 13. Changes
 
+### Flushes that meet a layout-changing `ALTER` (follow-up of `P1.10`, 2026-12-30)
+
+- **The queue of asynchronous inserts repeats such a flush** from its buffer, at most 5 attempts in all (sections 5.5, 5.11; protocol section 7.1).
+  Before, all its clients got a retryable exception, and with `wait_for_async_insert = 0` nobody saw it and the rows were lost.
+- **The rows are converted, the hashes are not computed again**, so duplicates are found also if the `ALTER` changed the type of a column.
+- **Not repeated:** a synchronous insert (nobody has its rows), and a flush of which something is committed or can be committed. Section 5.11 lists
+  the cases. A flush into a table with the `Alias` engine, or directly into a materialized view, is not repeated either: the
+  queue keeps the rows only if the table named in the `INSERT` is a `SharedCatalogMergeTree` table.
+- **The rows of a repeated flush are counted twice** in the quotas for written rows and in `written_rows` of the query log, because every
+  attempt passes them through the pipeline. New profile event `AsyncInsertFlushRepeated`.
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** The operation lists of `M-INTENT`, `M-INSERT` and `M-ABANDON-OWN` are
+  the same. For the model a repetition is a new insert after an abandoned one (`utils/scmt-model/README.md`), so it has no new configuration.
+- **Test:** `06513_scmt_async_insert_flush_meets_alter`, with the new failpoint `scmt_insert_pause_before_commit`.
+
 ### Changes in `P4.1` (benchmark for D3, 2026-12-29)
 
 - **Logical ranges against 16 physical buckets** on ClickBench, TPC-H, loads, merges and inserts, on a `rados` disk ([report](bucket-benchmark/README.md)).
@@ -2173,7 +2202,7 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
   rule is stated precisely now: a hash must be inside both windows to stay. New column `dedup_hashes_expired` in `system.scmt_gc`.
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** The operation list of `M-INSERT` is the same.
 - **Not done:** a flush that meets a layout-changing `ALTER` fails for all its clients with a retryable exception. Section 5.5 and section 7.1 of the
-  protocol said that it is written again from its buffer; now they say what the code does.
+  protocol said that it is written again from its buffer; now they say what the code does. (Done in the follow-up of 2026-12-30.)
 - **The allow-list has 1,472 entries, and before this change 1,490.** Of the 33 tests that waited for `P1.10`, 18 pass and are removed. The
   others stay for other reasons: blocks are deduplicated by default, unlike in `MergeTree` (9; they pass with `replicated_deduplication_window = 0`),
   part names (2), the engine in a shell variable (2), the Keeper nodes of `ReplicatedMergeTree` (1; `06396_scmt_deduplication_window` tests the cleanup here), and

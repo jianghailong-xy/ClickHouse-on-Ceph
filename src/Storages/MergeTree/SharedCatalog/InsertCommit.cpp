@@ -15,6 +15,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Storages/InsertMetadataOutdatedException.h>
 
 #include <algorithm>
 #include <ctime>
@@ -445,14 +446,20 @@ bool InsertCommit::abandonOwn(
     }
 }
 
+std::optional<InsertCommitResult> InsertCommit::abandonOrFindApplied(const String & message)
+{
+    if (abandonOwn(get_zookeeper, request.root, request.blobset, message, max_retries, log))
+        return std::nullopt;
+
+    /// A lost copy of the commit applied before the abandonment: the commit succeeded after all.
+    LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the commit {} applied", request.blobset.id(), request.commit_id);
+    return resultFromApplier();
+}
+
 InsertCommitResult InsertCommit::failDefinitively(int code, const String & message)
 {
-    if (!abandonOwn(get_zookeeper, request.root, request.blobset, message, max_retries, log))
-    {
-        /// A lost copy of the commit applied before the abandonment: the commit succeeded after all.
-        LOG_INFO(log, "Blobset {} is `committed`: a lost copy of the commit {} applied", request.blobset.id(), request.commit_id);
-        return resultFromApplier();
-    }
+    if (auto applied = abandonOrFindApplied(message))
+        return std::move(*applied);
     throw Exception(code, "{}", message);
 }
 
@@ -652,9 +659,15 @@ InsertCommitResult InsertCommit::run()
                 break;
             case OpKind::LayoutCheck:
                 if (code == Coordination::Error::ZBADVERSION)
-                    return failDefinitively(ErrorCodes::ABORTED, fmt::format(
+                {
+                    const String message = fmt::format(
                         "A layout-changing ALTER committed after layout version {} that the parts were written with; retry the INSERT",
-                        request.layout_version));
+                        request.layout_version);
+                    if (auto applied = abandonOrFindApplied(message))
+                        return std::move(*applied);
+                    /// The blobset is `abandoned`, so no copy of the `multi` can apply any more: a repetition cannot duplicate the rows.
+                    throw InsertMetadataOutdatedException(ErrorCodes::ABORTED, "{}", message);
+                }
                 if (code == Coordination::Error::ZNONODE)
                     return failDefinitively(ErrorCodes::ABORTED, fmt::format("{} does not exist: the table is being purged", failed_path));
                 break;

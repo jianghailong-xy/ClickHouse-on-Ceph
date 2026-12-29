@@ -167,6 +167,7 @@ namespace DB
     ONCE(scmt_insert_commit_before_multi) \
     ONCE(scmt_insert_commit_lose_response) \
     PAUSEABLE_ONCE(scmt_insert_commit_before_resolve) \
+    PAUSEABLE(scmt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(scmt_insert_before_ack) \
     PAUSEABLE_ONCE(scmt_commit_record_before_write) \
     ONCE(scmt_commit_record_write_error) \
