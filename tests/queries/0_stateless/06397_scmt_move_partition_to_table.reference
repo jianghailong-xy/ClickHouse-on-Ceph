@@ -67,7 +67,7 @@ dst_month	202601	10
 NewPart	202601_10_10_0	10	0
 NewPart	202601_4_4_0	10	0
 NewPart	202601_8_8_0	10	0
-RemovePart	20260101-1_34_34_0	10	0
+RemovePart	20260101-1_N_N_0	10	0
 RemovePart	20260101-1_4_4_0	10	0
 RemovePart	20260101-1_4_4_0_14	10	0
 names	3

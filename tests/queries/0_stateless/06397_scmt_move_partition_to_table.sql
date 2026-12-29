@@ -139,7 +139,8 @@ ALTER TABLE src_day MOVE PARTITION ('2026-01-01', 1) TO TABLE dst_month;
 SYSTEM FLUSH LOGS part_log;
 SELECT event_type, part_name, rows, error FROM system.part_log
 WHERE database = currentDatabase() AND table = 'dst_month' AND event_type = 'NewPart' ORDER BY part_name;
-SELECT event_type, part_name, rows, error FROM system.part_log
+-- The block number of the last inserted part depends on whether the move or a merge removed the part that the mutation left empty.
+SELECT event_type, replaceRegexpOne(part_name, '_[0-9]{2}_[0-9]{2}_', '_N_N_'), rows, error FROM system.part_log
 WHERE database = currentDatabase() AND table = 'src_day' AND event_type = 'RemovePart' AND partition_id = '20260101-1' ORDER BY part_name;
 SELECT 'names', count() FROM system.parts WHERE database = currentDatabase() AND table = 'dst_month' AND active
     AND name IN (SELECT part_name FROM system.part_log WHERE database = currentDatabase() AND table = 'dst_month' AND event_type = 'NewPart');
