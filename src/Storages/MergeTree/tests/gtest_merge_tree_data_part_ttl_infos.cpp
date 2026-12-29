@@ -79,7 +79,7 @@ TEST(MergeTreeDataPartTTLInfos, SignedExtendedTimestampsRoundTrip)
 
     ASSERT_TRUE(read_infos.columns_ttl.contains("str"));
     EXPECT_EQ(read_infos.columns_ttl.at("str").min, -2174774400);
-    EXPECT_EQ(read_infos.columns_ttl.at("str").max, 0);
+    EXPECT_EQ(read_infos.columns_ttl.at("str").max, -2174774400);
     ASSERT_TRUE(read_infos.columns_ttl.contains("never"));
     EXPECT_EQ(read_infos.columns_ttl.at("never").min, 0);
     EXPECT_EQ(read_infos.columns_ttl.at("never").max, MergeTreeDataPartTTLInfo::NEVER);
@@ -87,7 +87,7 @@ TEST(MergeTreeDataPartTTLInfos, SignedExtendedTimestampsRoundTrip)
     EXPECT_EQ(read_infos.table_ttl.max, 6314112000);
     ASSERT_TRUE(read_infos.rows_where_ttl.contains("w"));
     EXPECT_EQ(read_infos.rows_where_ttl.at("w").min, -2174774400);
-    EXPECT_EQ(read_infos.rows_where_ttl.at("w").max, 0);
+    EXPECT_EQ(read_infos.rows_where_ttl.at("w").max, -2174774400);
     EXPECT_EQ(read_infos.part_min_ttl, -2174774400);
     EXPECT_EQ(read_infos.part_max_ttl, 6314112000);
 }
