@@ -4,10 +4,12 @@ log entries: [2]
 10	45
 20	1565
 running	2	2	2	4
+lag metric: 1
 -- no reader holds the log: GC truncates it past the server
 log entries: [6]
 running	2	2	2	4
 -- the server loads the newer snapshot and converges
 20	1565
 running	6	6	6	0
+lag metric is zero: 1
 21	1865

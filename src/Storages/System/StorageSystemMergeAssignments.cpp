@@ -89,7 +89,6 @@ void StorageSystemMergeAssignments::fillData(MutableColumns & res_columns, Conte
 
             ZooKeeperWithFaultInjection zk(zookeeper);
             const auto queue = SharedCatalog::listMergeQueue(zk, paths);
-            table->updateMergeQueueDepth(queue.size());
 
             for (const auto & queued : queue)
             {

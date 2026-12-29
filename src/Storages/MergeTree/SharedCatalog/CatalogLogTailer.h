@@ -227,6 +227,10 @@ public:
     int fatalErrorCode() const;
     String fatalErrorMessage() const;
     UInt64 sessionReestablishments() const;
+    /// For how many seconds the applied state may have been behind the log: the time since the background thread learned of a
+    /// change, lost its session or stopped applying, unless the state was at the tip after that. 0 at the tip, and for a table
+    /// that is being purged. Sends nothing to Keeper (asynchronous metric `SharedCatalogMergeTreeMaxCatalogLagSeconds`, work item `P6.2`).
+    double lagSeconds() const;
 
 private:
     /// What tells one state of a node from another.
@@ -280,6 +284,8 @@ private:
     ZooKeeperWithFaultInjectionPtr ensureSession();
     CatalogTailerStatus checkSnapshotAndLifecycle(ZooKeeperWithFaultInjection & zk, UInt64 next_seq, bool arm_watches);
     void transitionStatus(CatalogTailerStatus new_status, int error_code = 0, String error_message = {});
+    /// The state may be behind the log from now on, unless it was already.
+    void markBehind();
     void workerLoop();
 
     const CatalogTablePaths paths;
@@ -320,6 +326,9 @@ private:
     int fatal_error_code = 0;
     String fatal_error_message;
     UInt64 session_reestablishments = 0;
+
+    /// When the state fell behind the log (`lagSeconds`), in nanoseconds of the monotonic clock; 0 at the tip.
+    std::atomic<UInt64> behind_since_ns{0};
 
     std::atomic<bool> stop_requested{false};
     bool started = false;

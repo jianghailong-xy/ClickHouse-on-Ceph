@@ -96,7 +96,6 @@ namespace ProfileEvents
 namespace CurrentMetrics
 {
     extern const Metric BackgroundMergesAndMutationsPoolTask;
-    extern const Metric MergeQueueDepth;
 }
 
 namespace DB
@@ -867,7 +866,7 @@ void StorageSharedCatalogMergeTree::deactivateUnlocked() noexcept
         tailer->stop();
     if (working_set_task)
         working_set_task->deactivate();
-    updateMergeQueueDepth(0);
+    updateMergeQueueMetrics({});
 }
 
 void StorageSharedCatalogMergeTree::shutdown(bool /*is_drop*/)
@@ -2426,7 +2425,9 @@ SharedCatalog::MergeSchedulerRoundResult StorageSharedCatalogMergeTree::runSched
         *zookeeper, state, scheduler_fence, selector, limits.max_assignments, MAX_NEW_ASSIGNMENTS_PER_ROUND, catalog_node->ownerTimeoutMs(),
         (*getSettings())[MergeTreeSetting::max_merge_attempts], mutation_selector, limits.max_mutations,
         [this] { return catalogStateAtTip(); }, known_empty_queue);
-    updateMergeQueueDepth(round.queued);
+    /// A round without an applied position lists nothing.
+    if (!round.lagging || !round.queue.empty())
+        updateMergeQueueMetrics(round.queue);
     return round;
 }
 
@@ -2440,14 +2441,15 @@ SharedCatalog::CatalogState StorageSharedCatalogMergeTree::catalogStateAtTip() c
     return catalog_tailer.stateSnapshot();
 }
 
-void StorageSharedCatalogMergeTree::updateMergeQueueDepth(size_t queued) const
+void StorageSharedCatalogMergeTree::updateMergeQueueMetrics(const SharedCatalog::QueuedMergeAssignments & queue) const
 {
-    const Int64 next = static_cast<Int64>(queued);
-    const Int64 previous = merge_queue_depth_contribution.exchange(next, std::memory_order_acq_rel);
-    if (next > previous)
-        CurrentMetrics::add(CurrentMetrics::MergeQueueDepth, next - previous);
-    else if (previous > next)
-        CurrentMetrics::sub(CurrentMetrics::MergeQueueDepth, previous - next);
+    UInt64 bytes = 0;
+    for (const auto & queued : queue)
+        bytes += queued.assignment.estimated_bytes;
+
+    std::lock_guard lock(merge_queue_metrics_mutex);
+    merge_queue_depth.changeTo(static_cast<CurrentMetrics::Value>(queue.size()));
+    merge_queue_bytes.changeTo(static_cast<CurrentMetrics::Value>(bytes));
 }
 
 SharedCatalogMergeEntryPtr StorageSharedCatalogMergeTree::claimMergeAssignment(
@@ -2699,13 +2701,20 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
     if (shutting_down.load(std::memory_order_acquire) || !activated.load(std::memory_order_acquire))
         return false;
 
+    /// A node that runs no rounds does not know the queue, and must not report an old one as the backlog.
     if (!tailer || tailer->status() != CatalogTailerStatus::Running || merger_mutator.merges_blocker.isCancelled())
+    {
+        updateMergeQueueMetrics({});
         return false;
+    }
 
     /// Nothing is assigned and nothing is claimed while the table is read-only. The `ALTER` that turns the setting off triggers
     /// this function again on every node that applies it.
     if (isTableReadonly())
+    {
+        updateMergeQueueMetrics({});
         return false;
+    }
 
     /// What this node does for the merges of the table (work item `P2.3`, design section 8.1): with `'local'` the
     /// scheduler leader runs the rounds and executes as the local executor; with `'service'` the leader among the merge
@@ -2720,9 +2729,12 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
         try
         {
             candidate = ensureSchedulerLeadership(nullptr, /*only_if_changed=*/ true);
+            if (!candidate)
+                updateMergeQueueMetrics({});
         }
         catch (...)
         {
+            /// The metrics keep the last known queue: without Keeper the backlog must not look empty.
             tryLogCurrentException(log, "Scheduler election refresh failed");
             if (role.executes_as_leader)
                 return false;
@@ -2780,7 +2792,6 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             /// A round without an applied position lists nothing.
             queue_listed = !round.lagging || !round.queue.empty();
             queue = std::move(round.queue);
-            updateMergeQueueDepth(queue.size());
         }
         catch (...)
         {
@@ -2813,7 +2824,6 @@ bool StorageSharedCatalogMergeTree::scheduleDataProcessingJob(BackgroundJobsAssi
             auto zookeeper = makeCatalogZooKeeperGetter(catalog_node, nullptr, "MergeWorker")();
             int32_t queue_version = 0;
             queue = listMergeQueue(*zookeeper, *catalog_paths, &queue_version);
-            updateMergeQueueDepth(queue.size());
             if (queue.empty())
                 remember_empty_queue(EmptyMergeQueue{.version = queue_version, .applied_to_tip = false});
         }

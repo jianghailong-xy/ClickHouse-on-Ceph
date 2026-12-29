@@ -220,7 +220,7 @@ Entry: P2 exit. System tables that P1 needs for debugging are delivered in `P1.2
 
 Exit:
 
-- [ ] All system tables of §5.13 and the metrics of §4.9 and §8.5 exist.
+- [x] All system tables of §5.13 and the metrics of §4.9 and §8.5 exist (`P6.1`; `P6.2`: design section 8.6).
 - [ ] Runbook reviewed, including the GC latch and the Keeper restore procedure; the Keeper restore drill was
       executed once on a test cluster.
 - [ ] User documentation for the engine and the `rados` disk merged under `docs/`.
@@ -361,7 +361,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
 | P6.1 | Complete system tables of §5.13; `system.part_log` written by the executing node. As done: `RemovePart` once per part, by the node whose commit removed it; `parts_postpone_reasons` and the finished mutations of a snapshot for `system.mutations`; the orphan candidates of `system.scmt_gc` are left to `P1.16` | `src/Storages/System/` | P2 exit | M, 2 | `sql` |
-| P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
+| P6.2 | Metrics and autoscaling signal: `Rados*` profile events, `MergeQueueDepth`, pending merge bytes, catalog lag, GC latch. As done: design section 8.6; the queue is counted by the scheduler leader only, so the sum over the nodes is the backlog | `src/Common/ProfileEvents.cpp`, `CurrentMetrics.cpp` | P2.4 | S, 1 | covered by existing tests of `P1`–`P2`; no dedicated test |
 | P6.3 | Runbook: GC latch (how to resolve each reason: protocol section 14), Keeper restore (set the latch before the restored Keeper serves requests), full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
 | P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
 | P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit, P6.6, P6.7 | M, 2 | soak report |
