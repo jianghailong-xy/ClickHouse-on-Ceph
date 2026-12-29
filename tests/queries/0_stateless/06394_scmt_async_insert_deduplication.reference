@@ -1,0 +1,68 @@
+acknowledged
+acknowledged
+acknowledged
+three sub-inserts in two partitions: 0a 1a 2b 3c
+    hashes in partitions 0, 1: 2 2, parts: 2
+acknowledged
+acknowledged
+acknowledged
+all of them again: 0a 1a 2b 3c
+    hashes in partitions 0, 1: 2 2, parts: 2
+acknowledged
+acknowledged
+acknowledged
+acknowledged
+two new ones and two duplicates: 0a 1a 2b 3c 4d 6e 7e
+    hashes in partitions 0, 1: 4 3, parts: 4
+acknowledged
+acknowledged
+acknowledged
+the same sub-insert twice in one flush: 0a 1a 1g 2b 3c 4d 6e 7e 8f 9f
+    hashes in partitions 0, 1: 5 5, parts: 6
+acknowledged
+new in one partition, but the hash is of the whole sub-insert: 0a 0a 1a 1g 2b 3c 3h 4d 6e 7e 8f 9f
+    hashes in partitions 0, 1: 6 6, parts: 8
+acknowledged
+acknowledged
+synchronous and asynchronous inserts have the same hashes: 0a 0a 10i 12j 1a 1g 2b 3c 3h 4d 6e 7e 8f 9f
+    hashes in partitions 0, 1: 8 6, parts: 10
+acknowledged
+acknowledged
+a dropped partition has no hashes: 1a 1g 2b 3c 3h 7e 9f
+    hashes in partitions 0, 1: 1 6, parts: 5
+-- a materialized view is filtered as well
+acknowledged
+acknowledged
+acknowledged
+acknowledged
+source	[(1,'x'),(2,'x'),(3,'y'),(4,'z')]
+view	[('x',2),('y',1),('z',1)]
+-- an insert-time merge leaves nothing of the sub-inserts that are not duplicates
+acknowledged
+acknowledged
+acknowledged
+1	1
+-- the events of the flushes, and the parts in the part log
+4	0	0
+4	4	0
+6	3	0
+5	0	2
+2	0	0
+2	1	0
+2	1	0
+INSERT_WAS_DEDUPLICATED	1	1
+INSERT_WAS_DEDUPLICATED	1	1
+INSERT_WAS_DEDUPLICATED	2	2
+INSERT_WAS_DEDUPLICATED	2	2
+committed	1	1
+committed	1	1
+committed	1	1
+committed	1	1
+committed	1	1
+committed	1	1
+committed	1	1
+committed	2	2
+committed	2	2
+committed	2	2
+committed	2	2
+-- no attempt is left without an end

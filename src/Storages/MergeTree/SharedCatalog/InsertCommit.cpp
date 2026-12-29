@@ -84,21 +84,27 @@ UInt64 sequenceOfCreated(const CatalogTablePaths & paths, const Coordination::Re
 }
 
 InsertCommit::InsertCommit(
-    InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_, SizeLimitCheck check_size_limits_)
+    InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_, SizeLimitCheck check_size_limits_,
+    PartRewriter rewrite_part_)
     : request(std::move(request_))
     , get_zookeeper(std::move(get_zookeeper_))
     , tailer(tailer_)
     , max_retries(max_retries_)
     , check_size_limits(std::move(check_size_limits_))
+    , rewrite_part(std::move(rewrite_part_))
     , log(getLogger("SharedCatalogInsertCommit"))
 {
     for (const auto & part : request.parts)
         if (part.record.has_explicit_range)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "A part of an insert gets its block number from its part node, not an explicit range");
     remaining.reserve(request.parts.size());
+    versions.resize(request.parts.size());
     for (size_t i = 0; i < request.parts.size(); ++i)
+    {
         remaining.push_back(i);
-    deduplicated.assign(request.parts.size(), false);
+        versions[i].push_back(request.parts[i].record.part_uuid);
+    }
+    dropped.resize(request.parts.size());
 }
 
 InsertCommit::~InsertCommit() = default;
@@ -168,6 +174,9 @@ InsertCommitResult InsertCommit::makeResult() const
 {
     InsertCommitResult result;
     result.parts.resize(request.parts.size());
+    for (size_t i = 0; i < dropped.size(); ++i)
+        if (dropped[i])
+            result.parts[i].outcome = *dropped[i];
     result.duplicated_blobsets.assign(duplicated_blobsets.begin(), duplicated_blobsets.end());
     result.attempts = attempts;
     result.unknown_outcomes = unknown_outcomes;
@@ -188,7 +197,8 @@ InsertCommitResult InsertCommit::resultFromResponses(const Coordination::Respons
         {
             /// The block number is `2 · seq` of the part's own node, from `path_created` (design section 5.4).
             const UInt64 sequence = sequenceOfCreated(request.paths, *responses[i]);
-            result.parts[op_kinds[i].part] = {InsertCommitPartOutcome::Committed, 2 * sequence};
+            const size_t part = op_kinds[i].part;
+            result.parts[part] = {InsertCommitPartOutcome::Committed, 2 * sequence, versions[part].size() - 1};
             end = std::max(end, sequence);
         }
     }
@@ -214,16 +224,23 @@ InsertCommitResult InsertCommit::resultFromApplier()
     /// The applied group is the copy of the `multi` that applied; its parts and block numbers were captured by the applier
     /// when the group was applied (with the same block numbers as `path_created` would have given), before any later merge,
     /// drop or `DETACH` could remove them from the active set.
+    /// That copy can hold parts that were dropped or rewritten since: its outcome was unknown, a later copy found a duplicate, and
+    /// then the hashes were removed (by the window cleanup or a range drop) before the first copy arrived.
     for (size_t i = 0; i < request.parts.size(); ++i)
     {
-        if (const auto it = applied_commit->added_parts.find(request.parts[i].record.part_uuid); it != applied_commit->added_parts.end())
-            result.parts[i] = {InsertCommitPartOutcome::Committed, it->second};
-        else if (!deduplicated[i])
+        bool is_committed = false;
+        for (size_t version = 0; version < versions[i].size() && !is_committed; ++version)
+        {
+            const auto it = applied_commit->added_parts.find(versions[i][version]);
+            if (it == applied_commit->added_parts.end())
+                continue;
+            result.parts[i] = {InsertCommitPartOutcome::Committed, it->second, version};
+            is_committed = true;
+        }
+        if (!is_committed && !dropped[i])
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "Part {} of the applied commit {} was neither committed in the group at position {} nor deduplicated",
                 request.parts[i].record.part_uuid, request.commit_id, applied_commit->position);
-        else
-            result.parts[i] = {InsertCommitPartOutcome::Deduplicated, 0};
     }
     return result;
 }
@@ -251,54 +268,123 @@ InsertCommit::GuardState InsertCommit::readGuard(ZooKeeperWithFaultInjection & z
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Blobset {} is `writing` at version {}", request.blobset.id(), stat.version);
 }
 
-bool InsertCommit::dropDuplicates(ZooKeeperWithFaultInjection & zookeeper)
+InsertCommit::Duplicates InsertCommit::readDuplicates(ZooKeeperWithFaultInjection & zookeeper) const
 {
-    /// Protocol section 7.1, operation 2: call `sync`, read which of the commit's hashes exist, and drop every part
-    /// whose hashes all exist. The rest is retried with the same blobset, which is still `writing`.
+    /// Protocol section 7.1, operation 2: call `sync`, read which of the commit's hashes exist.
     zookeeper.sync(request.paths.dedup());
-    VectorWithMemoryTracking<size_t> rest;
-    SetWithMemoryTracking<UUID> originals;
-    for (size_t index : remaining)
+    Duplicates duplicates;
+    duplicates.hashes.resize(remaining.size());
+    /// A flush of asynchronous inserts can have thousands of hashes. `callback(i, data)` is called for every node that exists.
+    const auto read_existing = [&](const std::vector<std::string> & node_paths, const auto & callback)
     {
-        const auto & part = request.parts[index];
-        size_t existing = 0;
+        constexpr size_t batch_size = 1000;
+        for (size_t begin = 0; begin < node_paths.size(); begin += batch_size)
+        {
+            const std::vector<std::string> batch(node_paths.begin() + begin, node_paths.begin() + std::min(node_paths.size(), begin + batch_size));
+            auto responses = zookeeper.tryGet(batch);
+            for (size_t i = 0; i < batch.size(); ++i)
+            {
+                if (responses[i].error == Coordination::Error::ZOK)
+                    callback(begin + i, responses[i].data);
+                else if (responses[i].error != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(responses[i].error, batch[i]);
+            }
+        }
+    };
+
+    struct Hash
+    {
+        size_t remaining_index;
+        const String & hash;
+    };
+    VectorWithMemoryTracking<Hash> hashes;
+    std::vector<std::string> hash_paths;
+    for (size_t i = 0; i < remaining.size(); ++i)
+    {
+        const auto & part = request.parts[remaining[i]];
         for (const auto & hash : part.dedup_hashes)
         {
-            String data;
-            if (!zookeeper.tryGet(request.paths.dedupEntry(part.record.partition_id, hash), data))
-                continue;
-            ++existing;
-            originals.insert(parseBlobsetOfDedupNode(data));
+            hashes.push_back({i, hash});
+            hash_paths.push_back(request.paths.dedupEntry(part.record.partition_id, hash));
         }
-        if (!part.dedup_hashes.empty() && existing == part.dedup_hashes.size())
+    }
+    SetWithMemoryTracking<UUID> originals;
+    read_existing(hash_paths, [&](size_t i, const String & data)
+    {
+        duplicates.hashes[hashes[i].remaining_index].push_back(hashes[i].hash);
+        originals.insert(parseBlobsetOfDedupNode(data));
+    });
+
+    /// The parts of a blobset that is `deleting` or gone were merged, and GC removed them in a later round than the one in which
+    /// they were committed: a restore of Keeper to a point before their commit fails the regression checks (protocol section 8.11).
+    const VectorWithMemoryTracking<UUID> original_ids(originals.begin(), originals.end());
+    std::vector<std::string> original_paths;
+    for (const auto & original : original_ids)
+        original_paths.push_back(CatalogPaths::blobsetPath(request.root, original));
+    read_existing(original_paths, [&](size_t i, const String & data)
+    {
+        if (Blobset::parseState(data) == BlobsetState::Committed)
+            duplicates.blobsets.insert(original_ids[i]);
+    });
+    return duplicates;
+}
+
+bool InsertCommit::removeDuplicates(const Duplicates & duplicates)
+{
+    /// Drop every part whose hashes all exist, and rewrite the parts of which some exist. The rest is retried with the same blobset,
+    /// which is still `writing`.
+    bool found = false;
+    VectorWithMemoryTracking<size_t> rest;
+    for (size_t i = 0; i < remaining.size(); ++i)
+    {
+        const size_t index = remaining[i];
+        auto & part = request.parts[index];
+        const auto & existing = duplicates.hashes[i];
+        if (existing.empty())
+        {
+            rest.push_back(index);
+            continue;
+        }
+        found = true;
+        if (existing.size() == part.dedup_hashes.size())
         {
             LOG_INFO(log, "Part {} of partition {} is a duplicate, dropping it from the commit {}", part.record.part_uuid, part.record.partition_id, request.commit_id);
-            deduplicated[index] = true;
+            dropped[index] = InsertCommitPartOutcome::Deduplicated;
+            continue;
         }
-        else if (existing != 0)
+        if (!rewrite_part)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} has {} of {} deduplication hashes in the catalog, but it cannot be rewritten",
+                part.record.part_uuid, existing.size(), part.dedup_hashes.size());
+
+        auto rewritten = rewrite_part(index, existing);
+        if (!rewritten)
         {
-            /// Only asynchronous inserts have several hashes per part, and they rewrite the part without the duplicated
-            /// sub-inserts (work item `P1.10`). The sink refuses them until then, so this cannot happen.
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} has {} of {} deduplication hashes in the catalog", part.record.part_uuid, existing, part.dedup_hashes.size());
+            LOG_INFO(log, "Part {} of partition {} is empty without {} duplicated sub-inserts, dropping it from the commit {}",
+                part.record.part_uuid, part.record.partition_id, existing.size(), request.commit_id);
+            dropped[index] = InsertCommitPartOutcome::Empty;
+            continue;
         }
-        else
-            rest.push_back(index);
+        if (rewritten->dedup_hashes.size() >= part.dedup_hashes.size() || rewritten->record.partition_id != part.record.partition_id
+            || rewritten->record.has_explicit_range)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} was rewritten without {} of {} sub-inserts to part {} of partition {} with {} sub-inserts",
+                part.record.part_uuid, existing.size(), part.dedup_hashes.size(), rewritten->record.part_uuid, rewritten->record.partition_id,
+                rewritten->dedup_hashes.size());
+        LOG_INFO(log, "Part {} of partition {} has {} duplicated sub-inserts of {}, the commit {} continues with part {}",
+            part.record.part_uuid, part.record.partition_id, existing.size(), part.dedup_hashes.size(), request.commit_id, rewritten->record.part_uuid);
+        part = std::move(*rewritten);
+        versions[index].push_back(part.record.part_uuid);
+        rest.push_back(index);
     }
-    for (const auto & original : originals)
-    {
-        /// The parts of a blobset that is `deleting` or gone were merged, and GC removed them in a later round than the one in which
-        /// they were committed: a restore of Keeper to a point before their commit fails the regression checks (protocol section 8.11).
-        String data;
-        if (zookeeper.tryGet(CatalogPaths::blobsetPath(request.root, original), data) && Blobset::parseState(data) == BlobsetState::Committed)
-            duplicated_blobsets.insert(original);
-    }
-    if (rest.size() == remaining.size())
-    {
-        /// The node that failed was removed meanwhile by the dedup cleanup: retry unchanged.
-        LOG_INFO(log, "No duplicate found after a conflict of the commit {}, retrying", request.commit_id);
-    }
+    duplicated_blobsets.insert(duplicates.blobsets.begin(), duplicates.blobsets.end());
     remaining = std::move(rest);
-    return !remaining.empty();
+    return found;
+}
+
+InsertCommitResult InsertCommit::finishWithoutCommit()
+{
+    if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
+        return resultFromApplier();
+    return makeResult();
 }
 
 bool InsertCommit::abandonOwn(
@@ -378,13 +464,12 @@ std::optional<String> InsertCommit::findExceededSizeLimit()
     if (!reason || std::ranges::all_of(remaining, [this](size_t index) { return request.parts[index].dedup_hashes.empty(); }))
         return reason;
 
-    for (size_t attempt = 0;; ++attempt)
+    std::optional<Duplicates> duplicates;
+    for (size_t attempt = 0; !duplicates; ++attempt)
     {
         try
         {
-            if (!dropDuplicates(*get_zookeeper()))
-                return std::nullopt;
-            break;
+            duplicates = readDuplicates(*get_zookeeper());
         }
         catch (const Coordination::Exception & e)
         {
@@ -394,6 +479,10 @@ std::optional<String> InsertCommit::findExceededSizeLimit()
             LOG_INFO(log, "Cannot read the deduplication hashes of the commit {}: {}", request.commit_id, e.message());
         }
     }
+    if (!removeDuplicates(*duplicates))
+        return reason;
+    if (remaining.empty())
+        return std::nullopt;
     return check_size_limits(remaining);
 }
 
@@ -405,19 +494,17 @@ InsertCommitResult InsertCommit::run()
     if (const auto reason = findExceededSizeLimit())
         return failDefinitively(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED, *reason);
     if (remaining.empty() && !request.parts.empty())
-    {
-        if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
-            return resultFromApplier();
-        return makeResult();
-    }
+        return finishWithoutCommit();
 
     buildOps();
     /// Set after an unknown outcome until the guard is read (protocol section 3.6, step 1).
     bool outcome_unknown = false;
+    /// An attempt that found duplicates is not a failure: the next one commits less. They end when nothing remains.
+    size_t max_attempts = max_retries;
 
     for (size_t iteration = 0;; ++iteration)
     {
-        if (iteration > max_retries)
+        if (iteration > max_attempts)
         {
             /// `M-ABANDON-OWN` makes an unknown outcome definitive (protocol section 8.3): if it finds the blobset
             /// `committed`, a lost copy applied, and the applier still knows the registered `commit_id`. If the
@@ -533,10 +620,10 @@ InsertCommitResult InsertCommit::run()
             case OpKind::DedupHash:
                 if (code == Coordination::Error::ZNODEEXISTS)
                 {
-                    bool rest = false;
+                    Duplicates duplicates;
                     try
                     {
-                        rest = dropDuplicates(*get_zookeeper());
+                        duplicates = readDuplicates(*get_zookeeper());
                     }
                     catch (const Coordination::Exception & e)
                     {
@@ -545,15 +632,18 @@ InsertCommitResult InsertCommit::run()
                             throw;
                         continue;
                     }
-                    if (rest)
+                    if (!removeDuplicates(duplicates))
                     {
-                        buildOps();
+                        /// The node that failed was removed meanwhile by the dedup cleanup: retry unchanged.
+                        LOG_INFO(log, "No duplicate found after a conflict of the commit {}, retrying", request.commit_id);
                         continue;
                     }
-                    /// Nothing remains: the owner abandons the attempt's blobset and reports the block as deduplicated.
-                    if (!abandonOwn(get_zookeeper, request.root, request.blobset, "deduplicated", max_retries, log))
-                        return resultFromApplier();
-                    return makeResult();
+                    ++max_attempts;
+                    /// The owner abandons the attempt's blobset and reports the block as deduplicated.
+                    if (remaining.empty())
+                        return finishWithoutCommit();
+                    buildOps();
+                    continue;
                 }
                 [[fallthrough]];
             case OpKind::DedupPartition:

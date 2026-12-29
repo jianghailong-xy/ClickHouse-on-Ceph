@@ -8,7 +8,7 @@
 -- buckets), unmutated merged part names without `_<mutation>` suffix, and `SYSTEM CHECK SCMT CATALOG`.
 
 -- Pin `max_insert_threads = 1` and `optimize_on_insert = 0` so each INSERT creates one unmerged part for deterministic merge assertions.
--- Pin `async_insert = 0` until async insert deduplication (`P1.10`) lands.
+-- Pin `async_insert = 0`: every insert is one part.
 SET max_insert_threads = 1, optimize_on_insert = 0, async_insert = 0;
 -- Pin Keeper fault injection probabilities to 0 so deterministic merge/backpressure tests are not aborted by random faults.
 SET insert_keeper_fault_injection_probability = 0, scmt_keeper_fault_injection_probability = 0;

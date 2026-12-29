@@ -1542,8 +1542,6 @@ void StorageSharedCatalogMergeTree::read(
 SinkToStoragePtr StorageSharedCatalogMergeTree::write(
     const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
 {
-    /// `async_insert` follows the setting, also for an `INSERT SELECT`. The sink refuses the chunks that come from the
-    /// asynchronous insert queue (work item `P1.10`).
     auto & catalog_tailer = getTailer();
     catalog_node->checkNotZombie();
     if (!catalog_tailer.appliedPosition())
