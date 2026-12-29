@@ -6,6 +6,7 @@
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Interpreters/Context_fwd.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
@@ -15,6 +16,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedCatalogMergeTreeGCLatched;
+}
 
 namespace DB::SharedCatalog
 {
@@ -178,6 +184,8 @@ private:
     static std::weak_ptr<CatalogNode> instance;
     mutable std::mutex last_gc_round_mutex;
     std::optional<LastGcRound> last_gc_round;
+    /// Whether the last round found or set the latch; a round that does not lead finds none. Guarded by `last_gc_round_mutex`.
+    CurrentMetrics::Increment gc_latched{CurrentMetrics::SharedCatalogMergeTreeGCLatched, 0};
     const bool scheduler_eligible;
     const bool merge_worker;
     const Int64 owner_timeout_ms;

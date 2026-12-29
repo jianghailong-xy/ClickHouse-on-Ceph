@@ -407,6 +407,7 @@ void CatalogNode::recordGcRound(const GarbageCollectorRoundStats & stats)
 {
     std::lock_guard lock(last_gc_round_mutex);
     last_gc_round = LastGcRound{stats, std::time(nullptr)};
+    gc_latched.changeTo(stats.latched);
 }
 
 GarbageCollectorRoundStats CatalogNode::runGarbageCollection()

@@ -686,6 +686,7 @@
     M(MergeTreeSnapshotCommitThreadsScheduled, "Number of scheduled threads used to commit snapshot") \
     M(MergeQueueDepth, "Number of merges and mutations in the merge queues of the `SharedCatalogMergeTree` tables, waiting or being executed. Only the leader of the merge scheduler of a table counts its queue, so the sum over all nodes is the backlog of the cluster: the autoscaling signal of merge nodes.") \
     M(MergeQueueBytes, "Estimated size in bytes of the source parts of the merges and mutations counted in `MergeQueueDepth`.") \
+    M(SharedCatalogMergeTreeGCLatched, "1 if this node leads the garbage collection of the `SharedCatalogMergeTree` tables and its last round found that the deletion is stopped by the latch, which an operator has to resolve and remove (see `latch_data` in `system.scmt_gc`); 0 otherwise.") \
 
 
 #ifdef APPLY_FOR_EXTERNAL_METRICS

@@ -15,7 +15,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 trap drop_catalog EXIT
 
 latch="${catalog_root}/gc/latch"
-state="SELECT latched, extract(latch_data, 'reason: (\\\\w+)') AS reason, last_round_latched, blobsets_deleted, errors FROM system.scmt_gc FORMAT TSKV"
+state="SELECT latched, extract(latch_data, 'reason: (\\\\w+)') AS reason, last_round_latched, (SELECT value FROM system.metrics WHERE metric = 'SharedCatalogMergeTreeGCLatched') AS latched_metric, blobsets_deleted, errors FROM system.scmt_gc FORMAT TSKV"
 
 function gc()
 {
