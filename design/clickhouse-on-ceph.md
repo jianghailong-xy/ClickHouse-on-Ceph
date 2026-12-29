@@ -1040,6 +1040,10 @@ does not affect a multi-hour operation.
      operation's own references keep the source's blobsets alive), and
      the group. A changed layout fails the statement, because the new parts are written for the old one. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
      releases the pin).
+   - `MOVE PARTITION TO TABLE`: the same steps and the same `multi`, which also consumes the source parts in the source table, as a merge
+     does: it removes their records, checks the range fence of the partition, bumps its patch fence, and appends a `MOVE` group to the log of the source. So the rows are
+     in exactly one of the tables. If a source part was merged or dropped meanwhile, the operation goes on with the parts that
+     took its place (protocol specification, `M-OP-COMMIT-MOVE`). Tables on two Keeper clusters are refused.
    - `BACKUP`: in-place backups convert the `op-<op_id>` references to `backup-<id>` references (each batch checks
      the operation version and records its blobsets under `backups/<backup_id>/batches/<k>`, which a backup deletion
      later releases); copying backups copy the blobs and manifests, then remove the references. The operation record
@@ -2052,6 +2056,18 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P5.4` follow-up (`MOVE PARTITION ... TO TABLE`, 2026-12-29)
+
+- **New write `M-OP-COMMIT-MOVE`** (section 5.7; protocol section 9.9): the final commit of an operation of the new kind `move`. One `multi` adds the
+  new parts to the target and removes the source parts at version 0, with one group in the log of each table. It is the first `multi` with two groups.
+- **New log group `MOVE`** for the source table, and the operation kind `'M'`. A server without this change refuses both, so it stops working with
+  a table that has them.
+- **Checks on the source** are those of `M-DETACH`: the records at version 0, `FENCE-CHECK`, and `PATCH-FENCE-BUMP`. No commit check, fence, the
+  `refs` rule (R1), or GC horizon rule was changed for another write.
+- **Decisions.** A conflict on the source does not end the statement: it chooses the parts again. Rows inserted after the start of the statement stay in
+  the source. A pending mutation of the source does not follow the parts, as in `MergeTree`; pending lightweight updates and conversions of
+  an `ALTER` refuse the statement. Tables on two Keeper clusters are refused, because two commits have a moment with the rows in both or in neither.
 
 ### Changes in `P6.2` (metrics and autoscaling signal, 2026-12-29)
 

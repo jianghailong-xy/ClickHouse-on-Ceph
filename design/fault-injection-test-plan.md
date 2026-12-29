@@ -77,7 +77,7 @@ interim path), `M-PATCH` (7.11), `M-ATTACH-COPY`/`M-OP-REF` (9.3) and `M-RESTORE
 ### 3.2 Commits without a blobset {#commits-without-blobset}
 
 For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DETACHED` (7.6), `M-DROP-RANGE` (7.7),
-`M-MUTATION` (7.8), `M-KILL-MUTATION` (7.9), `M-ALTER` (7.10), `M-OP-COMMIT-ATTACH` / `-REPLACE` (9.4):
+`M-MUTATION` (7.8), `M-KILL-MUTATION` (7.9), `M-ALTER` (7.10), `M-OP-COMMIT-ATTACH` / `-REPLACE` (9.4), `M-OP-COMMIT-MOVE` (9.9):
 `scmt_<W>_before`, `_after`, `_late`. Resolution is step 4 of 3.6 (the `commit_id` in the log), except
 `M-KILL-MUTATION`, which is re-issued. Specific assertions:
 
