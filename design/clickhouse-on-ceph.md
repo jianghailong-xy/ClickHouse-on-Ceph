@@ -2078,6 +2078,14 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Decisions.** A conflict on the source does not end the statement: it chooses the parts again. Rows inserted after the start of the statement stay in
   the source. A pending mutation of the source does not follow the parts, as in `MergeTree`; pending lightweight updates and conversions of
   an `ALTER` refuse the statement. Tables on two Keeper clusters are refused, because two commits have a moment with the rows in both or in neither.
+- **Known limit.** A query that reads both tables takes the state of each on its own, and another node can have applied one log further than the other. Such a query
+  can see the rows twice or not at all, as with `ReplicatedMergeTree`; in the catalog they are always in exactly one table.
+- **The allow-list has 1,457 entries, and before this change 1,472.** Of the 27 tests that waited for this statement, 15 pass and are removed. The
+  others were run and fail for other reasons: the Keeper nodes of `ReplicatedMergeTree` (3), transactions (2), part names (2), a failpoint of `MergeTree` (2), an `ALTER` that
+  a `Replicated` database does not log (2), and the engine in a shell variable (1).
+- **Tests:** `06397` to `06399` (`scmt_move_partition_to_table*`), and the gtests `SharedCatalogMoveCommit.*` and `CatalogState.MoveGroup`. Each check, the new choice, the clearing of
+  the hashes, and the entries of `system.part_log` were removed one at a time, and a test failed each time.
+- **The model** has 14 new configurations, 8 mutants, and 7 witnesses (`utils/scmt-model/README.md`, "Moves between tables").
 
 ### Async insert deduplication (`P1.10`, 2026-12-29)
 
