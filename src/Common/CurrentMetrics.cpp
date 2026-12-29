@@ -684,7 +684,8 @@
     M(MergeTreeSnapshotCommitThreads, "Number of threads used to commit snapshot") \
     M(MergeTreeSnapshotCommitThreadsActive, "Number of active threads used to commit snapshot") \
     M(MergeTreeSnapshotCommitThreadsScheduled, "Number of scheduled threads used to commit snapshot") \
-    M(MergeQueueDepth, "Number of merge assignments in `T/merges/queue` of the `SharedCatalogMergeTree` tables of this node. The autoscaling signal of merge nodes (design section 8.5).") \
+    M(MergeQueueDepth, "Number of merges and mutations in the merge queues of the `SharedCatalogMergeTree` tables, waiting or being executed. Only the leader of the merge scheduler of a table counts its queue, so the sum over all nodes is the backlog of the cluster: the autoscaling signal of merge nodes.") \
+    M(MergeQueueBytes, "Estimated size in bytes of the source parts of the merges and mutations counted in `MergeQueueDepth`.") \
 
 
 #ifdef APPLY_FOR_EXTERNAL_METRICS

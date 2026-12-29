@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -17,6 +18,12 @@
 #include <mutex>
 #include <shared_mutex>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric MergeQueueDepth;
+    extern const Metric MergeQueueBytes;
+}
 
 namespace DB
 {
@@ -314,9 +321,6 @@ public:
     {
         return activated.load(std::memory_order_acquire) ? tailer.get() : nullptr;
     }
-
-    /// Records this table's contribution to `CurrentMetrics::MergeQueueDepth` (work item `P2.4`).
-    void updateMergeQueueDepth(size_t queued) const;
 
 private:
     friend class SharedCatalogMergeTreeSink;
@@ -645,6 +649,9 @@ private:
         const StorageMetadataPtr & metadata_snapshot,
         const ContextPtr & query_context,
         const std::optional<SharedCatalog::EmptyMergeQueue> & known_empty_queue);
+    /// Counts `queue` in `CurrentMetrics::MergeQueueDepth` and `MergeQueueBytes` instead of what this table counted before. Only the
+    /// leader of the scheduler counts, so that the sum over the nodes is the backlog; every other node counts an empty queue.
+    void updateMergeQueueMetrics(const SharedCatalog::QueuedMergeAssignments & queue) const;
 
     /// The worker (work items `P2.2`, `P2.3`): claims the assignment `queued` (`M-CLAIM`) and prepares its merge. A
     /// non-empty `candidate_path` is the local executor's leader role, whose commit carries `SCHED-FENCE`; a worker of the
@@ -857,8 +864,10 @@ private:
     MapWithMemoryTracking<UUID, PartsSize> reserved_table_size TSA_GUARDED_BY(reserved_table_size_mutex);
 
     std::atomic<bool> shutting_down{false};
-    /// Assignments of this table counted in `CurrentMetrics::MergeQueueDepth`.
-    mutable std::atomic<Int64> merge_queue_depth_contribution{0};
+    /// The queue of this table in the autoscaling signal of merge nodes (design section 8.5), while this node leads its scheduler.
+    mutable std::mutex merge_queue_metrics_mutex;
+    mutable CurrentMetrics::Increment merge_queue_depth TSA_GUARDED_BY(merge_queue_metrics_mutex) {CurrentMetrics::MergeQueueDepth, 0};
+    mutable CurrentMetrics::Increment merge_queue_bytes TSA_GUARDED_BY(merge_queue_metrics_mutex) {CurrentMetrics::MergeQueueBytes, 0};
 
     /// Activation (work item `P1.19`). `activateUnlocked` sets the members above and then `activated` (release); a query
     /// reads them only after it saw `activated` (acquire, `getTailer`), and they do not change until the table is

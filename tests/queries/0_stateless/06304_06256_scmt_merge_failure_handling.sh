@@ -6,7 +6,7 @@
 #
 # P2.4: failure handling and signals (design sections 5.13, 8.4, 8.5). A failed merge is released with exponential
 # backoff, `system.merge_assignments` shows the last exception, the assignment is cancelled after `max_merge_attempts`,
-# the partition is excluded until its parts change, and `MergeQueueDepth` tracks the queue.
+# the partition is excluded until its parts change, and `MergeQueueDepth` and `MergeQueueBytes` track the queue.
 #
 # Every state is observed while nothing can change it, whatever the speed of the host. `scmt_fail_queued` waits an hour after
 # the first failure, so its assignment stays queued while part 1 reads it. `scmt_fail` retries quickly and gets its attempt
@@ -87,6 +87,8 @@ q "SYSTEM START MERGES scmt_fail_queued"
 echo "attempts at least 1: $(wait_for "q \"SELECT max(attempts) >= 1 FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail_queued'\"" 1)"
 q "SELECT last_exception LIKE '%Injected failure of a SharedCatalog merge%', attempts, not_before > now64(3) + INTERVAL 30 MINUTE FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail_queued'"
 echo "MergeQueueDepth while queued: $(merge_queue_depth 'value > 0')"
+# The assignment waits for an hour, so the queue cannot change between the two reads.
+echo "MergeQueueBytes while queued: $(q "SELECT value > 0, value = (SELECT sum(estimated_bytes) FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail_queued') FROM system.metrics WHERE metric = 'MergeQueueBytes'")"
 
 # The merge of partition 2 is assigned later than the one of partition 1, and an executor that ignored the backoff would take
 # the earlier assignment first. So once partition 2 has failed, partition 1 was passed over because of its backoff.
@@ -98,6 +100,7 @@ q "SELECT partition_id, max(attempts) FROM system.merge_assignments WHERE databa
 
 q "DROP TABLE scmt_fail_queued SYNC"
 echo "MergeQueueDepth after drop: $(merge_queue_depth value)"
+echo "MergeQueueBytes after drop: $(q "SELECT value FROM system.metrics WHERE metric = 'MergeQueueBytes'")"
 
 echo "-- 2. after max_merge_attempts the assignment is cancelled and the partition stays unmerged"
 q "SYSTEM STOP MERGES scmt_fail"
@@ -109,7 +112,8 @@ q "ALTER TABLE scmt_fail MODIFY SETTING max_merge_attempts = 2"
 echo "queue empty: $(wait_for "q \"SELECT count() FROM system.merge_assignments WHERE database = currentDatabase() AND table = 'scmt_fail'\"" 0)"
 q "SELECT count(), max(level) FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_fail' AND active AND partition = '1'"
 q "SELECT count(), sum(k) FROM scmt_fail WHERE p = 1"
-echo "MergeQueueDepth after cancel: $(merge_queue_depth value)"
+# The scheduler updates the metric at the end of the round that cancelled the assignment.
+echo "MergeQueueDepth after cancel: $(wait_for 'merge_queue_depth value' 0)"
 
 echo "-- 3. with the failpoint off the excluded partition stays unmerged"
 q "SYSTEM DISABLE FAILPOINT scmt_merge_execute_fail"
