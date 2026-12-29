@@ -351,6 +351,13 @@ void OrphanScanner::scan(
         }
 
         const bool blobs = current.listing == 0;
+        /// A data pool has no ordered listing, and every tenant's listing walks over the whole pool. Until the scan of whole pools
+        /// (work item `P3.2`), orphaned blobs of a `rados` disk stay, and nothing is deleted that a listing did not show.
+        if (blobs && object_storage->getType() == ObjectStorageType::Rados)
+        {
+            ++current.listing;
+            continue;
+        }
         const size_t limit = std::min<UInt64>(PAGE, settings.objects_per_round - listed);
         ListedPage page;
         if (blobs)
