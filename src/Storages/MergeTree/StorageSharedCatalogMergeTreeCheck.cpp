@@ -12,6 +12,7 @@
 #include <Common/logger_useful.h>
 #include <Core/Settings.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
 #include <IO/S3Common.h>
@@ -38,6 +39,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CORRUPTED_DATA;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
@@ -116,6 +118,10 @@ bool isErrorOfData(std::exception_ptr error)
         return false;
     }
 #endif
+    catch (const RadosException & e)
+    {
+        return e.isErrorOfData();
+    }
     catch (const Coordination::Exception &)
     {
         return false;
@@ -126,7 +132,9 @@ bool isErrorOfData(std::exception_ptr error)
     }
     catch (const Exception & e)
     {
-        return e.code() != ErrorCodes::LOGICAL_ERROR && e.code() != ErrorCodes::NOT_IMPLEMENTED && e.code() != ErrorCodes::SUPPORT_IS_DISABLED;
+        /// `INVALID_CONFIG_PARAMETER`: the disk of this server is not the one that the part was written to.
+        return e.code() != ErrorCodes::LOGICAL_ERROR && e.code() != ErrorCodes::NOT_IMPLEMENTED && e.code() != ErrorCodes::SUPPORT_IS_DISABLED
+            && e.code() != ErrorCodes::INVALID_CONFIG_PARAMETER;
     }
     catch (...)
     {
@@ -325,7 +333,8 @@ std::optional<CheckResult> StorageSharedCatalogMergeTree::checkDataNext(DataVali
         String damage = getExceptionMessage(error, /*with_stacktrace=*/ false);
         if (!isErrorOfData(error))
         {
-            if (isQueryCancellation(error) || !manifest)
+            /// With `INVALID_CONFIG_PARAMETER` the disk is not the one of the part, and none of the blobs would be found there.
+            if (isQueryCancellation(error) || !manifest || getExceptionErrorCode(error) == ErrorCodes::INVALID_CONFIG_PARAMETER)
                 rethrowErrorOfAccess(error, name);
             /// A truncated blob can fail a read as an error of the access: S3 refuses a range after the end of the object.
             try

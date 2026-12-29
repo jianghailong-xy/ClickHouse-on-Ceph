@@ -3,6 +3,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromFileDecorator.h>
 #include <IO/SwapHelper.h>
@@ -16,6 +17,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int FILE_DOESNT_EXIST;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int QUERY_WAS_CANCELLED;
     extern const int SCMT_BLOB_MISSING;
@@ -51,9 +53,15 @@ bool isGcState(const String & path)
 [[noreturn]] void rethrowReadError(const IObjectStorage & storage, const StoredObject & object)
 {
     const auto original = std::current_exception();
+    bool stripe_missing = false;
     try
     {
         throw;
+    }
+    catch (const RadosException & e)
+    {
+        /// A stripe of the blob does not exist. `exists` would only look at the head, which has the first stripe.
+        stripe_missing = e.code() == ErrorCodes::FILE_DOESNT_EXIST;
     }
     catch (const Exception & e)
     {
@@ -68,7 +76,7 @@ bool isGcState(const String & path)
     bool exists = true;
     try
     {
-        exists = storage.exists(object);
+        exists = !stripe_missing && storage.exists(object);
     }
     catch (...)
     {

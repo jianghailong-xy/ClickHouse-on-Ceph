@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/IDataPartStorage.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/FileCache/FileCache.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
@@ -89,6 +90,8 @@ bool isDestinationSideError(const Exception & e)
 {
     if (const auto * errno_exception = dynamic_cast<const ErrnoException *>(&e))
         return errno_exception->getErrno() != ENOENT;
+    if (const auto * rados_exception = dynamic_cast<const RadosException *>(&e))
+        return rados_exception->getErrno() != ENOENT;
     return e.code() == ErrorCodes::NOT_ENOUGH_SPACE || e.code() == ErrorCodes::SUPPORT_IS_DISABLED
         || e.code() == ErrorCodes::UNIQUE_KEY_DENSE_INDEX_UNREADABLE;
 }
@@ -116,6 +119,10 @@ bool isRetryableException(std::exception_ptr exception_ptr)
         return true;
     }
 #endif
+    catch (const RadosException & e)
+    {
+        return e.isErrorOfAccess();
+    }
     catch (const ErrnoException & e)
     {
         return e.getErrno() == EMFILE
@@ -184,6 +191,10 @@ bool isIOErrorException(std::exception_ptr exception_ptr)
         rethrow_exception(exception_ptr);
     }
     catch (const ErrnoException & e)
+    {
+        return e.getErrno() == EIO;
+    }
+    catch (const RadosException & e)
     {
         return e.getErrno() == EIO;
     }
