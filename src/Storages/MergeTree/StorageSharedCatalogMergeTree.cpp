@@ -84,6 +84,7 @@
 
 namespace DB::FailPoints
 {
+    extern const char scmt_activation_fail_before_attachment[];
     extern const char scmt_merge_executor_idle[];
 }
 
@@ -107,6 +108,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_ASSIGN_OPTIMIZE;
     extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
@@ -165,6 +167,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
     extern const MergeTreeSettingsBool remove_empty_parts;
     extern const MergeTreeSettingsBool remove_unused_patch_parts;
+    extern const MergeTreeSettingsBool serialization_spill_to_part_disk_only;
     extern const MergeTreeSettingsSeconds session_loss_query_grace;
     extern const MergeTreeSettingsString shared_bucket_map;
     extern const MergeTreeSettingsBool table_readonly;
@@ -278,6 +281,12 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The `leader_election` setting is only supported on the `MergeTree` engine, not on {}: the nodes of its tables coordinate "
             "through the shared catalog", getName());
+
+    /// A table that exists is loaded, whatever the defaults of the server are now: a write that would need the disk fails.
+    if (!expectsExistingState(mode) && (*getSettings())[MergeTreeSetting::serialization_spill_to_part_disk_only])
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The `serialization_spill_to_part_disk_only` setting is not supported by {}: its parts are objects of the shared catalog, "
+            "and temporary files next to them would not be removed after a crash. Writes spill to the temporary storage of the server", getName());
 
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
@@ -607,6 +616,10 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     }
     if (!bucket_map)
         loadBucketMap(nullptr);
+    fiu_do_on(FailPoints::scmt_activation_fail_before_attachment,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting a failure of the activation of a table");
+    });
     ensureAttachmentInCatalog(catalog_node);
 
     try
@@ -1667,11 +1680,21 @@ std::function<ZooKeeperWithFaultInjectionPtr()> StorageSharedCatalogMergeTree::m
     return SharedCatalog::makeCatalogZooKeeperGetter(node, query_context ? query_context : getContext(), name, log.load());
 }
 
+/// The table is activated without a DDL lock, and `EXCHANGE DATABASES` gives the names of two databases to each other before it
+/// gives their tables the new names: by the name, the table would get the other database as its owner.
+static DatabasePtr getDatabaseOfTable(const StorageID & table_id)
+{
+    if (auto database = DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first)
+        return database;
+    /// The database does not have the table yet, or not any more.
+    return DatabaseCatalog::instance().getDatabase(table_id.database_name);
+}
+
 void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(
     const std::shared_ptr<SharedCatalog::CatalogNode> & node, const ZooKeeperMetadataTransactionPtr & initial_replicated_txn)
 {
     node->checkNotZombie();
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     std::function<bool()> can_register;
     if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
     {
@@ -1688,7 +1711,7 @@ void StorageSharedCatalogMergeTree::registerAttachmentInCatalog(
 
 void StorageSharedCatalogMergeTree::ensureAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node)
 {
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     if (!typeid_cast<const DatabaseReplicated *>(database.get()))
     {
         registerAttachmentInCatalog(node);
@@ -1707,7 +1730,7 @@ void StorageSharedCatalogMergeTree::markDroppedInCatalog(const String & entry)
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::markDroppedInCatalog");
     const auto node = getCatalogNodeForDdl();
     node->checkNotZombie();
-    const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+    const auto database = getDatabaseOfTable(getStorageID());
     const size_t max_retries = getContext()->getSettingsRef()[Setting::insert_keeper_max_retries];
     SharedCatalog::CatalogAttachments::dropAttachmentAndMarkDropped(
         makeCatalogZooKeeperGetter(node, nullptr, "StorageSharedCatalogMergeTree::markDroppedInCatalog"), *catalog_paths,

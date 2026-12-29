@@ -1,0 +1,8 @@
+-- another function: the part stays detached
+1	7
+1
+-- a plain type on one side is allowed
+1	7
+1	10
+-- the same function is allowed
+1	17
