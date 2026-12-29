@@ -1235,6 +1235,8 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
   - A flush is repeated only if the failure is definitive and none of its rows is in a table. So it is not repeated after an unknown outcome
     that cannot be resolved, if another commit of the same block (more than `max_parts_per_commit` parts) succeeded, or if the refused table is the target
     of a materialized view, because the source table has the rows by then. In these cases all clients get the exception, as before.
+  - A client with `wait_for_async_insert = 0` is not told when a flush is not repeated or fails after the 5 attempts, and its rows that are not
+    committed are lost, as before. A client that must know that its rows are in the table needs `wait_for_async_insert = 1`.
   - There is no cache of the hashes on the node, and `async_insert_use_deduplication_cache` has no effect. In
     `ReplicatedMergeTree` the cache saves a failed request, not the write of the part, and it can report a hash that a `DROP
     PARTITION` on another replica removed. Here Keeper alone decides, and a duplicate costs one failed `multi`.
