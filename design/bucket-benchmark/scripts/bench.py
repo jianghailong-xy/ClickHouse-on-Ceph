@@ -438,7 +438,10 @@ def collect(name, prefix, expected):
         FROM system.query_log WHERE type = 'QueryFinish' AND is_initial_query AND startsWith(query_id, '{prefix}')"""))
     if len(times) != expected:
         raise RuntimeError(f"{len(times)} of {expected} runs are in the query log")
-    if wrong := [query_id for query_id in times if counters[query_id][0] != int(query_id[len(prefix) + 1:].split("-")[1]) - 1]:
+    # The DDL of TPC-H 15, on its view, is not part of the measurement: its SELECT is the second of three statements.
+    times = {query_id: time for query_id, time in times.items() if name != "tpch" or "-1-15-" not in query_id[len(prefix):] or query_id.endswith("-1")}
+    shards_of = lambda query_id: int(query_id[len(prefix) + 1:].split("-")[1])
+    if wrong := [query_id for query_id in times if shards_of(query_id) > 1 and counters[query_id][0] != shards_of(query_id) - 1]:
         raise RuntimeError(f"not split between the shards: {wrong[:5]}")
     header = not os.path.exists(path)
     with open(path, "a") as f:
@@ -453,9 +456,13 @@ def collect(name, prefix, expected):
             f.write("\t".join([name, *key, *map(str, values)]) + "\n")
 
 
-def recover_clickbench():
-    """The runs of a `clickbench` phase that did not write its file; PREFIX is that of its query ids."""
-    collect("clickbench", E("PREFIX"), len(clickbench_queries()) * len(READS) * (COLD + 1 + HOT))
+def recover():
+    """The runs of a `clickbench` or `tpch` phase that did not write its file; PREFIX is that of its query ids."""
+    prefix = E("PREFIX")
+    if prefix.startswith("p41-tpch-"):
+        collect("tpch", prefix, sum(map(len, tpch_queries())) * len(LAYOUTS) * (COLD + 1 + HOT))
+    else:
+        collect("clickbench", prefix, len(clickbench_queries()) * len(READS) * (COLD + 1 + HOT))
 
 
 def clickbench():
@@ -601,4 +608,4 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for phase in sys.argv[1:]:
         log("phase", phase)
-        {f.__name__: f for f in (start, resume, recover_clickbench, stop, env, load, tpch_load, layout, explain, verify, clickbench, tpch, shards, merge, insert, drop_ins, recompress)}[phase]()
+        {f.__name__: f for f in (start, resume, recover, stop, env, load, tpch_load, layout, explain, verify, clickbench, tpch, shards, merge, insert, drop_ins, recompress)}[phase]()
