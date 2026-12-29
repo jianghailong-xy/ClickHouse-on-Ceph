@@ -223,54 +223,100 @@ private:
 
             size_t src_index = 0;
             size_t res_index = 0;
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(current_info.database);
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(current_info.table);
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.valid_name ? p.getPartitionId() : Field());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.dir_name);
-            if (columns_mask[src_index++])
+            if (columns_mask[src_index])
             {
-                chassert(src_index - 1 == bytes_on_disk_col_idx);
-                size_t bytes_on_disk = parts_sizes.at(p_id - begin).load();
-                new_columns[res_index++]->insert(bytes_on_disk);
+                new_columns[res_index]->insert(current_info.database);
+                ++res_index;
             }
-            if (columns_mask[src_index++])
+            ++src_index;
+            if (columns_mask[src_index])
             {
+                new_columns[res_index]->insert(current_info.table);
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.valid_name ? p.getPartitionId() : Field());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.dir_name);
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                chassert(src_index == bytes_on_disk_col_idx);
+                size_t bytes_on_disk = parts_sizes.at(p_id - begin).load();
+                new_columns[res_index]->insert(bytes_on_disk);
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                UInt64 modification_time = 0;
                 if (p.catalog_part)
                 {
-                    new_columns[res_index++]->insert(p.catalog_part->modification_time);
+                    modification_time = p.catalog_part->modification_time;
                 }
                 else
                 {
-                    Poco::Timestamp modification_time{};
+                    Poco::Timestamp directory_modification_time{};
                     try
                     {
-                        modification_time = p.disk->getLastModified(pathToGenericString(fs::path(current_info.data->getRelativeDataPath()) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name));
+                        directory_modification_time = p.disk->getLastModified(pathToGenericString(fs::path(current_info.data->getRelativeDataPath()) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name));
                     }
                     catch (const fs::filesystem_error &)
                     {
                         tryLogCurrentException(__PRETTY_FUNCTION__);
                     }
-                    new_columns[res_index++]->insert(static_cast<UInt64>(modification_time.epochTime()));
+                    modification_time = static_cast<UInt64>(directory_modification_time.epochTime());
                 }
+                new_columns[res_index]->insert(modification_time);
+                ++res_index;
             }
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.catalog_part ? p.catalog_part->disk_name : p.disk->getName());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.catalog_part
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.catalog_part ? p.catalog_part->disk_name : p.disk->getName());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.catalog_part
                     ? p.catalog_part->path
                     : (fs::path(current_info.data->getFullPathOnDisk(p.disk)) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name).string());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.valid_name ? p.prefix : Field());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.valid_name ? p.min_block : Field());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.valid_name ? p.max_block : Field());
-            if (columns_mask[src_index++])
-                new_columns[res_index++]->insert(p.valid_name ? p.level : Field());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.valid_name ? p.prefix : Field());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.valid_name ? p.min_block : Field());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.valid_name ? p.max_block : Field());
+                ++res_index;
+            }
+            ++src_index;
+            if (columns_mask[src_index])
+            {
+                new_columns[res_index]->insert(p.valid_name ? p.level : Field());
+                ++res_index;
+            }
+            ++src_index;
         }
 
         detached_parts.resize(begin);
