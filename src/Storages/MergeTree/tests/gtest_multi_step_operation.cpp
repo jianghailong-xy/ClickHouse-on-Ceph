@@ -71,6 +71,13 @@ TEST(MultiStepOperationRecords, RoundTripAndFailClosed)
     EXPECT_EQ(OperationRecord::parse(record.serialize()), record);
     EXPECT_EQ(parseOperationPin("o", record.serialize()), std::nullopt);
 
+    record.state = OperationState::Running;
+    record.reason.clear();
+    record.kind = OperationKind::Move;
+    record.target_partitions.clear();
+    EXPECT_EQ(OperationRecord::parse(record.serialize()), record);
+    EXPECT_EQ(parseOperationPin("o", record.serialize()), std::optional<UInt64>(42));
+
     /// `restore` and `copy` records do not pin and store no position.
     OperationRecord restore;
     restore.kind = OperationKind::Restore;

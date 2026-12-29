@@ -157,7 +157,8 @@ Recurring sequences of operations, used by name in the operation lists:
   `create R/blobsets/<b>/refs/<u> {}`. `B` lists every blobset the part reads from, including the one that holds its
   manifest (design §5.3).
 - **`GROUP(h; n_1, ..., n_k)`**: `create-seq T/log/entry- {h}`, then `create-seq T/log/entry- {n_i}` for
-  `i = 1 .. k`. No other operation of the `multi` creates anything under `T/log`.
+  `i = 1 .. k`. No other operation of the `multi` creates anything under `T/log`. `M-OP-COMMIT-MOVE` is the only `multi` with
+  two groups: one in the log of each of its two tables, with the same `commit_id`.
 - **`GC-FENCE`**: `check R/leaders/gc/<c>`, `check R/gc_generation v<w_gen>` (`w_gen` is the version written by the
   current round's `M-GC-GENERATION`), `check-absent R/gc/latch`.
 - **`PASS-CHECK`**: `check T/readers v<x>`, and **`PASS-MOVE`**: `set T/readers v<x>`, which makes the version `x + 1`. `x` is the
@@ -380,9 +381,9 @@ identifiers of sections 7–11; the fragments of section 3.4 are expanded into t
 | `T/log/entry-<seq>` | persistent sequential | header or part node (section 5) | — | `GROUP` (in every commit), `M-TABLE-CREATE` | never | `M-LOG-DELETE`, `M-TABLE-PURGE` |
 | `T/snapshot` | persistent | `position`, `root`, `checksum`, `truncated_below` | serializes registration with publication and truncation | `M-TABLE-CREATE` | `M-SNAPSHOT-PUBLISH`, `M-TRUNCATE`, `M-READER-REGISTER` and `M-OP-PIN` (same value) | `M-TABLE-PURGE` |
 | `T/gc_horizon` | persistent | `position` (`H`) | serializes registration with horizon advances | `M-TABLE-CREATE` | `M-HORIZON-ADVANCE`, `M-READER-REGISTER` and `M-OP-PIN` (same value) | `M-TABLE-PURGE` |
-| `T/parts/<u>` | persistent | `state`, `blobsets` | 0 `active`, 1 `detached` | `ADD-PART` | `M-DETACH` | `M-MERGE`, `M-PART-DROP` (version 0); `M-DROP-DETACHED`, `M-ATTACH-DETACHED` (version 1); `M-GC-COLLECT-PART` (version 0 for parts covered by a range drop; version 0 or 1 in `M-TABLE-PURGE`) |
+| `T/parts/<u>` | persistent | `state`, `blobsets` | 0 `active`, 1 `detached` | `ADD-PART` | `M-DETACH` | `M-MERGE`, `M-PART-DROP`, `M-OP-COMMIT-MOVE` (version 0); `M-DROP-DETACHED`, `M-ATTACH-DETACHED` (version 1); `M-GC-COLLECT-PART` (version 0 for parts covered by a range drop; version 0 or 1 in `M-TABLE-PURGE`) |
 | `T/fences/<q>` | persistent | — | range fence version, ≥ 1 once it exists | `M-DROP-RANGE`, `M-OP-COMMIT-REPLACE`, `M-ATTACH-COPY` | the same | `M-TABLE-PURGE` only |
-| `T/patch_fences/<q>` | persistent | — | patch fence version, ≥ 1 once it exists | `M-PATCH`, `M-DETACH` | `M-PATCH`, `M-DETACH` | `M-TABLE-PURGE` only |
+| `T/patch_fences/<q>` | persistent | — | patch fence version, ≥ 1 once it exists | `M-PATCH`, `M-DETACH`, `M-OP-COMMIT-MOVE` | the same | `M-TABLE-PURGE` only |
 | `T/dedup/<q>` | persistent | — | — | `M-INSERT` (`create-if-absent`) | never | `M-DEDUP-CLEANUP` (when empty), `M-TABLE-PURGE` |
 | `T/dedup/<q>/<hash>` | persistent | `blobset`, `part` | — | `M-INSERT` | never | `M-DEDUP-CLEANUP`, `M-DEDUP-CLEAR`, `M-TABLE-PURGE` |
 | `T/readers` | persistent | — | marks the passes of GC over the table (section 8.5) | `M-TABLE-CREATE` | `M-GC-PASS`, `M-HORIZON-ADVANCE`, `M-TRUNCATE` | `M-TABLE-PURGE` |
@@ -447,7 +448,8 @@ used by the protocol). Type-specific fields:
 | `PATCH` | `M-PATCH` | `k ≥ 1` | `P`, new patch fence versions, committing blobset | patch parts added with version `2P + 1` |
 | `DETACH` | `M-DETACH` | 0 | part UUIDs, new patch fence versions | parts move from active to detached; patch fences set |
 | `DROP_DETACHED` | `M-DROP-DETACHED` | 0 | part UUIDs | detached parts removed |
-| `ATTACH` | `M-ATTACH-DETACHED`, `M-OP-COMMIT-ATTACH`, `M-ATTACH-COPY`, `M-RESTORE-ATTACH` | `k ≥ 1` | source: detached parts (old → new UUID), source table and operation, a copy, or a backup | parts added; detached sources removed |
+| `MOVE` | `M-OP-COMMIT-MOVE`, in the source table | 0 | part UUIDs, new patch fence versions, target table and operation | parts removed; patch fences set |
+| `ATTACH` | `M-ATTACH-DETACHED`, `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-MOVE` (in the target table), `M-ATTACH-COPY`, `M-RESTORE-ATTACH` | `k ≥ 1` | source: detached parts (old → new UUID), source table and operation, a copy, or a backup | parts added; detached sources removed |
 
 `catalog_format` is fixed per table at creation; nodes that do not support it do not load the table.
 
@@ -495,7 +497,7 @@ part was written with, however often it was detached and attached.
 A node applies whole groups, in log order, from the log entries alone. Before applying a group it verifies, as defense
 in depth (design §5.5):
 
-- `REPLACE_PARTS`, `DETACH`: every source part is active;
+- `REPLACE_PARTS`, `DETACH`, `MOVE`: every source part is active;
 - `DROP_DETACHED`, and `ATTACH` from detached: every source part is detached;
 - `ADD_PARTS`, `ATTACH`, `PATCH`, new parts of `DROP_RANGE`: no part UUID is already known;
 - every version a header records matches the applied state: an unchanged version equals the applied one, a bumped
@@ -553,7 +555,7 @@ or of its checksum, and no commit reads them.
 The model (`P0.2`–`P0.4`) checks these, together with the invariants of design §10. Section 9.8 lists what the model of
 the restore commit and of in-place backups checks.
 
-- **I-LOG.** Every group is created by one `multi` and occupies consecutive sequence numbers; nothing else is created
+- **I-LOG.** Every group is created by one `multi`, which creates at most one group per table, and occupies consecutive sequence numbers; nothing else is created
   under `T/log`; `T/log` is removed only by the purge of a dropped table. All nodes apply the same groups in the same
   order, so applied states at the same position are equal.
 - **I-PART.** `T/parts/<u>` at version 0: the part was added and not consumed (it may be covered by a range drop that
@@ -572,10 +574,12 @@ the restore commit and of in-place backups checks.
   a part attached from detached is not below the last conversion layout (section 7.6).
 - **I-MUT.** Every `MUTATION` group and every layout-changing `ALTER_METADATA` group bumps `mutation_fence`; every
   `PATCH` commit checks it.
-- **I-PATCH.** A part is detached, or taken by `ATTACH` / `REPLACE PARTITION FROM` or a backup, only if no patch part
+- **I-PATCH.** A part is detached, or taken by `ATTACH` / `REPLACE PARTITION FROM`, `MOVE PARTITION TO TABLE` or a backup, only if no patch part
   of its partition has a version above the part's data version (the rule of upstream
-  `MergeTreeData::assertNoPatchesForParts`). `M-DETACH` bumps the patch fences of its partitions, so a lightweight
-  update computed before the detach cannot commit after it. Patch parts are never attached as new parts.
+  `MergeTreeData::assertNoPatchesForParts`). `M-DETACH` and `M-OP-COMMIT-MOVE` bump the patch fences of their source
+  partitions, so a lightweight update computed before the detach or the move cannot commit after it. Patch parts are never attached as new parts.
+- **I-MOVE.** The `multi` that adds the moved parts to the target table removes the records of all their source parts at version 0, and no
+  other `multi` of the operation does either. So at every position in the order of Keeper the moved rows are in exactly one of the two tables.
 - **R1.** `R/blobsets/<b>/refs` exists if and only if `b` is `writing` or `committed`. A `multi` that moves a blobset
   out of these states removes `refs` in the same `multi`, which fails with `ZNOTEMPTY` while a reference exists; after
   it, creating a reference fails with `ZNONODE` (design §5.6).
@@ -883,7 +887,7 @@ starved by them. Unknown outcome: the guard is operation 1.
 Notes. The records and references of the covered parts are removed by `M-GC-COLLECT-PART`, not here: a table-wide drop
 would otherwise be a huge request (design §5.5). After the commit, the issuer removes the deduplication nodes of the
 dropped partitions (`M-DEDUP-CLEAR`), so that the same data can be inserted again, as with `ReplicatedMergeTree`.
-`REPLACE PARTITION ... FROM` is `M-OP-COMMIT-REPLACE`.
+`REPLACE PARTITION ... FROM` is `M-OP-COMMIT-REPLACE`, and `MOVE PARTITION ... TO TABLE` is `M-OP-COMMIT-MOVE` (section 9.9).
 
 ### 7.8 `M-MUTATION`: `ALTER ... UPDATE`, `ALTER ... DELETE`, `MATERIALIZE ...`, lightweight `DELETE` (`MUTATION`)
 
@@ -1334,7 +1338,7 @@ that looks for `committed` blobsets with an empty `refs`, and for `deleting` one
 A restore of Keeper to a point at which a blobset `b` was `writing` undoes the commit of `b`, and leaves a blobset that looks like a
 failed attempt. The **commit record** `commits/<b>` in the meta store, which a restore does not undo, tells them apart.
 
-**The writer.** A statement that a user waits for and that adds data (`M-INSERT`, `M-PATCH`, `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`,
+**The writer.** A statement that a user waits for and that adds data (`M-INSERT`, `M-PATCH`, `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`, `M-OP-COMMIT-MOVE`,
 `M-ATTACH-COPY`, `M-RESTORE-ATTACH`) does the following between its commit and its acknowledgement:
 
 1. The commit is known to have applied: its answer, or the resolution of section 3.6.
@@ -1378,7 +1382,7 @@ one read per deduplicated part and per original blobset.
 ### 9.1 Records
 
 `T_s/ops/<o>` lives in the **source** table `T_s`, whose horizon the pin protects: `kind` (`attach`, `replace`,
-`backup`), `state` (`running`, `committed`, `abandoned`), `owner` (node ID, incarnation, process ID), `pinned` (`P`),
+`move`, `backup`), `state` (`running`, `committed`, `abandoned`), `owner` (node ID, incarnation, process ID), `pinned` (`P`),
 the target table and partitions, the backup ID. Its data version is the operation version `w`.
 `T_s/ops/<o>/batches/<k>` lists the blobsets referenced by batch `k`, so that GC can remove the references of an
 abandoned operation (section 13). These **pinning operations** pin `T_s` from `M-OP-PIN` until their record is
@@ -1431,7 +1435,7 @@ selecting sources.
 A merge or mutation that already chose its sources is protected by its own commit checks: consuming each source part at
 version 0 fails if the restored catalog does not have that active part, and fence, metadata and layout checks reject a
 changed basis. If those checks pass, the sources are still active in the restored history and the commit is safe. These
-checks are not weakened. A multi-step attach or backup does not consume its source parts, and a restored operation record
+checks are not weakened. A multi-step attach, replace or backup does not consume its source parts, and a restored operation record
 can coincidentally have the version the owner remembers; that is why it needs `SOURCE-CHECK`.
 
 ### 9.3 `M-OP-REF`: reference batch
@@ -1721,6 +1725,88 @@ It checks these properties of the design:
   leader that goes on);
 - no write of a GC leader applies after one of a newer leader (`InvBkLeaderTerms`), and nobody meets a failure that this
   document calls a violation (`InvBkNoViolation`).
+
+### 9.9 `M-OP-COMMIT-MOVE`: `MOVE PARTITION ... TO TABLE`
+
+The rows leave the source table `T_s` and appear in the target table `T_t` in one `multi`. That needs both tables on one Keeper
+cluster, which is so for every statement (a server serves the tables of one cluster, design §6). Two commits on two clusters
+would have a moment with the rows in both tables or in neither, so a move between clusters is refused with `SUPPORT_IS_DISABLED`
+before anything is written; there is no `M-ATTACH-COPY` for a move. A move of a partition to the same table does nothing, as in every
+`MergeTree` engine: it writes nothing to Keeper.
+
+**Preparation.** `M-OP-PIN` on `T_s` with kind `move`, the choice of the source parts, `M-OP-REF`, `M-INTENT` of `b'` and the new
+manifests are those of an attach (sections 9.2 to 9.4). If the tables have different disks or object namespaces, the files are
+copied into `b'` and `B_s` is empty.
+
+**Choice of the parts.** `P0` is the position of the first state of `T_s` that the owner chose parts from. On every state it
+chooses the active regular parts of the partition with a lowest block number of at most `2 · P0`, as `DETACH PARTITION` does (section
+7.4): the parts of `P0`, and what they were merged or mutated into. An insert after `P0` stays in the source; the result of a merge of
+old parts with a newer one is moved whole. If there is none, the statement ends without a commit. Every choice is validated:
+
+- no patch part of the partition has a version above the data version of a chosen part (I-PATCH), otherwise the statement fails as
+  `DETACH PARTITION` does. A moved part gets a new block number, above the versions of all patch parts, so the update would be lost;
+- the layout version of the state is the one under which the statement compared the structures of the tables, otherwise it fails with `ABORTED`: a part
+  that was converted meanwhile does not have the columns of `T_t`;
+- no conversion mutation of an `ALTER` is pending for a chosen part, otherwise the statement fails (upstream
+  `assertNoUnappliedMetadataMutationsForParts`): the files do not have the columns that the metadata of `T_s` says.
+
+Another mutation that is pending for a chosen part does not follow it: the part moves as it is, and the mutation applies to what is
+left in `T_s`. `MergeTree` and `ATTACH PARTITION FROM` do the same. If a worker finishes the mutation of a part before the
+commit, the commit fails on operation 6 and takes the result.
+
+Bases: `T_s` at the state that the parts were chosen from, with the identity `E` of its last entry (section 9.2); `T_t` as in
+section 9.4. `q` is the partition in `T_s`, `Q_t` the partitions of the new parts in `T_t`.
+
+Operations:
+
+1. `set T_s/ops/<o> v<w> {state: committed}`.
+2. `SOURCE-CHECK(E)`.
+3. `COMMIT-BLOBSET(b')`.
+4. `LAYOUT-CHECK` on `T_t`.
+5. `FENCE-CHECK(Q_t)` on `T_t`.
+6. For each source part `s`: `remove T_s/parts/<s> v0`.
+7. `FENCE-CHECK({q})` on `T_s`.
+8. `PATCH-FENCE-BUMP({q})` on `T_s`.
+9. For each new part `u` made from source part `s`: `ADD-PART(u, {b'} ∪ B_s)` in `T_t`.
+10. `GROUP(MOVE {parts, new patch fence versions, target table, op: o};)` in `T_s`.
+11. `GROUP(ATTACH {source table, op: o}; u, ...)` in `T_t`, with the `commit_id` of operation 10.
+
+What happens to other writes of the source between the choice and the commit:
+
+| Write in `T_s` | Effect on the move |
+|----------------|--------------------|
+| insert | none; the rows stay in `T_s` |
+| merge or mutation of a chosen part, `DROP PART`, `DETACH`, another move | the record of the part is gone or at version 1: operation 6 fails. Without operation 6 the rows would be in both tables, or come back |
+| `DROP PARTITION`, `TRUNCATE`, `REPLACE PARTITION` of `T_s` | the records of the covered parts stay at version 0 until GC collects them, so operation 6 passes; operation 7 fails. Without it dropped rows would come back in `T_t` |
+| lightweight update of the partition | operation 8 fails, and the validation of the next choice sees the patch part. Without it an acknowledged update would be lost |
+| `ALTER`, new mutation | none by itself: the parts move as they were chosen, under the structure that was compared with that of `T_t`. If the change was already written to a chosen part, operation 6 fails |
+
+In the other direction, a merge, mutation, detach or attach-by-move of the same part that is still running when the move commits fails on
+its own removal of the record at version 0, and a lightweight update that was computed before the move fails on the patch fence.
+
+On failure: 1, `ZBADVERSION`: resolve the outcome by the guard. 2: Keeper was restored; stop with `ABORTED`. 3: the attempt was
+abandoned; stop. 4: a new layout of the target; the owner abandons `b'` and the operation, and the statement fails with `ABORTED`. 5: a conflict on
+the target; retry on a new basis of `T_t` with the same layout. 6, 7, 8: a conflict on the source. The operation goes on: the owner
+applies the log of `T_s`, chooses the parts again by the rule above, references the blobsets of parts it did not have before
+(`M-OP-REF`, next batch numbers), writes their manifests into the same `b'`, and sends a new commit on new bases of both tables. The manifests of parts that are not chosen any more
+stay unused in `b'` until GC deletes it. After 100 new bases the statement fails with `ABORTED`. If no part is left, the owner abandons `b'` and the operation, and the statement succeeds, as for an
+empty partition. 9: violation (R3 holds through the operation's references and through operation 6).
+
+A `multi` of an earlier choice whose answer was lost cannot apply after a new choice was made: the resolution re-issues
+it, and it fails on a record that is never created again or on a fence that only grows (section 3.6, step 2). All of them have the same guard, so at most
+one applies.
+
+Unknown outcome: the guard is operation 1, as for an attach (section 9.4). If GC abandoned the operation meanwhile, the `commit_id` in the log
+of `T_t` decides. The log of `T_s` has the same answer, because both groups were created by one `multi`.
+
+**After the commit.** The owner applies both logs up to the group of the move before it acknowledges, so that the next query on the same server sees the rows
+in `T_t` only. Then the deduplication hashes of the partition in `T_s` are cleared (`M-DEDUP-CLEAR`, with the bound of a detach, section 11.6), so
+that the moved data can be inserted into `T_s` again. The hashes are not moved to `T_t`: an insert into `T_t` of the same block adds it again, as in `ReplicatedMergeTree`.
+The references of the source parts are removed by `M-GC-COLLECT-PART`, after the horizon passed the group of operation 10; a query
+that reads an older state of `T_s` still finds the files. The new parts have references of their own to the same blobsets.
+
+Atomicity is that of the catalog. A query that reads both tables takes the state of each table on its own, and another node may have
+applied one log further than the other, so such a query can see the rows twice or not at all, as with `ReplicatedMergeTree`.
 
 ## 10. Snapshots, truncation, readers, GC horizon (design §5.8, §5.9)
 
@@ -2306,17 +2392,17 @@ hash is older than the window by 1/60 of it, and a table without changes waits f
 
 `ZNONODE`: removed meanwhile, by an attempt whose response was lost or by `M-DEDUP-CLEAR`; retry without it. For an empty partition:
 `GC-FENCE`, `PASS-CHECK`, `remove T/dedup/<q>`; `ZNOTEMPTY` means a new hash appeared, and the node stays. A late copy of a batch
-can remove only the hashes it names. One of them exists again only if a range drop removed it and the same data was inserted
-once more, all in one round of GC; that hash is then forgotten early, as if it had left the window.
+can remove only the hashes it names. One of them exists again only if `M-DEDUP-CLEAR` (of a range drop, a detach, or a move) removed it and
+the same data was inserted once more, all in one round of GC; that hash is then forgotten early, as if it had left the window.
 Nothing else depends on deduplication nodes: outcome resolution uses the blobset (section 3.6).
 
 `M-DEDUP-CLEAR`, by the issuer of `M-DROP-RANGE` (and of `M-OP-COMMIT-REPLACE`, `M-ATTACH-COPY` with a drop) right
-after its commit, and by an `M-DETACH` of a whole partition: `ReplicatedMergeTree` clears the deduplication blocks of a
+after its commit, and by an `M-DETACH` of a whole partition and an `M-OP-COMMIT-MOVE`: `ReplicatedMergeTree` clears the deduplication blocks of a
 dropped partition (`StorageReplicatedMergeTree::clearBlocksInPartition`), so that the same data can be inserted
 again. For each dropped partition `q`, the issuer lists `T/dedup/<q>` with stats and removes, in batches, every hash
 whose `czxid` is below the `czxid` of the drop's header (the hashes of parts committed before the drop; `czxid` order is
-Raft order within one Keeper history). For `M-DETACH` the bound is lower: the highest `czxid` of the hashes listed before
-the command's first basis `P0`. A range drop removes every row committed before its header, but a detach leaves the inserts
+Raft order within one Keeper history). For `M-DETACH` and `M-OP-COMMIT-MOVE` the bound is lower: the highest `czxid` of the hashes listed before
+the command's first basis `P0`. A range drop removes every row committed before its header, but a detach or a move leaves the inserts
 between `P0` and its header active (section 7.4), and a retry of one of them must stay deduplicated:
 
 1. `remove T/dedup/<q>/<h>` for every such hash of the batch.
@@ -2393,6 +2479,7 @@ Every Keeper write or check stated in design §5.4–§5.9 and §9, and where th
 | §5.7 | pin through the horizon protocol | `M-OP-PIN` |
 | §5.7 | references in batches, `CREATE_IF_NOT_EXISTS` on retry, no source check | `M-OP-REF` |
 | §5.7 | final commit of `ATTACH` / `REPLACE PARTITION FROM`; references and record removed last | `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`, `M-OP-RELEASE`, `M-OP-FINISH` |
+| §5.7 | `MOVE PARTITION TO TABLE`: both tables change in one `multi` | `M-OP-COMMIT-MOVE`, I-MOVE |
 | §5.7 | `BACKUP`: in-place conversion to `backup-<id>`; copying | `M-OP-BACKUP-CONVERT`, `M-BACKUP-ACTIVATE`; `M-OP-DONE` |
 | §5.7 | zombie owner; an operation that fails | `M-GC-OP-ABANDON`, `M-GC-OP-CLEANUP`, `M-OP-ABANDON-OWN`, I-OP |
 | §5.8 | validated snapshot, pointer updated by versioned `set` | `M-SNAPSHOT-PUBLISH` |
@@ -2441,7 +2528,8 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-OP-PIN` | 5, or 7 for an in-place backup | |
 | `M-OP-REF` | `2 + |B_k|` | |
 | `M-OP-BACKUP-CONVERT`, `M-BACKUP-RELEASE` | `3 + 2|B_k|`, `3 + |B_k|` | |
-| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `5 + |Q| + 3k + Σ|B_s|`, up to `|Q|` more | one part of one blobset: 10 |
+| `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` | `7 + |Q| + 3k + Σ|B_s|`, up to `|Q|` more | one part of one blobset: 12 |
+| `M-OP-COMMIT-MOVE` | `11 + |Q_t| + 4k + Σ|B_s|`, one more for the first patch fence | one part of one blobset: 17 |
 | `M-ATTACH-COPY`, `M-RESTORE-ATTACH` of a restore | as an insert of the same parts, plus the guard, the `check` of the backup, and one reference per source blobset | |
 | `M-READER-UPDATE` | 1 per table | batched by `P0.7` |
 | `M-GC-PASS`, `M-HORIZON-ADVANCE`, `M-TRUNCATE`, `M-SNAPSHOT-PUBLISH` | 5 each | |
@@ -2797,7 +2885,9 @@ Keeper memory per part low (design section 6).
   reads the same; the infos and the codec are stored only for tables with a TTL, so tables without one pay nothing.
   The scope of a `MUTATION` header (`P5.7`) is one byte (0 whole table, 1 partitions, 2 partitions at the basis), then, unless it is 0, a
   varint count and the partition IDs as strings. A `REPLACE_PARTS` header of kind `mutate` ends with a varint count of affected rows and, for each,
-  the mutation version, the number of the command and the rows as varints. The format version stays 1: the engine was never released.
+  the mutation version, the number of the command and the rows as varints. A `MOVE` header (group type 12, follow-up of `P5.4`) has the parts and the
+  patch fence versions as `DETACH`, then the UUID of the target table and the operation as a string. A server that does not know the group type or
+  the operation kind refuses it (`CORRUPTED_DATA`). The format version stays 1: the engine was never released.
 - **Part record of `T/parts/<u>`** (section 4.2): format version, one state byte (redundant with the Keeper data
   version, which a `set` always rewrites), then the blobset UUIDs. The state byte is repeated in the data because a
   `set` writes the full record, so a reader must not depend on the version alone.
@@ -2839,10 +2929,10 @@ Keeper memory per part low (design section 6).
   string, its incarnation as a varint, its process ID as a string, the blobset UUID, the table UUID, then the kind, the
   storage (disk name) and the blob namespace as strings. A state change rewrites only the state byte; `abandoned`
   appends the reason as a string. **`R/nodes/<n>/attempts/<b>`**: format version, then the table UUID.
-- **`T/ops/<o>`** (`P1.20`, section 9.1): format version, the kind byte (`'A'` attach, `'R'` replace, `'B'` backup,
+- **`T/ops/<o>`** (`P1.20`, section 9.1): format version, the kind byte (`'A'` attach, `'R'` replace, `'M'` move, `'B'` backup,
   `'S'` restore, `'C'` copy), the state byte (`'R'` running, `'C'` committed, `'A'` abandoned; redundant with the
   operation version, as for part records), the owner's node ID as a string, its incarnation as a varint, its process ID
-  as a string, the pinned position `P` as a varint (only for the pinning kinds attach, replace and backup), the target
+  as a string, the pinned position `P` as a varint (only for the pinning kinds attach, replace, move and backup), the target
   table UUID (nil if none), the target partitions (a varint count, then strings), the backup ID as a string (empty if
   none), the restore progress `batch` as a varint, and for `abandoned` the reason as a string. Every change is a
   versioned `set` of the whole record. `<o>` is a random UUID in its text form.

@@ -601,6 +601,16 @@ struct SharedKeeperHarness
             std::make_unique<SpyKeeper>(backend, writer_control, features));
     }
 
+    /// Another table of the same catalog, in the same Keeper.
+    SharedKeeperHarness(const SharedKeeperHarness & other, const String & table_seed)
+        : table_uuid(makeUUID(table_seed))
+        , backend(other.backend)
+        , features(other.features)
+        , writer_control(other.writer_control)
+        , writer_zk(other.writer_zk)
+    {
+    }
+
     std::pair<zkutil::ZooKeeperPtr, std::shared_ptr<SpySessionControl>> newSession() const
     {
         auto ctrl = std::make_shared<SpySessionControl>();

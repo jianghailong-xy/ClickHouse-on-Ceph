@@ -23,19 +23,20 @@
 namespace DB::SharedCatalog
 {
 
-/// The kind of a multi-step operation record `T/ops/<o>` (protocol section 9.1). `attach`, `replace` and `backup`
+/// The kind of a multi-step operation record `T/ops/<o>` (protocol section 9.1). `attach`, `replace`, `move` and `backup`
 /// live in the source table and pin it (pinning operations); `restore` and `copy` live in the target table and only
 /// guard its commits.
 enum class OperationKind : char
 {
     Attach = 'A',
     Replace = 'R',
+    Move = 'M',
     Backup = 'B',
     Restore = 'S',
     Copy = 'C',
 };
 
-/// `attach`, `replace`, `backup`: the record pins its table from `M-OP-PIN` until it is removed or abandoned.
+/// `attach`, `replace`, `move`, `backup`: the record pins its table from `M-OP-PIN` until it is removed or abandoned.
 bool isPinningOperationKind(OperationKind kind);
 
 /// The state of `T/ops/<o>` (protocol section 9.1). Every change is a versioned `set` of the record, whose Keeper data
@@ -124,7 +125,7 @@ struct MultiStepOperationSettings
 ///    with an unknown outcome is re-issued with `CREATE_IF_NOT_EXISTS` for the batch record and the references. There
 ///    is no check of the source parts: the pin keeps them from being collected (R3 for operations), and a `ZNONODE` on
 ///    a reference is a protocol violation (`LOGICAL_ERROR`, fail closed).
-///  - The final commit is the caller's (`M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` of `P5.4`): it puts
+///  - The final commit is the caller's (`M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE`, `M-OP-COMMIT-MOVE` of `P5.4`): it puts
 ///    `commitGuard` first and `sourceLogGuard` second into its `multi` and reports the result with `commitApplied`; or `markDone` (`M-OP-DONE`)
 ///    ends an operation whose result was committed elsewhere.
 ///  - An in-place backup (`P5.5`) calls `convertToBackup` and `activateBackup` instead (protocol section 9.7).

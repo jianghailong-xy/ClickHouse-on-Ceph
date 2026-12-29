@@ -2051,11 +2051,6 @@ void StorageSharedCatalogMergeTree::dropPartition(const ASTPtr & partition, bool
 }
 
 
-void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr &, const ASTPtr &, ContextPtr)
-{
-    throwNotImplemented("`MOVE PARTITION TO TABLE`");
-}
-
 bool StorageSharedCatalogMergeTree::partIsAssignedToBackgroundOperation(const DataPartPtr & part) const
 {
     if (!part || part->uuid == UUIDHelpers::Nil)

@@ -77,6 +77,8 @@ namespace DB
     ONCE(scmt_m_op_commit_attach_after) \
     ONCE(scmt_m_op_commit_replace_before) \
     ONCE(scmt_m_op_commit_replace_after) \
+    ONCE(scmt_m_op_commit_move_before) \
+    ONCE(scmt_m_op_commit_move_after) \
     ONCE(scmt_m_op_release_before) \
     ONCE(scmt_m_op_release_after) \
     ONCE(scmt_m_op_finish_before) \
@@ -203,6 +205,7 @@ namespace DB
     PAUSEABLE_ONCE(scmt_m_restore_attach_late) \
     PAUSEABLE_ONCE(scmt_m_op_commit_attach_late) \
     PAUSEABLE_ONCE(scmt_m_op_commit_replace_late) \
+    PAUSEABLE_ONCE(scmt_m_op_commit_move_late) \
     PAUSEABLE_ONCE(scmt_m_snapshot_publish_late) \
     PAUSEABLE_ONCE(scmt_m_truncate_late) \
     PAUSEABLE_ONCE(scmt_m_log_delete_late) \

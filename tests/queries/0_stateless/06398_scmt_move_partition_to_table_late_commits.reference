@@ -1,0 +1,57 @@
+-- M-OP-COMMIT-MOVE
+scmt_m_op_commit_move_before: triggered 1, log entries +1 +3, src 0 0, dst 20 190
+scmt_m_op_commit_move_after: triggered 1, log entries +1 +3, src 0 0, dst 20 190
+scmt_m_op_commit_move_late: triggered 1, log entries +1 +3, src 0 0, dst 20 190
+Injected failure after manifest write of an in-place restore
+scmt_restore_attach_after_manifest_write: triggered 1, log entries +0 +0, src 20 190, dst 0 0
+-- an insert stays in the source
+src 1 100, dst 20 190
+-- a merge: its result is moved
+src 0 0, dst 20 190
+level	1	parts	1
+-- a merge with a later insert is moved whole
+src 0 0, dst 21 290
+-- a finished mutation is moved
+src 0 0, dst 15 180
+-- a pending mutation does not follow the parts
+src 0 0, dst 20 190
+-- DROP PARTITION: nothing is left to move
+src 0 0, dst 0 0
+-- TRUNCATE: nothing is left to move
+src 0 0, dst 0 0
+-- DROP PARTITION and a new insert, which stays
+src 1 100, dst 0 0
+-- a lightweight update that is not applied: the move is refused
+SUPPORT_IS_DISABLED
+src 20 190, dst 0 0
+updated rows	1	0
+-- a lightweight update that a merge applied is moved
+src 0 0, dst 20 190
+updated rows	0	1
+-- the parts are detached and attached again: they are new parts
+src 20 190, dst 0 0
+-- the parts are attached from the source to another table: both tables have them
+src 0 0, dst 20 190
+dst2	20
+-- the parts are moved to another table: they are not moved again
+src 0 0, dst 0 0
+dst2	20
+-- a new layout of the source, which has no effect on the parts yet
+src 0 0, dst 20 190
+-- a new layout of the source, and the parts change
+ABORTED
+src 20 190, dst 0 0
+-- a range drop of the target: the commit is sent again on a new basis
+src 0 0, dst 20 190
+-- a new layout of the target
+ABORTED
+src 20 190, dst 0 0
+-- a type change of both tables that is not applied to the parts of the source yet
+SUPPORT_IS_DISABLED
+src 20 190, dst 0 0
+-- tables on different Keeper clusters
+SUPPORT_IS_DISABLED
+src 20 190, dst 0 0
+-- after a restart
+src 0 0, dst 20 190
+1

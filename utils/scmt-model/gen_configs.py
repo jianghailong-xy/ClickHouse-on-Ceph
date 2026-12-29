@@ -86,6 +86,9 @@ RESTORE_ZOMBIE = [i for i in RESTORE if i != "InvNoViolation"]
 # writing: InvAckedKept states what is kept, the acknowledged data.
 RESTORE_RECORD = ["InvAckedKept"] + [i for i in RESTORE_ZOMBIE if i != "InvRestoreSafe"] + ["InvLostCommitOnlyAfterRestore"]
 
+# MOVE PARTITION TO TABLE.
+MOVED = ["InvMoveOnce", "InvMoveRows"] + ALL
+
 # name: dict(parts, clients, bugs, lost, retries, maxlog, expect, invariants, about, readers, ops, on, lim)
 # expect: "pass" (no violation), or the name of the invariant TLC must report as violated.
 # Part 2: readers (query nodes), ops (owner -> operation), on (actors and adversaries switched on), lim (bounds
@@ -449,6 +452,10 @@ cfg("restore_live_op", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "an operation owner keeps running across the restore: before it selects sources it checks the log it applied, and every "
     "later reference or commit checks the source entry atomically", lost=0,
     on=LIVE_ON, ops={"o1": OPR("attach", "q1")}, invariants=RESTORE_LIVE)
+cfg("restore_live_move", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
+    "the same for the owner of a move, whose final commit also consumes the source parts in the log that it checks", lost=0,
+    on=LIVE_ON, ops={"o1": OPR("move", "q1", "t1", "t2")}, tables=["t1", "t2"],
+    invariants=["InvMoveOnce", "InvMoveRows"] + RESTORE_LIVE)
 cfg("restore_b_zombie", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
     "the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no "
     "node, before and after the restore; no blobset that the lost history committed was writing at the restore point",
@@ -546,6 +553,51 @@ cfg("op_cross", ["q1"], {"i1": INS("q1", "a"), "i2": INST("t2", "q1", "b")},
     "ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the "
     "commit in the target table on its own basis, GC of both tables", on=["gc", "opZombie"],
     ops={"o1": OPR("attach", "q1", "t1", "t2")}, tables=["t1", "t2"])
+# M-OP-COMMIT-MOVE (follow-up of P5.4).
+MOVE_T1_T2 = dict(ops={"o1": OPR("move", "q1", "t1", "t2")}, tables=["t1", "t2"], invariants=MOVED)
+cfg("move", ["q1"], {"i1": INS("q1", "a"), "i2": INST("t2", "q1", "b")},
+    "MOVE PARTITION TO TABLE with a zombie owner and GC of both tables: one multi with a group in each log",
+    on=["gc", "opZombie"], **MOVE_T1_T2)
+cfg("move_blobset", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART},
+    "a move against DROP PART of its source, while GC abandons its new blobset b' as well: COMMIT-BLOBSET of the final commit",
+    on=["gc", "opZombie", "zombie"], **MOVE_T1_T2)
+cfg("move_merge", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "m1": MERGE},
+    "a move against a merge of its sources, an insert, and a lost answer: the removal of the source records, and the choice of "
+    "the parts again after a conflict", on=["gc"], retries=2, **MOVE_T1_T2)
+cfg("move_drop", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "d1": DROP("q1")},
+    "a move against DROP PARTITION of the source: the range fence, because GC removes the records of dropped parts later",
+    on=["gc"], retries=2, **MOVE_T1_T2)
+cfg("move_target", ["q1"], {"i1": INS("q1", "a"), "d1": '[t |-> "dropRange", Q |-> {"q1"}, tw |-> FALSE, tb |-> "t2"]',
+                            "al1": '[t |-> "alter", kind |-> "conv", tb |-> "t2"]'},
+    "a move against DROP PARTITION and an ALTER with conversion of the target: FENCE-CHECK and LAYOUT-CHECK of the target",
+    on=["gc"], retries=2, **MOVE_T1_T2)
+cfg("move_update", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "u1": UPD("q1"), "m1": MERGE},
+    "a move against a lightweight update of the source and the merge that applies it: the patch fence, the validation of I-PATCH",
+    retries=2, **MOVE_T1_T2)
+cfg("move_mutation", ["q1"], {"i1": INS("q1", "a"), "mu1": MUT("q1"), "m1": MERGE},
+    "a move against a mutation of the source: a pending mutation does not follow the parts, a finished one does",
+    on=["gc"], retries=2, **MOVE_T1_T2)
+cfg("move_alter", ["q1"], {"i1": INS("q1", "a"), "al1": ALTER("conv"), "m1": MERGE},
+    "a move against an ALTER with conversion of the source: a part that was converted, or must be, is not moved",
+    on=["gc"], retries=2, **MOVE_T1_T2)
+cfg("move_detach", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART, "dt": DETACH(False), "at": ATTACH},
+    "a move against DROP PART, DETACH and ATTACH of its source part", on=["gc"], retries=2, **MOVE_T1_T2)
+# Two inserts together with GC have more than 10 million states.
+for name, clients, on, about in [
+        ("move_two", {"i1": INS("q1", "a"), "i2": INS("q1", "b")}, [], "two moves of one partition to two tables: the rows go to one of them"),
+        ("move_two_gc", {"i1": INS("q1", "a")}, ["gc"], "the same with GC, which removes the references of the losing move")]:
+    cfg(name, ["q1"], clients, about, on=on, retries=2,
+        ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("move", "q1", "t1", "t3")}, tables=["t1", "t2", "t3"], invariants=MOVED)
+cfg("move_back", ["q1"], {"i1": INS("q1", "a")},
+    "a move to another table and one back, at the same time, with a zombie owner", on=["gc", "opZombie"], retries=2,
+    ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("move", "q1", "t2", "t1")}, tables=["t1", "t2"], invariants=MOVED)
+cfg("move_attach", ["q1"], {"i1": INS("q1", "a")},
+    "ATTACH PARTITION FROM a partition that is moved away at the same time: both use the blobsets of the source",
+    on=["gc", "opZombie"],
+    ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("attach", "q1", "t1", "t2")}, tables=["t1", "t2"], invariants=MOVED)
+cfg("move_reader", ["q1"], {"i1": INS("q1", "a"), "d1": '[t |-> "dropRange", Q |-> {"q1"}, tw |-> FALSE, tb |-> "t2"]'},
+    "a reader of the source while the partition is moved and then dropped in the target: the horizon of the source keeps the files",
+    lost=0, on=["gc", "rdUpdate"], readers=["r1"], lim=dict(reg=1, q=1), **MOVE_T1_T2)
 cfg("op_copy", ["q1"], {"i1": INS("q1", "a")},
     "a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's "
     "blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the "
@@ -671,11 +723,27 @@ def mutant3(name, base, bug, invariant, about, without=()):
     """`without`: invariants that the mutant violates as well, about as early: with several workers TLC may report one of them first."""
     b = C[base]
     inv = b["invariants"] if invariant == "liveness" else [invariant] + [i for i in b["invariants"] if i != invariant and i not in without]
-    cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug],
+    cfg(name, b["parts"], b["clients"], "mutant of configuration %s: %s" % (base, about), bugs=[bug] if isinstance(bug, str) else bug,
         lost=b["lost"], retries=b["retries"], maxlog=b["maxlog"], expect=invariant, readers=b["readers"],
         ops=b["ops"], on=b["on"], lim=b["lim"], tables=b["tables"], gcs=b["gcs"], scheds=b["scheds"],
         invariants=inv, prop=b["prop"])
 
+mutant3("mut_move_no_consume", "move_merge", "MOVE_NO_CONSUME", "InvMoveOnce",
+        "M-OP-COMMIT-MOVE does not remove the records of the source parts: a merge took them, and the rows are in both tables",
+        without=("InvKeeperCoupled",))
+mutant3("mut_move_no_fence_check", "move_drop", "MOVE_NO_FENCE_CHECK", "InvMoveRows",
+        "M-OP-COMMIT-MOVE without FENCE-CHECK of the source: rows that DROP PARTITION removed are back in the target")
+mutant3("mut_move_no_patch_fence", "move_update", "MOVE_NO_PATCH_FENCE", "InvMoveRows",
+        "M-OP-COMMIT-MOVE without PATCH-FENCE-BUMP of the source: an acknowledged lightweight update of a moved row is lost")
+mutant3("mut_move_any_version", "move_detach", ["MOVE_ANY_VERSION", "MOVE_NO_PATCH_FENCE"], "InvMoveRows",
+        "a move removes the records of its source parts with any version. Two bugs: the bump of the patch fence alone also finds "
+        "a part that was detached and attached again meanwhile")
+mutant3("mut_move_no_patch_validation", "move_update", "MOVE_NO_PATCH_VALIDATION", "InvMoveRows",
+        "a move takes parts with an update that is not applied to them yet")
+mutant3("mut_move_no_conversion_check", "move_alter", "MOVE_NO_CONVERSION_CHECK", "InvMoveRows",
+        "a move takes parts that a conversion of the source has still to change")
+mutant3("mut_move_no_layout_recheck", "move_alter", "MOVE_NO_LAYOUT_RECHECK", "InvMoveRows",
+        "a move that chooses its parts again takes one converted by an ALTER after the comparison of the structures")
 mutant3("mut_op_copy_any_version", "op_copy", "OP_COPY_ANY_VERSION", "InvOps",
         "M-ATTACH-COPY sets the copy record with any version: a zombie owner commits after GC abandoned the copy")
 mutant3("mut_gc_fence_by_owner", "gc_failover", "GC_FENCE_BY_OWNER", "InvLeaderTerms",
@@ -734,6 +802,8 @@ mutant3("mut_pass_no_log_check", "restore_b_lost_removal", "PASS_NO_LOG_CHECK", 
         "GC does not read the last applied log entry after M-GC-PASS: it deletes a part that a request had removed in the lost history only")
 mutant3("mut_live_reader_no_log_check", "restore_live_reader", "NODE_NO_LOG_CHECK", "InvNoLostState",
         "a running reader does not compare its last applied entry after the restore and returns rows of the lost log")
+mutant3("mut_live_move_no_log_check", "restore_live_move", "NODE_NO_LOG_CHECK", "InvNoLostState",
+        "the owner of a move does not check the source entry in its writes")
 mutant3("mut_live_op_no_log_check", "restore_live_op", "NODE_NO_LOG_CHECK", "InvNoLostState",
         "an operation owner does not compare the log it applied and selects its sources from the lost history")
 mutant3("mut_sched_fence_by_owner", "sched_drop", "SCHED_FENCE_BY_OWNER", "InvLeaderTerms",
@@ -796,7 +866,7 @@ mutant3("mut_table_create_if_absent", "lifecycle", "TABLE_CREATE_IF_ABSENT", "In
         "M-TABLE-CREATE with create-if-absent: a second node initializes the catalog again")
 mutant3("mut_op_pin_no_log_check", "purge_shared", "OP_PIN_NO_LOG_CHECK", "InvNoDeleteReadable",
         "M-OP-PIN without the check of T_s/log: a pin applied after step 2 of M-TABLE-PURGE escapes the listing of "
-        "step 3, and the purge deletes the sources of a pinned operation")
+        "step 3, and the purge deletes the sources of a pinned operation", without=["InvOps"])
 mutant3("mut_boot_if_absent", "boot", "BOOT_IF_ABSENT", "InvBoot",
         "M-BOOTSTRAP with create-if-absent: both nodes believe they bootstrapped the cluster")
 mutant3("mut_bmap_any_version", "bucket_map", "BMAP_ANY_VERSION", "InvBucketMap",
@@ -873,6 +943,15 @@ witness("w_two_readers", "readers2", "WitTwoReaders", "both readers serve at onc
 witness("w_readers2_hz_race", "readers2", "WitHzRace", "M-HORIZON-ADVANCE fails on a registration in between")
 witness("w_readers2_stale", "readers2", "WitStaleNode", "a late registration creates a node of a closed session")
 witness("w_cross_committed", "op_cross", "WitCrossCommitted", "the operation commits into the other table")
+witness("w_partition_moved", "move", "WitPartitionMoved", "a move commits and releases its operation")
+witness("w_move_zombie", "move", "WitOpZombie", "GC abandons a move while its owner goes on")
+witness("w_move_merged", "move_merge", "WitMovedMerged", "a move commits after a merge took its first choice of parts")
+witness("w_move_dropped", "move_drop", "WitMoveDropped",
+        "a move fails on the range fence of the source, and nothing is left to move")
+witness("w_move_after_update", "move_update", "WitMovedAfterUpdate",
+        "a move fails on the patch fence and commits the part to which a merge applied the update")
+witness("w_partition_move_refused", "move_alter", "WitPartitionMoveRefused", "a move is refused when it chooses its parts again")
+witness("w_move_mutation_lost", "move_mutation", "WitMoveMutationLost", "a move commits after a mutation of the source")
 witness("w_cross_zombie", "op_cross", "WitOpZombie", "GC abandons the operation while its owner goes on")
 witness("w_copy_done", "op_copy", "WitCopyDone", "the copy commits and the source operation ends")
 witness("w_purged", "lifecycle", "WitPurged", "a table is purged completely")

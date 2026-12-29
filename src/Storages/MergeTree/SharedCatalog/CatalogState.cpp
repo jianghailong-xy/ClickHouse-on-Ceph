@@ -367,9 +367,9 @@ CatalogSnapshotData CatalogState::toSnapshotData() const
 VectorWithMemoryTracking<CatalogPartRecord> CatalogState::activePartsRemovedBy(UInt64 header_sequence, const CatalogLogHeader & header) const
 {
     VectorWithMemoryTracking<CatalogPartRecord> result;
-    if (header.type == CatalogLogGroupType::ReplaceParts || header.type == CatalogLogGroupType::Detach)
+    if (header.type == CatalogLogGroupType::ReplaceParts || header.type == CatalogLogGroupType::Detach || header.type == CatalogLogGroupType::Move)
     {
-        for (const auto & part_uuid : header.type == CatalogLogGroupType::Detach ? header.part_uuids : header.source_parts)
+        for (const auto & part_uuid : header.type == CatalogLogGroupType::ReplaceParts ? header.source_parts : header.part_uuids)
         {
             if (const auto * part = findActivePart(part_uuid))
                 result.push_back(*part);
@@ -742,23 +742,27 @@ std::optional<String> CatalogState::checkDefenseInDepth(
         }
 
         case CatalogLogGroupType::Detach:
+        case CatalogLogGroupType::Move:
         {
+            const std::string_view name = header.type == CatalogLogGroupType::Move ? "MOVE" : "DETACH";
+            if (header.type == CatalogLogGroupType::Move && (header.attach_table == UUIDHelpers::Nil || header.attach_operation.empty()))
+                return String("MOVE group names no target table or no operation");
             if (header.part_count != 0)
-                return String("DETACH group must have 0 part nodes");
+                return fmt::format("{} group must have 0 part nodes", name);
             if (header.part_uuids.empty())
-                return String("DETACH group lists no parts");
+                return fmt::format("{} group lists no parts", name);
 
             SetWithMemoryTracking<UUID> seen_parts;
             SetWithMemoryTracking<String> touched_partitions;
             for (const auto & part_uuid : header.part_uuids)
             {
                 if (!seen_parts.insert(part_uuid).second)
-                    return fmt::format("DETACH lists part {} more than once", toString(part_uuid));
+                    return fmt::format("{} lists part {} more than once", name, toString(part_uuid));
                 auto it = active_parts.find(part_uuid);
                 if (it == active_parts.end())
-                    return fmt::format("DETACH source part {} is not active", toString(part_uuid));
+                    return fmt::format("{} source part {} is not active", name, toString(part_uuid));
                 if (it->second.kind != CatalogPartKind::Regular)
-                    return fmt::format("DETACH cannot detach patch part {}", toString(part_uuid));
+                    return fmt::format("{} group takes patch part {}", name, toString(part_uuid));
                 touched_partitions.insert(it->second.partition_id);
             }
 
@@ -766,15 +770,15 @@ std::optional<String> CatalogState::checkDefenseInDepth(
             for (const auto & fv : header.fence_versions)
             {
                 if (!seen_fences.insert(fv.partition_id).second)
-                    return fmt::format("DETACH lists patch fence for partition `{}` more than once", fv.partition_id);
+                    return fmt::format("{} lists patch fence for partition `{}` more than once", name, fv.partition_id);
                 const UInt64 expected = expectedBumpedFenceVersion(patch_fences, fv.partition_id);
                 if (fv.version != expected)
                     return fmt::format(
-                        "DETACH patch fence version for partition `{}` is {}, expected {}",
-                        fv.partition_id, fv.version, expected);
+                        "{} patch fence version for partition `{}` is {}, expected {}",
+                        name, fv.partition_id, fv.version, expected);
             }
             if (seen_fences != touched_partitions)
-                return String("DETACH patch fence partitions do not match the partitions of detached parts");
+                return fmt::format("{} patch fence partitions do not match the partitions of its parts", name);
             return std::nullopt;
         }
 
@@ -1162,6 +1166,43 @@ void CatalogState::applyGroup(
             {
                 auto node = active_parts.extract(part_uuid);
                 detached_parts.insert(std::move(node));
+            }
+            for (auto it = staged_patch_fences.begin(); it != staged_patch_fences.end();)
+            {
+                auto node = staged_patch_fences.extract(it++);
+                patch_fences.erase(node.key());
+                patch_fences.insert(std::move(node));
+            }
+            pruneCompletedMutations(header.wall_time_sec);
+            applied_position = end_sequence;
+            return;
+        }
+
+        case CatalogLogGroupType::Move:
+        {
+            for (const auto & fv : header.fence_versions)
+                staged_patch_fences.emplace(fv.partition_id, fv.version);
+            for (const auto & part_uuid : header.part_uuids)
+            {
+                const auto & part = active_parts.at(part_uuid);
+                staged_removals.emplace(
+                    part_uuid,
+                    CatalogRemovedPart{
+                        .part_uuid = part_uuid,
+                        .partition_id = part.partition_id,
+                        .removal_position = end_sequence,
+                        .covered_by_range_drop = false,
+                        .blobsets = part.blobsets,
+                    });
+            }
+
+            for (const auto & part_uuid : header.part_uuids)
+                active_parts.erase(part_uuid);
+            for (auto it = staged_removals.begin(); it != staged_removals.end();)
+            {
+                auto node = staged_removals.extract(it++);
+                pending_removals.erase(node.key());
+                pending_removals.insert(std::move(node));
             }
             for (auto it = staged_patch_fences.begin(); it != staged_patch_fences.end();)
             {

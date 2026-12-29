@@ -9,6 +9,7 @@ header	DETACH	78	1
 header	DROP_DETACHED	52	1	
 header	DROP_RANGE	56	1	
 header	KILL_MUTATION	38	1	
+header	MOVE	131	1	
 header	MUTATION	78	1	
 header	PATCH	63	1	
 header	REPLACE_PARTS	114	1	

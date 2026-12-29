@@ -45,6 +45,7 @@ namespace DB::SharedCatalog
     M(MOpRef, "M-OP-REF", scmt_m_op_ref) \
     M(MOpCommitAttach, "M-OP-COMMIT-ATTACH", scmt_m_op_commit_attach) \
     M(MOpCommitReplace, "M-OP-COMMIT-REPLACE", scmt_m_op_commit_replace) \
+    M(MOpCommitMove, "M-OP-COMMIT-MOVE", scmt_m_op_commit_move) \
     M(MOpRelease, "M-OP-RELEASE", scmt_m_op_release) \
     M(MOpFinish, "M-OP-FINISH", scmt_m_op_finish) \
     M(MOpDone, "M-OP-DONE", scmt_m_op_done) \

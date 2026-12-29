@@ -1422,6 +1422,61 @@ TEST(CatalogLogTailer, RegisteredCommitCapturesAddedPartsBeforeLaterRemoval)
     EXPECT_EQ(detach_commit->added_parts, (MapWithMemoryTracking<UUID, UInt64>{{p3.part_uuid, 14ULL}}));
 }
 
+/// A `MOVE` group (protocol sections 5.3 and 9.9) takes its parts out of the state, and one that contradicts the state is a violation.
+TEST(CatalogState, MoveGroup)
+{
+    CatalogState state;
+    auto create = makeHeader(CatalogLogGroupType::CreateTable, "create");
+    create.metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k";
+    state.applyGroup(0, create);
+    const auto p1 = makePart("move_p1", "1");
+    const auto p2 = makePart("move_p2", "1");
+    auto add = makeHeader(CatalogLogGroupType::AddParts, "add");
+    add.part_count = 2;
+    state.applyGroup(1, add, std::array{p1, p2});
+
+    auto move = makeHeader(CatalogLogGroupType::Move, "move");
+    move.part_uuids = {p1.part_uuid};
+    move.fence_versions = {{"1", 1}};
+    move.attach_table = makeUUID("target");
+    move.attach_operation = "op-1";
+
+    UInt64 sequence = 4;
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// `LOGICAL_ERROR` aborts in debug and sanitizer builds.
+    /// Every violation skips the group: the state stays, and the position moves on.
+    const auto violation = [&](auto && change)
+    {
+        auto wrong = move;
+        change(wrong);
+        EXPECT_EQ(errorCodeOf([&] { state.applyGroup(sequence, wrong); }), ErrorCodes::LOGICAL_ERROR);
+        EXPECT_EQ(state.position(), std::optional<UInt64>(sequence));
+        EXPECT_EQ(state.activeParts().size(), 2ULL);
+        ++sequence;
+        return state.skippedGroups().back().reason;
+    };
+    EXPECT_EQ(violation([](auto & h) { h.attach_table = UUIDHelpers::Nil; }), "MOVE group names no target table or no operation");
+    EXPECT_EQ(violation([](auto & h) { h.attach_operation.clear(); }), "MOVE group names no target table or no operation");
+    EXPECT_EQ(violation([](auto & h) { h.part_uuids.clear(); }), "MOVE group lists no parts");
+    EXPECT_TRUE(violation([](auto & h) { h.part_uuids = {makeUUID("unknown")}; }).ends_with("is not active"));
+    EXPECT_TRUE(violation([&](auto & h) { h.part_uuids = {p1.part_uuid, p1.part_uuid}; }).ends_with("more than once"));
+    EXPECT_TRUE(violation([](auto & h) { h.fence_versions = {{"1", 2}}; }).ends_with("is 2, expected 1"));
+    EXPECT_TRUE(violation([](auto & h) { h.fence_versions.clear(); }).starts_with("MOVE patch fence partitions do not match"));
+#endif
+
+    const auto removed = state.activePartsRemovedBy(sequence, move);
+    ASSERT_EQ(removed.size(), 1ULL);
+    EXPECT_EQ(removed.front().part_uuid, p1.part_uuid);
+    state.applyGroup(sequence, move);
+    EXPECT_EQ(state.findActivePart(p1.part_uuid), nullptr);
+    EXPECT_NE(state.findActivePart(p2.part_uuid), nullptr);
+    EXPECT_EQ(state.findDetachedPart(p1.part_uuid), nullptr);
+    EXPECT_EQ(state.pendingRemovals().at(p1.part_uuid).removal_position, sequence);
+    EXPECT_FALSE(state.pendingRemovals().at(p1.part_uuid).covered_by_range_drop);
+    EXPECT_EQ(state.patchFenceVersion("1"), 1ULL);
+    EXPECT_EQ(state.position(), std::optional<UInt64>(sequence));
+}
+
 TEST(CatalogLogTailer, FaultInjectionUnderKeeperErrorsAndMidGroupDisconnects)
 {
     SharedKeeperHarness harness;
