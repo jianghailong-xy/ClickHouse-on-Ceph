@@ -2535,11 +2535,6 @@ public:
         return dispatcher.in_flight_batches[batch_idx % dispatcher.in_flight_batches.size()].late_reads.add(read);
     }
 
-    static bool tryPopRequest(KeeperRequestDispatcher & dispatcher, KeeperRequestForSession & out)
-    {
-        return dispatcher.tryPopRequest(out);
-    }
-
     static size_t responsesQueueSize(const KeeperRequestDispatcher & dispatcher) { return dispatcher.responses_queue.size(); }
 
     static int64_t requestsQueueBytes(const KeeperRequestDispatcher & dispatcher) { return dispatcher.requests_queue_bytes.load(); }
