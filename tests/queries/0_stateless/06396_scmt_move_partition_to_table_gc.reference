@@ -1,0 +1,27 @@
+-- 1. the source is gone
+src: 0 0 0, dst: 20 190 20, operations: 0
+catalogs of the source: 0
+dst: 20 190 20, check 1
+objects left: 0
+-- 2. the owner looks dead
+scmt_op_after_pin: operations 1
+scmt_op_after_ref_batch_k: operations 1
+scmt_op_before_final_commit: operations 1
+scmt_op_after_final_commit: operations 1
+scmt_op_between_release_steps: operations 1
+operations of src_1 after GC: 0
+operations of src_2 after GC: 0
+operations of src_3 after GC: 0
+operations of src_4 after GC: 0
+operations of src_5 after GC: 0
+scmt_op_after_pin: SCMT_OPERATION_ABANDONED, src: 20 190 20, dst: 0 0 0
+scmt_op_after_ref_batch_k: SCMT_OPERATION_ABANDONED, src: 20 190 20, dst: 0 0 0
+scmt_op_before_final_commit: SCMT_OPERATION_ABANDONED, src: 20 190 20, dst: 0 0 0
+scmt_op_after_final_commit: no error, src: 0 0 0, dst: 20 190 20
+scmt_op_between_release_steps: no error, src: 0 0 0, dst: 20 190 20
+-- and the statement can be sent again
+src: 0 0 0, dst: 20 190 20
+-- 3. the statement is killed
+QUERY_WAS_CANCELLED
+operations: 0, src: 20 190 20, dst: 0 0 0
+objects left: 0

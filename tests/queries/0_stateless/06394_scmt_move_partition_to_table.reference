@@ -1,0 +1,73 @@
+-- the partition is moved, and the parts of the target stay
+src	1	d	10	1045
+dst	0	a	10	45
+dst	0	b	10	145
+dst	0	c	10	245
+dst	0	old	5	5010
+dst	0_4_4_0	0	5	['pr']
+dst	0_8_8_1	1	20	['pr']
+dst	0_10_10_0	0	10	['pr']
+src	1_20_20_0	0	10	['pr']
+a	45
+b	145
+c	245
+old	5010
+10
+delete_ttl	4133980800
+block numbers of the target	1
+-- lightweight updates of the moved rows
+a	5	35
+b	10	145
+c	10	245
+old	5	5010
+updated	5	10
+a	5	35
+b	10	145
+c	10	245
+old	5	5010
+updated	5	10
+-- the source does not deduplicate the moved data any more, and other partitions still do
+0	20	490
+1	20	2090
+-- the hashes are not moved
+c	20
+-- there and back
+0	85
+65	20
+-- an empty partition, or the same table: nothing is committed
+0
+-- updates that are not applied are refused, and nothing is moved
+d	10
+patched	10
+0
+0
+d	10
+patched	10
+-- the operations do not pin the source any more
+0
+-- another disk: the data is copied
+0	20
+-- after a restart of the tables
+0
+0	a	5	35
+0	b	10	145
+0	c	40	980
+0	old	5	5010
+0	updated	5	10
+1	d	10	1070
+1	patched	10	1020
+1
+1
+-- a more granular partition key, also with an empty part
+src_day	(\'2026-01-01\',1)	10
+dst_month	202601	10
+-- what is refused
+20
+-- the parts in system.part_log
+NewPart	202601_10_10_0	10	0
+NewPart	202601_4_4_0	10	0
+NewPart	202601_8_8_0	10	0
+RemovePart	20260101-1_34_34_0	10	0
+RemovePart	20260101-1_4_4_0	10	0
+RemovePart	20260101-1_4_4_0_14	10	0
+names	3
