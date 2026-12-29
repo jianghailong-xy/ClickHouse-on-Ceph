@@ -23,6 +23,7 @@ is not the one that the part was written to
 is not the one that the part was written to
 1
 -- damaged objects
+a read of the part with the missing stripe: SCMT_BLOB_MISSING
 partition 1: passed
 partition 2: failed, missing blob
 partition 3: failed, missing blob
@@ -31,4 +32,3 @@ partition 5: failed
 partition 6: failed
 partition 7: failed
 0
-a read of the part with the missing stripe: (CORRUPTED_DATA)

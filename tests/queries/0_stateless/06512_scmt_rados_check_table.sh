@@ -66,10 +66,19 @@ cat > "$node_dir/data/user_scripts/blocklist.sh" <<SCRIPT
 #!/usr/bin/env bash
 $(declare -p ceph_exec admin)
 $(declare -f ceph_cli)
-address=\$(ceph_cli tell 'mon.*' sessions --format json 2> /dev/null < /dev/null \\
+# Ceph may still know the sessions of the processes before this one.
+addresses=\$(ceph_cli tell 'mon.*' sessions --format json 2> /dev/null < /dev/null \\
     | grep -oE '"entity_name":"client.${cephx_user}","addrs":\{"addrvec":\[\{"type":"[a-z0-9]+","addr":"[^"]+","nonce":[0-9]+' \\
-    | sed -E 's|.*"addr":"([^"]+)","nonce":([0-9]+)|\1/\2|' | tail -n 1)
-ceph_cli osd blocklist add "\$address" 600 2>&1 < /dev/null | grep -oE '^blocklisting'
+    | sed -E 's|.*"addr":"([^"]+)","nonce":([0-9]+)|\1/\2|' | sort -u)
+for address in \$addresses; do
+    ceph_cli osd blocklist add "\$address" 600 2>&1 < /dev/null
+done | grep -oE '^blocklisting' | sort -u
+# The OSD refuses the client from the epoch of the OSD map on that has the entry.
+epoch=\$(ceph_cli osd dump --format json 2> /dev/null < /dev/null | grep -oE '"epoch":[0-9]+' | head -n 1 | grep -oE '[0-9]+')
+for _ in {1..300}; do
+    [ "\$(ceph_cli tell osd.0 status 2> /dev/null < /dev/null | grep -oE '"newest_map": *[0-9]+' | grep -oE '[0-9]+')" -ge "\$epoch" ] && break
+    sleep 0.1
+done
 SCRIPT
 chmod +x "$node_dir/data/user_scripts/blocklist.sh"
 check_fails 'RADOS [a-z ]+ of' "SELECT count() FROM d.t; SELECT * FROM executable('blocklist.sh', 'TabSeparated', 'result String');"
@@ -88,9 +97,9 @@ rados_cli data rm "${blob_of[2]}"
 rados_cli data rm "${blob_of[3]}.5"
 rados_cli data truncate "${blob_of[4]}.5" 100
 head -c 4096 /dev/zero | rados_cli data put "${blob_of[5]}.5" -
+echo "a read of the part with the missing stripe: $(node "SELECT sum(k) FROM d.t WHERE p = 3" 2>&1 | grep -o 'SCMT_BLOB_MISSING' | sort -u)"
 rados_cli meta rm "${manifest_of[6]}"
 rados_cli meta setomapval "${manifest_of[7]}" s/count.txt I4999
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 0" \
     | awk -F'\t' '{split($1, name, "_"); print "partition " name[1] ": " ($2 ? "passed" : "failed") (index($3, "does not exist in the object storage") ? ", missing blob" : "")}' | sort
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
-echo "a read of the part with the missing stripe: $(node "SELECT sum(k) FROM d.t WHERE p = 3" 2>&1 | grep -oE '\([A-Z_]+\)' | sort -u)"
