@@ -1194,8 +1194,11 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
   bucket, one insert block split into `k` bucket parts creates `k` dedup nodes, all in the same `multi`. A retry of
   the same block produces the same split (the bucket function and `bucket_count` never change for a table), so the
   same IDs, and the whole retry is detected as a duplicate atomically.
-- Window: GC keeps the last `replicated_deduplication_window` hashes per partition and the hashes younger than
-  `replicated_deduplication_window_seconds`, like `ReplicatedMergeTree`.
+- Window: GC keeps a hash while it is among the last `replicated_deduplication_window` hashes of its partition **and** younger
+  than `replicated_deduplication_window_seconds`, like `ReplicatedMergeTree` (`M-DEDUP-CLEANUP`, protocol section 11.6). The age is
+  measured with the clock of Keeper; `ReplicatedMergeTree` measures it from the newest hash of the table instead, so there the
+  hashes of an idle table do not expire. The settings are read from `T/metadata`, so any GC leader can clean a table that it
+  does not have. The two windows `..._for_async_inserts` have no effect: all inserts have the same kind of hash.
 - Range drops (`DROP PARTITION`, `TRUNCATE`, `REPLACE PARTITION`) and `DETACH PARTITION` clear the hashes of the
   affected partitions that were created before the drop (before the command started, for `DETACH PARTITION`, which leaves
   later inserts active), as `ReplicatedMergeTree` does
@@ -1203,7 +1206,14 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
   names the blobset and part it committed.
 - Async inserts: each flushed part carries the hashes of its sub-inserts; the commit creates one dedup node per
   hash. On conflict, the duplicated sub-inserts are filtered out and the part is rewritten and retried, as in the
-  existing async insert deduplication of `ReplicatedMergeTree`.
+  existing async insert deduplication of `ReplicatedMergeTree`. Work item `P1.10`:
+  - The part is written again under a new part UUID into the same blobset. The objects of the previous version stay in the
+    blobset until GC deletes it: after an unknown outcome, a late copy of the `multi` with the previous version can still apply,
+    when the hash it conflicted with was removed meanwhile. The commit then reports the version that is in the catalog.
+  - An attempt that found duplicates does not count against `insert_keeper_max_retries`.
+  - There is no cache of the hashes on the node, and `async_insert_use_deduplication_cache` has no effect. In
+    `ReplicatedMergeTree` the cache saves a failed request, not the write of the part, and it can report a hash that a `DROP
+    PARTITION` on another replica removed. Here Keeper alone decides, and a duplicate costs one failed `multi`.
 
 ### 5.12 DDL, dictionaries, functions
 
@@ -2052,6 +2062,16 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Async insert deduplication (`P1.10`, 2026-12-29)
+
+- **A flush with several sub-inserts is committed** (section 5.11, protocol section 7.1); before, it failed with
+  `NOT_IMPLEMENTED`. Duplicated sub-inserts are filtered out, and the part is written again into the same blobset.
+- **The deduplication window is enforced** (`M-DEDUP-CLEANUP`, protocol section 11.6), by GC at the end of the pass over a table. The
+  rule is stated precisely now: a hash must be inside both windows to stay. New column `dedup_hashes_expired` in `system.scmt_gc`.
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** The operation list of `M-INSERT` is the same.
+- **The model** has `M-DEDUP-CLEANUP` already. New are the configuration `dedup_cleanup_async` and the witness `w_dedup_old_copy`: a
+  copy of the `multi` from before the rewrite applies after the hash it conflicted with was removed.
 
 ### Changes in `P6.2` (metrics and autoscaling signal, 2026-12-29)
 
