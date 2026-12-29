@@ -8288,7 +8288,6 @@ def probe_scmt_injected_settings(args):
 
 VALID_SCMT_ALLOWLIST_PHASES = frozenset(
     {
-        "P1.10",
         "P1.16",
         "P1.17",
         "P4",
