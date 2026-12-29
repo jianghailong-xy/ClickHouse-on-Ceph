@@ -193,9 +193,26 @@ RunOps(ops, i, zk, lg) ==
             ELSE RunOps(ops, i + 1, r.zk, r.lg)
 
 \* K1, K3: on failure nothing changes.  lg is the log of the table that the
-\* multi's "cseq" operations append to (a multi appends to one log at most).
+\* multi's "cseq" operations append to (a multi appends to one log at most,
+\* except M-OP-COMMIT-MOVE, for which see MultiLogs).
 Multi(ops, zk, lg) ==
     LET r == RunOps(ops, 1, zk, lg)
     IN IF r.ok THEN r ELSE [r EXCEPT !.zk = zk, !.lg = lg]
+
+RECURSIVE RunOpsLogs(_, _, _, _, _)
+RunOpsLogs(ops, i, zk, lgs, t) ==
+    IF i > Len(ops)
+    THEN [ok |-> TRUE, i |-> 0, err |-> "ZOK", lb |-> "", zk |-> zk, lgs |-> lgs]
+    ELSE LET x == IF ops[i].o = "cseq" THEN ops[i].n[2] ELSE t
+             r == Step(ops[i], zk, lgs[x])
+         IN IF r.err # "ZOK"
+            THEN [ok |-> FALSE, i |-> i, err |-> r.err, lb |-> ops[i].lb, zk |-> zk, lgs |-> lgs]
+            ELSE RunOpsLogs(ops, i + 1, r.zk, [lgs EXCEPT ![x] = r.lg], t)
+
+\* A multi whose "cseq" operations append to the logs of several tables; lgs
+\* is the function of all logs.  K1, K3: all of them change, or none.
+MultiLogs(ops, zk, lgs, t) ==
+    LET r == RunOpsLogs(ops, 1, zk, lgs, t)
+    IN IF r.ok THEN r ELSE [r EXCEPT !.zk = zk, !.lgs = lgs]
 
 =============================================================================

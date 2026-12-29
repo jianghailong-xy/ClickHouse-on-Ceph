@@ -43,6 +43,8 @@ enum class CatalogLogGroupType : UInt8
     Detach = 9,
     DropDetached = 10,
     Attach = 11,
+    /// In the source table of `MOVE PARTITION TO TABLE`; the target table gets an `Attach` group in the same `multi`.
+    Move = 12,
 };
 
 /// The `kind` of a `REPLACE_PARTS` group (protocol section 5.1).
@@ -150,6 +152,7 @@ struct CatalogLogHeader
     VectorWithMemoryTracking<CatalogFenceVersion> fence_versions;
     UInt64 new_table_fence_version = 0;
 
+    /// `Move`: the target table and the operation, in `attach_table` / `attach_operation`.
     /// `Attach` and `DropRange` of a `REPLACE PARTITION`: the source, and for `Detached` the renames of the
     /// attached parts. For `Detached` the new UUIDs are the part UUIDs of the group's part nodes, in order.
     CatalogAttachSource attach_source = CatalogAttachSource::Detached;
@@ -180,8 +183,8 @@ struct CatalogLogHeader
     /// fence versions in `fence_versions`.
     UInt64 patch_position = 0;
 
-    /// `Detach`, `DropDetached`: the parts the group detaches or drops. For `Detach` the new patch fence
-    /// versions are in `fence_versions`.
+    /// `Detach`, `DropDetached`, `Move`: the parts the group detaches, drops or moves away. For `Detach` and `Move` the new
+    /// patch fence versions are in `fence_versions`.
     VectorWithMemoryTracking<UUID> part_uuids;
 
     String serialize() const;

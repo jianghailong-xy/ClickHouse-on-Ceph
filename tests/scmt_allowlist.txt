@@ -14,8 +14,7 @@
 # Valid <phase> values:
 #   P1.16, P1.17         (orphans / snapshot)
 #   P4                   (multi-bucket sharding / parallel replicas / rebalance)
-#   P5.1..P5.6           (projections / TTL / detach-attach / attach-replace / backup / snapshot reads; no entry is left)
-#   P5.7                 (`MOVE PARTITION TO TABLE`, which has a follow-up task)
+#   P5.1..P5.7           (projections / TTL / detach-attach / attach-replace-move / backup / snapshot reads; no entry is left)
 #   P6.1                 (system tables / system.part_log)
 #   non-goal             (design section 1 non-goals, internals of plain/Replicated MergeTree, and accepted differences)
 
@@ -69,14 +68,12 @@
 00961_check_table  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 00961_checksums_in_system_parts_columns_table  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 00975_indices_mutation_replicated_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-00975_move_partition_merge_tree  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 00980_zookeeper_merge_tree_alter_settings  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 00988_constraints_replication_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01013_sync_replica_timeout_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01015_attach_part  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 01017_mutations_with_nondeterministic_functions_zookeeper  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 01018_ddl_dictionaries_select  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
-01034_move_partition_from_table_zookeeper  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 01037_zookeeper_check_table_empty_pk  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01042_check_query_and_last_granule_size  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01045_zookeeper_system_mutations_with_parts_names  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
@@ -98,7 +95,7 @@
 01133_begin_commit_race  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 01148_zookeeper_path_macros_unfolding  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
 01149_zookeeper_mutation_stuck_after_replace_partition  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
-01154_move_partition_long  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+01154_move_partition_long  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
 01155_old_mutation_parts_to_do  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01155_rename_move_materialized_view  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 01158_zookeeper_log_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -186,12 +183,11 @@
 01713_table_ttl_old_syntax_zookeeper  # [non-goal | deprecated-syntax] test checks the deprecated syntax of MergeTree itself, or what is refused only with it; SharedCatalogMergeTree has only the extended syntax
 01715_background_checker_blather_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01753_system_zookeeper_query_param_path_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-01765_move_to_table_overlapping_block_number  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+01765_move_to_table_overlapping_block_number  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01780_column_sparse_distinct  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 01780_column_sparse_full  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 01781_merge_tree_deduplication  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 01810_max_part_removal_threads_long  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
-01818_move_partition_simple  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 01825_json_type_3  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 01901_test_attach_partition_from  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
 02006_test_positional_arguments_on_cluster  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
@@ -236,7 +232,6 @@
 02352_lightweight_delete_on_replicated_merge_tree  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02354_vector_search_drop_cache_for_table  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 02354_vector_search_drop_cache_for_table_lazy_proxy_rename  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
-02354_vector_search_quantize_codec_partition_ops  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 02361_fsync_profile_events  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 02362_part_log_merge_algorithm  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 02377_majority_insert_quorum_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -429,7 +424,7 @@
 03100_lwu_28_mutation_wait_lwu  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 03100_lwu_35_lock_profile_events  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03100_lwu_40_cleanup_race  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-03100_lwu_51_replace_partition_pending_patch  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+03100_lwu_51_replace_partition_pending_patch  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03100_lwu_55_patch_merge_spanning_hidden_part_version  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 03100_lwu_56_mutation_clone_keeps_invalidated_columns  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage: no Full or Packed parts, no packed skip index archive, and a uuid.txt in each part
 03100_lwu_57_lock_acquire_timeout  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
@@ -467,7 +462,6 @@
 03231_create_with_clone_as  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03234_replicated_table_parent_znode_cleanup  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03237_insert_sparse_columns  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
-03248_max_parts_to_move  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 03254_prewarm_mark_cache_rmt  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03254_trivial_merge_selector  # [non-goal | part-naming] the test waits for the part all_1_10_1; block numbers are positions of the catalog log here
 03255_merge_mutation_start_entry_in_the_part_log  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
@@ -479,7 +473,6 @@
 03274_prewarm_primary_index_cache  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03276_index_empty_part  # [non-goal | removed-parts-leave-no-part] dropped, truncated and expired parts are removed by one commit: no empty or covering part takes their place, and a whole-part TTL drop runs no merge
 03276_merge_tree_index_lazy_load  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
-03279_move_partitions_access_rights  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 03283_optimize_on_insert_level  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 03303_distributed_explain  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 03305_mutations_counters  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
@@ -610,7 +603,6 @@
 03984_drop_database_sync_cancellation  # [non-goal | drop-database-sync-semantics] DROP/DETACH DATABASE completes without blocking in waitTableFinallyDropped (Code: 785 NOTHING_TO_KILL)
 03985_prewarm_index_mark_cache  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03999_map_change_serialization_version_and_merge  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
-04001_attach_clone_part_level_reset  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 04005_dedup_cleanup_consistent_across_directories  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04008_skip_empty_columns_lifecycle  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 04011_detach_rename_attach_column  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
@@ -665,7 +657,6 @@
 04148_minmax_block_number_offset_in_index_table  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 04149_minmax_block_number_partition_filtering  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 04150_drop_detached_part_like  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
-04150_move_partition_inconsistent_granularity  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 04155_unique_key_delete  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 04157_unique_key_bitmap_lifecycle  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 04159_unique_key_ttl_rejected  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
@@ -688,7 +679,6 @@
 04199_unique_key_vertical_merge  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 04201_replicated_replace_partition_drop_intent  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04201_trivial_count_with_additional_filter  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
-04202_move_partition_to_table_too_many_parts  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 04207_pr_additional_filters  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04207_schedule_merge_basic  # [non-goal | manual-merge-selector] SYSTEM SCHEDULE MERGE and Manual merge selector apply to plain/ReplicatedMergeTree only
 04209_statistics_retry_load  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
@@ -775,7 +765,6 @@
 04490_optimize_final_partitions_merge_concurrently  # [non-goal | optimize-final-sequential] OPTIMIZE TABLE ... FINAL merges partitions sequentially on SharedCatalogMergeTree (one merge in system.merges at a time)
 04490_parallel_view_processing_values  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 04491_optimize_final_bounded_by_worker_threads  # [non-goal | optimize-final-sequential] OPTIMIZE TABLE ... FINAL merges partitions sequentially on SharedCatalogMergeTree (one merge in system.merges at a time)
-04491_table_readonly_move_partition_to_table  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 04492_schedule_merge_retry_on_busy_pool  # [non-goal | manual-merge-selector] SYSTEM SCHEDULE MERGE and Manual merge selector apply to plain/ReplicatedMergeTree only
 04493_create_or_replace_materialized_view_populate_keeps_subscription_concurrent  # [non-goal | insert-status-after-drop] an INSERT into a table that is dropped at the same time reports UNKNOWN_STATUS_OF_INSERT or a retryable catalog error, which the test does not expect
 04498_104463_alter_settings_simple_aggregate_func_order_by  # [non-goal | sorting-key-column-removal] MODIFY ORDER BY that removes a column is refused for engines that collapse rows (design section 9.2)
@@ -1001,7 +990,7 @@
 05161_pr_local_plan_union_fragment_read_mode  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05162_drop_partition_non_tx_partial_removal  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05169_rename_swap_keeps_statistics  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
-05175_replace_move_partition_non_tx_uncommitted  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05175_replace_move_partition_non_tx_uncommitted  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05175_table_disk_parts_disagree_with_sorting_key  # [non-goal | table-disk] test checks the directory layout or the single writer of table_disk, while the parts of this engine are objects of the catalog
 05182_legacy_array_join_constraint_not_used_by_optimizer  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05182_materialized_view_alter_column_comment_refreshable  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
@@ -1110,7 +1099,7 @@
 05261_reader_executor_request_map_parallel_replicas_patch_parts  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05262_autopr_statistics_follow_coordinated_read  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05272_streaming_queries_parallel_replicas_final_table_function  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
-05280_merge_tree_deduplication_after_partition_removal  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05280_merge_tree_deduplication_after_partition_removal  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05288_ast_fuzzer_skips_collaborative_worker  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05289_ttl_in_subquery_own_parallel_replicas_settings  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05291_autopr_statistics_self_join_coordinated_read  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1128,7 +1117,7 @@
 05301_storage_key_alias_stored_definition  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05302_json_shared_typed_paths_parts  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05303_json_shared_typed_paths_s3  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
-05304_json_shared_typed_paths_replication_backup  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05304_json_shared_typed_paths_replication_backup  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05306_json_shared_typed_paths_uncompressed_cache  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 05315_blob_storage_log_copy_event  # [non-goal | manifest-part-storage] finds the source objects in system.remote_data_paths, which lists only objects of disk metadata files; SharedCatalogMergeTree names its objects in part manifests (the Copy events themselves pass)
 05315_group_by_limit_dynamic_filter_block_dependent  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
@@ -1137,7 +1126,7 @@
 05315_projection_unloaded_after_fetch_rebuilt  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05315_transaction_metadata_store_retry  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05316_refreshable_mv_depends_on_retries_exhausted  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
-05316_replace_partition_vs_move_partition_race  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05316_replace_partition_vs_move_partition_race  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05317_alter_modify_ttl_query_scoped_subquery  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05317_attach_as_replicated_unsupported_database_engine  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05317_reader_executor_request_map_dynamic  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
@@ -1151,13 +1140,12 @@
 05321_transaction_rollback_forgets_insert_deduplication  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05323_hypothetical_projection_fixed_granularity_replica  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05325_rename_dictionary_requires_dictionary_privileges  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
-05325_rolled_back_empty_part_of_move_partition_removed  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05325_rolled_back_empty_part_of_move_partition_removed  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05330_refreshable_view_sql_security_parallel_replicas  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05331_lightweight_update_before_rename_merge  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05331_mutation_not_skipped_before_registration  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05331_replace_partition_covers_outdated_mutated_parts  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05331_table_disk_single_writer  # [non-goal | table-disk] test checks the directory layout or the single writer of table_disk, while the parts of this engine are objects of the catalog
-05332_lazy_load_tables_partition_commands  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05332_table_disk_drop_keeps_root_until_finished  # [non-goal | table-disk] test checks the directory layout or the single writer of table_disk, while the parts of this engine are objects of the catalog
 05333_lazy_load_tables_drop_replica_from_zkpath  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05335_mutations_affected_rows_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -1291,7 +1279,6 @@
 05572_adaptive_write_buffer_memory_ratio_replicated_projection  # [non-goal | harness-both-engines-replaced] test compares ReplicatedMergeTree with MergeTree, and the harness replaces both engines
 05573_replicas_status_verbose_and_rejected_request  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05615_merge_nested_member_converted_from_non_array  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
-05616_alter_mutation_sees_added_column  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05616_incremental_refreshable_mv_detached_source_database  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
 05616_lazy_load_tables_replace_proxy_held  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
 05617_drop_partition_waits_for_uncommitted_merge  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
@@ -1337,7 +1324,7 @@
 05829_mutations_nondeterministic_check_exists_and_udf  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 05829_text_index_materialize_packed_part_flush  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05830_query_condition_cache_parts_renumbered_by_restore_replica  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
-05830_replicated_database_partition_command_bare_table_name  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05830_replicated_database_partition_command_bare_table_name  # [non-goal | alter-in-replicated-db] a Replicated database does not log an ALTER of SharedCatalogMergeTree, because the catalog has it for every replica; so a table of another database or a value that is not a literal is not refused
 05832_force_primary_key_reverse_order_drop_database_replica  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05832_plain_rewritable_readonly_refresh_removes_vanished_parts  # [non-goal | plain-rewritable-disk] test checks a disk of metadata type plain_rewritable, which keeps the parts of MergeTree as directories
 05832_projection_insert_ignores_query_settings  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
@@ -1348,7 +1335,7 @@
 05839_create_table_engine_before_as_table_query_settings  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
 05839_drop_database_refuses_concurrent_rename  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05839_insert_format_serialization_hints_concurrent_alter  # [non-goal | retry-after-alter] an INSERT concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
-05839_replicated_database_partition_value_subquery  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05839_replicated_database_partition_value_subquery  # [non-goal | alter-in-replicated-db] a Replicated database does not log an ALTER of SharedCatalogMergeTree, because the catalog has it for every replica; so a table of another database or a value that is not a literal is not refused
 05839_system_tables_owner_table  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05840_on_cluster_partition_value_without_initiator_user  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
 05840_prewhere_subcolumn_sizes_of_parts_in_parallel  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1400,21 +1387,18 @@
 05899_fetch_partition_fetches_covering_part_once  # [non-goal | fetch-partition] FETCH PARTITION copies parts between ReplicatedMergeTree replicas
 05899_lwu_replicated_patch_fetched_before_base_part  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05899_merge_tree_refresh_parts_commit_exception_no_deadlock  # [non-goal | plain-rewritable-disk] the test reads a table through a read-only disk, on which a table of this engine cannot be created: it writes to its disk (design section 5.6)
-05899_move_partition_to_table_auxiliary_zookeeper  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05899_move_partition_to_table_auxiliary_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05900_transaction_log_cleanup_malformed_replica_nodes  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05902_checksums_znode_legacy_formats  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05902_parallel_quorum_timeout_while_sequential_quorum_pending  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05903_async_parallel_quorum_unsatisfied_insert_retry  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05904_streaming_queries_stream_settings_equality  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05908_rmt_rejected_detach_partition_keeps_deduplication  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05910_attach_partition_projection_key_column_order  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
-05912_drop_partition_unfinished_clears_quorum_last_part  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+05912_drop_partition_unfinished_clears_quorum_last_part  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05960_rmt_drop_partition_dedup_batch_partial_removal  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05961_mutation_postpone_reason_for_merged_or_mutated_part  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05961_replicated_partition_commands_on_readonly_replica  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05961_rmt_rejected_replace_move_partition_keeps_deduplication  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05961_row_policy_after_exchange_during_query  # [non-goal | refreshable-mv-non-replicated-db] a refreshable materialized view without APPEND into a table of the catalog needs a Replicated database
-05962_attach_partition_from_more_granular_partition_key  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05962_autopr_probe_query_settings  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05962_pr_plan_based_subquery_compatibility  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05963_attach_partition_from_more_granular_partition_key_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -1511,7 +1495,6 @@
 06191_insert_returning_concurrent_alter  # [non-goal | retry-after-alter] an INSERT or OPTIMIZE concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
 06191_streaming_queries_tail  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06192_pull_logs_without_get_of_log  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-06198_partition_share_nested_offsets_mismatch  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 06200_refresh_of_materialized_view_with_row_policy_on_target  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 06205_rename_of_view_with_inner_table_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 06206_rename_of_time_series_with_inner_tables_under_row_policy  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
@@ -1524,7 +1507,6 @@
 06213_unique_key_truncate_drops_bitmap_links  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06238_replicated_database_secondary_create_metadata_mismatch  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06244_read_backoff_profile_feedback  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
-06251_attach_partition_simple_aggregate_function_function  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 06251_backup_of_many_files_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06251_modify_column_to_nested_array_with_shared_offsets  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 06251_system_parts_ttl_info_access  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)

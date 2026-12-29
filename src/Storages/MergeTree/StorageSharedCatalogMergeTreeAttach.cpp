@@ -1,5 +1,5 @@
-/// `ATTACH PARTITION FROM` and `REPLACE PARTITION FROM` of `SharedCatalogMergeTree` (work item `P5.4`; design sections 5.6 and
-/// 5.7; protocol sections 9.2 to 9.5).
+/// `ATTACH PARTITION FROM`, `REPLACE PARTITION FROM` and `MOVE PARTITION TO TABLE` of `SharedCatalogMergeTree` (work item `P5.4`;
+/// design sections 5.6 and 5.7; protocol sections 9.2 to 9.5 and 9.9).
 ///
 /// A multi-step operation pins a position of the source table and references the blobsets of the source parts, so that merges
 /// and drops do not delete the data while it is used. Every new part gets a manifest of its own, in a new blobset of the target:
@@ -8,7 +8,9 @@
 /// copied; otherwise (another tenant or disk) the data is copied. One final commit then adds all parts:
 ///  - `M-OP-COMMIT-ATTACH` or `M-OP-COMMIT-REPLACE`, guarded by the operation in the source table (`OperationCommit`);
 ///  - `M-ATTACH-COPY` if the tables are on different Keeper clusters, guarded by a `copy` operation in the target table, and
-///    then `M-OP-DONE` in the source table (`AttachCommit`).
+///    then `M-OP-DONE` in the source table (`AttachCommit`);
+///  - `M-OP-COMMIT-MOVE` (`OperationCommit`), which also takes the parts out of the source table. Tables on different Keeper clusters
+///    are refused.
 
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
@@ -71,6 +73,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
+    extern const int TOO_MANY_PARTS;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -86,6 +89,7 @@ namespace Setting
     extern const SettingsBool allow_replace_partition_from_empty_source;
     extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsSeconds lock_acquire_timeout;
+    extern const SettingsUInt64 max_parts_to_move;
 }
 
 namespace
@@ -93,6 +97,9 @@ namespace
 
 /// How long the statement waits for this node to apply a position that is in the log.
 constexpr UInt64 APPLY_TIMEOUT_MS = 300'000;
+
+/// How often `MOVE PARTITION TO TABLE` chooses its parts again. Every time, another commit changed the partition meanwhile.
+constexpr size_t MAX_NEW_SOURCE_BASES = 100;
 
 /// The parts of a pinned position of the source table that the statement takes over, in the order of their block numbers.
 struct SourceParts
@@ -102,9 +109,14 @@ struct SourceParts
 };
 
 /// Throws if the parts do not have the data that a query on the source table returns: a new part gets another block number, which
-/// the versions of patch parts would not match (I-PATCH), and nobody converts a part of another table to a new layout.
+/// the versions of patch parts would not match (I-PATCH), and nobody converts a part of another table to a new layout. `last_block`:
+/// only parts that have data from up to this block number.
 SourceParts selectSourceParts(
-    const SharedCatalog::CatalogState & state, const std::optional<String> & partition_id, const String & table_name, const char * command)
+    const SharedCatalog::CatalogState & state,
+    const std::optional<String> & partition_id,
+    UInt64 last_block,
+    const String & table_name,
+    const String & statement)
 {
     using namespace SharedCatalog;
     SourceParts source;
@@ -112,7 +124,7 @@ SourceParts selectSourceParts(
     UInt64 min_data_version = std::numeric_limits<UInt64>::max();
     for (const auto & [_, record] : state.activeParts())
     {
-        if (record.kind != CatalogPartKind::Regular || (partition_id && record.partition_id != *partition_id))
+        if (record.kind != CatalogPartKind::Regular || (partition_id && record.partition_id != *partition_id) || record.min_block > last_block)
             continue;
         source.records.push_back(record);
         source.blobsets.insert(source.blobsets.end(), record.blobsets.begin(), record.blobsets.end());
@@ -132,15 +144,15 @@ SourceParts selectSourceParts(
         const String base_partition_id = basePartitionIdOf(record);
         if (const auto it = min_data_versions.find(base_partition_id); it != min_data_versions.end() && it->second < record.data_version)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "Cannot execute `{} PARTITION FROM`: partition {} of table {} has lightweight updates that are not applied to its parts. "
+                "Cannot execute `{}`: partition {} of table {} has lightweight updates that are not applied to its parts. "
                 "Apply them with `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` and retry the statement",
-                command, base_partition_id, table_name);
+                statement, base_partition_id, table_name);
     }
     for (const auto & [version, mutation] : state.pendingMutations())
         if (mutation.is_conversion && min_data_version < version)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "Cannot execute `{} PARTITION FROM`: an `ALTER` of table {} still converts its parts (mutation {}, see `system.mutations`). "
-                "Wait until it is done and retry the statement", command, table_name, version);
+                "Cannot execute `{}`: an `ALTER` of table {} still converts its parts (mutation {}, see `system.mutations`). "
+                "Wait until it is done and retry the statement", statement, table_name, version);
     return source;
 }
 
@@ -394,7 +406,8 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
     if (const UInt64 layout = source->layoutVersionOf(*source_metadata); layout != source_state.layoutVersion())
         throw Exception(ErrorCodes::ABORTED, "An `ALTER` changed the layout of table {} (layout version {}, now {}) at the start of `{} PARTITION FROM`; retry the statement",
             source_name, layout, source_state.layoutVersion(), command);
-    const SourceParts source_parts = selectSourceParts(source_state, partition_id, source_name, command);
+    const SourceParts source_parts = selectSourceParts(
+        source_state, partition_id, std::numeric_limits<UInt64>::max(), source_name, fmt::format("{} PARTITION FROM", command));
 
     DataPartsVector parts;
     parts.reserve(source_parts.records.size());
@@ -553,6 +566,7 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
             .source_table = source->getStorageID().uuid,
             .operation_id = operation->id(),
             .replace = replace,
+            .move = {},
             .partitions = replaced_partitions,
             .blobset = blobset,
             .parts = std::move(records),
@@ -640,6 +654,331 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
     {
         e.addMessage("`REPLACE PARTITION FROM` was committed to table {} at catalog position {}, but the deduplication hashes of the partition were "
             "not cleared: an identical insert into it is deduplicated until they are", table_name, position);
+        throw;
+    }
+}
+
+void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context)
+{
+    using namespace SharedCatalog;
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::movePartitionToTable");
+    const auto & settings = query_context->getSettingsRef();
+    const size_t max_retries = settings[Setting::insert_keeper_max_retries];
+
+    const auto target = std::dynamic_pointer_cast<StorageSharedCatalogMergeTree>(resolveStorageProxyLoading(dest_table));
+    if (!target)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "`MOVE PARTITION TO TABLE` from {} is supported only to a table of the `SharedCatalogMergeTree` family, got {}. "
+            "Use `INSERT INTO ... SELECT` and `DROP PARTITION`", getName(), dest_table->getName());
+    const String source_name = getStorageID().getNameForLogs();
+    const String target_name = target->getStorageID().getNameForLogs();
+
+    auto lock = lockForShare(query_context->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
+    auto target_lock = target->lockForShare(query_context->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
+
+    /// Every part and every `ALTER` committed before the statement, on any node; this also takes the metadata of the catalog into use.
+    syncWorkingSetToCatalogTip();
+    target->syncWorkingSetToCatalogTip();
+    catalog_node->checkNotZombie();
+    target->catalog_node->checkNotZombie();
+    target->assertNotReadonly(ReadonlyCheck::Applied);
+
+    /// The rows change the table in one `multi`, which one Keeper cluster has to apply. With two commits there would be a moment with
+    /// the rows in both tables or in neither of them.
+    bool same_cluster = catalog_node == target->catalog_node;
+    fiu_do_on(FailPoints::scmt_attach_from_another_cluster, { same_cluster = false; });
+    if (!same_cluster)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "`MOVE PARTITION TO TABLE` is not supported between tables whose catalogs are in different Keeper clusters ({} and {}). "
+            "Use `ATTACH PARTITION FROM` and `DROP PARTITION`", source_name, target_name);
+
+    /// The same back-pressure as for an insert.
+    target->delayInsertOrThrowIfNeeded(nullptr, query_context, /*allow_throw=*/ true);
+
+    const auto metadata_handle = getInMemoryMetadataPtr(query_context, false);
+    const auto target_metadata_handle = target->getInMemoryMetadataPtr(query_context, false);
+    const StorageMetadataPtr metadata_snapshot = metadata_handle;
+    const StorageMetadataPtr target_metadata = target_metadata_handle;
+    if (target_metadata->hasUniqueKey())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "MOVE PARTITION TO a destination table with UNIQUE KEY is not supported");
+    /// A more granular partition key of this table is accepted, see `getPartitionOfAdoptedParts`.
+    target->checkStructureAndGetMergeTreeData(*this, metadata_snapshot, target_metadata, /*allow_different_partition_key=*/ true);
+    const bool different_partition_key = !hasSamePartitionKey(*metadata_snapshot, *target_metadata);
+    const String partition_id = getPartitionIDFromQuery(partition, query_context);
+
+    /// The new parts are written with this metadata, and the commit checks that it is still the layout of the table.
+    auto & target_tailer = target->getTailer();
+    auto target_basis = target_tailer.commitBasis();
+    if (!target_basis || target_tailer.status() != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied: cannot move parts to it", target_name);
+    if (const UInt64 layout = target->layoutVersionOf(*target_metadata); layout != target_basis->layout_version)
+        throw Exception(ErrorCodes::ABORTED,
+            "An `ALTER` changed the layout of table {} (layout version {}, now {}) at the start of `MOVE PARTITION TO TABLE`; retry the statement",
+            target_name, layout, target_basis->layout_version);
+
+    Stopwatch watch;
+    ProfileEventsScope profile_events_scope;
+    const auto get_zookeeper = makeCatalogZooKeeperGetter(catalog_node, query_context, "SharedCatalogMovePartition");
+    /// Before the first basis, see `newestDeduplicationHash`.
+    const Int64 newest_hash
+        = DropCommit::newestDeduplicationHash(get_zookeeper, *catalog_paths, /*table_wide=*/ false, {partition_id}, max_retries, log.load());
+
+    /// 1. Pin the source.
+    auto & source_tailer = getTailer();
+    const auto source_applied = source_tailer.appliedPosition();
+    if (!source_applied || source_tailer.status() != CatalogTailerStatus::Running)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied: cannot move its parts", source_name);
+    MultiStepOperation::PinRequest pin_request;
+    pin_request.kind = OperationKind::Move;
+    pin_request.owner = catalog_node->registry().owner();
+    pin_request.own_records = catalog_node->registry().ownRecords();
+    pin_request.applied_position = *source_applied;
+    pin_request.target_table = target->getStorageID().uuid;
+    const auto operation = MultiStepOperation::pin(
+        catalog_node->root(), getStorageID().uuid, std::move(pin_request), get_zookeeper,
+        makeOperationSettings(*getSettings(), max_retries), log.load());
+    if (const auto wait = source_tailer.waitForPosition(operation->pinnedPosition(), APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "This node did not apply the catalog of table {} up to the position {} of the operation (wait result {})",
+            source_name, operation->pinnedPosition(), static_cast<int>(wait));
+
+    const bool share_objects = disk_name == target->disk_name
+        && object_storage->getObjectsNamespace() == target->object_storage->getObjectsNamespace();
+    const bool same_buckets = bucket_map->bucketCount() == target->bucket_map->bucketCount();
+    const UUID commit_id = UUIDHelpers::generateV4();
+
+    std::optional<Blobset> blobset;
+    std::optional<BlobsetJournal> journal;
+    bool committed = false;
+    SCOPE_EXIT_SAFE({
+        /// See `replacePartitionFrom`.
+        if (blobset && !committed)
+            InsertCommit::abandonOwn(get_zookeeper, catalog_node->root(), *blobset, "the statement failed", max_retries, log.load());
+    });
+
+    const bool log_removed_parts = getContext()->getPartLog() != nullptr;
+    DataPartsVector parts_before;
+    if (log_removed_parts)
+        source_tailer.recordRemovedParts(commit_id);
+    SCOPE_EXIT_SAFE({
+        if (log_removed_parts)
+            source_tailer.takeRemovedParts(commit_id);
+    });
+
+    /// By the UUID of the source part. A part that is chosen again keeps its new part.
+    struct NewPart
+    {
+        MutableDataPartPtr part;
+        CatalogPartRecord record;
+    };
+    MapWithMemoryTracking<UUID, NewPart> written;
+    MutableDataPartsVector new_parts;
+    /// What was in the partition at the first choice is moved, and what it was merged or mutated into since then. Later inserts stay.
+    std::optional<UInt64> last_block;
+    UInt64 position = 0;
+    CommitRecorder recorder(*meta_store, catalog_node->root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+
+    for (size_t new_bases = 0;; ++new_bases)
+    {
+        if (new_bases > MAX_NEW_SOURCE_BASES)
+            throw Exception(ErrorCodes::ABORTED,
+                "Partition {} of table {} changed {} times while it was moved to table {}; nothing was moved, retry the statement",
+                partition_id, source_name, new_bases, target_name);
+
+        /// 2. Choose the parts. The identity of the last entry of this state guards the references and the commit.
+        const auto [source_state, source_entry] = source_tailer.stateSnapshotAndLastAppliedEntry();
+        operation->checkSourcePosition(source_state.position().value());
+        if (!source_entry)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "The catalog of table {} has no verified log entry identity; retry the statement", source_name);
+        if (const UInt64 layout = layoutVersionOf(*metadata_snapshot); layout != source_state.layoutVersion())
+            throw Exception(ErrorCodes::ABORTED,
+                "An `ALTER` changed the layout of table {} (layout version {}, now {}) during `MOVE PARTITION TO TABLE`; nothing was moved, retry the statement",
+                source_name, layout, source_state.layoutVersion());
+        if (!last_block)
+            last_block = 2 * *source_state.position();
+        const SourceParts source_parts = selectSourceParts(source_state, partition_id, *last_block, source_name, "MOVE PARTITION TO TABLE");
+        if (source_parts.records.size() > settings[Setting::max_parts_to_move])
+            throw Exception(ErrorCodes::TOO_MANY_PARTS,
+                "Cannot move {} parts at once, the limit is {}. "
+                "Wait until some parts are merged and retry, move smaller partitions, or increase the setting 'max_parts_to_move'.",
+                source_parts.records.size(), settings[Setting::max_parts_to_move].value);
+
+        DataPartsVector parts;
+        parts.reserve(source_parts.records.size());
+        OperationMoveSource move_source{
+            .paths = *catalog_paths,
+            .basis = source_state.commitBasis(),
+            .partition_id = partition_id,
+            .parts = {},
+            .target_table = target->getStorageID().uuid,
+        };
+        MapWithMemoryTracking<UUID, UInt32> source_buckets;
+        {
+            MapWithMemoryTracking<UUID, DataPartPtr> loaded;
+            for (const auto & part : getDataPartsVectorForInternalUsage())
+                loaded.emplace(part->uuid, part);
+            for (const auto & record : source_parts.records)
+            {
+                const auto it = loaded.find(record.part_uuid);
+                DataPartPtr part = it != loaded.end() ? it->second : loadPartFromCatalog(record);
+                move_source.parts.push_back(record.part_uuid);
+                source_buckets.emplace(record.part_uuid, record.bucket);
+                /// It has no rows to add to the target, and no min-max index to find the partition with.
+                if (different_partition_key && part->isEmpty())
+                    continue;
+                if (!target->canReplacePartition(part))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot move partition '{}' because part '{}' has inconsistent granularity with table",
+                        partition_id, part->name);
+                parts.push_back(std::move(part));
+            }
+        }
+        if (parts.empty())
+        {
+            operation->abandon("the partition has no parts");
+            return;
+        }
+
+        std::optional<MergeTreePartition> adopted_partition;
+        if (different_partition_key)
+            adopted_partition = getPartitionOfAdoptedParts(parts, *this, metadata_snapshot, *target, target_metadata, query_context);
+
+        /// 3. Reference their blobsets, except those that the operation references already, and write the new parts.
+        operation->reference(source_parts.blobsets, source_entry);
+        if (!blobset)
+        {
+            blobset.emplace(target->createBlobsetOfOperation("move", query_context, max_retries));
+            journal.emplace(*blobset, target->meta_store);
+        }
+        VectorWithMemoryTracking<UUID> part_uuids;
+        part_uuids.reserve(parts.size());
+        for (const auto & part : parts)
+        {
+            part_uuids.push_back(UUIDHelpers::generateV4());
+            if (!written.contains(part->uuid))
+                journal->expectManifest(part_uuids.back());
+        }
+        new_parts.clear();
+        VectorWithMemoryTracking<CatalogPartRecord> records;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            auto it = written.find(parts[i]->uuid);
+            if (it == written.end())
+            {
+                if (auto process_list_element = query_context->getProcessListElementSafe())
+                    process_list_element->checkTimeLimit();
+                NewPart new_part;
+                new_part.part = target->writeAdoptedPart(
+                    parts[i], adopted_partition ? &*adopted_partition : nullptr, share_objects, *journal, part_uuids[i], target_metadata,
+                    target_basis->layout_version, query_context, new_part.record);
+                if (same_buckets)
+                    new_part.record.bucket = source_buckets.at(parts[i]->uuid);
+                it = written.emplace(parts[i]->uuid, std::move(new_part)).first;
+            }
+            new_parts.push_back(it->second.part);
+            records.push_back(it->second.record);
+        }
+        {
+            auto parts_lock = target->lockParts();
+            target->throwIfTableSizeLimitsExceededForReplacement(parts_lock, new_parts, /*drop_range=*/ std::nullopt);
+        }
+        if (log_removed_parts)
+            parts_before = getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular});
+
+        /// 4. The final commit.
+        FailPointInjection::pauseFailPoint(FailPoints::scmt_op_before_final_commit);
+        OperationCommitRequest request{
+            .root = catalog_node->root(),
+            .paths = *target->catalog_paths,
+            .owner_node = catalog_node->registry().nodeId(),
+            .owner_incarnation = catalog_node->registry().incarnation(),
+            .basis = *target_basis,
+            .commit_id = commit_id,
+            .source_table = getStorageID().uuid,
+            .operation_id = operation->id(),
+            .replace = false,
+            .move = std::move(move_source),
+            .partitions = {},
+            .blobset = *blobset,
+            .parts = std::move(records),
+        };
+        const auto result = OperationCommit(std::move(request), *operation, get_zookeeper, target_tailer, max_retries).run();
+        if (!result.source_changed)
+        {
+            position = result.position;
+            break;
+        }
+
+        /// A merge, a mutation, a drop or a lightweight update was faster.
+        if (const auto status = source_tailer.syncAndApplyToTip(); status != CatalogTailerStatus::Running)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog of table {} is not applied (status {}): cannot move its parts",
+                source_name, static_cast<int>(status));
+    }
+    committed = true;
+    FailPointInjection::pauseFailPoint(FailPoints::scmt_op_after_final_commit);
+
+    /// 5. Release the source, see `replacePartitionFrom`.
+    try
+    {
+        if (operation->state() == OperationState::Committed)
+            operation->releaseAndFinish();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log.load(), fmt::format("Cannot release the operation {} of a committed `MOVE PARTITION TO TABLE`", operation->id()));
+    }
+
+    LOG_INFO(log, "`MOVE PARTITION TO TABLE` {} committed {} parts of partition {} at its catalog position {} (operation {}, pinned position {}, {})",
+        target_name, new_parts.size(), partition_id, position, operation->id(), operation->pinnedPosition(),
+        share_objects ? "sharing the objects of the source" : "copying the data");
+
+    /// Before the acknowledgement: from here on, a restore of Keeper cannot make GC delete the new parts (protocol section 8.11).
+    recorder.record({blobset->id()});
+
+    /// 6. The statement returns once this node serves the rows from the target table and not from this one. One `multi` created both
+    /// groups, so after `sync` the group of the source is in the log too.
+    try
+    {
+        syncWorkingSetToCatalogTip();
+        target->syncWorkingSetToCatalogTip();
+        if (const auto wait = target_tailer.waitForPosition(position, APPLY_TIMEOUT_MS); wait != CatalogWaitResult::Reached)
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "The position {} of table {} was not applied (wait result {})",
+                position, target_name, static_cast<int>(wait));
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("Partition {} was moved from table {} to table {}, but this node did not apply the change", partition_id, source_name, target_name);
+        throw;
+    }
+    if (log_removed_parts)
+    {
+        writeDroppedPartsLog(source_tailer.takeRemovedParts(commit_id), parts_before);
+        /// A referenced part cannot leave memory below.
+        parts_before.clear();
+    }
+    removeOutdatedPartsAfterSync();
+
+    const UInt64 elapsed_ns = watch.elapsed();
+    const auto counters = profile_events_scope.getSnapshot();
+    for (size_t i = 0; i < new_parts.size(); ++i)
+    {
+        /// The group ends at `position`, and its part nodes are the last ones of it.
+        const auto block_number = static_cast<Int64>(2 * (position - new_parts.size() + 1 + i));
+        const auto & info = new_parts[i]->info;
+        target->writeNewPartLog(
+            new_parts[i], MergeTreePartInfo(info.getPartitionId(), block_number, block_number, info.level).getPartNameV1(),
+            elapsed_ns, counters, /*deduplication_block_ids=*/ {});
+    }
+
+    /// 7. The moved data can be inserted into this table again.
+    try
+    {
+        DropCommit::clearDeduplicationUpTo(
+            get_zookeeper, *catalog_paths, newest_hash, /*table_wide=*/ false, {partition_id}, max_retries, log.load());
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("Partition {} was moved from table {} to table {}, but its deduplication hashes were not cleared: an identical insert into "
+            "it is deduplicated until they are", partition_id, source_name, target_name);
         throw;
     }
 }

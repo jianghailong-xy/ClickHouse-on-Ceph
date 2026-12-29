@@ -170,13 +170,16 @@ DV(r) == IF r.mut # 0 THEN r.mut ELSE r.minB
 (*              lightweight update linearized at P to the rows active at   *)
 (*              P (design 9.3), a detach keeps a row's value, a drop       *)
 (*              removes the row                                            *)
+(* mexp         the same for the rows that M-OP-COMMIT-MOVE took away:     *)
+(*              <<operation, row>> -> [s, ops]: the sequence number of the *)
+(*              MOVE group, and what the row must have in the other table  *)
 (* skipped, why groups that failed the defense-in-depth checks of 5.3      *)
 (***************************************************************************)
 NoFence == [q \in Partitions |-> -1]
 Empty == [pos |-> -1, act |-> EmptyFcn, det |-> EmptyFcn, cov |-> {}, rem |-> EmptyFcn, known |-> {},
           fen |-> NoFence, pfen |-> NoFence, tf |-> 0, lay |-> 0, mf |-> 0, meta |-> 0,
           lastConv |-> 0, muts |-> {}, killed |-> {}, convs |-> {},
-          exp |-> EmptyFcn, dexp |-> EmptyFcn, skipped |-> 0, why |-> {}]
+          exp |-> EmptyFcn, dexp |-> EmptyFcn, mexp |-> EmptyFcn, skipped |-> 0, why |-> {}]
 
 RegAct(S) == {u \in DOMAIN S.act : ~S.act[u].patch}
 PatchAct(S) == {u \in DOMAIN S.act : S.act[u].patch}
@@ -198,7 +201,7 @@ AsFcn(rs) == [u \in {rs[j].uuid : j \in 1..Len(rs)} |->
 
 \* Defense in depth (5.3): the reasons a group is skipped; {} if none.
 Checks(S, s, h, NA, n) ==
-       (IF h.type \in {"REPLACE_PARTS", "DETACH"} /\ ~(h.src \subseteq DOMAIN S.act)
+       (IF h.type \in {"REPLACE_PARTS", "DETACH", "MOVE"} /\ ~(h.src \subseteq DOMAIN S.act)
         THEN {"source not active"} ELSE {})
   \cup (IF h.type = "DROP_DETACHED" /\ ~(h.src \subseteq DOMAIN S.det)
         THEN {"source not detached"} ELSE {})
@@ -216,7 +219,7 @@ Checks(S, s, h, NA, n) ==
            /\ (h.m # S.meta + 1 \/ ~(\/ h.l = S.lay /\ h.f = S.mf
                                      \/ h.l = S.lay + 1 /\ h.f = S.mf + 1))
         THEN {"alter versions"} ELSE {})
-  \cup (IF h.type \in {"PATCH", "DETACH"} /\ \E q \in h.Q : h.fv[q] # Bump(S.pfen[q])
+  \cup (IF h.type \in {"PATCH", "DETACH", "MOVE"} /\ \E q \in h.Q : h.fv[q] # Bump(S.pfen[q])
         THEN {"patch fence version"} ELSE {})
   \cup (IF h.type = "PATCH" /\ ~(h.P < s) THEN {"patch P"} ELSE {})
 
@@ -272,7 +275,9 @@ GPatch(S, h, NA) ==
         o == h.cid
     IN [S EXCEPT !.act = Override(S.act, NA), !.known = S.known \cup DOMAIN NA,
                  !.pfen = [q \in Partitions |-> IF q \in h.Q THEN h.fv[q] ELSE S.pfen[q]],
-                 !.exp = AddOp(S.exp, T, o), !.dexp = AddOp(S.dexp, T, o)]
+                 !.exp = AddOp(S.exp, T, o), !.dexp = AddOp(S.dexp, T, o),
+                 !.mexp = [x \in DOMAIN S.mexp |-> IF x[2] \in T /\ h.P < S.mexp[x].s
+                                                    THEN [S.mexp[x] EXCEPT !.ops = @ \cup {o}] ELSE S.mexp[x]]]
 
 \* A detached part keeps its rows as they are; mutations not yet applied to
 \* it never will be (as in MergeTree: it is re-attached with a new block
@@ -287,6 +292,21 @@ GDetach(S, h) ==
                  !.pfen = [q \in Partitions |-> IF q \in h.Q THEN h.fv[q] ELSE S.pfen[q]],
                  !.exp = Restrict(S.exp, DOMAIN S.exp \ R),
                  !.dexp = Override(S.dexp, [r \in R |-> S.exp[r] \ lostMuts(r)])]
+
+\* MOVE (5.1, 9.9): the parts leave this table; the ATTACH group of the same
+\* multi adds their copies to the other one.  A pending mutation does not
+\* follow a part.  Of the conversions, a moved row has those of the layout h.l
+\* under which the statement compared the structures of the tables.
+GMove(S, s, h) ==
+    LET R == RowsIn(S.act, h.src)
+        lostMuts(r) == LET X == S.act[PartOfRow(S.act, h.src, r)]
+                       IN {m.cid : m \in {m2 \in MutsAbove(S, X.q, DV(X)) : ~m2.conv}}
+        later == {cv.cid : cv \in {c \in S.convs : c.lay > h.l}}
+    IN [S EXCEPT !.act = Restrict(S.act, DOMAIN S.act \ h.src),
+                 !.pfen = [q \in Partitions |-> IF q \in h.Q THEN h.fv[q] ELSE S.pfen[q]],
+                 !.exp = Restrict(S.exp, DOMAIN S.exp \ R),
+                 !.mexp = S.mexp @@ [x \in {<<h.cid, r>> : r \in R} |->
+                                       [s |-> s, ops |-> (S.exp[x[2]] \ lostMuts(x[2])) \ later]]]
 
 GDropDetached(S, h) ==
     [S EXCEPT !.det = Restrict(S.det, DOMAIN S.det \ h.src),
@@ -327,6 +347,7 @@ ApplyGroup(S, s, h, nodes) ==
                         [] h.type = "ALTER_METADATA" -> GAlter(S1, s, h)
                         [] h.type = "PATCH"          -> GPatch(S1, h, NA)
                         [] h.type = "DETACH"         -> GDetach(S1, h)
+                        [] h.type = "MOVE"           -> GMove(S1, s, h)
                         [] h.type = "DROP_DETACHED"  -> GDropDetached(S1, h)
                         [] h.type = "ATTACH"         -> GAttach(S1, h, NA)
             IN WithRem(S1, S2, e)
@@ -2907,6 +2928,10 @@ RdNext(x) ==
 (*   y    version of the backup read with state active (restore)           *)
 (*   rw   version of the restore record; tries retries of the commit       *)
 (*   out, rout  outcome of the operation, of its restore                   *)
+(*   p0, sb, slay  kind "move" (MOVE PARTITION TO TABLE, 9.9): position of *)
+(*        the first choice of the sources, fences of the source at the last *)
+(*        one, and the source's layout under which the structures of the   *)
+(*        tables were compared                                             *)
 (*   abAt, rabAt  length of the target's log when the running operation    *)
 (*        (or its copy record), the running restore, was abandoned (-1:    *)
 (*        never); fl history                                               *)
@@ -2916,7 +2941,7 @@ OpPhases == {"init", "apply", "ref", "intent", "commit", "release", "convert", "
              "cstart", "ccommit", "cdone", "cfinish"}
 OP0 == [ph |-> "init", pos |-> 0, P |-> -1, w |-> 0, src |-> EmptyFcn, sp |-> -1, B |-> <<>>,
         k |-> 1, bas |-> Basis(Empty), y |-> 0, rw |-> 0, tries |-> 0, out |-> "none", rout |-> "none",
-        abAt |-> -1, rabAt |-> -1, fl |-> {}, cw |-> 0, mem |-> <<>>]
+        abAt |-> -1, rabAt |-> -1, fl |-> {}, cw |-> 0, mem |-> <<>>, p0 |-> -1, sb |-> <<>>, slay |-> -1]
 CopyBs(o) == <<o, "cp">>       \* the blobset b' of the new parts of an ATTACH, a REPLACE, or a copy across Keeper clusters
 OpCurrent(o) == ~LiveNodes \/ MemCurrent(SrcT(o), op[o].pos, op[o].mem)
 
@@ -2993,16 +3018,36 @@ OpAbandonOwn(o, why) ==
 \* data version (I-PATCH) and no source below the last conversion layout
 \* (I-LAYOUT, which the attached copies must satisfy); otherwise, or with
 \* nothing to take, M-OP-ABANDON-OWN.
+\* A move (9.9) comes here again after a conflict on the source, with b' still
+\* writing: it takes only parts that go back to the first choice (minB <= 2 *
+\* p0), references the blobsets it did not have, and commits.  It also refuses
+\* a pending conversion of the sources, and a layout of the source other than
+\* the one it compared with the target.
 OpSelect(o) ==
     /\ op[o].ph = "apply" /\ op[o].pos >= 0
     /\ op[o].pos >= op[o].P \/ "OP_NO_GATE" \in Bugs
     /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET S   == IF LiveNodes THEN StateAt(op[o].mem, op[o].pos) ELSE StateAtPos(SrcT(o), op[o].pos)
-           src == {u \in RegAct(S) : S.act[u].q = OW[o].q}
-           ok  == src # {} /\ DetachValid(S, src) /\ \A u \in src : S.act[u].lay >= S.lastConv
+           mv  == OW[o].t = "move"
+           again == op[o].p0 >= 0
+           p0  == IF again THEN op[o].p0 ELSE op[o].pos
+           src == {u \in RegAct(S) : S.act[u].q = OW[o].q /\ (mv => S.act[u].minB <= 2 * p0)}
+           ok  == /\ src # {}
+                  /\ DetachValid(S, src) \/ (mv /\ "MOVE_NO_PATCH_VALIDATION" \in Bugs)
+                  /\ IF mv
+                     THEN /\ \/ "MOVE_NO_CONVERSION_CHECK" \in Bugs
+                             \/ ~\E m \in S.muts : m.conv /\ OW[o].q \in m.F /\ \E u \in src : m.v > DV(S.act[u])
+                          /\ again => (S.lay = op[o].slay \/ "MOVE_NO_LAYOUT_RECHECK" \in Bugs)
+                     ELSE \A u \in src : S.act[u].lay >= S.lastConv
+           newB == Bss(Restrict(S.act, src)) \ {op[o].B[i] : i \in 1..Len(op[o].B)}
        IN IF ok
-          THEN /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = "ref", !.src = Restrict(S.act, src), !.sp = op[o].pos,
-                                                     !.B = SeqOf(Bss(Restrict(S.act, src))), !.k = 1,
+          THEN /\ op' = [op EXCEPT ![o] = [@ EXCEPT !.ph = IF newB = {} THEN "commit" ELSE "ref",
+                                                     !.src = Restrict(S.act, src), !.sp = op[o].pos,
+                                                     !.B = @ \o SeqOf(newB), !.k = Len(op[o].B) + 1,
+                                                     !.bas = IF newB = {} THEN Basis(st[TgtT(o)]) ELSE @,
+                                                     !.p0 = IF mv THEN p0 ELSE @,
+                                                     !.sb = IF mv THEN [fen |-> S.fen, tf |-> S.tf, pfen |-> S.pfen] ELSE @,
+                                                     !.slay = IF mv /\ ~again THEN S.lay ELSE @,
                                                      !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-select"} ELSE {})]]
                /\ UNCHANGED zk
           ELSE OpAbandonOwn(o, "refused")
@@ -3022,20 +3067,23 @@ OpRefBatch(o) ==
                          Op("create", <<"ref", b, OpRef(o)>>, 0, "", "ref") >>
            res  == Multi(ops, zk, log[SrcT(o)])
            last == k = Len(op[o].B)
-           nx   == CASE OW[o].t = "backup" -> "convert" [] OW[o].t = "copy" -> "cstart" [] OTHER -> "intent"
+           nx   == CASE OW[o].t = "backup" -> "convert" [] OW[o].t = "copy" -> "cstart"
+                      [] "reselect" \in op[o].fl -> "commit" [] OTHER -> "intent"
        IN /\ zk' = res.zk
           /\ op' = [op EXCEPT ![o] =
                        IF res.ok THEN [@ EXCEPT !.k = IF last THEN 1 ELSE k + 1, !.ph = IF last THEN nx ELSE "ref",
-                                                !.bas = IF last /\ nx = "intent" THEN Basis(st[TgtT(o)]) ELSE @,
+                                                !.bas = IF last /\ nx \in {"intent", "commit"} THEN Basis(st[TgtT(o)]) ELSE @,
                                                 !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
                        ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
                        ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<log, st, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
-\* A copy of source part u: new UUID and row IDs, block number 2 * seq.
+\* A copy of source part u: new UUID and row IDs, block number 2 * seq.  A
+\* moved part keeps its row IDs: the invariants InvMoveOnce and InvMoveRows
+\* follow the rows from one table to the other.
 CopyRec(o, tag, u, s) ==
     [s EXCEPT !.uuid = <<o, tag, u>>, !.minB = -1, !.maxB = -1, !.mut = 0,
-              !.rows = [r \in {<<o, r2>> : r2 \in DOMAIN s.rows} |-> s.rows[r[2]]]]
+              !.rows = IF OW[o].t = "move" THEN @ ELSE [r \in {<<o, r2>> : r2 \in DOMAIN s.rows} |-> s.rows[r[2]]]]
 Copies(o, tag) == LET us == SeqOf(DOMAIN op[o].src)
                   IN [i \in 1..Len(us) |-> CopyRec(o, tag, us[i], op[o].src[us[i]])]
 
@@ -3064,7 +3112,7 @@ OpIntent(o) ==
 \* the copies are numbered above every range drop before the group (design
 \* 5.5) and the operation validates nothing that a fence version protects.
 OpCommit(o) ==
-    /\ op[o].ph = "commit"
+    /\ op[o].ph = "commit" /\ OW[o].t # "move"
     /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
     /\ LET q    == OW[o].q
            T    == TgtT(o)
@@ -3100,6 +3148,61 @@ OpCommit(o) ==
                            ELSE IF res.lb \in {"blobset", "attempt", "layout"}
                                 THEN [@ EXCEPT !.ph = "abandon", !.fl = @ \cup {res.lb}]
                            ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
+    /\ UNCHANGED <<net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
+
+\* M-OP-COMMIT-MOVE (9.9): the final commit of MOVE PARTITION q TO TABLE on
+\* the bases bas of the target and sb of the source: the record, COMMIT-
+\* BLOBSET(b'), LAYOUT-CHECK and FENCE-CHECK(q) of the target as for ATTACH;
+\* in the source the removal of every source record at version 0,
+\* FENCE-CHECK(q), PATCH-FENCE-BUMP(q); ADD-PART of the copies; one group in
+\* each log.  Failures of the operations on the source ("srcpart",
+\* "srcfence", "srcpfence"): the owner applies the source's log to its tip and
+\* chooses the sources again; the others as for ATTACH.
+Relabel(ops, lb) == [i \in 1..Len(ops) |-> [ops[i] EXCEPT !.lb = lb]]
+OpCommitMove(o) ==
+    /\ op[o].ph = "commit" /\ OW[o].t = "move"
+    /\ (~LiveNodes \/ "NODE_NO_LOG_CHECK" \in Bugs \/ OpCurrent(o))
+    /\ LET q    == OW[o].q
+           X    == SrcT(o)
+           T    == TgtT(o)
+           bas  == op[o].bas
+           sb   == op[o].sb
+           b    == CopyBs(o)
+           own  == Copies(o, "cp")
+           \* Written for the layout of the target.
+           recs == [i \in 1..Len(own) |-> [own[i] EXCEPT !.bss = {b} \cup @, !.lay = bas.lay]]
+           ops  == << Op("set", OpRec(o), op[o].w, [st |-> "committed", pin |-> op[o].P], "guard") >>
+                   \o [CommitBlobset(b) EXCEPT ![1].lb = "blobset"]
+                   \o LayoutCheck(T, bas.lay)
+                   \o FenceCheck(T, bas.fen, bas.tf, {q})
+                   \o (IF "MOVE_NO_CONSUME" \in Bugs THEN <<>>
+                       ELSE MapCat(SeqOf(DOMAIN op[o].src), LAMBDA u :
+                              << Op("remove", <<"part", u>>, IF "MOVE_ANY_VERSION" \in Bugs THEN -1 ELSE 0, "", "srcpart") >>))
+                   \o (IF "MOVE_NO_FENCE_CHECK" \in Bugs THEN <<>> ELSE Relabel(FenceCheck(X, sb.fen, sb.tf, {q}), "srcfence"))
+                   \o (IF "MOVE_NO_PATCH_FENCE" \in Bugs THEN <<>> ELSE FenceBump(X, "pfen", sb.pfen, {q}, "srcpfence"))
+                   \o MapCat(recs, LAMBDA r : AddPart(r, r.bss))
+                   \o Group(X, IF "MOVE_NO_PATCH_FENCE" \in Bugs
+                               THEN [HD EXCEPT !.type = "MOVE", !.cid = o, !.src = DOMAIN op[o].src, !.l = op[o].slay]
+                               ELSE [HD EXCEPT !.type = "MOVE", !.cid = o, !.src = DOMAIN op[o].src, !.l = op[o].slay,
+                                               !.Q = {q}, !.fv = [x \in {q} |-> Bump(sb.pfen[q])]], <<>>)
+                   \o Group(T, [HD EXCEPT !.type = "ATTACH", !.cid = o], recs)
+           res  == MultiLogs(ops, zk, log, T)
+           new(t) == ApplyNew(t, [lg |-> res.lgs[t]], Len(log[t]))
+       IN /\ zk' = res.zk
+          /\ log' = res.lgs
+          /\ st' = [st EXCEPT ![X] = new(X), ![T] = new(T)]
+          /\ op' = [op EXCEPT ![o] =
+                      IF res.ok THEN [@ EXCEPT !.ph = "release", !.w = @ + 1, !.k = 1, !.out = "applied",
+                                               !.fl = @ \cup (IF LiveNodes /\ ~OpCurrent(o) THEN {"lost-write"} ELSE {})]
+                      ELSE IF res.lb = "guard" THEN [@ EXCEPT !.ph = "stopped", !.out = "abandoned"]
+                      ELSE IF res.lb \in {"srcpart", "srcfence", "srcpfence"} /\ op[o].tries < MaxRetries
+                           THEN [@ EXCEPT !.ph = "apply", !.tries = @ + 1, !.pos = Tip(X),
+                                          !.mem = IF LiveNodes THEN log[X] ELSE @, !.fl = @ \cup {res.lb, "reselect"}]
+                      ELSE IF res.lb = "fence" /\ op[o].tries < MaxRetries /\ Basis(st[T]).lay = bas.lay
+                           THEN [@ EXCEPT !.tries = @ + 1, !.bas = Basis(st[T]), !.fl = @ \cup {res.lb}]
+                      ELSE IF res.lb \in {"fence", "blobset", "attempt", "layout", "srcpart", "srcfence", "srcpfence"}
+                           THEN [@ EXCEPT !.ph = "abandon", !.fl = @ \cup {res.lb}]
+                      ELSE [@ EXCEPT !.ph = "done", !.out = "violation", !.fl = @ \cup {res.lb}]]
     /\ UNCHANGED <<net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 \* Part 3, a copy across Keeper clusters (9.4): M-OP-START of the copy
@@ -3368,7 +3471,7 @@ OpSourceGuard(o) ==
     /\ UNCHANGED <<log, st, zk, net, cl, lost, gc, rd, objs, del, ldel, dead, sc, ms, ks, hv, nd>>
 
 OpNext(o) ==
-    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpLogCheck(o) \/ OpSourceGuard(o) \/ OpRefBatch(o) \/ OpIntent(o) \/ OpCommit(o) \/ OpRelease(o)
+    \/ OpPin(o) \/ OpApply(o) \/ OpSelect(o) \/ OpLogCheck(o) \/ OpSourceGuard(o) \/ OpRefBatch(o) \/ OpIntent(o) \/ OpCommit(o) \/ OpCommitMove(o) \/ OpRelease(o)
     \/ OpConvert(o) \/ OpActivate(o) \/ OpBkFinish(o) \/ OpRestoreStart(o) \/ OpRestore(o)
     \/ OpCopyStart(o) \/ OpCopyCommit(o) \/ OpDone(o) \/ OpCopyFinish(o)
     \/ /\ op[o].ph = "abandon"
@@ -3743,7 +3846,7 @@ GroupHashes(t, i) ==
     UNION {{<<log[t][i + j].rec.q, r[1]>> : r \in DOMAIN log[t][i + j].rec.rows} : j \in 1..log[t][i].k}
 Clears(t, i, k, q) == /\ log[t][k].kind = "H"
                    /\ \/ log[t][k].type = "DROP_RANGE" /\ (log[t][k].tw \/ q \in log[t][k].Q)
-                      \/ log[t][k].type = "DETACH" /\ i - 1 <= log[t][k].p0
+                      \/ log[t][k].type \in {"DETACH", "MOVE"} /\ i - 1 <= log[t][k].p0
 Cleaned(t, x, i, j) == \E e \in hv.dc : e[1] = t /\ <<e[2], e[3]>> = x /\ i <= e[4] /\ e[4] < j
 InvDedup ==
     \A t \in Tables : \A i, j \in 1..Len(log[t]) :
@@ -3910,9 +4013,30 @@ InvOps ==
                    [] OTHER -> FALSE
         /\ Cardinality(HeadersOfT(TgtT(o), o)) <= 1 /\ Cardinality(HeadersOfT(SrcT(o), "r" \o o)) <= 1
         /\ op[o].abAt >= 0 => \A i \in HeadersOfT(TgtT(o), o) : i <= op[o].abAt
+        /\ OW[o].t = "move" => Cardinality(HeadersOfT(SrcT(o), o)) = Cardinality(HeadersOfT(TgtT(o), o))
         /\ op[o].rabAt >= 0 => \A i \in HeadersOfT(SrcT(o), "r" \o o) : i <= op[o].rabAt
         /\ op[o].out # "violation" /\ op[o].rout # "violation"
         /\ "bkfail" \notin op[o].fl
+
+\* I-MOVE (6): no row is in two tables, whether active or detached (the copies
+\* of ATTACH, REPLACE and of a restore have row IDs of their own).
+InvMoveOnce ==
+    \A t1, t2 \in Tables : t1 # t2 =>
+        LET rows(t) == RowsIn(st[t].act, RegAct(st[t])) \cup RowsIn(st[t].det, DOMAIN st[t].det)
+        IN rows(t1) \cap rows(t2) = {}
+
+\* No row is lost or comes back by a move, and none loses an update or a
+\* conversion: the parts that the ATTACH group of a move adds have exactly the
+\* rows that its MOVE group took out of the source, with the operations that
+\* the source owed them, except pending mutations.
+InvMoveRows ==
+    \A o \in Ops : OW[o].t = "move" =>
+        \A i \in HeadersOfT(TgtT(o), o) :
+            LET S    == st[SrcT(o)]
+                NA   == AsFcn([j \in 1..log[TgtT(o)][i].k |-> log[TgtT(o)][i + j].rec])
+                R    == RowsIn(NA, DOMAIN NA)
+            IN /\ {<<o, r>> : r \in R} = {x \in DOMAIN S.mexp : x[1] = o}
+               /\ \A r \in R : NA[PartOfRow(NA, DOMAIN NA, r)].rows[r] \ S.killed = S.mexp[<<o, r>>].ops \ S.killed
 
 \* GC never met a failure that the protocol excludes (M < H, a failed
 \* collection or removal, a blobset node found by the orphan re-check, ...).
@@ -4218,6 +4342,14 @@ WitCreateRace == ~\E c \in Clients_("create") : cl[c].out = "noop"
 \* A cross-table operation committed in its target; a copy across Keeper
 \* clusters committed (M-ATTACH-COPY) and its source operation ended
 \* (M-OP-DONE).
+WitPartitionMoved == ~\E o \in Ops : OW[o].t = "move" /\ op[o].ph = "done" /\ op[o].out = "applied"
+WitMovedAfter(lb) == ~\E o \in Ops : OW[o].t = "move" /\ op[o].out = "applied" /\ lb \in op[o].fl
+WitMovedMerged == WitMovedAfter("srcpart")
+\* A range drop that the commit meets has removed every part up to p0: nothing is left to choose.
+WitMoveDropped == ~\E o \in Ops : OW[o].t = "move" /\ op[o].out = "refused" /\ "srcfence" \in op[o].fl
+WitMovedAfterUpdate == WitMovedAfter("srcpfence")
+WitPartitionMoveRefused == ~\E o \in Ops : OW[o].t = "move" /\ op[o].out = "refused" /\ "reselect" \in op[o].fl
+WitMoveMutationLost == ~\E o \in Ops : OW[o].t = "move" /\ op[o].out = "applied" /\ st[SrcT(o)].muts # {}
 WitCrossCommitted == ~\E o \in Ops : SrcT(o) # TgtT(o) /\ HeadersOfT(TgtT(o), o) # {}
 WitCopyDone == ~\E o \in Ops : OW[o].t = "copy" /\ op[o].ph = "done" /\ op[o].out = "applied"
 \* Both readers serve at once.

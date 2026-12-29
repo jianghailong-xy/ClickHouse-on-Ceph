@@ -50,6 +50,7 @@ String groupTypeName(CatalogLogGroupType type)
         case CatalogLogGroupType::Detach: return "DETACH";
         case CatalogLogGroupType::DropDetached: return "DROP_DETACHED";
         case CatalogLogGroupType::Attach: return "ATTACH";
+        case CatalogLogGroupType::Move: return "MOVE";
     }
     UNREACHABLE();
 }
@@ -122,6 +123,13 @@ CatalogLogHeader sampleHeader(CatalogLogGroupType type)
             header.attach_source = CatalogAttachSource::Detached;
             header.detached_sources = {sampleUUID("old-1"), sampleUUID("old-2")};
             break;
+        case CatalogLogGroupType::Move:
+            header.part_count = 0;
+            header.part_uuids = {sampleUUID("part-1"), sampleUUID("part-2")};
+            header.fence_versions = {{"2026-12", 2}};
+            header.attach_table = sampleUUID("table");
+            header.attach_operation = toString(sampleUUID("operation"));
+            break;
     }
     return header;
 }
@@ -177,7 +185,7 @@ void StorageSystemScmtCatalogFormatCheck::fillData(MutableColumns & res_columns,
     for (auto type : {CatalogLogGroupType::CreateTable, CatalogLogGroupType::AddParts, CatalogLogGroupType::ReplaceParts,
         CatalogLogGroupType::DropRange, CatalogLogGroupType::Mutation, CatalogLogGroupType::KillMutation,
         CatalogLogGroupType::AlterMetadata, CatalogLogGroupType::Patch, CatalogLogGroupType::Detach,
-        CatalogLogGroupType::DropDetached, CatalogLogGroupType::Attach})
+        CatalogLogGroupType::DropDetached, CatalogLogGroupType::Attach, CatalogLogGroupType::Move})
     {
         CatalogLogHeader header = sampleHeader(type);
         String serialized = header.serialize();

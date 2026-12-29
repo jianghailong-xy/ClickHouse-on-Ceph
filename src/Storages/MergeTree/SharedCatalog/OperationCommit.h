@@ -19,6 +19,18 @@ namespace DB::SharedCatalog
 class CatalogLogTailer;
 class MultiStepOperation;
 
+/// The source side of `MOVE PARTITION TO TABLE`: what `M-OP-COMMIT-MOVE` removes from the source table.
+struct OperationMoveSource
+{
+    CatalogTablePaths paths;
+    /// Of the state that the parts were chosen from, the one whose last log entry the operation checks.
+    CatalogCommitBasis basis;
+    String partition_id;
+    /// The records are removed at version 0. A part without rows may have no new part in the target.
+    VectorWithMemoryTracking<UUID> parts;
+    UUID target_table{};
+};
+
 struct OperationCommitRequest
 {
     String root;
@@ -33,7 +45,9 @@ struct OperationCommitRequest
     UUID source_table{};
     String operation_id;
     bool replace = false;
-    /// Target partitions of `REPLACE`; empty for `ATTACH`.
+    /// Only for `MOVE`.
+    std::optional<OperationMoveSource> move;
+    /// Target partitions of `REPLACE`; empty for `ATTACH` and `MOVE`.
     VectorWithMemoryTracking<String> partitions;
     /// `b'`: the new blobset of the operation in the target, `writing`; every manifest of the new parts is in it.
     Blobset blobset;
@@ -44,22 +58,30 @@ struct OperationCommitRequest
 
 struct OperationCommitResult
 {
-    /// The end of the `ATTACH` or `DROP_RANGE` group.
+    /// The end of the `ATTACH` or `DROP_RANGE` group in the target.
     UInt64 position = 0;
+    /// Only for `MOVE`: the commit did not apply and never will, because a source part, or a fence of its partition, changed after
+    /// the parts were chosen. The operation and the new blobset are as before: the caller chooses the parts again.
+    bool source_changed = false;
     size_t attempts = 0;
     size_t unknown_outcomes = 0;
     size_t new_bases = 0;
 };
 
-/// The final commit of `ATTACH` / `REPLACE PARTITION FROM` on one Keeper cluster (work item `P5.4`; protocol
-/// section 9.4): `M-OP-COMMIT-ATTACH` or `M-OP-COMMIT-REPLACE`. The operations:
+/// The final commit of `ATTACH` / `REPLACE PARTITION FROM` and `MOVE PARTITION TO TABLE` on one Keeper cluster (work item `P5.4`; protocol
+/// sections 9.4 and 9.9): `M-OP-COMMIT-ATTACH`, `M-OP-COMMIT-REPLACE` or `M-OP-COMMIT-MOVE`. The operations:
 ///  1. `set T_s/ops/<o> v<w> {state: committed}`, the guard;
 ///  2. `CheckStat` of the source log entry from which the parts were selected;
 ///  3. `COMMIT-BLOBSET(b')`;
 ///  4. `LAYOUT-CHECK` on `T_t`;
-///  5. `FENCE-CHECK(Q_t)` (`ATTACH`) or `FENCE-BUMP(Q_t)` (`REPLACE`);
+///  5. `FENCE-CHECK(Q_t)` (`ATTACH`, `MOVE`) or `FENCE-BUMP(Q_t)` (`REPLACE`);
 ///  6. per part `ADD-PART(u, blobsets)`;
 ///  7. `GROUP(ATTACH {source table, op}; u, ...)` or `GROUP(DROP_RANGE {partitions, fences, source table, op}; u, ...)`.
+///
+/// `MOVE` has these operations on the source table `T_s` before operation 6: the removal of every source record at version 0,
+/// `FENCE-CHECK(q)` and `PATCH-FENCE-BUMP(q)`; and `GROUP(MOVE {parts, fences, target table, op};)` in the log of `T_s` before
+/// operation 7. So the rows are in exactly one of the tables at every moment. A conflict on the source is definitive for this
+/// commit, but not for the operation (`OperationCommitResult::source_changed`).
 ///
 /// A fence conflict is retried on a new basis of the target; the operation's references stay. A new layout is definitive: the
 /// manifests were written with the metadata of the old one (`I-LAYOUT`). An unknown outcome is resolved by the guard, and by the
@@ -88,6 +110,9 @@ private:
         LayoutCheck,
         RangeFenceCheck,
         RangeFenceBump,
+        SourcePart,
+        SourceRangeFenceCheck,
+        SourcePatchFenceBump,
         PartRecord,
         PartReference,
         LogHeader,

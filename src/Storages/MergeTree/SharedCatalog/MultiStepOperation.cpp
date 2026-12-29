@@ -55,6 +55,7 @@ bool isOperationKind(char c)
     {
         case static_cast<char>(OperationKind::Attach):
         case static_cast<char>(OperationKind::Replace):
+        case static_cast<char>(OperationKind::Move):
         case static_cast<char>(OperationKind::Backup):
         case static_cast<char>(OperationKind::Restore):
         case static_cast<char>(OperationKind::Copy):
@@ -87,7 +88,7 @@ void checkOwner(const NodeOwner & owner, const OwnRecordTrackerPtr & own_records
 
 bool isPinningOperationKind(OperationKind kind)
 {
-    return kind == OperationKind::Attach || kind == OperationKind::Replace || kind == OperationKind::Backup;
+    return kind == OperationKind::Attach || kind == OperationKind::Replace || kind == OperationKind::Move || kind == OperationKind::Backup;
 }
 
 bool OperationRecord::operator==(const OperationRecord & other) const

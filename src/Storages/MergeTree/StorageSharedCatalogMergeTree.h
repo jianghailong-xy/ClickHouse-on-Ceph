@@ -542,6 +542,7 @@ private:
         const SharedCatalog::Blobset & blobset,
         const StorageInMemoryMetadata & metadata,
         UInt64 layout_version) const;
+    /// Follow-up of `P5.4`, in `StorageSharedCatalogMergeTreeAttach.cpp`: `MOVE PARTITION TO TABLE`.
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
     bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee) override;

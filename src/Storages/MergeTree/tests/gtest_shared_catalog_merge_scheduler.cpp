@@ -94,17 +94,23 @@ struct SchedulerEnv
     scmt_test::SharedKeeperHarness harness;
     const String & root = harness.catalog_root;
     const CatalogTablePaths & paths = harness.table_paths;
+    String serving_node = "sched-node-1";
     std::optional<NodeRegistry> registry;
     std::unique_ptr<CatalogLogTailer> tailer;
     std::unique_ptr<CatalogLeaderElection> election;
     MergeScheduler scheduler{harness.catalog_root, harness.table_paths, getLogger("MergeSchedulerTest")};
     LoggerPtr log = getLogger("MergeSchedulerTest");
 
-    SchedulerEnv()
+    SchedulerEnv() { initialize(); }
+
+    /// A second table in the catalog of `other`, served by another node.
+    explicit SchedulerEnv(const SchedulerEnv & other) : harness(other.harness, "table-2"), serving_node("sched-node-2") { initialize(); }
+
+    void initialize()
     {
         auto raw_getter = getter();
         CatalogNode::bootstrap(raw_getter, root);
-        registry.emplace(root, "sched-node-1", "proc-1", "host", "query");
+        registry.emplace(root, serving_node, "proc-1", "host", "query");
         registry->start(raw_getter);
 
         const String table_metadata = "CREATE TABLE t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k";
@@ -530,6 +536,7 @@ struct SchedulerEnv
             .source_table = harness.table_uuid,
             .operation_id = operation.id(),
             .replace = false,
+            .move = {},
             .partitions = {},
             .blobset = bs,
             .parts = {std::move(record)},
@@ -3211,6 +3218,284 @@ TEST(SharedCatalogOperationCommit, OutcomeOfAnAbandonedOperationIsReadFromTheLog
         const auto state = env.tailer->stateSnapshot();
         EXPECT_EQ(state.findActivePart(scmt_test::makeUUID("attached-" + suffix)) != nullptr, applied);
         EXPECT_EQ(state.findActivePart(scmt_test::makeUUID("copied-" + suffix + "-1")) != nullptr, applied);
+    }
+}
+
+namespace
+{
+
+/// `MOVE PARTITION TO TABLE` of partition `1` between two tables of one catalog. Every source part has one new part.
+struct MoveEnv
+{
+    SchedulerEnv source;
+    SchedulerEnv target{source};
+    std::unique_ptr<MultiStepOperation> operation;
+    std::optional<Blobset> blobset;
+
+    /// `M-OP-PIN` and `M-INTENT`.
+    void start(MultiStepOperation::ZooKeeperGetter get_zookeeper = {})
+    {
+        MultiStepOperation::PinRequest request;
+        request.kind = OperationKind::Move;
+        request.owner = source.registry->owner();
+        request.own_records = source.registry->ownRecords();
+        request.applied_position = source.tailer->appliedPosition().value();
+        request.target_table = target.harness.table_uuid;
+        operation = MultiStepOperation::pin(
+            source.root, source.harness.table_uuid, request, get_zookeeper ? std::move(get_zookeeper) : source.getter(), {}, source.log);
+        blobset.emplace(Blobset::create(*source.zk(), source.root, *source.registry, target.harness.table_uuid, "move", "local", ""));
+    }
+
+    static UUID newPartOf(const UUID & part) { return scmt_test::makeUUID("moved-" + toString(part)); }
+
+    /// Chooses the active parts of the partition in the applied state of the source, and references their blobsets.
+    OperationCommitRequest choose()
+    {
+        const auto [state, entry] = source.tailer->stateSnapshotAndLastAppliedEntry();
+        OperationCommitRequest request{
+            .root = source.root,
+            .paths = target.paths,
+            .owner_node = source.registry->nodeId(),
+            .owner_incarnation = source.registry->incarnation(),
+            .basis = target.tailer->stateSnapshot().commitBasis(),
+            .commit_id = scmt_test::makeUUID("move"),
+            .source_table = source.harness.table_uuid,
+            .operation_id = operation->id(),
+            .replace = false,
+            .move = OperationMoveSource{
+                .paths = source.paths,
+                .basis = state.commitBasis(),
+                .partition_id = "1",
+                .parts = {},
+                .target_table = target.harness.table_uuid,
+            },
+            .partitions = {},
+            .blobset = *blobset,
+            .parts = {},
+        };
+        VectorWithMemoryTracking<UUID> blobsets;
+        for (const auto & [uuid, part] : state.activeParts())
+        {
+            if (part.partition_id != "1")
+                continue;
+            request.move->parts.push_back(uuid);
+            CatalogPartRecord record;
+            record.part_uuid = newPartOf(uuid);
+            record.partition_id = "1";
+            record.storage_type = CatalogPartStorageType::PlainObject;
+            record.manifest_blobset = blobset->id();
+            record.blobsets.push_back(blobset->id());
+            record.blobsets.insert(record.blobsets.end(), part.blobsets.begin(), part.blobsets.end());
+            record.rows = part.rows;
+            record.bytes = part.bytes;
+            record.creation_time_sec = 1000;
+            blobsets.insert(blobsets.end(), part.blobsets.begin(), part.blobsets.end());
+            request.parts.push_back(std::move(record));
+        }
+        operation->reference(blobsets, entry);
+        return request;
+    }
+
+    OperationCommitResult commit(OperationCommitRequest request, MultiStepOperation::ZooKeeperGetter get_zookeeper = {})
+    {
+        return OperationCommit(
+            std::move(request), *operation, get_zookeeper ? std::move(get_zookeeper) : source.getter(), *target.tailer, /*max_retries=*/ 5).run();
+    }
+
+    void apply() const
+    {
+        EXPECT_EQ(source.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        EXPECT_EQ(target.tailer->syncAndApplyToTip(), CatalogTailerStatus::Running);
+        EXPECT_EQ(source.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+        EXPECT_EQ(target.tailer->stateSnapshot().skippedGroupsCount(), 0u);
+    }
+
+    /// In which of the tables the rows of a part are.
+    String where(const UUID & part) const
+    {
+        apply();
+        String result;
+        if (source.tailer->stateSnapshot().findActivePart(part))
+            result += "source";
+        if (target.tailer->stateSnapshot().findActivePart(newPartOf(part)))
+            result += "target";
+        return result;
+    }
+
+    void finish()
+    {
+        EXPECT_TRUE(operation->releaseAndFinish());
+        source.assertCleanCatalog();
+        target.assertCleanCatalog();
+    }
+};
+
+}
+
+/// `M-OP-COMMIT-MOVE` (protocol section 9.9) takes the parts out of the source and adds them to the target once, whatever happens to the
+/// request and the answer.
+TEST(SharedCatalogMoveCommit, MovesOnce)
+{
+    for (const String failpoint : {"", "scmt_m_op_commit_move_before", "scmt_m_op_commit_move_after", "scmt_m_op_commit_move_late"})
+    {
+        SCOPED_TRACE(failpoint);
+        MoveEnv env;
+        const UUID first = env.source.insertPart("first", "1");
+        const UUID second = env.source.insertPart("second", "1");
+        const UUID other = env.source.insertPart("other", "2");
+        env.target.insertPart("old", "1");
+        env.start();
+        auto request = env.choose();
+        /// It is not in the state of the choice, and it does not conflict.
+        const UUID later = env.source.insertPart("later", "1");
+        const size_t source_entries = env.source.logEntries();
+        const size_t target_entries = env.target.logEntries();
+
+        if (!failpoint.empty())
+            FailPointInjection::enableFailPoint(failpoint);
+        SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+        const auto result = env.commit(std::move(request));
+        EXPECT_FALSE(result.source_changed);
+        EXPECT_EQ(result.unknown_outcomes, failpoint.empty() ? 0u : 1u);
+        EXPECT_EQ(env.source.logEntries(), source_entries + 1);
+        EXPECT_EQ(env.target.logEntries(), target_entries + 3);
+
+        EXPECT_EQ(env.where(first), "target");
+        EXPECT_EQ(env.where(second), "target");
+        EXPECT_EQ(env.where(other), "source");
+        EXPECT_EQ(env.where(later), "source");
+        EXPECT_EQ(result.position, *env.target.tailer->appliedPosition());
+
+        const auto state = env.source.tailer->stateSnapshot();
+        const auto & removal = state.pendingRemovals().at(first);
+        EXPECT_EQ(removal.removal_position, *state.position());
+        EXPECT_FALSE(removal.covered_by_range_drop);
+        EXPECT_FALSE(env.source.zk()->exists(env.source.paths.part(first)));
+        EXPECT_EQ(state.commitBasis().patchFenceVersion("1"), std::optional<UInt64>(1));
+        EXPECT_EQ(env.target.tailer->stateSnapshot().activeParts().size(), 3u);
+        EXPECT_EQ(env.source.blobsetState(env.blobset->id()), "C");
+        env.finish();
+    }
+}
+
+/// What another commit did to the chosen parts after the choice: this commit never applies, the operation goes on, and a new choice
+/// commits what is left.
+TEST(SharedCatalogMoveCommit, ConflictsOfTheSource)
+{
+    struct Case
+    {
+        String name;
+        std::function<void(SchedulerEnv &, const UUID &)> change;
+        /// Where the rows of the two parts are after the second choice.
+        String first;
+        String second;
+    };
+    const std::vector<Case> cases{
+        {"the part is dropped", [](SchedulerEnv & env, const UUID & part) { env.dropPart(part); }, "", "target"},
+        {"the partition is dropped", [](SchedulerEnv & env, const UUID &) { env.dropRange({"1"}); }, "", ""},
+        {"the table is truncated", [](SchedulerEnv & env, const UUID &) { env.dropRange({}); }, "", ""},
+        {"a lightweight update", [](SchedulerEnv & env, const UUID &) { env.patchNow("x", "1"); }, "target", "target"},
+    };
+    /// With fences that do not exist when the parts are chosen, and with ones that do.
+    for (const bool fences_exist : {false, true})
+    {
+        for (const auto & test_case : cases)
+        {
+            SCOPED_TRACE(test_case.name + (fences_exist ? ", fences exist" : ", no fences"));
+            MoveEnv env;
+            if (fences_exist)
+            {
+                env.source.insertPart("a0", "1");
+                env.source.patchNow("older", "1");
+                env.source.dropRange({"1"});
+            }
+            const UUID first = env.source.insertPart("first", "1");
+            const UUID second = env.source.insertPart("second", "1");
+            env.start();
+            auto request = env.choose();
+            test_case.change(env.source, first);
+            const size_t source_entries = env.source.logEntries();
+            const size_t target_entries = env.target.logEntries();
+
+            const auto conflicted = env.commit(std::move(request));
+            EXPECT_TRUE(conflicted.source_changed);
+            EXPECT_EQ(env.source.logEntries(), source_entries);
+            EXPECT_EQ(env.target.logEntries(), target_entries);
+            EXPECT_EQ(env.operation->state(), OperationState::Running);
+            EXPECT_EQ(env.source.blobsetState(env.blobset->id()), "W");
+            EXPECT_EQ(env.where(second), test_case.second.empty() ? "" : "source");
+
+            /// The patch part has a partition of its own and is not chosen: `MOVE PARTITION` refuses it, not the commit.
+            auto again = env.choose();
+            if (again.parts.empty())
+            {
+                EXPECT_EQ(test_case.second, "");
+                continue;
+            }
+            EXPECT_FALSE(env.commit(std::move(again)).source_changed);
+            EXPECT_EQ(env.where(first), test_case.first);
+            EXPECT_EQ(env.where(second), test_case.second);
+            EXPECT_TRUE(env.operation->releaseAndFinish());
+        }
+    }
+}
+
+/// A lightweight update that was computed before the move is recomputed: its rows are not in the table any more.
+TEST(SharedCatalogMoveCommit, ConflictsOfAnEarlierUpdate)
+{
+    MoveEnv env;
+    const UUID part = env.source.insertPart("part", "1");
+    const auto basis = env.source.tailer->stateSnapshot().commitBasis();
+    env.start();
+    EXPECT_FALSE(env.commit(env.choose()).source_changed);
+    const auto result = env.source.patch("x", {"1"}, basis);
+    EXPECT_FALSE(result.position.has_value());
+    EXPECT_EQ(env.where(part), "target");
+    env.finish();
+}
+
+/// A range drop of the target is no obstacle, and a new layout is one: the manifests were written with the old one.
+TEST(SharedCatalogMoveCommit, ConflictsOfTheTarget)
+{
+    MoveEnv env;
+    const UUID part = env.source.insertPart("part", "1");
+    env.start();
+    {
+        auto request = env.choose();
+        env.target.alter(" -- a column", /*layout_changing=*/ true);
+        EXPECT_EQ(errorCodeOf([&] { env.commit(std::move(request)); }), ErrorCodes::ABORTED);
+        EXPECT_EQ(env.where(part), "source");
+    }
+    env.start();
+    {
+        auto request = env.choose();
+        env.target.dropRange({"1"});
+        const auto result = env.commit(std::move(request));
+        EXPECT_FALSE(result.source_changed);
+        EXPECT_EQ(result.new_bases, 1u);
+        EXPECT_EQ(env.where(part), "target");
+    }
+}
+
+/// The answer is lost, and GC abandons the operation before its owner reads the record: the log of the target has the outcome.
+TEST(SharedCatalogMoveCommit, OutcomeOfAnAbandonedOperationIsReadFromTheLog)
+{
+    for (const bool applied : {true, false})
+    {
+        SCOPED_TRACE(applied);
+        MoveEnv env;
+        const UUID part = env.source.insertPart("part", "1");
+        const auto op_path = std::make_shared<String>();
+        const auto getter = env.source.abandoningGetter(op_path, applied ? OperationState::Committed : OperationState::Running);
+        env.start(getter);
+        auto request = env.choose();
+        *op_path = env.operation->path();
+        FailPointInjection::enableFailPoint(applied ? "scmt_m_op_commit_move_after" : "scmt_m_op_commit_move_before");
+        SCOPE_EXIT({ FailPointInjection::disableAllFailPoints(); });
+        const int code = errorCodeOf([&] { env.commit(std::move(request), getter); });
+        EXPECT_EQ(code, applied ? 0 : ErrorCodes::SCMT_OPERATION_ABANDONED);
+        EXPECT_EQ(env.operation->state(), OperationState::Abandoned);
+        EXPECT_EQ(env.where(part), applied ? "target" : "source");
     }
 }
 

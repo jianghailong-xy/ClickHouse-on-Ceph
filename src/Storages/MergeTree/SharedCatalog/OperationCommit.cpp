@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
+#include <Storages/MergeTree/SharedCatalog/PatchCommit.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -23,6 +24,7 @@ namespace DB::FailPoints
 {
     extern const char scmt_m_op_commit_attach_late[];
     extern const char scmt_m_op_commit_replace_late[];
+    extern const char scmt_m_op_commit_move_late[];
 }
 
 namespace DB::ErrorCodes
@@ -36,6 +38,28 @@ namespace DB::ErrorCodes
 namespace DB::SharedCatalog
 {
 
+namespace
+{
+
+/// The version of `T/parts/{u}` of an active part (protocol section 4.2).
+constexpr int32_t ACTIVE_VERSION = 0;
+
+OperationKind operationKindOf(const OperationCommitRequest & request)
+{
+    if (request.move)
+        return OperationKind::Move;
+    return request.replace ? OperationKind::Replace : OperationKind::Attach;
+}
+
+CatalogWriteId writeIdOf(const OperationCommitRequest & request)
+{
+    if (request.move)
+        return CatalogWriteId::MOpCommitMove;
+    return request.replace ? CatalogWriteId::MOpCommitReplace : CatalogWriteId::MOpCommitAttach;
+}
+
+}
+
 OperationCommit::OperationCommit(
     OperationCommitRequest request_,
     MultiStepOperation & operation_,
@@ -44,29 +68,38 @@ OperationCommit::OperationCommit(
     size_t max_retries_)
     : request(std::move(request_))
     , operation(operation_)
-    , write_id(request.replace ? CatalogWriteId::MOpCommitReplace : CatalogWriteId::MOpCommitAttach)
+    , write_id(writeIdOf(request))
     , get_zookeeper(std::move(get_zookeeper_))
     , tailer(tailer_)
     , max_retries(max_retries_)
     , log(getLogger("SharedCatalogOperationCommit"))
 {
     if (request.replace == request.partitions.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "REPLACE PARTITION FROM names its target partitions, ATTACH PARTITION FROM does not");
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "REPLACE PARTITION FROM names its target partitions, ATTACH PARTITION FROM and MOVE PARTITION TO TABLE do not");
     if (request.parts.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The final commit of operation {} commits at least one part", operation.id());
-    if (operation.currentRecord().kind != (request.replace ? OperationKind::Replace : OperationKind::Attach))
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} is not an attach or replace of the source table", operation.id());
+    if (operation.currentRecord().kind != operationKindOf(request))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} is not an operation of kind `{}`", operation.id(), static_cast<char>(operationKindOf(request)));
+    if (request.move)
+    {
+        if (request.replace || request.move->parts.empty() || request.move->paths.root == request.paths.root
+            || request.move->paths.root != operation.tablePaths().root)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} moves no parts, or not from its table {} to another one",
+                operation.id(), operation.tablePaths().root);
+        if (!operation.sourceLogGuard())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Operation {} does not know the source log entry its parts were chosen from", operation.id());
+    }
     for (const auto & part : request.parts)
     {
         if (part.kind != CatalogPartKind::Regular || part.has_explicit_range)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM is not a regular part without a block range", part.part_uuid);
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a multi-step operation is not a regular part without a block range", part.part_uuid);
         if (std::find(part.blobsets.begin(), part.blobsets.end(), request.blobset.id()) == part.blobsets.end())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM does not list its committing blobset {}",
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a multi-step operation does not list its committing blobset {}",
                 part.part_uuid, request.blobset.id());
         /// R3: a reference is added only while another one keeps the blobset, here that of the operation.
         for (const auto & blobset : part.blobsets)
             if (blobset != request.blobset.id() && !operation.references(blobset))
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of PARTITION FROM uses blobset {}, which operation {} does not reference",
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} of a multi-step operation uses blobset {}, which operation {} does not reference",
                     part.part_uuid, blobset, operation.id());
     }
 }
@@ -124,6 +157,24 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
             add(std::move(op), OpKind::RangeFenceCheck);
     }
 
+    /// `MOVE`: the source loses the parts. A dropped part keeps its record at version 0 until GC collects it, so the range fence is
+    /// needed too, and a lightweight update adds a patch part without changing the records.
+    VectorWithMemoryTracking<CatalogFenceVersion> source_patch_fences;
+    if (request.move)
+    {
+        const auto & source = *request.move;
+        for (const auto & part_uuid : source.parts)
+            add(zkutil::makeRemoveRequest(source.paths.part(part_uuid), ACTIVE_VERSION), OpKind::SourcePart);
+        fence_ops.clear();
+        appendFenceCheck(fence_ops, zookeeper, source.paths, source.basis, {source.partition_id});
+        for (auto & op : fence_ops)
+            add(std::move(op), OpKind::SourceRangeFenceCheck);
+        fence_ops.clear();
+        appendPatchFenceBump(fence_ops, source.paths, source.basis, {source.partition_id}, source_patch_fences);
+        for (auto & op : fence_ops)
+            add(std::move(op), OpKind::SourcePatchFenceBump);
+    }
+
     /// 6. `ADD-PART`.
     for (const auto & part : request.parts)
     {
@@ -135,14 +186,27 @@ void OperationCommit::buildOps(const ZooKeeperWithFaultInjection & zookeeper)
                 OpKind::PartReference);
     }
 
-    /// 6. The group.
+    /// 7. The group, for `MOVE` one in the log of each table.
     CatalogLogHeader header;
-    header.part_count = request.parts.size();
     header.commit_id = request.commit_id;
     header.issuer_node = request.owner_node;
     header.issuer_incarnation = request.owner_incarnation;
-    header.basis = request.basis.position;
     header.wall_time_sec = static_cast<UInt64>(::time(nullptr));
+    if (request.move)
+    {
+        CatalogLogHeader move_header = header;
+        move_header.type = CatalogLogGroupType::Move;
+        move_header.part_count = 0;
+        move_header.basis = request.move->basis.position;
+        move_header.part_uuids = request.move->parts;
+        move_header.fence_versions = source_patch_fences;
+        move_header.attach_table = request.move->target_table;
+        move_header.attach_operation = request.operation_id;
+        add(zkutil::makeCreateRequest(request.move->paths.logEntryPrefix(), move_header.serialize(), zkutil::CreateMode::PersistentSequential),
+            OpKind::LogHeader);
+    }
+    header.part_count = request.parts.size();
+    header.basis = request.basis.position;
     header.attach_table = request.source_table;
     header.attach_operation = request.operation_id;
     header.committing_blobset = blobset.id();
@@ -250,9 +314,11 @@ OperationCommitResult OperationCommit::commit()
                 const auto lose = [&]
                 {
                     late_copy = ops;
-                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of a PARTITION FROM commit");
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected late copy of a final commit");
                 };
-                if (request.replace)
+                if (request.move)
+                    fiu_do_on(FailPoints::scmt_m_op_commit_move_late, { lose(); });
+                else if (request.replace)
                     fiu_do_on(FailPoints::scmt_m_op_commit_replace_late, { lose(); });
                 else
                     fiu_do_on(FailPoints::scmt_m_op_commit_attach_late, { lose(); });
@@ -326,6 +392,21 @@ OperationCommitResult OperationCommit::commit()
                     ops.clear();
                     ++new_bases;
                     continue;
+                }
+                break;
+            case OpKind::SourcePart:
+            case OpKind::SourceRangeFenceCheck:
+            case OpKind::SourcePatchFenceBump:
+                /// The guard passed, so no copy of this commit has applied, and none ever will: a part record is never created again, and
+                /// a fence only grows. `ZNODEEXISTS` is the failure on an absent fence.
+                if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNODEEXISTS
+                    || (is_missing && op_kinds.at(failed) == OpKind::SourcePart))
+                {
+                    LOG_INFO(log, "The final commit of operation {} was not applied: the source changed after position {} ({} on {})",
+                        operation.id(), request.move->basis.position, code, failed_path);
+                    auto result = resultApplied(0);
+                    result.source_changed = true;
+                    return result;
                 }
                 break;
             case OpKind::PartRecord:

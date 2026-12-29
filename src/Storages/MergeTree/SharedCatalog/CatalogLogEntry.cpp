@@ -308,6 +308,12 @@ String CatalogLogHeader::serialize() const
         case CatalogLogGroupType::DropDetached:
             putUUIDs(out, part_uuids);
             break;
+        case CatalogLogGroupType::Move:
+            putUUIDs(out, part_uuids);
+            putFenceVersions(out, fence_versions);
+            putUUID(out, attach_table);
+            putString(out, attach_operation);
+            break;
         case CatalogLogGroupType::Attach:
             out.push_back(static_cast<char>(attach_source));
             switch (attach_source)
@@ -339,7 +345,7 @@ CatalogLogHeader CatalogLogHeader::parse(std::string_view data)
 
     UInt8 raw_type = reader.u8();
     if (raw_type < static_cast<UInt8>(CatalogLogGroupType::CreateTable)
-        || raw_type > static_cast<UInt8>(CatalogLogGroupType::Attach))
+        || raw_type > static_cast<UInt8>(CatalogLogGroupType::Move))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog log header: unknown group type {}", static_cast<Int32>(raw_type));
 
     CatalogLogHeader header;
@@ -432,6 +438,12 @@ CatalogLogHeader CatalogLogHeader::parse(std::string_view data)
             break;
         case CatalogLogGroupType::DropDetached:
             header.part_uuids = readUUIDs(reader);
+            break;
+        case CatalogLogGroupType::Move:
+            header.part_uuids = readUUIDs(reader);
+            header.fence_versions = readFenceVersions(reader);
+            header.attach_table = reader.uuid();
+            header.attach_operation = reader.string();
             break;
         case CatalogLogGroupType::Attach:
         {

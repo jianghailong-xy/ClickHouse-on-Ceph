@@ -1047,6 +1047,10 @@ does not affect a multi-hour operation.
      operation's own references keep the source's blobsets alive), and
      the group. A changed layout fails the statement, because the new parts are written for the old one. Then the `op-<op_id>` references are removed in batches, and the operation record last (which
      releases the pin).
+   - `MOVE PARTITION TO TABLE`: the same steps and the same `multi`, which also consumes the source parts in the source table, as a merge
+     does: it removes their records, checks the range fence of the partition, bumps its patch fence, and appends a `MOVE` group to the log of the source. So the rows are
+     in exactly one of the tables. If a source part was merged or dropped meanwhile, the operation goes on with the parts that
+     took its place (protocol specification, `M-OP-COMMIT-MOVE`). Tables on two Keeper clusters are refused.
    - `BACKUP`: in-place backups convert the `op-<op_id>` references to `backup-<id>` references (each batch checks
      the operation version and records its blobsets under `backups/<backup_id>/batches/<k>`, which a backup deletion
      later releases); copying backups copy the blobs and manifests, then remove the references. The operation record
@@ -2095,6 +2099,27 @@ Status and evidence of each: plan section 7, "Decision record".
 - **Tests:** `06510_scmt_rados_table`, `06511_scmt_rados_manifest_inline_values`, `06512_scmt_rados_check_table`, and
   `install.sh --scmt --rados`, which makes a `rados` disk the default of all tables for the full suite (`P3.3`).
 - **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
+### Changes in `P5.4` follow-up (`MOVE PARTITION ... TO TABLE`, 2026-12-29)
+
+- **New write `M-OP-COMMIT-MOVE`** (section 5.7; protocol section 9.9): the final commit of an operation of the new kind `move`. One `multi` adds the
+  new parts to the target and removes the source parts at version 0, with one group in the log of each table. It is the first `multi` with two groups.
+- **New log group `MOVE`** for the source table, and the operation kind `'M'`. A server without this change refuses both, so it stops working with
+  a table that has them.
+- **Checks on the source** are those of `M-DETACH`: the records at version 0, `FENCE-CHECK`, and `PATCH-FENCE-BUMP`. No commit check, fence, the
+  `refs` rule (R1), or GC horizon rule was changed for another write.
+- **Decisions.** A conflict on the source does not end the statement: it chooses the parts again. Rows inserted after the start of the statement stay in
+  the source. A pending mutation of the source does not follow the parts, as in `MergeTree`; pending lightweight updates and conversions of
+  an `ALTER` refuse the statement. Tables on two Keeper clusters are refused, because two commits have a moment with the rows in both or in neither.
+- **Known limit.** A query that reads both tables takes the state of each on its own, and another node can have applied one log further than the other. Such a query
+  can see the rows twice or not at all, as with `ReplicatedMergeTree`; in the catalog they are always in exactly one table.
+- **The allow-list has 1,547 entries, and before this change 1,564.** Of the 29 tests that waited for this statement (two came with the merge of
+  upstream 5c034c374b94), 17 pass and are removed. The others were run and fail for other reasons: the Keeper nodes of `ReplicatedMergeTree` (3),
+  transactions (2), part names (2), a failpoint of `MergeTree` (2), an `ALTER` that a `Replicated` database does not log (2), and the engine in a shell
+  variable (1).
+- **Tests:** `06397` to `06399` (`scmt_move_partition_to_table*`), and the gtests `SharedCatalogMoveCommit.*` and `CatalogState.MoveGroup`. Each check, the new choice, the clearing of
+  the hashes, and the entries of `system.part_log` were removed one at a time, and a test failed each time.
+- **The model** has 15 new configurations, 8 mutants, and 7 witnesses (`utils/scmt-model/README.md`, "Moves between tables"). In the complete run all 360
+  configurations gave the expected result, and those that were there before have the same number of states as before.
 
 ### Merge of upstream `master` 5c034c374b94 (2026-12-29)
 
