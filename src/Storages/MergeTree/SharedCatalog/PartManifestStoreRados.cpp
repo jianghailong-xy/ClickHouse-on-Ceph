@@ -2,6 +2,8 @@
 
 #include <Common/Exception.h>
 
+#include <string_view>
+
 namespace DB
 {
 namespace ErrorCodes
@@ -166,23 +168,38 @@ CatalogMap takeCreateBatch(CatalogMap & remaining)
     return batch;
 }
 
-void requireObject(ICatalogMetaStore & store, const String & key)
+void requirePresent(ICatalogMetaStore & store, const String & key)
 {
     if (!store.size(key))
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Part manifest {} does not exist", key);
 }
 
-Header readHeader(ICatalogMetaStore & store, const String & key)
+Header headerFrom(ICatalogMetaStore & store, const String & key, const CatalogMap & entries)
 {
-    requireObject(store, key);
-    const auto header_entries = store.mapRead(key, VectorWithMemoryTracking<String>{HEADER_KEY});
-    const auto it = header_entries.find(HEADER_KEY);
-    if (it == header_entries.end())
+    const auto it = entries.find(HEADER_KEY);
+    if (it == entries.end())
+    {
+        /// `mapRead` of a missing object is empty, the same as an incomplete object without `h`.
+        requirePresent(store, key);
         throwCorrupted(key, "incomplete: missing header `h`");
+    }
     return parseHeader(key, it->second);
 }
 
-String decodeSmallFile(ICatalogMetaStore & store, const String & key, const String & name, const String & value, UInt64 payload_size)
+String loadPayload(ICatalogMetaStore & store, const String & key)
+{
+    const auto payload_size = store.size(key);
+    if (!payload_size)
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Part manifest {} does not exist", key);
+    return *payload_size ? store.getRange(key, 0, *payload_size) : String{};
+}
+
+bool isPayloadRef(const String & value)
+{
+    return !value.empty() && value[0] == PAYLOAD_TAG;
+}
+
+String decodeSmallFile(const String & key, const String & name, const String & value, std::string_view payload)
 {
     if (value.empty())
         throwCorrupted(key, "small file `" + name + "` has an empty value");
@@ -192,9 +209,9 @@ String decodeSmallFile(ICatalogMetaStore & store, const String & key, const Stri
         throwCorrupted(key, "small file `" + name + "` has a malformed value");
     const UInt64 offset = readU64(value, 1);
     const UInt64 length = readU64(value, 9);
-    if (offset > payload_size || length > payload_size - offset)
+    if (offset > payload.size() || length > payload.size() - offset)
         throwCorrupted(key, "small file `" + name + "` lies outside of the payload");
-    return store.getRange(key, offset, length);
+    return String(payload.substr(offset, length));
 }
 
 void parseFileKey(const String & key, const String & omap_key, PartManifest & manifest, const String & value)
@@ -265,17 +282,11 @@ bool PartManifestStoreRados::create(const String & key, const PartManifest & man
 
 PartManifest PartManifestStoreRados::read(const String & key)
 {
-    const Header header = readHeader(*store, key);
     const CatalogMap entries = store->mapRead(key, std::nullopt);
-    const auto payload_size = store->size(key);
-    if (!payload_size)
-        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Part manifest {} does not exist", key);
-    const String payload = *payload_size ? store->getRange(key, 0, *payload_size) : String{};
-
-    if (!entries.contains(HEADER_KEY))
-        throwCorrupted(key, "incomplete: missing header `h`");
+    const Header header = headerFrom(*store, key, entries);
     if (entries.size() - 1 != header.key_count)
         throwCorrupted(key, "header key count does not match the omap");
+    const String payload = loadPayload(*store, key);
     if (checksumOf(entries, payload) != header.checksum)
         throwCorrupted(key, "checksum mismatch");
 
@@ -285,7 +296,7 @@ PartManifest PartManifestStoreRados::read(const String & key)
         if (omap_key == HEADER_KEY)
             continue;
         if (omap_key.starts_with("s/") && omap_key.size() > 2)
-            manifest.small_files.emplace(omap_key.substr(2), decodeSmallFile(*store, key, omap_key.substr(2), value, *payload_size));
+            manifest.small_files.emplace(omap_key.substr(2), decodeSmallFile(key, omap_key.substr(2), value, payload));
         else
             parseFileKey(key, omap_key, manifest, value);
     }
@@ -294,15 +305,22 @@ PartManifest PartManifestStoreRados::read(const String & key)
 
 MapWithMemoryTracking<String, String> PartManifestStoreRados::readSmallFiles(const String & key, const VectorWithMemoryTracking<String> & names)
 {
-    readHeader(*store, key);
     VectorWithMemoryTracking<String> omap_keys;
-    omap_keys.reserve(names.size());
+    omap_keys.reserve(names.size() + 1);
+    omap_keys.push_back(HEADER_KEY);
     for (const auto & name : names)
         omap_keys.push_back("s/" + name);
     const CatalogMap entries = store->mapRead(key, omap_keys);
-    const auto payload_size = store->size(key);
-    if (!payload_size)
-        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Part manifest {} does not exist", key);
+    headerFrom(*store, key, entries);
+
+    bool need_payload = false;
+    for (const auto & name : names)
+    {
+        const auto it = entries.find("s/" + name);
+        if (it != entries.end() && isPayloadRef(it->second))
+            need_payload = true;
+    }
+    const String payload = need_payload ? loadPayload(*store, key) : String{};
 
     MapWithMemoryTracking<String, String> result;
     for (const auto & name : names)
@@ -310,17 +328,15 @@ MapWithMemoryTracking<String, String> PartManifestStoreRados::readSmallFiles(con
         const auto it = entries.find("s/" + name);
         if (it == entries.end())
             continue;
-        result.emplace(name, decodeSmallFile(*store, key, name, it->second, *payload_size));
+        result.emplace(name, decodeSmallFile(key, name, it->second, payload));
     }
     return result;
 }
 
 PartManifest PartManifestStoreRados::readFileList(const String & key)
 {
-    const Header header = readHeader(*store, key);
     const CatalogMap entries = store->mapRead(key, std::nullopt);
-    if (!entries.contains(HEADER_KEY))
-        throwCorrupted(key, "incomplete: missing header `h`");
+    const Header header = headerFrom(*store, key, entries);
     if (entries.size() - 1 != header.key_count)
         throwCorrupted(key, "header key count does not match the omap");
 

@@ -134,8 +134,9 @@ Exit:
       `tests/queries/0_stateless/object_storage_conformance.lib`, tests `05977`–`05979` with one reference; glibc
       release build, 2026-12-10).
 - [x] Manifest conformance suite passes on the omap layout (`P1R.13`:
-      `PartManifestStores/ManifestConformance` with `RadosOmap`, plus `PartManifestOmap`; glibc
-      release build, 2026-12-29).
+      `PartManifestStores/ManifestConformance` with `RadosOmap`, plus `PartManifestOmap`;
+      `tests/queries/0_stateless/part_manifest_conformance.lib`, tests `06392` on
+      `local_blob_storage` and `06393` on a Reef cluster; glibc release build, 2026-12-29).
 - [x] Catalog meta store conformance suite passes on `s3`, `local_blob_storage`, and `rados` (`P1R.14`).
 - [x] `MergeTree` and `ReplicatedMergeTree` (full copies) smoke tests pass on a `rados` disk, including an
       erasure-coded data pool without `allow_ec_overwrites` (`P1R.12`: `tests/integration/test_rados_disk`, full and
@@ -500,7 +501,7 @@ L = likelihood, I = impact (H / M / L).
 | D3 — buckets as an implicit partition component, `bucket_count = 16` | Week 31, after `P4.1` | Benchmark report with a decision rule agreed beforehand | Logical ranges with `bucket_count = 1` (R6) |
 | D4 — merge nodes as a `clickhouse-server` role | P0 exit | Review of §8.1; no measurement needed. Revisit at P2 exit with the memory footprint of an idle merge node | Separate binary, later |
 | D5 — blobset references with R1–R3 | P0 exit | Model: "no blob deleted while reachable", "no reference added to a `deleting` or `abandoned` blobset" under all adversaries | Forbid sharing (mutations copy whole parts) |
-| D6 — omap manifests and journals on RADOS | Provisional at P0 exit; final after `P3.5` | `P1R.4` (symbols on Reef), `P1R.13` conformance, omap bytes per part and read latency from `P3.5` | Plain-object manifests on RADOS (R8) |
+| D6 — omap manifests and journals on RADOS | Provisional at P0 exit; final after `P3.5` | `P1R.4` (symbols on Reef), `P1R.13` conformance (omap layout, including a Reef run), omap bytes per part and read latency from `P3.5` | Plain-object manifests on RADOS (R8) |
 | D7 — per-bucket snapshot reads by default | P0 exit | Review of §5.10 caveats with the users of the system (partly visible multi-bucket blocks) | Pull `P5.6` before P4 exit |
 | D8 — `ALTER` bypasses the `Replicated` database; stub statement | P0 exit; confirmed after `P1.19` | Code reading of `DatabaseReplicated` digest and recovery paths; `P1.19` tests | Full statement mirrored from the catalog (R10) |
 | D9 — ClickHouse Keeper only | P0 exit | `P0.6` tests | None (the log numbering depends on it) |
@@ -520,7 +521,7 @@ changed.
 | D3 | Accepted, provisional until `P4.1` | None of the gate evidence: the benchmark has not run. `bucket_count` = 16 is the engine default (`P1.1`) | `P4.1` report, with the decision rule fixed before the run (R6); fallback: logical ranges, `bucket_count = 1` |
 | D4 | Accepted | Review of design section 8.1; `P2.1` implemented the role | Revisit at the P2 exit with the memory footprint of an idle merge node |
 | D5 | Accepted | Model: `InvNoDeleteReachable`, `InvNoDeleteReadable`, `InvBlobsets`, `InvR1R2`, `InvNoCommitAfterAbandon` | - |
-| D6 | Accepted, provisional until `P3.5` | `P1R.4`: the omap symbols work on Reef 18.2.8 ([load spike](clickhouse-on-ceph-load-spike.md), section 8) | `P1R.13` conformance suite; omap bytes per part and read latency from `P3.5`; fallback: plain-object manifests (R8) |
+| D6 | Accepted, provisional until `P3.5` | `P1R.4`: the omap symbols work on Reef 18.2.8 ([load spike](clickhouse-on-ceph-load-spike.md), section 8); `P1R.13` conformance suite on the omap layout | omap bytes per part and read latency from `P3.5`; fallback: plain-object manifests (R8) |
 | D7 | Accepted | Review of the caveat of design section 5.10 by the owner, as the user of the system: one insert block or `REPLACE PARTITION` that spans several buckets can be partly visible | `P5.6` stays in P5 |
 | D8 | Accepted | Stub statement and recovery paths of `DatabaseReplicated`, implemented and tested in `P1.19` (`06002_scmt_replicated_database`, `test_scmt_replicated_database`; design section 13) | The `ALTER` path itself is `P2.7` |
 | D9 | Accepted | `P0.6`: `TestSequentialNumbersInMulti`, `TestFenceFeatureFlagsEnabledByDefault`, `TestSequentialNumbersAcrossCversionWrap`, `TestTryRemoveSemantics`, `TestLateRequestOfClosedSession` (10 of 10 passed on 2026-12-20) | - |

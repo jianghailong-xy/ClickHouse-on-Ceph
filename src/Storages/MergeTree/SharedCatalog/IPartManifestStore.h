@@ -21,9 +21,10 @@ public:
     IPartManifestStore(const IPartManifestStore &) = delete;
     IPartManifestStore & operator=(const IPartManifestStore &) = delete;
 
-    /// Writes the manifest if there is none under `key`. Returns false, and changes nothing, if one exists already
-    /// (a retry of an attempt that lost the response, or a key collision). Either the complete manifest is visible
-    /// afterwards or none: a reader never sees a partial manifest as valid.
+    /// Writes the manifest if the key is free. Returns false, and changes nothing, if the key is already occupied:
+    /// a complete manifest, or an incomplete omap object left by a `create` that stopped after its first write.
+    /// False does not mean that a complete manifest is visible. A reader never treats a partial manifest as valid:
+    /// `read`, `readSmallFiles` and `readFileList` throw `CORRUPTED_DATA` when `h` is missing or invalid.
     virtual bool create(const String & key, const PartManifest & manifest) = 0;
 
     /// Reads the whole manifest. Throws `FILE_DOESNT_EXIST` if there is none and `CORRUPTED_DATA` if it is invalid.
@@ -36,6 +37,8 @@ public:
     /// The file list of the manifest (blob references of the part and of its projections), without small files.
     virtual PartManifest readFileList(const String & key) = 0;
 
+    /// True if an object occupies `key`. An incomplete omap object without a valid `h` occupies the key, so `exists`
+    /// is true while every read throws `CORRUPTED_DATA`.
     virtual bool exists(const String & key) = 0;
 
     /// Removes the manifest. Only GC calls this (design section 5.6). Returns false if there was none.
