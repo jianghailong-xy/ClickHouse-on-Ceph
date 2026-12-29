@@ -19,6 +19,7 @@
 #include <Interpreters/PartLog.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTPartition.h>
+#include <Storages/MergeTree/AlterConversions.h>
 #include <Storages/MergeTree/Compaction/MergePredicates/SharedCatalogMergePredicate.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
@@ -324,7 +325,11 @@ PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
     /// The pin keeps the files of a part that is dropped meanwhile from garbage collection.
     getTailer();
     const auto pin = reader_registration->acquireQueryPin();
-    request.select = [this, select = std::move(request.select), checked = MapWithMemoryTracking<UUID, NewPartSize>{}](const CatalogState & state) mutable
+    /// A detached part has the layout of the table, so no pending `RENAME COLUMN` or `DROP COLUMN` changes which column is read.
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, false);
+    const auto columns_to_check = getColumnsWithSimpleAggregateFunction(metadata_snapshot);
+    request.select = [this, select = std::move(request.select), columns_to_check, checked = MapWithMemoryTracking<UUID, NewPartSize>{}](
+        const CatalogState & state) mutable
     {
         auto chosen = select(state);
         for (const auto & part_uuid : chosen)
@@ -335,7 +340,9 @@ PartitionCommandsResultInfo StorageSharedCatalogMergeTree::attachPartition(
                 continue;
             try
             {
-                checked.emplace(part_uuid, NewPartSize(loadPartFromCatalog(*record)));
+                const auto part = loadPartFromCatalog(*record);
+                checkSimpleAggregateFunctionsOfPart(*part, AlterConversions{}, columns_to_check);
+                checked.emplace(part_uuid, NewPartSize(part));
             }
             catch (Exception & e)
             {

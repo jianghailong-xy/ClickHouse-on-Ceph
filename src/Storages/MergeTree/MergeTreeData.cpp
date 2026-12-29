@@ -15134,14 +15134,9 @@ MergeTreeData::MutableDataPartsVector MergeTreeData::tryLoadPartsToAttach(
         loaded_parts.push_back(part);
     }
 
-    /// Only a table column with `SimpleAggregateFunction` can mismatch the part: see `haveSameSimpleAggregateFunctions`.
     NamesAndTypesList columns_to_check;
     if (check_simple_aggregate_functions && !loaded_parts.empty())
-    {
-        for (const auto & column : metadata_snapshot->getColumns().getAllPhysical())
-            if (hasSimpleAggregateFunction(column.type))
-                columns_to_check.push_back(column);
-    }
+        columns_to_check = getColumnsWithSimpleAggregateFunction(metadata_snapshot);
 
     if (!columns_to_check.empty())
     {
@@ -15149,7 +15144,6 @@ MergeTreeData::MutableDataPartsVector MergeTreeData::tryLoadPartsToAttach(
         if (pending_metadata_mutations_apply)
             mutations_snapshot = getMutationsSnapshotForParts(DataPartsVector(loaded_parts.begin(), loaded_parts.end()), metadata_snapshot);
 
-        bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
         for (const auto & part : loaded_parts)
         {
             AlterConversions conversions(
@@ -15157,26 +15151,42 @@ MergeTreeData::MutableDataPartsVector MergeTreeData::tryLoadPartsToAttach(
                 PatchPartsForReader{},
                 getContext());
 
-            for (const auto & table_column : columns_to_check)
-            {
-                auto column_in_part = tryGetColumnReadFromPart(*part, conversions, table_column.name, share_nested);
-                if (!column_in_part)
-                    continue;
-
-                auto type_in_part = column_in_part->type;
-                if (column_in_part->marker && !column_in_part->marker->type_name.empty())
-                    type_in_part = getStoredDataType(column_in_part->marker->type_name);
-
-                if (type_in_part && !haveSameSimpleAggregateFunctions(type_in_part, table_column.type))
-                    throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
-                        "Cannot attach part {}: column {} is {} in the part and column {} is {} in the table",
-                        part->name, backQuote(column_in_part->name), type_in_part->getName(),
-                        backQuote(table_column.name), table_column.type->getName());
-            }
+            checkSimpleAggregateFunctionsOfPart(*part, conversions, columns_to_check);
         }
     }
 
     return loaded_parts;
+}
+
+NamesAndTypesList MergeTreeData::getColumnsWithSimpleAggregateFunction(const StorageMetadataPtr & metadata_snapshot)
+{
+    NamesAndTypesList result;
+    for (const auto & column : metadata_snapshot->getColumns().getAllPhysical())
+        if (hasSimpleAggregateFunction(column.type))
+            result.push_back(column);
+    return result;
+}
+
+void MergeTreeData::checkSimpleAggregateFunctionsOfPart(
+    const IMergeTreeDataPart & part, const AlterConversions & conversions, const NamesAndTypesList & columns_to_check) const
+{
+    bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
+    for (const auto & table_column : columns_to_check)
+    {
+        auto column_in_part = tryGetColumnReadFromPart(part, conversions, table_column.name, share_nested);
+        if (!column_in_part)
+            continue;
+
+        auto type_in_part = column_in_part->type;
+        if (column_in_part->marker && !column_in_part->marker->type_name.empty())
+            type_in_part = getStoredDataType(column_in_part->marker->type_name);
+
+        if (type_in_part && !haveSameSimpleAggregateFunctions(type_in_part, table_column.type))
+            throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
+                "Cannot attach part {}: column {} is {} in the part and column {} is {} in the table",
+                part.name, backQuote(column_in_part->name), type_in_part->getName(),
+                backQuote(table_column.name), table_column.type->getName());
+    }
 }
 
 void MergeTreeData::assertNoPatchesForClearOfBlockColumns(const AlterCommand & command, ContextPtr local_context) const

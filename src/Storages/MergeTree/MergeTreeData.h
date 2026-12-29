@@ -1064,6 +1064,12 @@ public:
         bool check_simple_aggregate_functions,
         bool pending_metadata_mutations_apply);
 
+    /// Throws if a `SimpleAggregateFunction` column of the table reads a column of the part with another function: a part to attach
+    /// must not have it. Only the columns of `getColumnsWithSimpleAggregateFunction` can mismatch, see `haveSameSimpleAggregateFunctions`.
+    static NamesAndTypesList getColumnsWithSimpleAggregateFunction(const StorageMetadataPtr & metadata_snapshot);
+    void checkSimpleAggregateFunctionsOfPart(
+        const IMergeTreeDataPart & part, const AlterConversions & conversions, const NamesAndTypesList & columns_to_check) const;
+
     /// Throws if the parts that `CLEAR COLUMN` of `_block_number` / `_block_offset` (see `isClearOfBlockColumns`) affects
     /// have unapplied patch parts.
     void assertNoPatchesForClearOfBlockColumns(const AlterCommand & command, ContextPtr local_context) const;
