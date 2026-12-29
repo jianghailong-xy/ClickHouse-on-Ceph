@@ -159,6 +159,7 @@ move_mutation	pass	a move against a mutation of the source: a pending mutation d
 move_alter	pass	a move against an ALTER with conversion of the source: a part that was converted, or must be, is not moved
 move_detach	pass	a move against DROP PART, DETACH and ATTACH of its source part
 move_two	pass	two moves of one partition to two tables: the rows go to one of them
+move_two_gc	pass	the same with GC, which removes the references of the losing move
 move_back	pass	a move to another table and one back, at the same time, with a zombie owner
 move_attach	pass	ATTACH PARTITION FROM a partition that is moved away at the same time: both use the blobsets of the source
 move_reader	pass	a reader of the source while the partition is moved and then dropped in the target: the horizon of the source keeps the files

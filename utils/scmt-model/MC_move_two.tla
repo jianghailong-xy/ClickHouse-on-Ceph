@@ -12,7 +12,7 @@ MCOps == {"o1", "o2"}
 MCOW == [o \in MCOps |->
     CASE o = "o1" -> [t |-> "move", q |-> "q1", src |-> "t1", tgt |-> "t2"]
       [] o = "o2" -> [t |-> "move", q |-> "q1", src |-> "t1", tgt |-> "t3"]]
-MCOn == {"gc"}
+MCOn == {}
 MCLim == [reg |-> 0, ses |-> 0, q |-> 0, scan |-> 0, gr |-> 0, cand |-> 0, lses |-> 0,
           asg |-> 0, hb |-> 0, rst |-> 0]
 MCTables == {"t1", "t2", "t3"}

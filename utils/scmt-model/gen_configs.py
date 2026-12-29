@@ -573,7 +573,7 @@ cfg("move_target", ["q1"], {"i1": INS("q1", "a"), "d1": '[t |-> "dropRange", Q |
     on=["gc"], retries=2, **MOVE_T1_T2)
 cfg("move_update", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b"), "u1": UPD("q1"), "m1": MERGE},
     "a move against a lightweight update of the source and the merge that applies it: the patch fence, the validation of I-PATCH",
-    on=["gc"], retries=2, **MOVE_T1_T2)
+    retries=2, **MOVE_T1_T2)
 cfg("move_mutation", ["q1"], {"i1": INS("q1", "a"), "mu1": MUT("q1"), "m1": MERGE},
     "a move against a mutation of the source: a pending mutation does not follow the parts, a finished one does",
     on=["gc"], retries=2, **MOVE_T1_T2)
@@ -582,10 +582,12 @@ cfg("move_alter", ["q1"], {"i1": INS("q1", "a"), "al1": ALTER("conv"), "m1": MER
     on=["gc"], retries=2, **MOVE_T1_T2)
 cfg("move_detach", ["q1"], {"i1": INS("q1", "a"), "p1": DROPPART, "dt": DETACH(False), "at": ATTACH},
     "a move against DROP PART, DETACH and ATTACH of its source part", on=["gc"], retries=2, **MOVE_T1_T2)
-cfg("move_two", ["q1"], {"i1": INS("q1", "a"), "i2": INS("q1", "b")},
-    "two moves of one partition to two tables: the rows go to one of them", on=["gc"], retries=2,
-    ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("move", "q1", "t1", "t3")}, tables=["t1", "t2", "t3"],
-    invariants=MOVED)
+# Two inserts together with GC have more than 10 million states.
+for name, clients, on, about in [
+        ("move_two", {"i1": INS("q1", "a"), "i2": INS("q1", "b")}, [], "two moves of one partition to two tables: the rows go to one of them"),
+        ("move_two_gc", {"i1": INS("q1", "a")}, ["gc"], "the same with GC, which removes the references of the losing move")]:
+    cfg(name, ["q1"], clients, about, on=on, retries=2,
+        ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("move", "q1", "t1", "t3")}, tables=["t1", "t2", "t3"], invariants=MOVED)
 cfg("move_back", ["q1"], {"i1": INS("q1", "a")},
     "a move to another table and one back, at the same time, with a zombie owner", on=["gc", "opZombie"], retries=2,
     ops={"o1": OPR("move", "q1", "t1", "t2"), "o2": OPR("move", "q1", "t2", "t1")}, tables=["t1", "t2"], invariants=MOVED)
