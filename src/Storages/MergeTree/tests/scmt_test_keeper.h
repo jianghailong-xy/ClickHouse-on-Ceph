@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogState.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 
 #include <Common/Exception.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -33,6 +34,12 @@ namespace scmt_test
 using namespace DB;
 using namespace DB::SharedCatalog;
 
+
+/// The window of the tables of the tests, whose `T/metadata` has no settings: the defaults of the table settings.
+inline DeduplicationWindow testDeduplicationWindow(const String & /*table_metadata*/)
+{
+    return {.hashes = 10000, .seconds = 3600};
+}
 
 inline UUID makeUUID(const String & seed)
 {

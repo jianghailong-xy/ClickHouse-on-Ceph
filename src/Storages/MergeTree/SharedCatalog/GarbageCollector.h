@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/SharedCatalog/LeaderElection.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
 #include <Storages/MergeTree/SharedCatalog/OrphanScanner.h>
+#include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 
 #include <Common/Logger.h>
 #include <Common/MapWithMemoryTracking.h>
@@ -94,6 +95,8 @@ struct GarbageCollectorRoundStats
     UInt64 attempts_abandoned = 0;
     UInt64 objects_deleted = 0;
     UInt64 dedup_hashes_cleared = 0;
+    /// Deduplication hashes outside of the deduplication window of their table (`M-DEDUP-CLEANUP`, `P1.10`).
+    UInt64 dedup_hashes_expired = 0;
     /// Multi-step operations (`P1.20`): set `abandoned` by GC (`M-GC-OP-ABANDON`), removed after their cleanup
     /// (`M-GC-OP-CLEANUP`), their `op-<o>` references removed, and release records processed (`M-GC-RELEASED`).
     UInt64 operations_abandoned = 0;
@@ -133,6 +136,9 @@ using BlobsetStorageResolver = std::function<BlobsetStorage(const String & stora
 /// the table object. Throws if the disk cannot be found.
 using TableStorageResolver = std::function<BlobsetStorage(const String & table_metadata)>;
 
+/// The window of a table from the content of `T/metadata`.
+using DeduplicationWindowResolver = std::function<DeduplicationWindow(const String & table_metadata)>;
+
 /// The GC leader of one Keeper cluster (work item `P1.15`; design sections 5.6, 5.9, 5.12, 5.16; protocol sections
 /// 8.5–8.9, 9.6, 10.1, 10.2, 10.5, 11.2, 11.4, 11.6). Steps 1–3 of design section 5.6, snapshots and log truncation
 /// (`P1.17`, design section 5.8), the orphan scan and the regression checks against the meta store (`P1.16`).
@@ -158,7 +164,8 @@ using TableStorageResolver = std::function<BlobsetStorage(const String & table_m
 ///     at or below the horizon (`M-GC-COLLECT-PART`, bounded batches of independent parts in parallel), step 2
 ///     (`M-GC-DELETE`, the objects of the journal, the journal, `M-GC-REMOVE-BLOBSET`) once for each of their blobsets,
 ///     and `M-DEDUP-CLEAR` for the partitions of parts covered by a range drop. Then a snapshot, if the log grew enough since the last one
-///     (`M-SNAPSHOT-PUBLISH`), and the truncation of the log up to it (`M-TRUNCATE`, `M-LOG-DELETE`). A table whose `T/dropped` is `purging`, or `dropped` for longer than
+///     (`M-SNAPSHOT-PUBLISH`), and the truncation of the log up to it (`M-TRUNCATE`, `M-LOG-DELETE`), and the removal of the
+///     deduplication hashes outside of the window of the table (`M-DEDUP-CLEANUP`, work item `P1.10`). A table whose `T/dropped` is `purging`, or `dropped` for longer than
 ///     the drop delay, is purged instead (`M-TABLE-PURGE`).
 ///  5. Step 3: the attempts of every node (`R/nodes/*/attempts/*`): `M-GC-ABANDON` for a `writing` blobset whose
 ///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
@@ -184,7 +191,8 @@ public:
         BlobsetStorageResolver resolve_storage_,
         TableStorageResolver resolve_table_storage_,
         GarbageCollectorSettings settings_,
-        LoggerPtr log_);
+        LoggerPtr log_,
+        DeduplicationWindowResolver resolve_deduplication_window_);
     ~GarbageCollector();
 
     /// One round. Rounds are serialized. Returns `leader = false` if this process is not the GC leader.
@@ -236,7 +244,7 @@ private:
     /// Runs `step` again after a Keeper hardware error while the session is alive (the step reads the state again,
     /// which resolves the unknown outcome of its last write); rethrows when the session is gone or attempts run out.
     template <typename F>
-    auto retryUnknown(Round & round, const char * what, F && step);
+    auto retryUnknown(Round & round, std::string_view what, F && step);
 
     /// `M-GC-LATCH` (protocol section 8.5), then throws `ABORTED`, which ends the round, also if the latch could not be created.
     [[noreturn]] void latch(Round & round, const String & reason, const String & details);
@@ -294,6 +302,12 @@ private:
     void deleteTruncatedEntries(Round & round, const CatalogTablePaths & paths, TableState & table, UInt64 truncated_below);
     std::vector<std::pair<UInt64, String>> listLogEntries(Round & round, const CatalogTablePaths & paths);
     void deleteLogEntries(Round & round, const std::vector<String> & entry_paths);
+    /// `M-DEDUP-CLEANUP` (protocol section 11.6) of the table of the current pass.
+    void cleanupDeduplication(Round & round, const CatalogTablePaths & paths, TableState & table);
+    /// Removes the nodes in batches, each after `fence`; a node that is gone already is skipped. `lose_late_copy` tells whether the
+    /// next `multi` is lost and arrives after the batch (fault-injection test plan, section 3.2). Returns how many it removed.
+    size_t removeNodes(
+        Round & round, CatalogWriteId write_id, const std::vector<String> & node_paths, const std::function<bool()> & lose_late_copy);
 
     using ItemErrors = MapWithMemoryTracking<UUID, std::exception_ptr>;
     struct BlobsetBatchResult
@@ -354,6 +368,7 @@ private:
     const ZooKeeperGetter get_zookeeper;
     const BlobsetStorageResolver resolve_storage;
     const TableStorageResolver resolve_table_storage;
+    const DeduplicationWindowResolver resolve_deduplication_window;
     const GarbageCollectorSettings settings;
     const LoggerPtr log;
 

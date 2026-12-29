@@ -38,6 +38,8 @@ namespace DB::ErrorCodes
 namespace DB::MergeTreeSetting
 {
     extern const MergeTreeSettingsString disk;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
     extern const MergeTreeSettingsString storage_policy;
 }
 
@@ -162,21 +164,40 @@ ASTPtr TableDefinition::compose(const ASTCreateQuery & stub, const String & defi
     return full_ast;
 }
 
-DiskPtr TableDefinition::disk(const String & definition_text, const ContextPtr & context)
+namespace
+{
+
+MergeTreeSettings loadSettings(const String & definition_text, const ContextPtr & context)
 {
     ParserCreateQuery parser;
     const ASTPtr definition_ast = parseQuery(
         parser, definition_text, /*max_query_size=*/ 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
     auto * definition = definition_ast->as<ASTCreateQuery>();
-    if (!definition || !isSharedCatalogTable(*definition))
+    if (!definition || !TableDefinition::isSharedCatalogTable(*definition))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The definition of a table in its catalog is not of a `SharedCatalog*MergeTree` table");
 
     MergeTreeSettings settings = context->getMergeTreeSettings();
     settings.loadFromQuery(*definition->storage, context, /*is_loading_from_existing_metadata=*/ true);
+    return settings;
+}
+
+}
+
+DiskPtr TableDefinition::disk(const String & definition_text, const ContextPtr & context)
+{
+    const auto settings = loadSettings(definition_text, context);
     const auto policy = settings[MergeTreeSetting::disk].changed
         ? context->getStoragePolicyFromDisk(settings[MergeTreeSetting::disk])
         : context->getStoragePolicy(settings[MergeTreeSetting::storage_policy]);
     return policy->getVolume(0)->getDisk();
+}
+
+DeduplicationWindow TableDefinition::deduplicationWindow(const String & definition_text, const ContextPtr & context)
+{
+    const auto settings = loadSettings(definition_text, context);
+    return {
+        .hashes = settings[MergeTreeSetting::replicated_deduplication_window],
+        .seconds = settings[MergeTreeSetting::replicated_deduplication_window_seconds]};
 }
 
 String CatalogTableMetadataText::serialize() const

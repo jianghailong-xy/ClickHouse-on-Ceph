@@ -55,6 +55,7 @@ ColumnsDescription StorageSystemScmtGc::getColumnsDescription()
             "Objects deleted from the object storage: every key in the journals of the deleted blobsets. It includes keys that were "
             "recorded in advance and never written, whose deletion does nothing."},
         {"dedup_hashes_cleared", nullable_uint64(), "Deduplication hashes cleared for range-dropped partitions."},
+        {"dedup_hashes_expired", nullable_uint64(), "Deduplication hashes removed because they were outside of the deduplication window of their table."},
         {"operations_abandoned", nullable_uint64(), "Multi-step operations of dead owners abandoned by the last round."},
         {"operations_removed", nullable_uint64(), "Abandoned multi-step operations whose cleanup finished."},
         {"operation_refs_released", nullable_uint64(), "`op-<o>` references removed by operation cleanups."},
@@ -124,6 +125,7 @@ void StorageSystemScmtGc::fillData(MutableColumns & res_columns, ContextPtr, con
     res_columns[i++]->insert(stats.attempts_abandoned);
     res_columns[i++]->insert(stats.objects_deleted);
     res_columns[i++]->insert(stats.dedup_hashes_cleared);
+    res_columns[i++]->insert(stats.dedup_hashes_expired);
     res_columns[i++]->insert(stats.operations_abandoned);
     res_columns[i++]->insert(stats.operations_removed);
     res_columns[i++]->insert(stats.operation_refs_released);

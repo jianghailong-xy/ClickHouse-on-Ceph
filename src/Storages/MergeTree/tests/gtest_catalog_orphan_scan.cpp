@@ -93,7 +93,7 @@ struct OrphanEnv : OpEnv
         if (!blobset_storage)
             blobset_storage = [storage](const String &, const String &) { return storage; };
         return std::make_unique<GarbageCollector>(
-            root, gc_registry.owner(), getter(), blobset_storage, table_storage, settings, getLogger("OrphanScannerTest"));
+            root, gc_registry.owner(), getter(), blobset_storage, table_storage, settings, getLogger("OrphanScannerTest"), testDeduplicationWindow);
     }
 
     /// Until the Keeper time has passed `scan_interval_ms`: without it a fast round finds that the next scan is not due.

@@ -51,6 +51,7 @@ namespace FailPoints
     extern const char scmt_m_gc_latch_late[];
     extern const char scmt_m_gc_orphan_recheck_late[];
     extern const char scmt_m_log_delete_late[];
+    extern const char scmt_m_dedup_cleanup_late[];
     extern const char scmt_m_snapshot_publish_late[];
     extern const char scmt_snapshot_between_write_and_publish[];
     extern const char scmt_table_purge_after_log_removed[];
@@ -106,6 +107,7 @@ String GarbageCollectorRoundStats::toString() const
         "selection ms {}, collect ms {}, object deletion ms {}, node removal ms {}, snapshot/truncation ms {}, "
         "preparation ms {}, horizon ms {}, global cleanup ms {}, orphan scan ms {}, round ms {}, blobsets deleted {}, "
         "blobsets still referenced {}, attempts abandoned {}, objects deleted {}, deduplication hashes cleared {}, "
+        "deduplication hashes expired {}, "
         "operations abandoned {}, operations removed {}, operation references released {}, release records processed {}, "
         "backups deleted {}, snapshots published {}, snapshot objects deleted {}, logs truncated {}, log entries deleted {}, "
         "tables purged {}, orphan scans finished {}, objects scanned {}, orphan candidates {}, orphaned objects deleted {}, "
@@ -113,7 +115,7 @@ String GarbageCollectorRoundStats::toString() const
         leader, latched, generation, tables, tables_unchanged, horizons_advanced, parts_collected, backlog,
         selection_ms, collect_ms, object_deletion_ms, node_removal_ms, snapshot_truncation_ms,
         preparation_ms, horizon_ms, global_cleanup_ms, orphan_scan_ms, round_ms, blobsets_deleted, blobsets_still_referenced,
-        attempts_abandoned, objects_deleted, dedup_hashes_cleared, operations_abandoned, operations_removed,
+        attempts_abandoned, objects_deleted, dedup_hashes_cleared, dedup_hashes_expired, operations_abandoned, operations_removed,
         operation_refs_released, released_records_processed, backups_deleted, snapshots_published, snapshot_objects_deleted,
         logs_truncated, log_entries_deleted, tables_purged, orphans.scans_finished, orphans.objects_scanned, orphans.candidates,
         orphans.objects_deleted, orphans.objects_unattributed, orphans.tombstones_expired, errors);
@@ -231,6 +233,11 @@ struct GarbageCollector::TableState
     bool nothing_left = false;
     /// Background rounds that may leave the table out before its next complete pass.
     UInt64 rounds_to_skip = 0;
+    /// `cleanupDeduplication`: the window of the table, and the content of `T/metadata` that it is from.
+    DeduplicationWindow dedup_window;
+    String dedup_window_metadata;
+    /// By partition, a lower bound of the `ctime` of its deduplication hashes.
+    MapWithMemoryTracking<String, Int64> oldest_dedup_hash_ms;
 };
 
 namespace
@@ -248,12 +255,14 @@ GarbageCollector::GarbageCollector(
     BlobsetStorageResolver resolve_storage_,
     TableStorageResolver resolve_table_storage_,
     GarbageCollectorSettings settings_,
-    LoggerPtr log_)
+    LoggerPtr log_,
+    DeduplicationWindowResolver resolve_deduplication_window_)
     : root(std::move(root_))
     , owner(std::move(owner_))
     , get_zookeeper(std::move(get_zookeeper_))
     , resolve_storage(std::move(resolve_storage_))
     , resolve_table_storage(std::move(resolve_table_storage_))
+    , resolve_deduplication_window(std::move(resolve_deduplication_window_))
     , settings(std::move(settings_))
     , log(std::move(log_))
     , election(root + "/leaders/gc", owner, log)
@@ -415,7 +424,7 @@ void GarbageCollector::checkFence(Round & round)
 }
 
 template <typename F>
-auto GarbageCollector::retryUnknown(Round & round, const char * what, F && step)
+auto GarbageCollector::retryUnknown(Round & round, std::string_view what, F && step)
 {
     for (size_t attempt = 0;; ++attempt)
     {
@@ -1101,7 +1110,9 @@ void GarbageCollector::passOverTable(Round & round, const CatalogTablePaths & pa
     const bool log_truncated = snapshotAndTruncate(round, table_uuid, *table);
     round.stats.snapshot_truncation_ms += snapshot_stopwatch.elapsedMilliseconds();
 
-    /// An operation that exists already is found by the probe of the next round.
+    cleanupDeduplication(round, paths, *table);
+
+    /// The deduplication hashes that expire later wait for the next complete pass. An operation that exists already is found by the probe of the next round.
     table->nothing_left = log_truncated && collect_below == tailer.appliedPosition() && tailer.pendingRemovals().empty();
     table->rounds_to_skip = ROUNDS_BETWEEN_COMPLETE_PASSES / 2 + thread_local_rng() % (ROUNDS_BETWEEN_COMPLETE_PASSES + 1);
 }
@@ -1289,23 +1300,32 @@ std::vector<std::pair<UInt64, String>> GarbageCollector::listLogEntries(Round & 
 
 void GarbageCollector::deleteLogEntries(Round & round, const std::vector<String> & entry_paths)
 {
-    for (size_t begin = 0; begin < entry_paths.size(); begin += settings.remove_batch)
+    round.stats.log_entries_deleted += removeNodes(round, CatalogWriteId::MLogDelete, entry_paths, []
     {
-        const size_t end = std::min(entry_paths.size(), begin + settings.remove_batch);
-        std::vector<String> batch(entry_paths.begin() + begin, entry_paths.begin() + end);
+        bool lose = false;
+        fiu_do_on(FailPoints::scmt_m_log_delete_late, { lose = true; });
+        return lose;
+    });
+}
+
+size_t GarbageCollector::removeNodes(
+    Round & round, CatalogWriteId write_id, const std::vector<String> & node_paths, const std::function<bool()> & lose_late_copy)
+{
+    size_t removed = 0;
+    for (size_t begin = 0; begin < node_paths.size(); begin += settings.remove_batch)
+    {
+        const size_t end = std::min(node_paths.size(), begin + settings.remove_batch);
+        std::vector<String> batch(node_paths.begin() + begin, node_paths.begin() + end);
         Coordination::Requests late_copy;
-        retryUnknown(round, "M-LOG-DELETE", [&]
+        retryUnknown(round, catalogWriteName(write_id), [&]
         {
             while (!batch.empty())
             {
                 Coordination::Requests ops;
-                for (const auto & entry_path : batch)
-                    ops.emplace_back(zkutil::makeRemoveRequest(entry_path, -1));
+                for (const auto & path : batch)
+                    ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
 
-                /// `scmt_m_log_delete_late` (fault-injection test plan, section 3.2).
-                bool lose = false;
-                fiu_do_on(FailPoints::scmt_m_log_delete_late, { lose = true; });
-                if (lose)
+                if (lose_late_copy())
                 {
                     late_copy = fence(round);
                     late_copy.insert(late_copy.end(), ops.begin(), ops.end());
@@ -1313,20 +1333,152 @@ void GarbageCollector::deleteLogEntries(Round & round, const std::vector<String>
                 }
 
                 size_t failed = 0;
-                const auto code = fencedMulti(round, CatalogWriteId::MLogDelete, ops, failed);
+                const auto code = fencedMulti(round, write_id, ops, failed);
                 if (code == Coordination::Error::ZOK)
                 {
-                    round.stats.log_entries_deleted += batch.size();
+                    removed += batch.size();
                     return;
                 }
-                /// Removed already: by an attempt whose response was lost, or by an earlier leader.
+                /// Removed already: by an attempt whose response was lost, by an earlier leader, or by another write.
                 if (code != Coordination::Error::ZNONODE)
                     throw zkutil::KeeperException::fromPath(code, ops[failed]->getPath());
                 batch.erase(batch.begin() + failed);
             }
         });
         if (!late_copy.empty())
-            sendLateCopy(CatalogWriteId::MLogDelete, *round.zk, late_copy, UUIDHelpers::Nil, log);
+            sendLateCopy(write_id, *round.zk, late_copy, UUIDHelpers::Nil, log);
+    }
+    return removed;
+}
+
+void GarbageCollector::cleanupDeduplication(Round & round, const CatalogTablePaths & paths, TableState & table)
+{
+    auto & zk = *round.zk;
+    Strings partitions;
+    if (zk.tryGetChildren(paths.dedup(), partitions) == Coordination::Error::ZNONODE)
+        return;
+    std::erase_if(table.oldest_dedup_hash_ms, [known = SetWithMemoryTracking<String>(partitions.begin(), partitions.end())](const auto & entry)
+    {
+        return !known.contains(entry.first);
+    });
+    if (partitions.empty())
+        return;
+
+    const auto metadata = zk.get(paths.metadata());
+    if (table.dedup_window_metadata != metadata)
+    {
+        table.dedup_window = resolve_deduplication_window(metadata);
+        table.dedup_window_metadata = metadata;
+    }
+    const auto & window = table.dedup_window;
+    /// Hashes may live a little longer, so that a partition with steady inserts is not listed in every round.
+    const UInt64 max_hashes = window.hashes + window.hashes / 100;
+    const auto age_seconds = [&](Int64 ctime) { return static_cast<UInt64>(std::max<Int64>(0, round.clock_ms - ctime)) / 1000; };
+    const auto is_expired = [&](Int64 ctime, UInt64 slack) { return age_seconds(ctime) >= window.seconds && age_seconds(ctime) - window.seconds >= slack; };
+
+    constexpr size_t read_batch = 1000;
+    const auto exists = [&](const std::vector<String> & node_paths)
+    {
+        VectorWithMemoryTracking<std::optional<Coordination::Stat>> result;
+        result.reserve(node_paths.size());
+        for (size_t begin = 0; begin < node_paths.size(); begin += read_batch)
+        {
+            const std::vector<String> batch(node_paths.begin() + begin, node_paths.begin() + std::min(node_paths.size(), begin + read_batch));
+            auto responses = zk.exists(batch);
+            for (size_t i = 0; i < batch.size(); ++i)
+            {
+                if (responses[i].error == Coordination::Error::ZOK)
+                    result.emplace_back(responses[i].stat);
+                else if (responses[i].error == Coordination::Error::ZNONODE)
+                    result.emplace_back(std::nullopt);
+                else
+                    throw zkutil::KeeperException::fromPath(responses[i].error, batch[i]);
+            }
+        }
+        return result;
+    };
+
+    std::vector<String> partition_paths;
+    partition_paths.reserve(partitions.size());
+    for (const auto & partition_id : partitions)
+        partition_paths.push_back(paths.dedupPartition(partition_id));
+    const auto partition_stats = exists(partition_paths);
+
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        if (!partition_stats[i])
+            continue;
+        const auto & partition_id = partitions[i];
+        size_t hashes_left = partition_stats[i]->numChildren;
+        const auto oldest = table.oldest_dedup_hash_ms.find(partition_id);
+        /// Hashes that were created since are younger than the oldest one that was left.
+        const bool is_due = oldest == table.oldest_dedup_hash_ms.end() || hashes_left > max_hashes || is_expired(oldest->second, window.seconds / 60);
+        if (hashes_left != 0 && !is_due)
+            continue;
+
+        if (hashes_left != 0)
+        {
+            struct Hash
+            {
+                /// The Raft order of the commits.
+                Int64 czxid;
+                Int64 ctime;
+                String path;
+            };
+            Strings names;
+            if (zk.tryGetChildren(partition_paths[i], names) == Coordination::Error::ZNONODE)
+                continue;
+            std::vector<String> hash_paths;
+            hash_paths.reserve(names.size());
+            for (const auto & name : names)
+                hash_paths.push_back(paths.dedupEntry(partition_id, name));
+            const auto stats = exists(hash_paths);
+            VectorWithMemoryTracking<Hash> hashes;
+            hashes.reserve(hash_paths.size());
+            for (size_t j = 0; j < hash_paths.size(); ++j)
+                if (stats[j])
+                    hashes.push_back({stats[j]->czxid, stats[j]->ctime, std::move(hash_paths[j])});
+            std::ranges::sort(hashes, std::ranges::greater{}, &Hash::czxid);
+
+            std::vector<String> to_remove;
+            Int64 oldest_left = round.clock_ms;
+            hashes_left = 0;
+            for (size_t j = 0; j < hashes.size(); ++j)
+            {
+                if (j >= window.hashes || is_expired(hashes[j].ctime, /*slack=*/ 0))
+                {
+                    to_remove.push_back(std::move(hashes[j].path));
+                    continue;
+                }
+                ++hashes_left;
+                oldest_left = std::min(oldest_left, hashes[j].ctime);
+            }
+            const size_t removed = removeNodes(round, CatalogWriteId::MDedupCleanup, to_remove, []
+            {
+                bool lose = false;
+                fiu_do_on(FailPoints::scmt_m_dedup_cleanup_late, { lose = true; });
+                return lose;
+            });
+            round.stats.dedup_hashes_expired += removed;
+            if (removed)
+                LOG_DEBUG(log, "Removed {} deduplication hashes of partition {} of {}, left {}", removed, partition_id, paths.root, hashes_left);
+            table.oldest_dedup_hash_ms.insert_or_assign(partition_id, oldest_left);
+        }
+
+        if (hashes_left == 0)
+        {
+            retryUnknown(round, catalogWriteName(CatalogWriteId::MDedupCleanup), [&]
+            {
+                size_t failed = 0;
+                Coordination::Requests ops;
+                ops.emplace_back(zkutil::makeRemoveRequest(partition_paths[i], -1));
+                const auto code = fencedMulti(round, CatalogWriteId::MDedupCleanup, ops, failed);
+                /// `ZNOTEMPTY`: an insert added a hash meanwhile, the node stays. `ZNONODE`: an attempt whose response was lost.
+                if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNOTEMPTY && code != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(code, partition_paths[i]);
+            });
+            table.oldest_dedup_hash_ms.erase(partition_id);
+        }
     }
 }
 

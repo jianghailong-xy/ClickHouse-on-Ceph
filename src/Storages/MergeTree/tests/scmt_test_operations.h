@@ -90,7 +90,7 @@ struct OpEnv
         gc = std::make_unique<GarbageCollector>(root, gc_registry.owner(), getter(),
             [storage, meta](const String &, const String &) { return BlobsetStorage{storage, meta}; },
             [storage, meta](const String &) { return BlobsetStorage{storage, meta}; },
-            settings, getLogger("MultiStepOperationTest"));
+            settings, getLogger("MultiStepOperationTest"), testDeduplicationWindow);
     }
 
     ~OpEnv()

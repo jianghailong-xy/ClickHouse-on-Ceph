@@ -220,7 +220,11 @@ CatalogNode::CatalogNode(
             std::move(resolve_storage),
             std::move(resolve_table_storage),
             gc_settings,
-            getLogger("SharedCatalogGC"));
+            getLogger("SharedCatalogGC"),
+            [context = global_context](const String & table_metadata)
+            {
+                return TableDefinition::deduplicationWindow(CatalogTableMetadataText::parseRecord(table_metadata).definition, context);
+            });
         gc_task = global_context->getSchedulePool()->createTask(StorageID::createEmpty(), "SCMTGarbageCollector", [this] { runBackgroundGarbageCollection(); });
         if (gc_settings.interval_ms > 0)
         {

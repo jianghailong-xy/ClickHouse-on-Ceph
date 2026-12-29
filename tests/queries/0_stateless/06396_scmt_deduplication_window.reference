@@ -1,0 +1,14 @@
+-- five inserts into partition 0, two into partition 1, the window is three hashes
+    partition 0: 5 hashes
+    partition 1: 2 hashes
+expired	2	errors	0
+    partition 0: 3 hashes
+    partition 1: 2 hashes
+the last three again: 5
+the first one again: 6
+-- the window is one second
+the same insert again: 7
+    partition 0: 1 hashes
+-- without a window there is no deduplication, and GC removes the hashes that are left
+the same insert again: 8
+expired	1	errors	0
