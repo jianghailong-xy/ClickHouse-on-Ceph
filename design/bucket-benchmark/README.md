@@ -43,6 +43,19 @@ the filesystem cache, of the OS and of BlueStore dropped), one warm-up and 5 hot
 are repeated 3 times, inserts 5 times. ClickBench on 1, 2 and 3 shards is reported, not judged. Before the measurement, `bench.py verify`
 compares the rows and the answers of all queries between the layouts and shard counts.
 
+## Codec {#codec}
+
+Without a codec in the configuration the size of a part chooses it: `LZ4` below 100 MB, `ZSTD(3)` from there on. With 10 million rows of
+`hits` the one part of `logical` gets `ZSTD(3)` and the 16 parts of `buckets` get `LZ4`, which is faster to read and larger. A table that is
+split between shards is larger than this one, and the parts of its buckets get `ZSTD(3)` too. There are therefore two result sets:
+
+- **Pinned codec, judged by the rule below:** `default_compression_codec = 'ZSTD(3)'` for `hits`, TPC-H and the merged table in every layout.
+- **Default codec, reported:** the first run. Its bulk load and inserts are also used by the rule, because all parts they write are
+  below 100 MB and get `LZ4` in every layout.
+
+This was found, and written here, after the ClickBench part of the default run (`buckets` / `logical` hot: 0.87 for the sum, 0.84 for the
+geometric mean) and before any measurement with the pinned codec. It takes an advantage away from `buckets`.
+
 ## Decision rule {#decision-rule}
 
 Fixed before the measurement (risk R6): this section was committed before the first measured run. All values are `buckets` / `logical`, times.

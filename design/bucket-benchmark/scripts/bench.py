@@ -42,6 +42,8 @@ TCP, HTTP, INTER, KEEPER, RAFT = 9100, 8200, 9200, 9181, 9234
 # logical: `bucket_count = 1` and the sharding hash as the prefix of the sorting key. buckets: the sharding hash modulo 16 as the partition key.
 # plain: neither, the reference of what a table that cannot be split costs. Only logical and buckets are judged.
 LAYOUTS = E("LAYOUTS", "logical buckets plain").split()
+# CODEC pins the codec of hits, the tables of TPC-H and merge_t; without it the size of a part chooses it (README.md, "Codec").
+CODEC = E("CODEC", "")
 SETTINGS = "storage_policy = 'rados_cache', bucket_count = 1"
 
 
@@ -111,13 +113,21 @@ def keeper_is_up():
         return connection.recv(4) == b"imok"
 
 
+def spawn_all():
+    spawn([CH, "keeper", "--config-file", f"{WORK}/run/keeper/config.xml"], f"{WORK}/run/keeper")
+    for n in range(1, NODES + 1):
+        directory = f"{WORK}/run/node{n}"
+        # vCPUs i and i + 8 are the two threads of one core: a node has two whole cores.
+        i = 2 * (n - 1)
+        spawn([CH, "server", "--config-file", f"{directory}/etc/config.xml"], directory, cpus=f"{i},{i + 1},{i + 8},{i + 9}")
+
+
 def start():
     if os.path.exists(f"{WORK}/pids"):
         raise RuntimeError(f"{WORK}/pids exists: run `stop` first")
     shutil.rmtree(f"{WORK}/run", ignore_errors=True)
     tenant = f"run{int(time.time())}"
     render("keeper.xml", f"{WORK}/run/keeper/config.xml", DIR=f"{WORK}/run/keeper", KEEPER=KEEPER, RAFT=RAFT)
-    spawn([CH, "keeper", "--config-file", f"{WORK}/run/keeper/config.xml"], f"{WORK}/run/keeper")
     clusters = "\n".join(
         f"<s{n}>" + "".join(f"<shard><replica><host>127.0.0.1</host><port>{TCP + i}</port></replica></shard>" for i in range(1, n + 1)) + f"</s{n}>"
         for n in range(1, NODES + 1))
@@ -131,9 +141,28 @@ def start():
             f.write("<clickhouse><profiles><default><max_threads>4</max_threads></default></profiles></clickhouse>\n")
         render("node.xml", f"{directory}/etc/config.d/node.xml", DIR=directory, WORK=WORK, N=n, TCP=TCP + n, HTTP=HTTP + n, INTER=INTER + n,
                KEEPER=KEEPER, MEMORY=11_000_000_000, SCHEDULER="true" if n == 1 else "false", CLUSTERS=clusters, TENANT=tenant)
-        # vCPUs i and i + 8 are the two threads of one core: a node has two whole cores.
-        i = 2 * (n - 1)
-        spawn([CH, "server", "--config-file", f"{directory}/etc/config.xml"], directory, cpus=f"{i},{i + 1},{i + 8},{i + 9}")
+    spawn_all()
+    wait_ready()
+    for layout in LAYOUTS:
+        for n in range(1, NODES + 1):
+            query(f"CREATE DATABASE {layout} ENGINE = Replicated('/clickhouse/databases/{layout}', '{{shard}}', '{{replica}}')", n)
+    log("servers are up, tenant", tenant)
+
+
+def resume():
+    """Starts the servers of an interrupted run on their data."""
+    if os.path.exists(f"{WORK}/pids"):
+        if any(os.path.exists(f"/proc/{int(pid)}") for pid in open(f"{WORK}/pids")):
+            raise RuntimeError("servers are running")
+        os.remove(f"{WORK}/pids")
+    spawn_all()
+    wait_ready()
+    for layout in LAYOUTS:
+        query(f"SYSTEM SYNC DATABASE REPLICA {layout}")
+    log("servers are up again")
+
+
+def wait_ready():
     deadline = time.time() + 120
     for n in range(1, NODES + 1):
         while True:
@@ -146,10 +175,6 @@ def start():
                 if time.time() > deadline:
                     raise
                 time.sleep(0.2)
-    for layout in LAYOUTS:
-        for n in range(1, NODES + 1):
-            query(f"CREATE DATABASE {layout} ENGINE = Replicated('/clickhouse/databases/{layout}', '{{shard}}', '{{replica}}')", n)
-    log("servers are up, tenant", tenant)
 
 
 def stop():
@@ -210,6 +235,19 @@ def shard_filter(read, shards, shard):
     key = f"sipHash64(UserID) % {BUCKETS}" if read == "buckets_key" else "sipHash64(UserID)"
     conditions = ([f"{key} >= {lower}"] if shard > 1 else []) + ([f"{key} < {upper}"] if shard < shards else [])
     return " AND ".join(conditions)
+
+
+def recompress():
+    """Rewrites the loaded tables with CODEC."""
+    for table in ["hits", *TPCH_HASH]:
+        for layout in LAYOUTS:
+            query(f"ALTER TABLE {layout}.{table} MODIFY SETTING default_compression_codec = '{CODEC}'", distributed_ddl_task_timeout=300)
+            query(f"OPTIMIZE TABLE {layout}.{table} FINAL", optimize_skip_merged_partitions=0)
+            wait_parts(layout, table)
+            codecs = query(f"SELECT DISTINCT default_compression_codec FROM system.parts WHERE active AND database = '{layout}' AND table = '{table}'").split()
+            if codecs != [CODEC]:
+                raise RuntimeError(f"{layout}.{table}: {codecs}")
+    log("recompressed with", CODEC)
 
 
 def split():
@@ -379,34 +417,45 @@ def run_set(name, queries, shards, layouts, cold):
                 run(layout, number, "hot", rep)
         log(name, f"{shards} shards, query {number}")
 
+    collect(name, prefix, len(runs))
+
+
+def collect(name, prefix, expected):
+    """Writes the runs of one `run_set` from the query logs of the nodes."""
     every_node("SYSTEM FLUSH LOGS")
-    # The time is that of the initiator; the counters are summed over the initiator and the shards.
+    # The time is that of the initiator; the counters are summed over the initiator and the shards. The shards of a query with a `LIMIT`
+    # and no `ORDER BY` are cancelled when the initiator has enough rows: their last record is not a `QueryFinish`.
     path = f"{OUT}/{name}_runs.tsv"
     counters = {}
     for lines in every_node(f"""
-        SELECT initial_query_id, countIf(NOT is_initial_query), sum(ProfileEvents['SelectedMarks']), sum(ProfileEvents['SelectedRows']), sum(ProfileEvents['RadosReadRequests']),
+        SELECT initial_query_id, countIf(type = 'QueryStart' AND NOT is_initial_query), sum(ProfileEvents['SelectedMarks']), sum(ProfileEvents['SelectedRows']), sum(ProfileEvents['RadosReadRequests']),
             sum(ProfileEvents['RadosReadBytes']), sum(ProfileEvents['OSCPUVirtualTimeMicroseconds'])
-        FROM system.query_log WHERE type = 'QueryFinish' AND startsWith(initial_query_id, '{prefix}') GROUP BY 1"""):
+        FROM system.query_log WHERE startsWith(initial_query_id, '{prefix}') GROUP BY 1"""):
         for line in lines.splitlines():
             query_id, *values = line.split("\t")
             counters[query_id] = [a + int(b) for a, b in zip(counters.get(query_id, [0] * 6), values)]
     times = dict(rows(f"""SELECT query_id, dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds)
         FROM system.query_log WHERE type = 'QueryFinish' AND is_initial_query AND startsWith(query_id, '{prefix}')"""))
-    if set(times) != set(runs):
-        raise RuntimeError(f"{len(set(runs) - set(times))} runs are not in the query log")
-    if wrong := [query_id for query_id in runs if counters[query_id][0] != shards - 1]:
-        raise RuntimeError(f"not split between {shards} shards: {wrong[:5]}")
+    if len(times) != expected:
+        raise RuntimeError(f"{len(times)} of {expected} runs are in the query log")
+    if wrong := [query_id for query_id in times if counters[query_id][0] != int(query_id[len(prefix) + 1:].split("-")[1]) - 1]:
+        raise RuntimeError(f"not split between the shards: {wrong[:5]}")
     header = not os.path.exists(path)
     with open(path, "a") as f:
         if header:
             f.write("set\tlayout\tshards\tquery\tkind\trep\tmicroseconds\tremote_queries\tselected_marks\tselected_rows\trados_read_requests\trados_read_bytes\tcpu_microseconds\n")
         totals = {}
-        for query_id in runs:
+        for query_id in sorted(times):
             key = tuple(query_id[len(prefix) + 1:].split("-")[:5])
             values = [int(times[query_id])] + counters[query_id]
             totals[key] = [a + b for a, b in zip(totals.get(key, [0] * 7), values)]
         for key, values in totals.items():
             f.write("\t".join([name, *key, *map(str, values)]) + "\n")
+
+
+def recover_clickbench():
+    """The runs of a `clickbench` phase that did not write its file; PREFIX is that of its query ids."""
+    collect("clickbench", E("PREFIX"), len(clickbench_queries()) * len(READS) * (COLD + 1 + HOT))
 
 
 def clickbench():
@@ -475,7 +524,7 @@ def merge():
         for rep in range(1, REPS + 1):
             for layout in rotate(LAYOUTS, rep):
                 # Background merges cannot take the parts before the measured `OPTIMIZE ... FINAL` (as in `P0.11`).
-                create(layout, "merge_t", columns, "UserID", sorting_key, ", max_bytes_to_merge_at_max_space_in_pool = 1")
+                create(layout, "merge_t", columns, "UserID", sorting_key, ", max_bytes_to_merge_at_max_space_in_pool = 1" + (f", default_compression_codec = '{CODEC}'" if CODEC else ""))
                 for j in range(MERGE_PARTS):
                     query(f"INSERT INTO {layout}.merge_t SELECT * FROM plain.hits WHERE WatchID % 20 = {j}{limit}", max_insert_block_size=100000000,
                           min_insert_block_size_rows=100000000, min_insert_block_size_bytes=0, max_threads=1, max_insert_threads=1)
@@ -543,8 +592,13 @@ def insert():
                     log("insert", layout, name, rep, f"p50 {p50} ms, p99 {p99} ms, {parts} parts")
 
 
+def drop_ins():
+    for layout in LAYOUTS:
+        query(f"DROP TABLE {layout}.ins SYNC")
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for phase in sys.argv[1:]:
         log("phase", phase)
-        {f.__name__: f for f in (start, stop, env, load, tpch_load, layout, explain, verify, clickbench, tpch, shards, merge, insert)}[phase]()
+        {f.__name__: f for f in (start, resume, recover_clickbench, stop, env, load, tpch_load, layout, explain, verify, clickbench, tpch, shards, merge, insert, drop_ins, recompress)}[phase]()

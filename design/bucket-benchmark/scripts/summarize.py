@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Tables of the bucket benchmark and the decision rule of ../README.md, from the TSV files of bench.py.
 
-Usage: summarize.py <results directory>"""
+Usage: summarize.py <results directory> [<directory for the files that the first one does not have>]"""
 import collections
 import csv
 import math
+import os
 import statistics
 import sys
 
-directory = sys.argv[1]
+directories = sys.argv[1:]
 A, B = "logical", "buckets"
 
 
+def path(name):
+    return next((p for p in (f"{d}/{name}.tsv" for d in directories) if os.path.exists(p)), None)
+
+
 def read(name):
-    with open(f"{directory}/{name}.tsv") as f:
+    with open(path(name)) as f:
         return list(csv.DictReader(f, delimiter="\t"))
 
 
@@ -81,7 +86,7 @@ table(("Set", "Runs", "Rounds"), [(t, k, "; ".join(f"{s:.2f}, {g:.2f}" for s, g 
                                   for t, d in (("ClickBench", click), ("TPC-H", tpch)) for k in ("hot", "cold")])
 
 lines = []
-for shards in (1, 2, 3, 4):
+for shards in (1, 2, 3, 4) if path("shards_runs") else (4,):
     data = click if shards == 4 else Set("shards", shards)
     for layout in data.layouts("hot"):
         m = data.medians("hot", layout)
