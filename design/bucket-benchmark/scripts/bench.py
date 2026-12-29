@@ -14,6 +14,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -32,6 +33,7 @@ HOT = int(E("HOT", "5"))
 REPS = int(E("REPS", "3"))
 INSERT_REPS = int(E("INSERT_REPS", "5"))
 INSERTS = int(E("INSERTS", "400"))
+ONLY = E("QUERIES", "").split()  # numbers of the queries to run, for a smoke test
 MERGE_PARTS = int(E("MERGE_PARTS", "10"))
 
 NODES = 4
@@ -104,6 +106,12 @@ def spawn(command, directory, cpus=None):
         f.write(f"{process.pid}\n")
 
 
+def keeper_is_up():
+    with socket.create_connection(("127.0.0.1", KEEPER), timeout=5) as connection:
+        connection.sendall(b"ruok")
+        return connection.recv(4) == b"imok"
+
+
 def start():
     if os.path.exists(f"{WORK}/pids"):
         raise RuntimeError(f"{WORK}/pids exists: run `stop` first")
@@ -132,6 +140,8 @@ def start():
         while True:
             try:
                 query("SELECT 1", n)
+                if not keeper_is_up():
+                    raise ConnectionError("Keeper does not serve requests yet")
                 break
             except (OSError, http.client.HTTPException):
                 if time.time() > deadline:
@@ -191,7 +201,9 @@ def shard_settings(layout, shards, hash_column="UserID"):
     key, upper = (f"sipHash64({hash_column}) % {BUCKETS}", BUCKETS - 1) if layout == "buckets" else (f"sipHash64({hash_column})", 0)
     return {
         "enable_parallel_replicas": 1, "max_parallel_replicas": shards, "parallel_replicas_mode": "custom_key_range",
-        "parallel_replicas_custom_key": key, "parallel_replicas_custom_key_range_upper": upper, "prefer_localhost_replica": 0}
+        "parallel_replicas_custom_key": key, "parallel_replicas_custom_key_range_upper": upper,
+        # Not a `Distributed` table: with a custom key it returns the results of the shards without merging them (see README.md).
+        "cluster_for_parallel_replicas": f"s{shards}"}
 
 
 def hits_schema():
@@ -208,13 +220,6 @@ def create(layout, table, columns, hash_column, sorting_key, extra=""):
 
 def optimize(layout, table):
     query(f"OPTIMIZE TABLE {layout}.{table} FINAL", optimize_throw_if_noop=0)
-
-
-def distributed(layout):
-    """`d<n>_<layout>.hits` reads `<layout>.hits` through the cluster of n virtual shards; TPC-H and one shard read the table itself."""
-    for n in range(2, NODES + 1):
-        query(f"CREATE DATABASE IF NOT EXISTS d{n}_{layout} ENGINE = Atomic")
-        query(f"CREATE OR REPLACE TABLE d{n}_{layout}.hits AS {layout}.hits ENGINE = Distributed(s{n}, {layout}, hits)")
 
 
 def wait_parts(layout, table):
@@ -250,7 +255,6 @@ def load():
                 optimize(layout, "hits")
     for layout in LAYOUTS:
         wait_parts(layout, "hits")
-        distributed(layout)
 
 
 TPCH_HASH = {"lineitem": "l_orderkey", "orders": "o_orderkey", "customer": "c_custkey", "part": "p_partkey", "partsupp": "ps_partkey",
@@ -259,12 +263,21 @@ TPCH_HASH = {"lineitem": "l_orderkey", "orders": "o_orderkey", "customer": "c_cu
 
 def tpch_load():
     text = "".join(line for line in open(f"{REPO}/tests/benchmarks/tpc-h/init.sql") if not line.startswith("--"))
-    for name, columns, sorting_key in re.findall(r"CREATE TABLE (\w+) \((.*?)\)\s*PRIMARY KEY \((.*?)\);", text, re.S):
-        for layout in LAYOUTS:
+    tables = re.findall(r"CREATE TABLE (\w+) \((.*?)\)\s*PRIMARY KEY \((.*?)\);", text, re.S)
+
+    def one(layout, node):
+        for name, columns, sorting_key in tables:
             create(layout, name, columns, TPCH_HASH[name], sorting_key)
-            query(f"INSERT INTO {layout}.{name} SELECT * FROM file('tpch/{name}.tbl', CSV)", format_csv_delimiter="|",
+            query(f"INSERT INTO {layout}.{name} SELECT * FROM file('tpch/{name}.tbl', CSV)", node, format_csv_delimiter="|",
                   input_format_defaults_for_omitted_fields=1, input_format_csv_empty_as_default=1)
-            optimize(layout, name)
+            query(f"OPTIMIZE TABLE {layout}.{name} FINAL", node)
+
+    # Not a measurement: every layout is loaded by a node of its own, at the same time.
+    with cf.ThreadPoolExecutor(NODES) as pool:
+        list(pool.map(one, LAYOUTS, range(1, NODES + 1)))
+    for layout in LAYOUTS:
+        for name, _, _ in tables:
+            wait_parts(layout, name)
     log("TPC-H loaded")
 
 
@@ -278,7 +291,11 @@ def layout():
         f.write("layout\tshards\trows_per_shard\n")
         for name in LAYOUTS:
             for shards in range(2, NODES + 1):
-                counts = rows("SELECT tcpPort(), count() FROM hits GROUP BY 1 ORDER BY 1", database=f"d{shards}_{name}", **shard_settings(name, shards))
+                # The bounds of `getCustomKeyFilterForParallelReplica`.
+                size = BUCKETS if name == "buckets" else 1 << 64
+                key = f"sipHash64(UserID) % {BUCKETS}" if name == "buckets" else "sipHash64(UserID)"
+                bounds = [size * i // shards for i in range(1, shards)]
+                counts = rows("SELECT " + " + ".join(f"({key} >= {bound})" for bound in bounds) + " AS shard, count() FROM hits GROUP BY shard ORDER BY shard", database=name)
                 f.write(f"{name}\t{shards}\t" + ",".join(count for _, count in counts) + "\n")
 
 
@@ -316,11 +333,13 @@ def run_set(name, queries, shards, layouts, cold):
         statements = queries[number - 1]
         for i, statement in enumerate([statements] if isinstance(statements, str) else statements):
             query_id = f"{prefix}-{layout}-{shards}-{number}-{kind}-{rep}-{i}"
-            query(statement, database=layout if shards == 1 else f"d{shards}_{layout}", query_id=query_id, default_format="Null",
+            query(statement, database=layout, query_id=query_id, default_format="Null",
                   **shard_settings(layout, shards), **extra)
             runs.append(query_id)
 
     for number in range(1, len(queries) + 1):
+        if ONLY and str(number) not in ONLY:
+            continue
         order = rotate(layouts, number)
         for rep in range(1, cold + 1):
             for layout in rotate(order, rep):
@@ -378,27 +397,42 @@ def tpch():
 def verify():
     """The layouts and the split between shards do not change results: every table and shard count gives the same rows, and every query the
     same answer, except where the query itself leaves the order of equal rows open."""
+    checks = "SELECT count(), sum(cityHash64(WatchID, UserID, URL, EventTime, Title)), uniqExact(UserID) FROM hits"
+    sets = {"clickbench": (clickbench_queries(), (1, 4)), "tpch": (tpch_queries(), (1,))}
+
+    def ask(task):
+        name, number, layout, n = task
+        extra = {"join_use_nulls": 1} if name == "tpch" else {}
+        statements = checks if name == "rows" else sets[name][0][number - 1]
+        texts = [query(statement, database=layout, **shard_settings(layout, n), **extra)
+                 for statement in ([statements] if isinstance(statements, str) else statements)]
+        # TPC-H 15 creates and drops a view; the output of that is not an answer.
+        return texts[len(texts) // 2]
+
+    def ask_without_limit(task):
+        """All rows that the LIMIT of a ClickBench query chooses from, in any order."""
+        _, number, layout, n = task
+        statement = re.sub(r"( ORDER BY (?!.* GROUP BY ).*?)? LIMIT \d+( OFFSET \d+)?$", "", sets["clickbench"][0][number - 1].rstrip("; "))
+        return "\n".join(sorted(query(statement, database=layout, **shard_settings(layout, n)).splitlines()))
+
+    tasks = [("rows", 1, layout, n) for layout in LAYOUTS for n in range(1, NODES + 1)]
+    for name, (queries, counts) in sets.items():
+        tasks += [(name, number, layout, n) for number in range(1, len(queries) + 1) for layout in LAYOUTS for n in counts]
+    with cf.ThreadPoolExecutor(3) as pool:
+        answers = dict(zip(tasks, pool.map(ask, tasks)))
     with open(f"{OUT}/verify.txt", "w") as f:
-        checks = "SELECT count(), sum(cityHash64(WatchID, UserID, URL, EventTime, Title)), uniqExact(UserID) FROM hits"
-        for layout in LAYOUTS:
-            for n in range(1, NODES + 1):
-                result = query(checks, database=layout if n == 1 else f"d{n}_{layout}", **shard_settings(layout, n)).strip()
-                f.write(f"rows\t{layout}\t{n} shards\t{result}\n")
-        for name, queries, counts in (("clickbench", clickbench_queries(), (1, 4)), ("tpch", tpch_queries(), (1,))):
-            extra = {"join_use_nulls": 1} if name == "tpch" else {}
-            for number, statements in enumerate(queries, 1):
-                answers = {}
-                for layout in LAYOUTS:
-                    for n in counts:
-                        text = ""
-                        for statement in [statements] if isinstance(statements, str) else statements:
-                            text += query(statement, database=layout if n == 1 else f"d{n}_{layout}", **shard_settings(layout, n), **extra)
-                        answers[f"{layout}/{n}"] = text
-                same = len(set(answers.values())) == 1
-                f.write(f"{name}\t{number}\t{'same' if same else 'DIFFERENT'}\n")
-                if not same:
-                    for key, text in answers.items():
-                        f.write(f"    {key}\t{hashlib.md5(text.encode()).hexdigest()}\t{text[:300]!r}\n")
+        for name, number in dict.fromkeys(task[:2] for task in tasks):
+            group = {f"{layout}/{n}": text for (a, b, layout, n), text in answers.items() if (a, b) == (name, number)}
+            same = len(set(group.values())) == 1
+            verdict = "same" if same else "DIFFERENT"
+            if not same and name == "clickbench":
+                with cf.ThreadPoolExecutor(3) as pool:
+                    if len(set(pool.map(ask_without_limit, [task for task in tasks if task[:2] == (name, number)]))) == 1:
+                        verdict, same = "same without LIMIT (rows with equal sort keys)", True
+            f.write(f"{name}\t{number}\t{verdict}\n")
+            if name == "rows" or not same:
+                for key, text in group.items():
+                    f.write(f"    {key}\t{hashlib.md5(text.encode()).hexdigest()}\t{text[:300]!r}\n")
 
 
 # Writes

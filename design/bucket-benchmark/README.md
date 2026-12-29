@@ -13,8 +13,8 @@ The same rows in three tables. No engine change is needed: the buckets are an ex
 | `buckets` | `PARTITION BY sipHash64(key) % 16 ORDER BY (<sorting key>)` | the range `i` of `n` of `sipHash64(key) % 16`, whole partitions |
 | `plain` | `ORDER BY (<sorting key>)` | as `logical`, but every shard has to read and hash the key of all rows. Reference only, never judged |
 
-Both splits use the same mechanism, `parallel_replicas_custom_key` with the `range` filter on a `Distributed` table over one shard with
-`n` replicas, so that only the layout differs. For `buckets` the filter is on the partition expression and prunes partitions, as the
+Both splits use the same mechanism, `parallel_replicas_custom_key` with `parallel_replicas_mode = 'custom_key_range'` over a cluster of one
+shard with `n` replicas (`cluster_for_parallel_replicas`), so that only the layout differs. For `buckets` the filter is on the partition expression and prunes partitions, as the
 bucket list of design section 7.4 will.
 
 ## Workloads {#workloads}
