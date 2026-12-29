@@ -59,6 +59,7 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int READONLY_SETTING;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int UNFINISHED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -179,6 +180,8 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
     {
         if (std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name))
             throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", name, getName());
+        if (name == "serialization_spill_to_part_disk_only" && SettingFieldBool{new_value}.value)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Setting '{}' is not supported for storage '{}'", name, getName());
         if (name == "max_parts_per_commit" && SettingFieldUInt64{new_value}.value == 0)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
     };

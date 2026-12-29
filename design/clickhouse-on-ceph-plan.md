@@ -20,6 +20,9 @@ Deliver, in a private fork, a ClickHouse deployment whose data lives in Ceph and
 The catalog is built and tested first on `s3` (MinIO) and `local_blob_storage`; RADOS is a parallel track that
 joins in P3 (§2). The protocol is specified and model-checked before the engine is written (§10).
 
+Upstream base: the project branch contains upstream `master` up to `5c034c374b94174266b0459164a505c97976daca` (2026-12-29); design
+section 13 has an entry for the merge.
+
 Out of scope (§1, §7.5, §8.1): cross-datacenter Ceph; `MergeTreeTransaction`; upstream mergeability; zero-copy
 replication compatibility; storage policies with several volumes; `ALTER ... FREEZE`; `MOVE PART TO SHARD`; Apache
 ZooKeeper (D9); `rados_plain` / `rados_plain_rewritable` metadata types (§4.6); MSan, TSan, `USE_MUSL`, macOS, and
@@ -85,7 +88,8 @@ Exit:
       IDs recorded in the `P1.23` completion evidence). `rados` and ASan execution are tracked in `P3.3`; allow-list
       burn-down continues in `P1.10`, `P2.11`, `P5.7`. After `P5.7` (2026-12-27) the list had 1,490 entries, 147 of them
       scheduled (`P1.10`, `P4`, and `MOVE PARTITION TO TABLE`); the groups are in design section 13. After `P1.10` (2026-12-29)
-      it has 1,472 entries, 114 of them scheduled (`P4` and `MOVE PARTITION TO TABLE`).
+      it had 1,472 entries, 114 of them scheduled (`P4` and `MOVE PARTITION TO TABLE`). After the merge of upstream 5c034c374b94
+      (2026-12-29) it has 1,564 entries, 131 of them scheduled.
 - [x] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
       checksums exact (no lost or duplicated rows). `P1.24`: `test_shared_catalog::test_kill_query_nodes` and
       `test_keeper_session_loss`.
@@ -366,7 +370,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P6.3 | Runbook: GC latch (how to resolve each reason: protocol section 14), Keeper restore (set the latch before the restored Keeper serves requests), full pool, adding and removing shards and merge nodes, cephx keys, meta pool omap monitoring | new `design/` or `docs/` page | P3 exit | M, 1.5 | review |
 | P6.4 | User documentation: engine, settings, `rados` disk, build matrix, known limits (stripe leak with `metadata_type = local`) | `docs/` (frontmatter and anchors per repository rules) | P5 exit | M, 1.5 | docs check |
 | P6.5 | Soak test and drills: 7-day mixed load on Ceph, Keeper restore drill, orphan-scan latch drill | test cluster | P3 exit, P4 exit, P5 exit, P6.6, P6.7 | M, 2 | soak report |
-| P6.6 | Final performance comparison: every `P0.12` target with baseline, measured value, and pass/fail on the pinned hardware (including rebalance time from `P4.7`); `tests/performance` comparison of the final fork commit against the baseline commit with no unexplained regressions | report | P0.12, P1.26, P1.27, P3.4, P4.7, P5.7 | M, 1.5 | bench |
+| P6.6 | Final performance comparison: every `P0.12` target with baseline, measured value, and pass/fail on the pinned hardware (including rebalance time from `P4.7`); `tests/performance` comparison of the final fork commit against the baseline commit with no unexplained regressions; plain upstream 5c034c374b94, the last upstream commit merged (2026-12-29), is measured too, because the comparison with the baseline also contains upstream's own changes | report | P0.12, P1.26, P1.27, P3.4, P4.7, P5.7 | M, 1.5 | bench |
 | P6.7 | No-S3 proof: a multi-node run on a Ceph cluster without a RADOS Gateway and with no S3 endpoint or `s3` disk in any server configuration, covering insert, select, merges on merge workers, mutations, rebalance, garbage collection, and backup and restore; results are exact, the S3 request profile events of every server are zero, and the `Rados*` ones are not | `tests/integration/test_shared_catalog/` | P3.3, P3.4, P4.7, P5.7 | M, 1.5 | `integration` |
 
 ### Totals

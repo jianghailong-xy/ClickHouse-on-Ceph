@@ -361,7 +361,8 @@ void KeeperDispatcher::ttlGarbageCollectorThread(size_t batch_size)
                     rem.path = path;
                     rem.version = version;
                     rem.try_remove = true;
-                    rem.xid = next_gc_xid++;
+                    rem.xid = next_gc_xid;
+                    ++next_gc_xid;
 
                     try
                     {
@@ -415,7 +416,8 @@ void KeeperDispatcher::containerGarbageCollectorThread(size_t batch_size, UInt64
                     rem.path = path;
                     rem.version = version;
                     rem.try_remove = true;
-                    rem.xid = next_gc_xid++;
+                    rem.xid = next_gc_xid;
+                    ++next_gc_xid;
 
                     try
                     {

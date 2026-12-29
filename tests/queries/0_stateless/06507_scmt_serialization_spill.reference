@@ -1,0 +1,9 @@
+-- the disk of the part is refused
+-- the temporary storage is over its limit: the merge fails, and the parts stay
+parts	2	100
+-- without the limit the merge spills to the temporary storage of the server
+spilled	1	0
+parts	1	100
+1
+json	1
+json.c	1

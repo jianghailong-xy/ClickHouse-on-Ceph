@@ -612,7 +612,9 @@ and deletes outdated parts itself (`grabOldParts`). The new pieces:
   working set follows the applied catalog state: every change of it loads the parts that became active from their
   manifests and moves the parts that are no longer active to `Outdated` (`syncWorkingSet`, `P1.8`).
 - Local cleanup of outdated parts (`grabOldParts`, `clearOldPartsFromFilesystem`) and of temporary directories is
-  disabled for the engine; garbage collection (section 5.6) replaces it. Outdated parts only leave memory.
+  disabled for the engine; garbage collection (section 5.6) replaces it. Outdated parts only leave memory. Therefore a write of a part never
+  puts temporary files next to it: serialized data that does not fit in memory (`serialization_spill_*`) goes to the temporary storage
+  of the server only, the write fails if that is full, and the setting `serialization_spill_to_part_disk_only` is refused.
 - `format_version.txt` moves into the table metadata (the `data format version` line of the catalog's table metadata).
 - `DETACH PART` / `ATTACH PART` become catalog operations: a detached part keeps its `parts/` record (state
   `detached`) and its blobset references, so it is not garbage-collected. `ATTACH` gives the part a new UUID and block
@@ -2062,6 +2064,34 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Merge of upstream `master` 5c034c374b94 (2026-12-29)
+
+- **The project branch contains upstream `5c034c374b94174266b0459164a505c97976daca`** (2026-12-29; before: `390c1bf55d2b`), merged
+  through the fork's `master` f93067bdf1e2. 15 files had conflicts; the message of the merge commit says how each was resolved.
+- **`P6.6` must measure plain upstream 5c034c374b94 as well.** Its comparison with the `P0.11` baseline now also contains
+  upstream's own changes since the baseline commit, and only a run of plain upstream tells them apart from ours.
+- **`DROP DATABASE` of a `Replicated` database** has the checks of both sides (protocol section 11.4): upstream now drops only the local
+  database if the replica is gone or belongs to another database; the cleanup after the last replica is repeated on that path too.
+- **Upstream's leader election for `MergeTree` on shared storage** (https://github.com/ClickHouse/ClickHouse/pull/144646) does not affect this engine.
+  It lets one server write a table whose metadata is on a shared disk. Here every node writes, and the catalog orders the
+  commits (section 5.5). The setting `leader_election` is refused, as before (section 1).
+- **Upstream's `EXCHANGE DATABASES`** keeps the owners of the catalogs, which are databases by UUID (section 5.12). A table looks its database
+  up by its own UUID now, because the names of the databases change before those of their tables (`06508_scmt_exchange_databases`).
+- **Upstream's spill of serialized data to the disk of the part** is not used (section 5.3; `06507_scmt_serialization_spill`).
+- **Upstream's check of `SimpleAggregateFunction` when a detached part is attached** is made here too (`06509_scmt_attach_simple_aggregate_function`).
+- **The allow-list has 1,564 entries, and before this change 1,472.** Of the 92 added entries, 80 are for tests that are
+  new in upstream, 5 for tests that upstream changed, and 7 for tests that failed only now, some of them only with some of the randomized settings.
+  17 of the 92 are scheduled: parallel replicas (`P4`, 15) and `MOVE PARTITION TO TABLE` (2). 67 belong to groups that section 1 names already,
+  or test the internals of the other engines. **The owner has not accepted these three groups yet** (8 entries):
+  - `serialization-spill-part-disk` (6): the spill uses only the temporary storage of the server, so a part whose serialized data does not
+    fit there cannot be written; `MergeTree` can use the disk of the part;
+  - `optimize-cancel-between-partitions` (1): `OPTIMIZE ... FINAL` that was cancelled goes on with the next partition;
+  - `cancelled-assignment-between-steps` (1): a merge whose assignment `REPLACE PARTITION` cancelled notices it between two steps, not
+    inside one. Its commit is refused in any case.
+- **Found, and older than this merge:** GC needs the Keeper feature `CHECK_STAT`, but a server starts without it, and then GC fails in every round.
+  The integration tests switch Keeper features at random and require only the other two, so tests that wait for GC sometimes fail.
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
 ### Async insert deduplication (`P1.10`, 2026-12-29)
 
