@@ -1,0 +1,82 @@
+rows	1	same
+    logical/1	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    logical/2	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    logical/3	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    logical/4	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets/1	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets/2	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets/3	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets/4	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets_key/1	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets_key/2	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets_key/3	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    buckets_key/4	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    plain/1	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    plain/2	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    plain/3	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+    plain/4	8c41cfb77d4f48aa4dad65c68b1aa83d	'10000000\t7422253794040586209\t1530334\n'
+clickbench	1	same
+clickbench	2	same
+clickbench	3	same
+clickbench	4	same
+clickbench	5	same
+clickbench	6	same
+clickbench	7	same
+clickbench	8	same
+clickbench	9	same
+clickbench	10	same
+clickbench	11	same
+clickbench	12	same
+clickbench	13	same
+clickbench	14	same
+clickbench	15	same
+clickbench	16	same
+clickbench	17	same
+clickbench	18	same without LIMIT (rows with equal sort keys)
+clickbench	19	same without LIMIT (rows with equal sort keys)
+clickbench	20	same
+clickbench	21	same
+clickbench	22	same without LIMIT (rows with equal sort keys)
+clickbench	23	same without LIMIT (rows with equal sort keys)
+clickbench	24	same
+clickbench	25	same without LIMIT (rows with equal sort keys)
+clickbench	26	same
+clickbench	27	same
+clickbench	28	same
+clickbench	29	same
+clickbench	30	same
+clickbench	31	same without LIMIT (rows with equal sort keys)
+clickbench	32	same without LIMIT (rows with equal sort keys)
+clickbench	33	same without LIMIT (rows with equal sort keys)
+clickbench	34	same
+clickbench	35	same
+clickbench	36	same
+clickbench	37	same
+clickbench	38	same
+clickbench	39	same without LIMIT (rows with equal sort keys)
+clickbench	40	same without LIMIT (rows with equal sort keys)
+clickbench	41	same without LIMIT (rows with equal sort keys)
+clickbench	42	same
+clickbench	43	same
+tpch	1	same
+tpch	2	same
+tpch	3	same
+tpch	4	same
+tpch	5	same
+tpch	6	same
+tpch	7	same
+tpch	8	same
+tpch	9	same
+tpch	10	same
+tpch	11	same
+tpch	12	same
+tpch	13	same
+tpch	14	same
+tpch	15	same
+tpch	16	same
+tpch	17	same
+tpch	18	same
+tpch	19	same
+tpch	20	same
+tpch	21	same
+tpch	22	same

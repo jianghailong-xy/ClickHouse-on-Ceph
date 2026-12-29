@@ -1668,6 +1668,16 @@ It has no part multiplication and no fixed bucket count, but loses sort-order lo
 Physical buckets are kept only if they win on the target workloads. The catalog design supports both (a table with
 `bucket_count = 1` is the logical variant).
 
+**Result of `P4.1` (2026-12-29, [report](bucket-benchmark/README.md)):** 16 physical buckets do not win. By the decision rule the
+default becomes `bucket_count = 1` with logical ranges; the owner's confirmation is open, and the engine default is still 16. Consequences to
+settle in `P4.2` and `P4.4`:
+
+- The bucket map of section 7.3 assigns whole buckets, so with `bucket_count = 1` it cannot split a table. Logical ranges need a map from ranges of the
+  hash to shards, with the same `epoch` rules.
+- The hash prefix makes a table slower that is not split (ClickBench on one node: 8.1 s against 5.6 s), so it must be the user's choice.
+- `parallel_replicas_custom_key` itself cannot be used: it does not merge partial aggregates between the ranges, and the engine is not
+  accepted by it. Only its range filter can be reused.
+
 ### 7.3 Bucket map
 
 `bucket_map` (per table, or shared by tables with the same `bucket_count` so that co-located joins work) contains
@@ -2067,14 +2077,14 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 ## 12. Decisions requested from reviewers
 
 All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1, D3, and D6 are provisional until their gates.
-Status and evidence of each: plan section 7, "Decision record".
+D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 7, "Decision record".
 
 - D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
   ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
   the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
 - D2 (**accepted**): a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
-- D3 (**accepted, provisional until `P4.1`**): buckets as an implicit partition-key component, default `bucket_count = 16`, decided after the benchmark
-  against logical key ranges (section 7).
+- D3 (**rejected by the rule of `P4.1`, owner's confirmation open**): buckets as an implicit partition-key component, default `bucket_count = 16`.
+  The benchmark against logical key ranges chose logical ranges with `bucket_count = 1` (section 7.2).
 - D4 (**accepted**): merge nodes as a `clickhouse-server` role (section 8.1).
 - D5 (**accepted**): blob sharing tracked by blobset references with rules R1–R3 (section 5.6), instead of forbidding sharing
   (which would make every mutation copy the whole part).
@@ -2104,6 +2114,12 @@ Status and evidence of each: plan section 7, "Decision record".
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** The operation lists of `M-INTENT`, `M-INSERT` and `M-ABANDON-OWN` are
   the same. For the model a repetition is a new insert after an abandoned one (`utils/scmt-model/README.md`), so it has no new configuration.
 - **Test:** `06513_scmt_async_insert_flush_meets_alter`, with the new failpoint `scmt_insert_pause_before_commit`.
+
+### Changes in `P4.1` (benchmark for D3, 2026-12-29)
+
+- **Logical ranges against 16 physical buckets** on ClickBench, TPC-H, loads, merges and inserts, on a `rados` disk ([report](bucket-benchmark/README.md)).
+  By the rule written before the measurement the buckets do not win. Section 7.2 has the result and what follows from it, section 12 the status of D3.
+- **No engine change.** The default of `bucket_count` stays 16 until the owner confirms the outcome.
 
 ### The engine on a `rados` disk (`P3.1`, 2026-12-30)
 
