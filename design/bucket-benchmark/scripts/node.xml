@@ -45,7 +45,7 @@
         <replica>r@N@</replica>
     </macros>
 
-    <!-- One shard with n replicas: `parallel_replicas_custom_key` makes them n virtual shards. -->
+    <!-- s1 to s4: the first n nodes as n shards. -->
     <remote_servers>
 @CLUSTERS@
     </remote_servers>

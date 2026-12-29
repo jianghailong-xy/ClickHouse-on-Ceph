@@ -2,10 +2,14 @@
 """`P4.1`: logical hash ranges against physical buckets (decision D3). See ../README.md for the method and the decision rule.
 
 Usage (as root on the benchmark machine, with the Ceph cluster of design/rados-vs-rgw/scripts/run_rados_bench.sh running):
-    bench.py start | stop | env | load | tpch_load | layout | verify | explain | clickbench | tpch | shards | merge | insert  [...]
+    bench.py start | resume | recover | stop | env | load | tpch_load | recompress | layout | explain | verify | clickbench | tpch | shards |
+             merge | insert | drop_ins  [...]
+`resume` starts the servers on the existing data. `recover` writes the results of the finished queries of an interrupted run from the query
+logs; PREFIX is the query ID prefix of that run. `recompress` rewrites the tables with the codec of CODEC.
 
 Environment: WORK [/work/p41], OUT [$WORK/results], REPO [$WORK/repo], CH [$WORK/bin/clickhouse], HITS (rows of hits to load; 0: all),
-COLD (cold runs) [3], HOT (hot rounds) [5], REPS (repetitions of load, merge and insert) [3, insert 5], INSERTS (INSERTs per repetition) [400].
+COLD (cold runs) [3], HOT (hot rounds) [5], REPS (repetitions of load, merge and insert) [3, insert 5], INSERTS (INSERTs per repetition) [400],
+CODEC (default: chosen by the size of a part), BUCKETS [16], LAYOUTS, MERGE_PARTS [10], QUERIES (numbers of the queries, for a smoke test).
 """
 import concurrent.futures as cf
 import hashlib
