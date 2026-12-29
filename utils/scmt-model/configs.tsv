@@ -128,6 +128,7 @@ restore_b	pass	Keeper restored from a backup taken after the last M-GC-GENERATIO
 restore_b_idle	pass	the same without a round in progress at the restore (as when every GC process ended its round on the session loss): the regression check of the next round misses the restore once commits overtake the snapshot, and its orphan scan latches GC
 restore_live_reader	pass	a reader keeps its session and its applied log while Keeper is restored: its next tailer pass compares the last entry, stops a query from the lost state, reloads the published snapshot and registers again
 restore_live_op	pass	an operation owner keeps running across the restore: before it selects sources it checks the log it applied, and every later reference or commit checks the source entry atomically
+restore_live_move	pass	the same for the owner of a move, whose final commit also consumes the source parts in the log that it checks
 restore_b_zombie	pass	the same with owners declared dead and zombie writers: blobsets with and without a tombstone have objects and no node, before and after the restore; no blobset that the lost history committed was writing at the restore point
 restore_b_open	pass	a blobset was writing at the restore point, after the last M-GC-GENERATION, and the lost history committed it: it is writing again in the restored Keeper, and GC declares its owner dead and abandons it; the commit record (8.11) keeps the objects of an acknowledged commit, whether it was acknowledged before or after the restore, and the orphan scan, which also lists the records, keeps them too
 restore_b_open_orphan	pass	the same with a second insert, which can commit before the backup, in the lost history, or after the restore, and the one round that was in progress at the restore
@@ -148,6 +149,19 @@ restore_quiet_zombie	pass	restore_quiet with owners declared dead and zombie wri
 restore_latched_zombie	pass	restore_latched with owners declared dead and zombie writers: the runbook rule also closes the open item (restore_b_open)
 readers2	pass	two readers registering, serving, and losing their sessions (K11 late registrations, vanished nodes) against M-HORIZON-ADVANCE and the collection of a dropped part: a GC listing missing a registration of one reader while the other is pinned (adversary 7)
 op_cross	pass	ATTACH PARTITION FROM another table with a zombie owner: the pin and the references in the source table, the commit in the target table on its own basis, GC of both tables
+move	pass	MOVE PARTITION TO TABLE with a zombie owner and GC of both tables: one multi with a group in each log
+move_blobset	pass	a move against DROP PART of its source, while GC abandons its new blobset b' as well: COMMIT-BLOBSET of the final commit
+move_merge	pass	a move against a merge of its sources, an insert, and a lost answer: the removal of the source records, and the choice of the parts again after a conflict
+move_drop	pass	a move against DROP PARTITION of the source: the range fence, because GC removes the records of dropped parts later
+move_target	pass	a move against DROP PARTITION and an ALTER with conversion of the target: FENCE-CHECK and LAYOUT-CHECK of the target
+move_update	pass	a move against a lightweight update of the source and the merge that applies it: the patch fence, the validation of I-PATCH
+move_mutation	pass	a move against a mutation of the source: a pending mutation does not follow the parts, a finished one does
+move_alter	pass	a move against an ALTER with conversion of the source: a part that was converted, or must be, is not moved
+move_detach	pass	a move against DROP PART, DETACH and ATTACH of its source part
+move_two	pass	two moves of one partition to two tables: the rows go to one of them
+move_back	pass	a move to another table and one back, at the same time, with a zombie owner
+move_attach	pass	ATTACH PARTITION FROM a partition that is moved away at the same time: both use the blobsets of the source
+move_reader	pass	a reader of the source while the partition is moved and then dropped in the target: the horizon of the source keeps the files
 op_copy	pass	a copy across Keeper clusters with a zombie owner: M-OP-START of the copy record and M-INTENT of the copy's blobset on the target, M-ATTACH-COPY, M-OP-DONE, M-OP-RELEASE, M-OP-FINISH of both records; GC abandoning the operation, the copy record, or the copy's blobset while the owner goes on
 op_copy_replace	pass	REPLACE PARTITION FROM across Keeper clusters: M-ATTACH-COPY with FENCE-BUMP and a DROP_RANGE group
 lifecycle	pass	the table lifecycle: two nodes executing the CREATE entry (M-TABLE-CREATE), an insert, a DROP TABLE entry executed by two nodes, one of them lagging behind the UNDROP TABLE entry that the other executed after it, M-TABLE-PURGE by GC racing the UNDROP and the insert
@@ -169,6 +183,13 @@ assign_drop	pass	whole-part TTL drops through assignments without a blobset (M-C
 assign_empty	pass	an assigned TTL merge that is left without rows: M-PART-DROP of its sources, which removes the assignment, then M-ABANDON-OWN of its blobset; DROP PARTITION, M-CANCEL, M-REASSIGN, a lost response
 assign_local	pass	the local executor: a worker that commits its assignment with SCHED-FENCE and the removal of the assignment, a session loss of the scheduler leader, a late candidate create, a lost response
 patch_no_applied_check	pass	patch_merge without the checks of the applied patch parts in M-MERGE (operation 4): they are defence in depth, because no other write removes a patch part that a queued merge applies
+mut_move_no_consume	InvMoveOnce	mutant of configuration move_merge: M-OP-COMMIT-MOVE does not remove the records of the source parts: a merge took them, and the rows are in both tables
+mut_move_no_fence_check	InvMoveRows	mutant of configuration move_drop: M-OP-COMMIT-MOVE without FENCE-CHECK of the source: rows that DROP PARTITION removed are back in the target
+mut_move_no_patch_fence	InvMoveRows	mutant of configuration move_update: M-OP-COMMIT-MOVE without PATCH-FENCE-BUMP of the source: an acknowledged lightweight update of a moved row is lost
+mut_move_any_version	InvMoveRows	mutant of configuration move_detach: a move removes the records of its source parts with any version. Two bugs: the bump of the patch fence alone also finds a part that was detached and attached again meanwhile
+mut_move_no_patch_validation	InvMoveRows	mutant of configuration move_update: a move takes parts with an update that is not applied to them yet
+mut_move_no_conversion_check	InvMoveRows	mutant of configuration move_alter: a move takes parts that a conversion of the source has still to change
+mut_move_no_layout_recheck	InvMoveRows	mutant of configuration move_alter: a move that chooses its parts again takes one converted by an ALTER after the comparison of the structures
 mut_op_copy_any_version	InvOps	mutant of configuration op_copy: M-ATTACH-COPY sets the copy record with any version: a zombie owner commits after GC abandoned the copy
 mut_gc_fence_by_owner	InvLeaderTerms	mutant of configuration gc_failover: GC's check of its candidate finds any candidate of its process: a zombie leader's late candidate create (K11) restores its leadership, and it starts a round after the newer leader's
 mut_gc_fence_no_candidate	InvLeaderTerms	mutant of configuration gc_failover: GC's writes without the check of the leader's candidate: a zombie leader starts a round after the newer leader's
@@ -193,6 +214,7 @@ mut_trunc_keeps_pass	InvT1Log	mutant of configuration restore_b_trunc: M-TRUNCAT
 mut_log_delete_no_pass_check	InvT1Log	mutant of configuration restore_b_trunc: M-LOG-DELETE without the check of the pass: the same
 mut_pass_no_log_check	InvR1R2	mutant of configuration restore_b_lost_removal: GC does not read the last applied log entry after M-GC-PASS: it deletes a part that a request had removed in the lost history only
 mut_live_reader_no_log_check	InvNoLostState	mutant of configuration restore_live_reader: a running reader does not compare its last applied entry after the restore and returns rows of the lost log
+mut_live_move_no_log_check	InvNoLostState	mutant of configuration restore_live_move: the owner of a move does not check the source entry in its writes
 mut_live_op_no_log_check	InvNoLostState	mutant of configuration restore_live_op: an operation owner does not compare the log it applied and selects its sources from the lost history
 mut_sched_fence_by_owner	InvLeaderTerms	mutant of configuration sched_drop: SCHED-FENCE finds any candidate of the process: a DROP PART that a zombie scheduler leader planned in its old term applies late, after the process's candidate of a new session (or a late candidate create of its closed session, K11) restored its fence
 mut_sched_fence_none	InvLeaderTerms	mutant of configuration sched_drop: the scheduler's multis and the interim path without SCHED-FENCE
@@ -265,6 +287,13 @@ w_two_readers	WitTwoReaders	reachability in configuration readers2: both readers
 w_readers2_hz_race	WitHzRace	reachability in configuration readers2: M-HORIZON-ADVANCE fails on a registration in between
 w_readers2_stale	WitStaleNode	reachability in configuration readers2: a late registration creates a node of a closed session
 w_cross_committed	WitCrossCommitted	reachability in configuration op_cross: the operation commits into the other table
+w_partition_moved	WitPartitionMoved	reachability in configuration move: a move commits and releases its operation
+w_move_zombie	WitOpZombie	reachability in configuration move: GC abandons a move while its owner goes on
+w_move_merged	WitMovedMerged	reachability in configuration move_merge: a move commits after a merge took its first choice of parts
+w_move_dropped	WitMoveDropped	reachability in configuration move_drop: a move fails on the range fence of the source, and nothing is left to move
+w_move_after_update	WitMovedAfterUpdate	reachability in configuration move_update: a move fails on the patch fence and commits the part to which a merge applied the update
+w_partition_move_refused	WitPartitionMoveRefused	reachability in configuration move_alter: a move is refused when it chooses its parts again
+w_move_mutation_lost	WitMoveMutationLost	reachability in configuration move_mutation: a move commits after a mutation of the source
 w_cross_zombie	WitOpZombie	reachability in configuration op_cross: GC abandons the operation while its owner goes on
 w_copy_done	WitCopyDone	reachability in configuration op_copy: the copy commits and the source operation ends
 w_purged	WitPurged	reachability in configuration lifecycle: a table is purged completely

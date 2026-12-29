@@ -127,6 +127,13 @@ with_conflict "a range drop of the target: the commit is sent again on a new bas
 with_conflict "a new layout of the target" "ALTER TABLE dst ADD COLUMN c UInt8"
 q "ALTER TABLE dst DROP COLUMN c"
 
+echo "-- a type change of both tables that is not applied to the parts of the source yet"
+refill
+q "SYSTEM STOP MERGES src; ALTER TABLE src MODIFY COLUMN v UInt32 SETTINGS alter_sync = 0; ALTER TABLE dst MODIFY COLUMN v UInt32"
+q "ALTER TABLE src MOVE PARTITION 0 TO TABLE dst" 2>&1 | grep -o -m1 "SUPPORT_IS_DISABLED"
+contents
+q "SYSTEM START MERGES src; TRUNCATE TABLE src; ALTER TABLE dst2 MODIFY COLUMN v UInt32"
+
 echo "-- tables on different Keeper clusters"
 refill
 q "SYSTEM ENABLE FAILPOINT scmt_attach_from_another_cluster"

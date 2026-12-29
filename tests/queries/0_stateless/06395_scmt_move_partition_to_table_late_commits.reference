@@ -46,6 +46,9 @@ src 0 0, dst 20 190
 -- a new layout of the target
 ABORTED
 src 20 190, dst 0 0
+-- a type change of both tables that is not applied to the parts of the source yet
+SUPPORT_IS_DISABLED
+src 20 190, dst 0 0
 -- tables on different Keeper clusters
 SUPPORT_IS_DISABLED
 src 20 190, dst 0 0
