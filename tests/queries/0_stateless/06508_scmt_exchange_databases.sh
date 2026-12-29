@@ -22,7 +22,7 @@ rm -rf "$disk_path"
 
 function cleanup()
 {
-    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_activation_pause_before_attachment" 2>/dev/null ||:
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT scmt_activation_fail_before_attachment" 2>/dev/null ||:
     $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT exchange_databases_pause_before_renaming_tables" 2>/dev/null ||:
 }
 trap cleanup EXIT
@@ -58,14 +58,14 @@ catalog_state "b" "$b_uuid"
 
 echo "-- a table is activated in the background in the middle of the exchange"
 run "DETACH DATABASE ${a}"
-run "SYSTEM ENABLE FAILPOINT scmt_activation_pause_before_attachment"
-run "ATTACH DATABASE ${a}"
-run "SYSTEM WAIT FAILPOINT scmt_activation_pause_before_attachment PAUSE"
+# The activation fails and is repeated in the background until the failpoint is disabled.
+run "SYSTEM ENABLE FAILPOINT scmt_activation_fail_before_attachment"
+$CLICKHOUSE_CLIENT $settings --send_logs_level=fatal -q "ATTACH DATABASE ${a}"
 run "SYSTEM ENABLE FAILPOINT exchange_databases_pause_before_renaming_tables"
 run "EXCHANGE DATABASES ${a} AND ${b}" &
 exchange_job=$!
 run "SYSTEM WAIT FAILPOINT exchange_databases_pause_before_renaming_tables PAUSE"
-run "SYSTEM NOTIFY FAILPOINT scmt_activation_pause_before_attachment"
+run "SYSTEM DISABLE FAILPOINT scmt_activation_fail_before_attachment"
 # The activated table registers its reader after its owner.
 for _ in $(seq 1 600)
 do

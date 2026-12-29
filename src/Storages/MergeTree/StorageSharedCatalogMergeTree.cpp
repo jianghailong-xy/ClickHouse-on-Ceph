@@ -84,7 +84,7 @@
 
 namespace DB::FailPoints
 {
-    extern const char scmt_activation_pause_before_attachment[];
+    extern const char scmt_activation_fail_before_attachment[];
     extern const char scmt_merge_executor_idle[];
 }
 
@@ -108,6 +108,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_ASSIGN_OPTIMIZE;
     extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
@@ -615,7 +616,10 @@ void StorageSharedCatalogMergeTree::activateUnlocked()
     }
     if (!bucket_map)
         loadBucketMap(nullptr);
-    FailPointInjection::pauseFailPoint(FailPoints::scmt_activation_pause_before_attachment);
+    fiu_do_on(FailPoints::scmt_activation_fail_before_attachment,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting a failure of the activation of a table");
+    });
     ensureAttachmentInCatalog(catalog_node);
 
     try

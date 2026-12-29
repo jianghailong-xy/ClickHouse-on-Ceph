@@ -913,7 +913,7 @@ namespace DB
     PAUSEABLE_ONCE(intersect_or_except_transform_pause) \
     PAUSEABLE_ONCE(intersect_or_except_transform_counts_pause) \
     PAUSEABLE_ONCE(scmt_node_start_before_snapshot_read) \
-    PAUSEABLE_ONCE(scmt_activation_pause_before_attachment) \
+    REGULAR(scmt_activation_fail_before_attachment) \
     PAUSEABLE_ONCE(scmt_gc_after_listing_readers) \
     PAUSEABLE_ONCE(scmt_gc_before_truncate) \
     PAUSEABLE(scmt_catalog_tailer_pause_background_apply) \
