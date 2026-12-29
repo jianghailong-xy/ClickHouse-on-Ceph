@@ -1,0 +1,33 @@
+round trip
+1
+files: 1
+projections: 1
+count: 100
+columns: columns
+exists: 1
+exclusive creation
+winners: 1
+winner in 1..8: 1
+read by names
+named: 2
+count: 100
+file list
+files: 1
+projections: 1
+small: 0
+more than 1000 keys
+1
+files: 1500
+count: 100
+first: f	f1	k1		1
+small file above the inline limit
+1
+large: same
+large size: s	checksums.txt	65537
+missing manifest
+exists: 0
+missing: exit code 107
+removal
+removed: 1
+exists: 0
+again: 0

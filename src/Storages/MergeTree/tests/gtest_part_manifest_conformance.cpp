@@ -5,7 +5,14 @@
 #include <gtest/gtest.h>
 
 #include <Common/Exception.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
+#include <Disks/tests/fake_rados.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogMetaStoreRados.h>
+#include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
+#include <Storages/MergeTree/SharedCatalog/PartManifestStoreRados.h>
+#include <Core/UUID.h>
+#include <IO/WriteHelpers.h>
 
 #include <fcntl.h>
 #include <atomic>
@@ -14,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <sstream>
 
@@ -26,6 +34,7 @@ namespace DB::ErrorCodes
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int FILE_DOESNT_EXIST;
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int ABORTED;
 }
 
 namespace
@@ -150,6 +159,34 @@ PartManifestStorePtr makePlainFiles()
     auto root = std::filesystem::temp_directory_path() / ("part_manifest_conformance_" + std::to_string(::getpid()))
         / std::to_string(counter++);
     return std::make_shared<PartManifestStorePlain>(std::make_shared<FileObjectStore>(root));
+}
+
+struct RadosMetaStore
+{
+    String nspace = "omap/" + DB::toString(UUIDHelpers::generateV4());
+    std::shared_ptr<RadosCluster> cluster = std::make_shared<RadosCluster>(RadosSettings{}, FakeRados::api());
+    std::shared_ptr<ICatalogMetaStore> store;
+
+    RadosMetaStore()
+    {
+        RadosCatalogMetaStoreSettings settings;
+        settings.pool = "meta";
+        settings.nspace = nspace;
+        store = createRadosCatalogMetaStore(cluster, std::move(settings));
+    }
+
+    /// `FakeRados::read_requests` counts every `withObject` call: `stat` / `stat2`, payload reads, and omap gets.
+    FakeRados & fake() const { return FakeRados::of(cluster->getIoCtx("meta", nspace)); }
+};
+
+std::shared_ptr<ICatalogMetaStore> makeRadosMetaStore()
+{
+    return RadosMetaStore().store;
+}
+
+PartManifestStorePtr makeRadosOmap()
+{
+    return std::make_shared<PartManifestStoreRados>(makeRadosMetaStore());
 }
 
 const String KEY = "manifests/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222";
@@ -284,7 +321,10 @@ String storeCaseName(const testing::TestParamInfo<StoreCase> & param)
 INSTANTIATE_TEST_SUITE_P(
     PartManifestStores,
     ManifestConformance,
-    testing::Values(StoreCase{"PlainMemory", makePlainMemory}, StoreCase{"PlainFiles", makePlainFiles}),
+    testing::Values(
+        StoreCase{"PlainMemory", makePlainMemory},
+        StoreCase{"PlainFiles", makePlainFiles},
+        StoreCase{"RadosOmap", makeRadosOmap}),
     storeCaseName);
 
 /// The document format of the plain layout: damage is detected, never read as a valid manifest.
@@ -355,4 +395,199 @@ TEST(PartManifestDocument, GarbageIsRejected)
 {
     auto store = storeWith(String(500, 'x'));
     EXPECT_EQ(errorCodeOf([&] { store->read(KEY); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+/// The omap layout: a missing or invalid `h` is incomplete, never a valid empty or partial manifest (design 5.3).
+
+namespace
+{
+
+struct RadosOmapEnv
+{
+    RadosMetaStore counted;
+    std::shared_ptr<ICatalogMetaStore> meta = counted.store;
+    std::shared_ptr<PartManifestStoreRados> store = std::make_shared<PartManifestStoreRados>(meta);
+
+    FakeRados & fake() const { return counted.fake(); }
+};
+
+}
+
+TEST(PartManifestOmap, MissingHeaderIsRejected)
+{
+    RadosOmapEnv env;
+    ASSERT_TRUE(env.meta->mapCreate(KEY, {{"s/count.txt", String("I") + "100"}}, ""));
+    EXPECT_EQ(errorCodeOf([&] { env.store->read(KEY); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorCodeOf([&] { env.store->readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorCodeOf([&] { env.store->readFileList(KEY); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST(PartManifestOmap, HeaderWithoutMatchingChecksumIsRejected)
+{
+    RadosOmapEnv env;
+    ASSERT_TRUE(env.store->create(KEY, sampleManifest()));
+    auto header = env.meta->mapRead(KEY, VectorWithMemoryTracking<String>{"h"});
+    ASSERT_EQ(header.count("h"), 1u);
+    String bad = header["h"];
+    bad.back() = static_cast<char>(bad.back() ^ 0x5a);
+    env.meta->mapAppend(KEY, {{"h", bad}});
+    EXPECT_EQ(errorCodeOf([&] { env.store->read(KEY); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST(PartManifestOmap, UnknownHeaderVersionIsReported)
+{
+    RadosOmapEnv env;
+    ASSERT_TRUE(env.store->create(KEY, sampleManifest()));
+    auto header = env.meta->mapRead(KEY, VectorWithMemoryTracking<String>{"h"});
+    String bad = header["h"];
+    bad[0] = 2;
+    env.meta->mapAppend(KEY, {{"h", bad}});
+    EXPECT_EQ(errorCodeOf([&] { env.store->read(KEY); }), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+}
+
+TEST(PartManifestOmap, LargeSmallFileLivesInThePayload)
+{
+    RadosOmapEnv env;
+    PartManifest manifest;
+    manifest.small_files["checksums.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'z');
+    ASSERT_TRUE(env.store->create(KEY, manifest));
+    auto entries = env.meta->mapRead(KEY, VectorWithMemoryTracking<String>{"s/checksums.txt"});
+    ASSERT_EQ(entries.count("s/checksums.txt"), 1u);
+    EXPECT_EQ(entries["s/checksums.txt"].front(), 'P');
+    EXPECT_EQ(env.meta->size(KEY), manifest.small_files["checksums.txt"].size());
+    EXPECT_EQ(env.store->readSmallFiles(KEY, {"checksums.txt"})["checksums.txt"], manifest.small_files["checksums.txt"]);
+}
+
+TEST(PartManifestOmap, TruncatedPayloadIsRejected)
+{
+    RadosOmapEnv env;
+    PartManifest manifest;
+    manifest.small_files["checksums.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 8, 'z');
+    ASSERT_TRUE(env.store->create(KEY, manifest));
+    /// Recreate a short payload under a new key: exclusive create of the original cannot rewrite it.
+    const String short_key = KEY + "-short";
+    auto entries = env.meta->mapRead(KEY, std::nullopt);
+    ASSERT_TRUE(env.meta->mapCreate(short_key, entries, "short"));
+    EXPECT_EQ(errorCodeOf([&] { env.store->read(short_key); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorCodeOf([&] { env.store->readSmallFiles(short_key, {"checksums.txt"}); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+namespace
+{
+
+/// Forwards every call, and throws from `mapAppend` so that a multi-operation `create` stops after `mapCreate`.
+class FailOnMapAppend final : public ICatalogMetaStore
+{
+public:
+    explicit FailOnMapAppend(std::shared_ptr<ICatalogMetaStore> inner_) : inner(std::move(inner_)) {}
+
+    bool putIfAbsent(const String & key, const String & bytes) override { return inner->putIfAbsent(key, bytes); }
+    std::optional<String> get(const String & key) override { return inner->get(key); }
+    String getRange(const String & key, UInt64 offset, UInt64 length) override { return inner->getRange(key, offset, length); }
+    std::optional<UInt64> size(const String & key) override { return inner->size(key); }
+    bool remove(const String & key) override { return inner->remove(key); }
+    bool hasNativeMaps() const override { return inner->hasNativeMaps(); }
+    bool mapCreate(const String & key, const CatalogMap & entries, const String & payload) override
+    {
+        return inner->mapCreate(key, entries, payload);
+    }
+    void mapAppend(const String &, const CatalogMap &) override
+    {
+        throw Exception(ErrorCodes::ABORTED, "Injected failure between omap writes of a part manifest");
+    }
+    CatalogMap mapRead(const String & key, const std::optional<VectorWithMemoryTracking<String>> & keys) override
+    {
+        return inner->mapRead(key, keys);
+    }
+    size_t mapRemove(const String & key) override { return inner->mapRemove(key); }
+    VectorWithMemoryTracking<String> listKeys(const String & directory) override { return inner->listKeys(directory); }
+    ListedPage listPage(const String & directory, const String & cursor, size_t limit, bool with_time) override
+    {
+        return inner->listPage(directory, cursor, limit, with_time);
+    }
+    void removeKeys(const VectorWithMemoryTracking<String> & keys) override { inner->removeKeys(keys); }
+    size_t removeDirectory(const String & directory) override { return inner->removeDirectory(directory); }
+    String identity() const override { return inner->identity(); }
+    void raiseMonotonic(const String & key, UInt64 value) override { inner->raiseMonotonic(key, value); }
+    std::optional<UInt64> readMonotonic(const String & key) override { return inner->readMonotonic(key); }
+
+private:
+    std::shared_ptr<ICatalogMetaStore> inner;
+};
+
+PartManifest wideManifest(size_t files)
+{
+    PartManifest manifest;
+    for (size_t i = 0; i < files; ++i)
+        manifest.files["f" + std::to_string(i)] = {"k" + std::to_string(i), "", i};
+    return manifest;
+}
+
+}
+
+TEST(PartManifestOmap, HeaderIsWrittenLast)
+{
+    RadosOmapEnv env;
+    auto failing = std::make_shared<FailOnMapAppend>(env.meta);
+    auto store = std::make_shared<PartManifestStoreRados>(failing);
+    const auto manifest = wideManifest(1500);
+    EXPECT_EQ(errorCodeOf([&] { store->create(KEY, manifest); }), ErrorCodes::ABORTED);
+    EXPECT_TRUE(env.meta->mapRead(KEY, VectorWithMemoryTracking<String>{"h"}).empty());
+    EXPECT_TRUE(store->exists(KEY));
+    EXPECT_FALSE(store->create(KEY, manifest));
+    EXPECT_EQ(errorCodeOf([&] { store->read(KEY); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorCodeOf([&] { store->readSmallFiles(KEY, {"count.txt"}); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorCodeOf([&] { store->readFileList(KEY); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST(PartManifestOmap, ReadRequestCounts)
+{
+    RadosOmapEnv env;
+    ASSERT_TRUE(env.store->create(KEY, sampleManifest()));
+
+    env.fake().read_requests = 0;
+    auto small = env.store->readSmallFiles(KEY, {"count.txt", "columns.txt"});
+    const size_t small_inline = env.fake().read_requests;
+    EXPECT_EQ(small["count.txt"], "100");
+
+    env.fake().read_requests = 0;
+    EXPECT_TRUE(env.store->read(KEY) == sampleManifest());
+    const size_t full_inline = env.fake().read_requests;
+
+    env.fake().read_requests = 0;
+    EXPECT_EQ(env.store->readFileList(KEY).files.size(), 5u);
+    const size_t file_list = env.fake().read_requests;
+
+    PartManifest two_payload;
+    two_payload.small_files["a.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'a');
+    two_payload.small_files["b.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'b');
+    const String two_key = KEY + "-two";
+    ASSERT_TRUE(env.store->create(two_key, two_payload));
+    env.fake().read_requests = 0;
+    EXPECT_TRUE(env.store->read(two_key) == two_payload);
+    const size_t full_two_payload = env.fake().read_requests;
+
+    PartManifest four_payload;
+    four_payload.small_files["a.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'a');
+    four_payload.small_files["b.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'b');
+    four_payload.small_files["c.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'c');
+    four_payload.small_files["d.txt"] = String(PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES + 1, 'd');
+    const String four_key = KEY + "-four";
+    ASSERT_TRUE(env.store->create(four_key, four_payload));
+    env.fake().read_requests = 0;
+    EXPECT_TRUE(env.store->read(four_key) == four_payload);
+    const size_t full_four_payload = env.fake().read_requests;
+
+    std::cout << "READ_REQUESTS"
+              << " readSmallFiles_inline=" << small_inline
+              << " read_inline=" << full_inline
+              << " readFileList=" << file_list
+              << " read_two_payload=" << full_two_payload
+              << " read_four_payload=" << full_four_payload
+              << std::endl;
+
+    /// After the read-path change: one `mapRead` of `h` and the names; `read` does not grow with payload files.
+    EXPECT_EQ(small_inline, 1u);
+    EXPECT_EQ(file_list, 1u);
+    EXPECT_EQ(full_two_payload, full_four_payload);
 }

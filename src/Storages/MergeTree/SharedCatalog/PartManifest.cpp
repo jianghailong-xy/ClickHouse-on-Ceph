@@ -93,6 +93,8 @@ void checkVersion(UInt32 version)
         throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown part manifest format version {}, expected {}", version, VERSION);
 }
 
+}
+
 String encodeBlobRef(const ManifestBlobRef & ref)
 {
     String out;
@@ -100,8 +102,6 @@ String encodeBlobRef(const ManifestBlobRef & ref)
     putString(out, ref.blob_namespace);
     putU64(out, ref.size);
     return out;
-}
-
 }
 
 UInt64 checksum(std::string_view data)

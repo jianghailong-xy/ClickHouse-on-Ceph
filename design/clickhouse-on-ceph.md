@@ -569,6 +569,15 @@ attribute every manifest to a blobset by its key.
     small;
   - omap key `h` → format version, number of keys, checksum of all other keys. It is written **last**.
 
+  The omap values are a persistent encoding. Integers are little-endian.
+  - `s/<file>` is tag `I` followed by the contents, when the file is at most the inline limit; or tag `P`, then the
+    offset and the length of the file in the object payload, each a `UInt64`.
+  - `h` is the format version as `UInt32` (1), the number of other keys as `UInt32`, and a `UInt64` checksum. The
+    checksum is 64-bit FNV-1a of every other key and value, each length-prefixed with a `UInt64`, and of the payload,
+    also length-prefixed. `read` verifies it. `readSmallFiles` and `readFileList` do not.
+  - The inline limit is a constructor argument of `PartManifestStoreRados` (default 64 KiB) until `P3.1` wires
+    `manifest_inline_value_max_bytes`.
+
   A manifest with a few hundred keys is written with one `rados_write_op` (`rados_write_op_create` exclusive,
   `rados_write_op_write_full` for the payload, `rados_write_op_omap_set2`). Larger manifests are written with
   several operations, `h` in the last one; a manifest without a valid `h` is incomplete, and it cannot be
@@ -2054,6 +2063,13 @@ Status and evidence of each: plan section 7, "Decision record".
 - **No protocol change.** No Keeper request was added or changed, and no commit check, fence, `refs` rule (R1), or GC horizon rule.
 - **Verification** by the existing tests, with a check of each new metric added: `06304_06256_scmt_merge_failure_handling` (queue),
   `06363_scmt_snapshot_lagging_node` (lag), `06368_scmt_gc_keeper_regression` (latch).
+
+### Omap manifest encoding (`P1R.13`, 2026-12-29)
+
+- **Section 5.3 records the persistent omap encoding.** Small-file values use tags `I` and `P`; a `P` value holds the
+  offset and length of the file in the object payload. Header `h` holds the format version, the number of other keys,
+  and a checksum of those keys and of the payload. `read` verifies the checksum; `readSmallFiles` and `readFileList`
+  do not. The inline limit is a constructor argument until `P3.1`.
 
 ### A purge that continues after `UNDROP` in a restored Keeper (follow-up of `P1.16`, 2026-12-29)
 

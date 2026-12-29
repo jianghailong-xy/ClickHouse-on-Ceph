@@ -1,0 +1,114 @@
+# shellcheck disable=SC2154
+
+# The conformance suite of part manifests (design/clickhouse-on-ceph.md section 5.3, plan item P1R.13): the same checks,
+# with the same expected output, on the plain layout (`local_blob_storage`) and on the omap layout (`rados`). Each test
+# puts the settings of its storage in MANIFEST_STORAGE and calls `run_part_manifest_conformance`.
+
+MANIFEST_WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_part_manifest"
+MANIFEST_KEY="manifests/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222"
+
+function manifest()
+{
+    $CLICKHOUSE_BINARY disks -C "$MANIFEST_WORK/config.xml" --disk manifest --query "catalog-part-manifest $*"
+}
+
+function manifest_config()
+{
+    rm -rf "$MANIFEST_WORK"
+    mkdir -p "$MANIFEST_WORK/root"
+    cat > "$MANIFEST_WORK/config.xml" <<XML
+<clickhouse>
+    <path>$MANIFEST_WORK/root/</path>
+    <logger>
+        <console>0</console>
+        <log>$MANIFEST_WORK/disks.log</log>
+        <level>information</level>
+    </logger>
+    <storage_configuration>
+        <disks>
+            <manifest>
+                <type>object_storage</type>
+                <metadata_type>local</metadata_type>
+                <metadata_path>$MANIFEST_WORK/metadata/</metadata_path>
+$MANIFEST_STORAGE
+            </manifest>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+XML
+}
+
+function write_sample_manifest()
+{
+    printf 'f\tcol0.bin\tb1/rand0\t\t1000\n'
+    printf 'p\tproj1\tdata.bin\tb1/proj\t\t7\n'
+    printf 's\tcolumns.txt\t8\ncolumns\n'
+    printf 's\tcount.txt\t3\n100'
+}
+
+function run_part_manifest_conformance()
+{
+    manifest_config
+    local i
+
+    echo "round trip"
+    write_sample_manifest | manifest create "$MANIFEST_KEY"
+    echo "files: $(manifest read "$MANIFEST_KEY" | grep -c $'^f\t')"
+    echo "projections: $(manifest read "$MANIFEST_KEY" | grep -c $'^p\t')"
+    echo "count: $(manifest read-small-files "$MANIFEST_KEY" --name count.txt | tail -c 3)"
+    echo "columns: $(manifest read-small-files "$MANIFEST_KEY" --name columns.txt | tail -c 8 | tr -d '\n')"
+    echo "exists: $(manifest exists "$MANIFEST_KEY")"
+
+    echo "exclusive creation"
+    for i in {1..8}; do
+        printf 's\tcount.txt\t1\n%s' "$i" | manifest create manifests/race > "$MANIFEST_WORK/race_$i" &
+    done
+    wait
+    echo "winners: $(cat "$MANIFEST_WORK"/race_* | grep -c 1)"
+    winner=$(manifest read-small-files manifests/race --name count.txt | tail -c 1)
+    case "$winner" in
+        [1-8]) echo "winner in 1..8: 1" ;;
+        *) echo "winner in 1..8: 0" ;;
+    esac
+
+    echo "read by names"
+    echo "named: $(manifest read-small-files "$MANIFEST_KEY" --name count.txt --name missing.txt --name columns.txt | grep -c $'^s\t')"
+    echo "count: $(manifest read-small-files "$MANIFEST_KEY" --name count.txt | tail -c 3)"
+
+    echo "file list"
+    echo "files: $(manifest read-file-list "$MANIFEST_KEY" | grep -c $'^f\t')"
+    echo "projections: $(manifest read-file-list "$MANIFEST_KEY" | grep -c $'^p\t')"
+    echo "small: $(manifest read-file-list "$MANIFEST_KEY" | grep -c $'^s\t')"
+
+    echo "more than 1000 keys"
+    {
+        for i in $(seq 1 1500); do
+            printf 'f\tf%s\tk%s\t\t%s\n' "$i" "$i" "$i"
+        done
+        printf 's\tcount.txt\t3\n100'
+    } > "$MANIFEST_WORK/wide"
+    manifest create manifests/wide < "$MANIFEST_WORK/wide"
+    echo "files: $(manifest read-file-list manifests/wide | grep -c $'^f\t')"
+    echo "count: $(manifest read-small-files manifests/wide --name count.txt | tail -c 3)"
+    echo "first: $(manifest read-file-list manifests/wide | grep $'^f\tf1\t')"
+
+    echo "small file above the inline limit"
+    head -c 65537 /dev/zero | tr '\0' 'z' > "$MANIFEST_WORK/large"
+    {
+        printf 's\tchecksums.txt\t65537\n'
+        cat "$MANIFEST_WORK/large"
+    } > "$MANIFEST_WORK/large_manifest"
+    manifest create manifests/large < "$MANIFEST_WORK/large_manifest"
+    manifest read-small-files manifests/large --name checksums.txt > "$MANIFEST_WORK/large_out"
+    tail -c 65537 "$MANIFEST_WORK/large_out" | cmp -s - "$MANIFEST_WORK/large" && echo "large: same"
+    echo "large size: $(head -n 1 "$MANIFEST_WORK/large_out")"
+
+    echo "missing manifest"
+    echo "exists: $(manifest exists manifests/missing)"
+    manifest read manifests/missing > /dev/null 2>&1 || echo "missing: exit code $?"
+
+    echo "removal"
+    echo "removed: $(manifest remove "$MANIFEST_KEY")"
+    echo "exists: $(manifest exists "$MANIFEST_KEY")"
+    echo "again: $(manifest remove "$MANIFEST_KEY")"
+}

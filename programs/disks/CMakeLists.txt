@@ -10,6 +10,7 @@ set (CLICKHOUSE_DISKS_SOURCES
     CommandListObjects.cpp
     CommandListUnreferencedObjects.cpp
     CommandCatalogMetaStore.cpp
+    CommandPartManifest.cpp
     CommandMkDir.cpp
     CommandMove.cpp
     CommandRead.cpp

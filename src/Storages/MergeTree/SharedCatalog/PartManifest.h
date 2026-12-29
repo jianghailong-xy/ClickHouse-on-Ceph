@@ -89,6 +89,9 @@ namespace PartManifestFormat
     /// Parses the index. `index` is the byte range `[footer.index_offset, document_size - FOOTER_SIZE)`.
     VectorWithMemoryTracking<ManifestIndexEntry> parseIndex(std::string_view index, const Footer & footer, UInt64 document_size);
 
+    /// Encodes a blob reference the way both layouts store it: key, namespace, size.
+    String encodeBlobRef(const ManifestBlobRef & ref);
+
     /// Decodes the value of a small file (the raw bytes) or of a blob reference.
     ManifestBlobRef parseBlobRef(std::string_view value);
 
