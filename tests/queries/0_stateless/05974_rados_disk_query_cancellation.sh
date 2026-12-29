@@ -80,9 +80,12 @@ function resume_cluster_and_wait()
 # watchdog in its own session also resumes the cluster once the script is gone: other `rados` tests run after this one.
 setsid bash -c "while kill -0 $$ 2> /dev/null; do sleep 1; done; CEPH_CONF_DIR='$CEPH_CONF_DIR'; DATA_POOL='$DATA_POOL';
     $(declare -f ceph_cli resume_cluster); resume_cluster" > /dev/null 2>&1 < /dev/null &
+watchdog=$!
 function cleanup()
 {
     resume_cluster
+    # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
+    kill -- -"$watchdog"
     $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel" > /dev/null 2>&1
 }
 trap cleanup EXIT

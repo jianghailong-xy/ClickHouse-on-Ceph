@@ -71,7 +71,14 @@ function resume_cluster_and_wait()
 
 setsid bash -c "while kill -0 $$ 2> /dev/null; do sleep 1; done; CEPH_CONF_DIR='$CEPH_CONF_DIR'; DATA_POOL='$DATA_POOL';
     $(declare -f ceph_cli resume_cluster); resume_cluster" > /dev/null 2>&1 < /dev/null &
-trap resume_cluster EXIT
+watchdog=$!
+function cleanup()
+{
+    resume_cluster
+    # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
+    kill -- -"$watchdog"
+}
+trap cleanup EXIT
 
 function wait_metric()
 {
