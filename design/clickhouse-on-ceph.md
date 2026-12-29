@@ -1230,6 +1230,7 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
     dropped or renamed, the flush fails like every insert that names it after the `ALTER`.
   - The repetition has the deduplication hashes of the first attempt. A changed type changes the hash of the same rows, and then a
     duplicate of an insert from before the `ALTER` would not be found.
+    For the same reason, rows that a client sends again only after such an `ALTER` are not found, as with any insert from before it.
   - There are at most 5 attempts (`MAX_FLUSH_ATTEMPTS`). If each of them meets an `ALTER`, all clients get the retryable exception.
   - A flush is repeated only if the failure is definitive and none of its rows is in a table. So it is not repeated after an unknown outcome
     that cannot be resolved, if another commit of the same block (more than `max_parts_per_commit` parts) succeeded, or if the refused table is the target
