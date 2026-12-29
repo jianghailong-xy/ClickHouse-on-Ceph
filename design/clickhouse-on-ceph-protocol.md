@@ -656,7 +656,7 @@ On failure:
   is `writing` (section 3.5): the deduplication node is the one check that does not only grow, and a lost copy of the
   first `multi` could apply later and bring the dropped rows back.
 - 3, `ZBADVERSION`: a layout-changing `ALTER` committed after the basis. Definitive; retryable exception to the
-  client (asynchronous inserts rewrite from their buffer, design §5.5).
+  client, and to all clients of a flush of asynchronous inserts (design §5.5).
 - 4: `ZNODEEXISTS` on `T/parts/<u_i>` (UUID collision) or `ZNONODE` on a reference (`b` is committed by operation 1
   of the same `multi`, so `refs` exists): violation.
 - 5, `ZNONODE`: `T/log` is gone, the table was purged. Definitive.

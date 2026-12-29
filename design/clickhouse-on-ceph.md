@@ -763,8 +763,8 @@ block by block, so its parts become visible to merges and to `parts_to_throw_ins
    duplicated parts are dropped from the commit, and if nothing remains the owner abandons the attempt's blobset);
 2. `check layout_version` (versioned `check` of the `layout_version` node) equals the layout version from the
    applied state when the block was written (fails →
-   retryable exception to the client: the source block cannot be re-read; async inserts still hold their buffer and
-   rewrite it);
+   retryable exception to the client: the source block cannot be re-read; a flush of asynchronous inserts still has its
+   buffer, but it is not repeated yet: all its clients get the exception);
 3. `create parts/<part_uuid>` for every part;
 4. for the attempt's blobset: versioned `set` of its state to `committed` and `create refs/<part_uuid>`;
 5. `create` the header and part nodes of the `ADD_PARTS` group.
@@ -2070,6 +2070,12 @@ Status and evidence of each: plan section 7, "Decision record".
 - **The deduplication window is enforced** (`M-DEDUP-CLEANUP`, protocol section 11.6), by GC at the end of the pass over a table. The
   rule is stated precisely now: a hash must be inside both windows to stay. New column `dedup_hashes_expired` in `system.scmt_gc`.
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** The operation list of `M-INSERT` is the same.
+- **Not done:** a flush that meets a layout-changing `ALTER` fails for all its clients with a retryable exception. Section 5.5 and section 7.1 of the
+  protocol said that it is written again from its buffer; now they say what the code does.
+- **The allow-list has 1,472 entries, and before this change 1,490.** Of the 33 tests that waited for `P1.10`, 18 pass and are removed. The
+  others stay for other reasons: blocks are deduplicated by default, unlike in `MergeTree` (9; they pass with `replicated_deduplication_window = 0`),
+  part names (2), the engine in a shell variable (2), the Keeper nodes of `ReplicatedMergeTree` (1; `06396_scmt_deduplication_window` tests the cleanup here), and
+  parallel distributed `INSERT SELECT` (1, `P4`).
 - **The model** has `M-DEDUP-CLEANUP` already. New are the configuration `dedup_cleanup_async` and the witness `w_dedup_old_copy`: a
   copy of the `multi` from before the rewrite applies after the hash it conflicted with was removed.
 

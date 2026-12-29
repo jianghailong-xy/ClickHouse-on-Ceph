@@ -325,6 +325,6 @@ For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and 
 ## Gaps {#gaps}
 
 - **Sustained GC throughput**: three final NVMe repetitions sustained 340.9–366.5 removed parts/s, below the current roughly 790 removals/s and the 1,000 parts/s target. Moving only the object store to tmpfs reached 835.4 parts/s, above the current insert path's removal rate; object deletion accounts for the difference. The default-storage target remains unmet.
-- **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` currently rejects flushes with multiple sub-inserts per part (`NOT_IMPLEMENTED`, gated on open work item `P1.10`). Only `async_insert = 0` was measured.
+- **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` rejected flushes with multiple sub-inserts per part when this was measured; since `P1.10` (2026-12-29) it commits them. Only `async_insert = 0` was measured.
 - **`rados` / Ceph storage**: `SharedCatalogMergeTree` does not yet support the `rados` disk (`P3.1` is open); measurements used `local_blob_storage`. The [RADOS GC throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).

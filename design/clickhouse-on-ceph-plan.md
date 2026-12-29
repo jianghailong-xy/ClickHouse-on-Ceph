@@ -83,8 +83,9 @@ Exit:
       MinIO suite under `--replace-merge-tree-engine SharedCatalogMergeTree`, `local_blob_storage` SCMT tests,
       `*scmt*` tests x3 with and without `zookeeper_auth.xml`, and SharedCatalog/module gtests (exact counts and job
       IDs recorded in the `P1.23` completion evidence). `rados` and ASan execution are tracked in `P3.3`; allow-list
-      burn-down continues in `P1.10`, `P2.11`, `P5.7`. After `P5.7` (2026-12-27) the list has 1,490 entries, 147 of them
-      scheduled (`P1.10`, `P4`, and `MOVE PARTITION TO TABLE`); the groups are in design section 13.
+      burn-down continues in `P1.10`, `P2.11`, `P5.7`. After `P5.7` (2026-12-27) the list had 1,490 entries, 147 of them
+      scheduled (`P1.10`, `P4`, and `MOVE PARTITION TO TABLE`); the groups are in design section 13. After `P1.10` (2026-12-29)
+      it has 1,472 entries, 114 of them scheduled (`P4` and `MOVE PARTITION TO TABLE`).
 - [x] 3-node integration test: concurrent inserts, selects, merges, `kill -9`, Keeper session loss; row counts and
       checksums exact (no lost or duplicated rows). `P1.24`: `test_shared_catalog::test_kill_query_nodes` and
       `test_keeper_session_loss`.
@@ -265,7 +266,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P1.7 | Write side: blobset intent (`blobsets/<uuid>` and `refs` in one `multi`), journal, blob keys `<blobset_uuid>/<random>`, manifest accumulation, no-op rename | new `SharedCatalog/Blobset.*`, `BlobsetJournal.*`, `DataPartStorageFromManifest.*` | P1.6, P1.11 | L, 3 | `sql`, failpoints |
 | P1.8 | `loadDataParts` from the catalog (snapshot + log); local cleanup (`grabOldParts`, `clearOldPartsFromFilesystem`, temporary directories) disabled; `format_version.txt` in table metadata | `src/Storages/MergeTree/MergeTreeData.{h,cpp}` | P1.4, P1.6 | M, 2 | `sql` (`DETACH` / `ATTACH TABLE`) |
 | P1.9 | Insert commit: sink, the `multi` of §5.5, dedup nodes, `layout_version` check, block number from `path_created`, `max_parts_per_commit`, unknown-outcome resolution by reading the log, apply own commit before acknowledging | new `SharedCatalogMergeTreeSink.*` (modelled on `ReplicatedMergeTreeSink.cpp`), `MergeTreeDataWriter.cpp` | P1.4, P1.7 | L, 3 | `sql`, fault injection |
-| P1.10 | Async insert deduplication: one dedup node per sub-insert hash, filter and retry on conflict; dedup window cleanup (§5.11) | `SharedCatalogMergeTreeSink.*`, `AsyncBlockIDsCache.cpp` | P1.9 | M, 1.5 | `sql` / `sh` |
+| P1.10 | Async insert deduplication: one dedup node per sub-insert hash, filter and retry on conflict; dedup window cleanup (§5.11) | `SharedCatalogMergeTreeSink.*`, `InsertCommit.*`, `GarbageCollector.*` | P1.9 | M, 1.5 | `sql` / `sh` |
 | P1.11 | Node registry: `nodes/<node_id>`, incarnation, heartbeat; liveness evaluated in Keeper time | new `SharedCatalog/NodeRegistry.*` | P0.1 | S, 1 | `sh` |
 | P1.12 | Reader registration and GC horizon protocol: `readers/<reader_id>`, pin `max(applied, H)`, serving gate, jitter, session-loss handling with `session_loss_query_grace`, position batching from `P0.7`; the `M-HORIZON-ADVANCE` primitive that `P1.15` calls | new `SharedCatalog/ReaderRegistration.*` | P1.4 | L, 3 | `sh`, fault injection, `integration` (`P1.24`) |
 | P1.13 | Read path, per-bucket snapshot with `bucket_count = 1`: per-query pin, `scmt_min_catalog_version`, retryable exception for a missing blob (never a broken part) | `StorageSharedCatalogMergeTree.cpp`, `MergeTreeDataSelectExecutor.cpp`, `src/Core/Settings.cpp` | P1.8, P1.12 | M, 2 | `sql` |
@@ -607,7 +608,7 @@ cache), which separates the cost of the engine from the cost of the storage when
 - Insert: `async_insert` is on by default, so the `sync_*` workloads of `P0.11` were batched by the server: their p50
   of 170-210 ms is mostly the wait in the queue. Unbatched, p50 is 1 ms on `MergeTree` and 21 ms on `RMT`
   ([`2026-12-20` result set](perf-baseline/results/2026-12-20-gcp-n2-standard-16-nvme-insert/summary.md)). Both modes
-  are targets; the batched one needs `P1.10`, without which `SCMT` rejects a flush with several sub-inserts.
+  are targets. The batched one is possible since `P1.10` (2026-12-29); it is not measured yet.
 - Measured system: the defaults compare "the new engine" with `RMT` on `s3` without naming its storage. It is `rados`,
   the storage that is delivered; `SCMT` on `s3` is a diagnostic only. The reference stays `RMT` on `s3` of `P0.11`.
 - T1: "warm cache" means a 2 GiB filesystem cache on both sides, filled by the cold run. Without it the reference would
