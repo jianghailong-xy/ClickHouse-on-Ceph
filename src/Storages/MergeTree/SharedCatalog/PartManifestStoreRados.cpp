@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/SharedCatalog/PartManifestStoreRados.h>
 
+#include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Common/Exception.h>
 
 #include <string_view>
@@ -26,7 +27,7 @@ constexpr char HEADER_KEY[] = "h";
 constexpr char INLINE_TAG = 'I';
 constexpr char PAYLOAD_TAG = 'P';
 constexpr size_t MAX_ENTRIES_PER_CREATE = 1000;
-constexpr size_t MAX_BYTES_PER_CREATE = 4 * 1024 * 1024;
+constexpr size_t MAX_BYTES_PER_CREATE = PartManifestStoreRados::MAX_BYTES_PER_CREATE;
 constexpr size_t PAYLOAD_REF_SIZE = 1 + 8 + 8;
 constexpr size_t HEADER_VALUE_SIZE = 4 + 4 + 8;
 
@@ -358,6 +359,13 @@ bool PartManifestStoreRados::exists(const String & key)
 bool PartManifestStoreRados::remove(const String & key)
 {
     return store->remove(key);
+}
+
+PartManifestStorePtr createPartManifestStore(std::shared_ptr<ICatalogMetaStore> store, UInt64 inline_value_max_bytes)
+{
+    if (store->hasNativeMaps())
+        return std::make_shared<PartManifestStoreRados>(std::move(store), inline_value_max_bytes);
+    return std::make_shared<PartManifestStorePlain>(std::move(store));
 }
 
 }

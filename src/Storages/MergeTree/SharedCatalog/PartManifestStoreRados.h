@@ -18,6 +18,8 @@ class PartManifestStoreRados : public IPartManifestStore
 {
 public:
     static constexpr UInt64 DEFAULT_INLINE_VALUE_MAX_BYTES = 64 * 1024;
+    /// The keys and values that one write request of `create` carries, so a small file above it cannot be an omap value.
+    static constexpr UInt64 MAX_BYTES_PER_CREATE = 4 * 1024 * 1024;
 
     explicit PartManifestStoreRados(
         std::shared_ptr<ICatalogMetaStore> store_,
@@ -34,5 +36,11 @@ private:
     std::shared_ptr<ICatalogMetaStore> store;
     UInt64 inline_value_max_bytes;
 };
+
+/// The manifests of the meta store `store`: the omap layout if it has native maps (a `rados` disk), otherwise the plain one.
+/// `inline_value_max_bytes` only decides how `create` of the omap layout writes; every store of a layout reads all of its manifests.
+PartManifestStorePtr createPartManifestStore(
+    std::shared_ptr<ICatalogMetaStore> store,
+    UInt64 inline_value_max_bytes = PartManifestStoreRados::DEFAULT_INLINE_VALUE_MAX_BYTES);
 
 }

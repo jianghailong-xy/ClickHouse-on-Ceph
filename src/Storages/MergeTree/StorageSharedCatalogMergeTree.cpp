@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 
+#include <base/EnumReflection.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -67,7 +68,7 @@
 #include <Storages/MergeTree/SharedCatalog/MergeAssignment.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
-#include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
+#include <Storages/MergeTree/SharedCatalog/PartManifestStoreRados.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 #include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
@@ -110,6 +111,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int INCOMPATIBLE_COLUMNS;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NOT_A_LEADER;
@@ -155,6 +157,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool exclude_deleted_rows_for_part_size_in_merge;
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
+    extern const MergeTreeSettingsUInt64 manifest_inline_value_max_bytes;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsUInt64 max_parts_per_commit;
     extern const MergeTreeSettingsUInt64 max_merge_attempts;
@@ -290,6 +293,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
 
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
+    checkManifestInlineValueMaxBytes((*getSettings())[MergeTreeSetting::manifest_inline_value_max_bytes]);
 
     /// Work items `P2.2` and `P2.3`: the scheduler with its local executor (`'local'`), or the merge service of the merge
     /// nodes (`'service'`). Fails on an unknown value.
@@ -303,10 +307,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
     const auto disk = getStoragePolicy()->getVolume(0)->getDisk();
     const auto description = disk->getDataSourceDescription();
     if (description.type != DataSourceType::ObjectStorage
-        || (description.object_storage_type != ObjectStorageType::S3 && description.object_storage_type != ObjectStorageType::Local)
+        || (description.object_storage_type != ObjectStorageType::S3 && description.object_storage_type != ObjectStorageType::Local
+            && description.object_storage_type != ObjectStorageType::Rados)
         || description.is_encrypted)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "{} needs a disk with an `s3` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
+            "{} needs a disk with an `s3`, `rados` or `local_blob_storage` object storage, the disk `{}` of table {} is {}",
             getName(), disk->getName(), getStorageID().getNameForLogs(), description.toString());
     /// Such a table could store nothing, neither parts nor the state of GC, and nothing of it could be removed. A table that exists
     /// is loaded: another node may write to its disk.
@@ -321,7 +326,7 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
         ? object_storage
         : std::make_shared<SharedCatalog::FaultInjectingObjectStorage>(raw_storage);
     meta_store = SharedCatalog::createCatalogMetaStore(meta_object_storage, "scmt/");
-    manifest_store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta_store);
+    manifest_store = SharedCatalog::createPartManifestStore(meta_store);
 
     if (context_)
     {
@@ -975,12 +980,31 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
     }
 }
 
+void StorageSharedCatalogMergeTree::checkManifestInlineValueMaxBytes(UInt64 value)
+{
+    if (value > SharedCatalog::PartManifestStoreRados::MAX_BYTES_PER_CREATE)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `manifest_inline_value_max_bytes` setting must be at most {}, got {}",
+            SharedCatalog::PartManifestStoreRados::MAX_BYTES_PER_CREATE, value);
+}
+
+SharedCatalog::PartManifestStorePtr StorageSharedCatalogMergeTree::manifestStoreForWrite() const
+{
+    return SharedCatalog::createPartManifestStore(meta_store, (*getSettings())[MergeTreeSetting::manifest_inline_value_max_bytes]);
+}
+
+SharedCatalog::CatalogPartStorageType StorageSharedCatalogMergeTree::storageTypeOfParts() const
+{
+    return meta_store->hasNativeMaps() ? SharedCatalog::CatalogPartStorageType::RadosOmap : SharedCatalog::CatalogPartStorageType::PlainObject;
+}
+
 MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const
 {
     using namespace SharedCatalog;
-    if (record.storage_type != CatalogPartStorageType::PlainObject)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Part {} of table {} has a manifest in the omap layout, which is not implemented yet (work item P1R.13)",
-            record.part_uuid, getStorageID().getNameForLogs());
+    if (record.storage_type != storageTypeOfParts())
+        throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER,
+            "The manifest of part {} of table {} has the {} layout, and the disk `{}` of this server keeps manifests in the {} layout: "
+            "the disk is not the one that the part was written to",
+            record.part_uuid, getStorageID().getNameForLogs(), record.storage_type, disk_name, storageTypeOfParts());
 
     /// The name follows from the record (protocol section 3.1): the block range and level, and the data version as
     /// the mutation version when it is not the minimum block, as for any `MergeTree` part.

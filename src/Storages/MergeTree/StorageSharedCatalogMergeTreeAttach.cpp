@@ -221,7 +221,7 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::makeRecordOfWrit
     SharedCatalogPartsCollector::fillCatalogExistingRows(record, part);
     for (const auto & [projection_name, _] : part.getProjectionParts())
         record.projections.push_back(projection_name);
-    record.storage_type = CatalogPartStorageType::PlainObject;
+    record.storage_type = storageTypeOfParts();
     record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
     record.manifest_blobset = blobset.id();
     record.manifest_checksum = part_storage.getManifestChecksum();
@@ -250,7 +250,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::writeAdoptedPar
 
     const String part_dir = fmt::format("tmp_attach_{}", part_uuid);
     DataPartStorageFromManifest part_storage(
-        getRelativeDataPath(), part_dir, manifest_store, journal, part_uuid, object_storage, /*fail_blob_write_after_n_=*/ 1,
+        getRelativeDataPath(), part_dir, manifestStoreForWrite(), journal, part_uuid, object_storage, /*fail_blob_write_after_n_=*/ 1,
         share_objects ? DataPartStorageFromManifest::WriteKind::RestoreInPlace : DataPartStorageFromManifest::WriteKind::RestoreCopy);
     part_storage.createDirectories();
     if (share_objects)
