@@ -1,0 +1,70 @@
+-- a new column; the first sub-insert is a duplicate, and the third repeats the second
+acknowledged
+acknowledged
+acknowledged
+acknowledged
+flush_alter	[(1,1,10),(2,2,20),(3,2,30),(4,3,40)]
+-- only duplicates: nothing to commit, so the ALTER does not refuse anything
+acknowledged
+acknowledged
+acknowledged
+acknowledged
+flush_alter	[(1,1,10),(2,2,20),(3,2,30),(4,3,40),(5,4,50),(6,4,60)]
+-- the type of a column in the hashes changes twice: the duplicate of a row from before the ALTERs is still found
+acknowledged
+acknowledged
+flush_alter	[(1,1,10),(2,2,20),(3,2,30),(4,3,40),(5,4,50),(6,4,60),(8,6,80),(9,6,90)]
+-- nobody waits for the flush
+acknowledged
+acknowledged
+10	7	0	0
+11	7	0	0
+-- the flush meets an ALTER in each of its attempts
+(ABORTED)
+(ABORTED)
+0
+-- in all attempts but the last one, and nothing is left of the flush that failed
+acknowledged
+acknowledged
+12	8	0	0
+13	8	0	0
+-- a column of the inserts is dropped: the error is that of an insert after the ALTER
+(NO_SUCH_COLUMN_IN_TABLE)
+0
+-- without deduplication, the request of the commit is lost, then an ALTER: not committed, and repeated
+acknowledged
+acknowledged
+-- the response is lost: committed before the ALTER, and not repeated
+acknowledged
+acknowledged
+15	2
+16	2
+-- a block with two commits: the first one is in the table, so the flush is not repeated
+(ABORTED)
+(ABORTED)
+2	1
+-- a materialized view gets the rows of a repeated flush once
+acknowledged
+acknowledged
+flush_alter_src	[(1,0),(2,0)]
+flush_alter_dst	[(1),(2)]
+-- an ALTER of the target of the view: the source table has the rows already, so the flush is not repeated
+(ABORTED)
+(ABORTED)
+flush_alter_src	[(1,0),(2,0),(3,0),(4,0)]
+flush_alter_dst	[(1,0),(2,0)]
+-- the flushes in the query log, and how often they were repeated
+QueryFinish	OK	1	6
+QueryFinish	OK	0	2
+QueryFinish	OK	0	2
+QueryFinish	OK	2	2
+QueryFinish	OK	1	2
+ExceptionWhileProcessing	ABORTED	4	2
+QueryFinish	OK	4	2
+ExceptionWhileProcessing	NO_SUCH_COLUMN_IN_TABLE	1	1
+QueryFinish	OK	1	2
+QueryFinish	OK	0	2
+ExceptionWhileProcessing	ABORTED	0	4
+QueryFinish	OK	1	2
+ExceptionWhileProcessing	ABORTED	0	2
+-- no attempt is left without an end
