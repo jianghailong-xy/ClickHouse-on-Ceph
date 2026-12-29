@@ -648,8 +648,12 @@ fi
 
 if [[ "$USE_SCMT" == "1" ]]; then
     ln -sf $SRC_PATH/users.d/scmt.xml $DEST_SERVER_PATH/users.d/
-    if [[ "${USE_S3_STORAGE_FOR_MERGE_TREE:-0}" != "1" ]] && [[ "${USE_AZURE_STORAGE_FOR_MERGE_TREE:-0}" != "1" ]] && [[ "${USE_RADOS_CONFIG:-0}" != "1" ]]; then
-        ln -sf $SRC_PATH/config.d/scmt_local_storage_policy_by_default.xml $DEST_SERVER_PATH/config.d/
+    if [[ "${USE_S3_STORAGE_FOR_MERGE_TREE:-0}" != "1" ]] && [[ "${USE_AZURE_STORAGE_FOR_MERGE_TREE:-0}" != "1" ]]; then
+        if [[ "${USE_RADOS_CONFIG:-0}" == "1" ]]; then
+            ln -sf $SRC_PATH/config.d/scmt_rados_storage_policy_by_default.xml $DEST_SERVER_PATH/config.d/
+        else
+            ln -sf $SRC_PATH/config.d/scmt_local_storage_policy_by_default.xml $DEST_SERVER_PATH/config.d/
+        fi
     fi
 fi
 

@@ -1,0 +1,31 @@
+-- insert and read
+Rados
+0	10000	99990000	1	0
+1	10000	100000000	1	0
+requests: other object storages	0	rados writes and reads	1	1
+namespaces: clickhouse-data/stateless/TENANT
+references: 1, without a blob: 0
+blobs of several stripes: 1
+other objects of the data pool: .ch.layout
+the meta pool: commits journals manifests 
+-- another process merges and mutates it, and refers to its blobs from another table
+0	9500	90240500	1	50
+1	9500	90250000	1	50
+1	9500	90250000
+1
+1
+requests: other object storages	0	rados writes and reads	1	1
+namespaces: clickhouse-data/stateless/TENANT
+references: 1, without a blob: 0
+-- garbage collection removes the replaced parts, and then the tables
+0	9500	90240500	1	50
+1	9500	90250000	1	50
+0	0
+namespaces: clickhouse-data/stateless/TENANT
+references: 1, without a blob: 0
+manifests removed: 1
+0	9500	90240500	1	50
+1	9500	90250000	1	50
+0	0
+left in the data pool: .ch.layout
+left in the meta pool: 0

@@ -22,7 +22,8 @@ class DataPartStorageFromManifest final : public IDataPartStorage, public std::e
 public:
     /// Loads the manifest of the part (`manifest_key` is `manifests/<blobset_uuid>/<part_uuid>`, design
     /// section 5.3). Throws `FILE_DOESNT_EXIST` if there is no manifest and `CORRUPTED_DATA` if it is
-    /// invalid, propagated from the manifest store.
+    /// invalid, propagated from the manifest store, and `INVALID_CONFIG_PARAMETER` if a blob is in another namespace
+    /// than that of `object_storage_`.
     DataPartStorageFromManifest(
         std::string root_path_,
         std::string part_dir_,

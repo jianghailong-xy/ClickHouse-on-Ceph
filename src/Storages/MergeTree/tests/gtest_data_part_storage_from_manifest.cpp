@@ -39,6 +39,7 @@ namespace DB::ErrorCodes
 {
     extern const int FILE_DOESNT_EXIST;
     extern const int CORRUPTED_DATA;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int CANNOT_READ_ALL_DATA;
@@ -174,6 +175,25 @@ TEST_F(DataPartStorageFromManifestTest, StorageType)
     parsed.fromString("FromManifest");
     EXPECT_EQ(parsed, MergeTreeDataPartStorageType::FromManifest);
     EXPECT_EQ(MergeTreeDataPartStorageType(MergeTreeDataPartStorageType::FromManifest).toString(), "FromManifest");
+}
+
+/// Reads go to the object storage of the disk whatever namespace the reference has (work item `P3.1`).
+TEST_F(DataPartStorageFromManifestTest, BlobInAnotherNamespace)
+{
+    const auto load = [&](const PartManifest & changed)
+    {
+        const String key = KEY + "-" + std::to_string(blobs.size());
+        manifest_store->remove(key);
+        manifest_store->create(key, changed);
+        DataPartStorageFromManifest("data/db/table", "all_1_2_1", manifest_store, key, object_storage);
+    };
+    EXPECT_EQ(errorCodeOf([&] { load(manifest); }), 0);
+    auto changed = manifest;
+    changed.files.at("x.mrk3").blob_namespace = "data-pool/tenant";
+    EXPECT_EQ(errorCodeOf([&] { load(changed); }), ErrorCodes::INVALID_CONFIG_PARAMETER);
+    changed = manifest;
+    changed.projection_files.at("proj1").at("data.bin").blob_namespace = "data-pool/tenant";
+    EXPECT_EQ(errorCodeOf([&] { load(changed); }), ErrorCodes::INVALID_CONFIG_PARAMETER);
 }
 
 TEST_F(DataPartStorageFromManifestTest, FileExistenceAndSizes)
@@ -769,3 +789,46 @@ TEST_F(ManifestWriterTest, FaultBoundaries)
     }
 }
 #endif
+
+namespace
+{
+
+/// The object storage of another tenant.
+class ObjectStorageOfTenant final : public LocalObjectStorage
+{
+public:
+    ObjectStorageOfTenant(LocalObjectStorageSettings settings_, String tenant_)
+        : LocalObjectStorage(std::move(settings_)), tenant(std::move(tenant_))
+    {
+    }
+
+    String getObjectsNamespace() const override { return tenant; }
+
+private:
+    const String tenant;
+};
+
+}
+
+/// A manifest that refers to a blob of another tenant is not written: such files are copied (design section 4.10).
+TEST_F(ManifestWriterTest, NeverRefersToAnotherNamespace)
+{
+    const auto source_attempt = intent();
+    {
+        auto output = writer(source_attempt);
+        output.createDirectories();
+        write(output, "x.bin", "column");
+        output.commitTransaction();
+    }
+    DataPartStorageFromManifest source("table", "all_1_1_0", manifest_store, source_attempt.manifestKey(part), object_storage);
+
+    object_storage = std::make_shared<ObjectStorageOfTenant>(LocalObjectStorageSettings("test_disk", blobs_root.string(), false), "tenant");
+    const auto attempt = intent();
+    part = UUIDHelpers::generateV4();
+    auto output = writer(attempt);
+    output.createDirectories();
+    write(output, "y.bin", "own");
+    output.createHardLinkFrom(source, "x.bin", "x.bin");
+    EXPECT_EQ(errorCodeOf([&] { output.commitTransaction(); }), ErrorCodes::INVALID_CONFIG_PARAMETER);
+    EXPECT_FALSE(manifest_store->exists(attempt.manifestKey(part)));
+}

@@ -317,7 +317,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 SharedCatalogPartsCollector::fillCatalogTTLFields(record, *part, *metadata_snapshot);
                 for (const auto & [projection_name, _] : part->getProjectionParts())
                     record.projections.push_back(projection_name);
-                record.storage_type = CatalogPartStorageType::PlainObject;
+                record.storage_type = storage.storageTypeOfParts();
                 record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
                 record.manifest_blobset = blobset.id();
                 record.manifest_checksum = typeid_cast<const DataPartStorageFromManifest &>(part->getDataPartStorage()).getManifestChecksum();
@@ -361,7 +361,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                     [&](const String & part_dir) -> MutableDataPartStoragePtr
                     {
                         return std::make_shared<DataPartStorageFromManifest>(
-                            storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage,
+                            storage.getRelativeDataPath(), part_dir, storage.manifestStoreForWrite(), journal, part_uuid, storage.object_storage,
                             fail_blob_write_after_n);
                     });
                 /// GC removes the objects of the attempt (design section 5.6), never the part itself.

@@ -1,0 +1,85 @@
+# shellcheck shell=bash
+# A `SharedCatalogMergeTree` catalog of its own on a `rados` disk: like `06367_scmt_local_catalog.lib`, which it needs, but the only
+# disk that the configuration of the node has is on Ceph, in a tenant of its own. The test sources it after that library.
+
+ceph_conf_dir="${CEPH_EXPORT_DIR:-/etc/ceph}"
+tenant="${CLICKHOUSE_TEST_UNIQUE_NAME}"
+data_pool=clickhouse-data
+cephx_user=clickhouse-query
+keyring="${ceph_conf_dir}/ceph.client.${cephx_user}.keyring"
+disk_definition="storage_policy = 'scmt_rados'"
+
+# `$1`: settings of `shared_catalog.gc`. Uses the variables above, so a test can change them and call it again.
+function rados_config()
+{
+    gc_config "$1"
+    # `clickhouse-local` schedules no merges by default.
+    sed -i -e '/<\/clickhouse>/d' -e 's|<gc_leader_eligible>|<scheduler_eligible>true</scheduler_eligible>\n        &|' "$node_dir/config.xml"
+    cat >> "$node_dir/config.xml" <<XML
+    <storage_configuration>
+        <disks>
+            <scmt_rados>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>${ceph_conf_dir}/ceph.conf</ceph_conf>
+                <client_name>client.${cephx_user}</client_name>
+                <keyring>${keyring}</keyring>
+                <data_pool>${data_pool}</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>stateless</namespace_prefix>
+                <tenant>${tenant}</tenant>
+                <!-- Small, so that the blobs have several stripes. -->
+                <stripe_size>4096</stripe_size>
+                <op_timeout_ms>30000</op_timeout_ms>
+            </scmt_rados>
+        </disks>
+        <policies>
+            <scmt_rados><volumes><main><disk>scmt_rados</disk></main></volumes></scmt_rados>
+        </policies>
+    </storage_configuration>
+</clickhouse>
+XML
+}
+
+# The `rados` and `ceph` commands of the cluster of `setup_ceph.sh`, as its administrator.
+if command -v ceph-mon > /dev/null; then
+    ceph_exec=()
+    admin=(-c "$ceph_conf_dir/ceph.conf" -k "$ceph_conf_dir/ceph.client.admin.keyring")
+else
+    ceph_exec=(docker exec -i "${CEPH_CONTAINER_NAME:-clickhouse-stateless-ceph}")
+    admin=(-c /export/ceph.conf -k /export/ceph.client.admin.keyring)
+fi
+
+# `$1`: `data` or `meta`, then a command of `rados`, in the namespace of the tenant.
+function rados_cli()
+{
+    local pool="clickhouse-$1"
+    shift
+    "${ceph_exec[@]}" rados "${admin[@]}" -p "$pool" -N "stateless/${tenant}" "$@"
+}
+
+function ceph_cli()
+{
+    "${ceph_exec[@]}" ceph "${admin[@]}" "$@"
+}
+
+# The files of the manifests as `clickhouse disks` prints them.
+function manifest_files()
+{
+    ${CLICKHOUSE_BINARY} disks -C "$node_dir/config.xml" --disk scmt_rados --query "$(printf 'catalog-part-manifest read-file-list %s;' "$@")"
+}
+
+function manifests()
+{
+    rados_cli meta ls | grep '^manifests/' | sort
+}
+
+function drop_rados_catalog()
+{
+    local pool
+    for pool in data meta; do
+        rados_cli "$pool" ls | xargs -r -d '\n' -n 100 "${ceph_exec[@]}" rados "${admin[@]}" -p "clickhouse-$pool" -N "stateless/${tenant}" rm
+    done > /dev/null 2>&1
+    drop_catalog
+}

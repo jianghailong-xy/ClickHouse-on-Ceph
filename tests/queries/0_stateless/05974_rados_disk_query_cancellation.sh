@@ -41,17 +41,20 @@ function ceph_cli()
 
 DATA_POOL=clickhouse-data
 
-# Returns when no placement group of the data pool is active any more, as the OSD reports: from then on it holds the
-# operations of every client, whatever OSD map the client has.
+# Returns when every placement group of the data pool is `peered`, as the OSD reports: it has too few replicas to become active, and from
+# then on the OSD holds the operations of every client, whatever OSD map the client has. It is not enough that no group is `active`: the
+# groups are `peering` after each of the two changes, and after the first one they become active again.
 function pause_cluster()
 {
+    local groups
     ceph_cli osd pool set "$DATA_POOL" size 2 > /dev/null 2>&1
     ceph_cli osd pool set "$DATA_POOL" min_size 2 > /dev/null 2>&1
     for _ in $(seq 300); do
-        [ "$(ceph_cli pg ls-by-pool "$DATA_POOL" active 2> /dev/null | grep -c '^[0-9]')" = 0 ] && return 0
+        groups=$(ceph_cli pg ls-by-pool "$DATA_POOL" 2> /dev/null | grep '^[0-9]')
+        [ -n "$groups" ] && ! grep -qv 'peered' <<< "$groups" && return 0
         sleep 0.2
     done
-    echo "the placement groups of $DATA_POOL are still active"
+    echo "the placement groups of $DATA_POOL are not paused"
 }
 
 # The pool of setup_ceph.sh has one replica.
@@ -77,9 +80,12 @@ function resume_cluster_and_wait()
 # watchdog in its own session also resumes the cluster once the script is gone: other `rados` tests run after this one.
 setsid bash -c "while kill -0 $$ 2> /dev/null; do sleep 1; done; CEPH_CONF_DIR='$CEPH_CONF_DIR'; DATA_POOL='$DATA_POOL';
     $(declare -f ceph_cli resume_cluster); resume_cluster" > /dev/null 2>&1 < /dev/null &
+watchdog=$!
 function cleanup()
 {
     resume_cluster
+    # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
+    kill -- -"$watchdog"
     $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel" > /dev/null 2>&1
 }
 trap cleanup EXIT

@@ -60,9 +60,9 @@ flowchart LR
     end
 
     clients --> qn
-    qn -.-> ceph
+    qn --> ceph
     gcl -.-> ceph
-    mw -.-> ceph
+    mw --> ceph
     qn --> cat
     gcl -.-> cat
     mw --> cat
@@ -88,14 +88,13 @@ read; insert nodes and merge workers read and write new objects; only the GC lea
 [design](design/clickhouse-on-ceph.md#43-pools) describes the pools in sections 4.3, 5.3 and 5.15, and the roles in
 [section 4.10](design/clickhouse-on-ceph.md#410-security).
 
-**What runs today.** `SharedCatalogMergeTree` on a `rados` disk is not implemented yet (plan items `P1R.13`,
-`P1R.14`, `P3.1`, `P3.2`), which is why the arrows to the Ceph cluster are dashed. Today the engine runs on `s3`
-disks (the RADOS Gateway in front of Ceph, MinIO, or another S3-compatible store) and on `local_blob_storage` disks,
-because the catalog was built and tested on them first; they stay available as an option and for tests. The `rados`
-disk itself works today for `MergeTree` and `ReplicatedMergeTree` tables (where each replica keeps its own full
-copy). It needs the [glibc build](#building-with-the-rados-disk): the default musl build cannot load `librados`, so
-the delivered system runs on the glibc build. Plan item `P6.7` proves that the whole engine runs on a Ceph cluster
-without any S3 service.
+**What runs today.** `SharedCatalogMergeTree` runs on a `rados` disk: part data is in the data pool, and manifests, journals,
+and snapshots are in the meta pool, without any S3 service. Two things are still missing there: a cephx user of its own for
+the GC leader, and the search for orphaned objects in the data pool (plan item `P3.2`). The engine also runs on `s3` disks (the
+RADOS Gateway in front of Ceph, MinIO, or another S3-compatible store) and on `local_blob_storage` disks, on which the
+catalog was built and tested first; they stay available as an option and for tests. A `rados` disk needs the
+[glibc build](#building-with-the-rados-disk): the default musl build cannot load `librados`, so the delivered system runs on
+the glibc build. Plan item `P6.7` proves that the whole engine runs on a Ceph cluster without any S3 service.
 
 **Insert and select.** An insert first writes its data objects, then commits the new parts to the catalog in one
 Keeper transaction; until the commit, no reader sees them. A select reads the part list from the node's copy of the
@@ -152,12 +151,12 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 
 ## Status
 
-**The project is in development and is not ready for production.** Status as of 2026-12-20:
+**The project is in development and is not ready for production.** Status as of 2026-12-30:
 
 | Area | Works now | Planned |
 |------|-----------|---------|
-| `rados` disk | `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | `SharedCatalogMergeTree` on a `rados` disk |
-| `SharedCatalogMergeTree` on `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, `BACKUP` and `RESTORE`, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION` |
+| `rados` disk | `SharedCatalogMergeTree` tables (one shared copy); `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | A separate cephx user for garbage collection, the search for orphaned objects in the data pool |
+| `SharedCatalogMergeTree` on `rados`, `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, `BACKUP` and `RESTORE`, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION` |
 | Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
 | Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
 
@@ -177,11 +176,11 @@ ninja -C build clickhouse
 | MemorySanitizer, ThreadSanitizer | Not supported |
 | musl (the default), macOS, FreeBSD | Not supported; such a build can reach Ceph only through the RADOS Gateway with an `s3` disk, which the delivered system does not use |
 
-`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. Today `SharedCatalogMergeTree` runs on `s3` and `local_blob_storage` disks, which need none of this and work in the default build. The delivered system, where the engine runs on a `rados` disk, needs the glibc build on every server.
+`librados` is not linked in. The server loads `librados.so.2` (package `librados2` on Debian and Ubuntu) at run time, so install it on every server in a standard library directory; the server clears `LD_LIBRARY_PATH`. `s3` and `local_blob_storage` disks need none of this and work in the default build. The delivered system, where `SharedCatalogMergeTree` runs on a `rados` disk, needs the glibc build on every server.
 
 ## Preparing Ceph
 
-A `rados` disk needs a data pool, optionally a meta pool, and a cephx user. As a Ceph administrator:
+A `rados` disk needs a data pool, a meta pool (for `SharedCatalogMergeTree`), and a cephx user. As a Ceph administrator:
 
 ```bash
 ceph osd pool create clickhouse-data      # replicated; `ceph osd pool create clickhouse-data erasure` also works
@@ -229,15 +228,14 @@ SELECT disk_name, count() FROM system.parts WHERE table = 'ceph_test' AND active
 ```
 
 `data_pool` and `meta_pool` take the names of the pools created in [Preparing Ceph](#preparing-ceph). Of the Ceph
-options, only `data_pool` is required. `meta_pool` is optional for `MergeTree` and `ReplicatedMergeTree`, which do not
-use it; `SharedCatalogMergeTree` on a `rados` disk will need it for its manifests, journals, and snapshots (plan items
-`P1R.13`, `P1R.14`). Both pools use the same RADOS namespace. `mon_host` can replace `ceph_conf`. `namespace_prefix`
+options, only `data_pool` is required. `SharedCatalogMergeTree` also needs `meta_pool`, for its manifests, journals, and
+snapshots; `MergeTree` and `ReplicatedMergeTree` do not use it. Both pools use the same RADOS namespace. `mon_host` can replace `ceph_conf`. `namespace_prefix`
 and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `stripe_size`,
 `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
 
 ## Using `SharedCatalogMergeTree`
 
-Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same endpoint. The engine does not run on a `rados` disk yet (plan item `P3.1`), so today the disk is an `s3` disk, which can point at the RADOS Gateway or at other S3-compatible storage, or a `local_blob_storage` disk, which the tests use:
+Each server needs the same ClickHouse Keeper cluster (Apache ZooKeeper is not supported), its own `shard` and `replica` [macros](docs/reference/settings/server-settings/settings/other.mdx), and a disk with the same storage. Use the `rados` disk `ceph` from [above](#configuring-a-rados-disk), with the same pools, `namespace_prefix`, and `tenant` on every server: a server whose disk is another pool or namespace refuses the parts of the table. The disk can also be an `s3` disk, which points at the RADOS Gateway or at other S3-compatible storage (then write `disk = 'shared_s3'` in the examples below), or a `local_blob_storage` disk, which the tests use:
 
 ```xml
 <clickhouse>
@@ -268,7 +266,7 @@ CREATE TABLE demo.events
 ENGINE = SharedCatalogMergeTree
 PARTITION BY toYYYYMM(event_date)
 ORDER BY (user_id, event_date)
-SETTINGS disk = 'shared_s3';
+SETTINGS disk = 'ceph';
 
 INSERT INTO demo.events SETTINGS async_insert = 0 VALUES ('2026-12-15', 1, 'hello'), ('2026-12-15', 2, 'ceph');
 
@@ -317,12 +315,16 @@ Keeper cluster (`<zookeeper>`), the same shared storage disk, and its own `shard
 
     <storage_configuration>
         <disks>
-            <shared_s3>
-                <type>s3</type>
-                <endpoint>http://rgw.example.com:8080/clickhouse/data/</endpoint>
-                <access_key_id>ACCESS_KEY</access_key_id>
-                <secret_access_key>SECRET_KEY</secret_access_key>
-            </shared_s3>
+            <ceph>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+            </ceph>
         </disks>
     </storage_configuration>
 </clickhouse>
@@ -340,7 +342,7 @@ keeping it out of the query-node database cluster.
   CREATE TABLE demo.events (...)
   ENGINE = SharedCatalogMergeTree
   ORDER BY (user_id, event_date)
-  SETTINGS disk = 'shared_s3', merges_executor = 'service';
+  SETTINGS disk = 'ceph', merges_executor = 'service';
   ```
 * **Per server:** set the default in the server configuration under `<merge_tree>`:
   ```xml
@@ -484,7 +486,7 @@ installation with `remote` (or `remoteSecure`):
 ```sql
 CREATE TABLE demo.events (event_date Date, user_id UInt64, message String)
 ENGINE = SharedCatalogMergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (user_id, event_date)
-SETTINGS disk = 'shared_s3';
+SETTINGS disk = 'ceph';
 
 INSERT INTO demo.events
 SELECT * FROM remote('source-server:9000', demo.events, 'user', 'password')
@@ -500,7 +502,7 @@ ALTER TABLE demo.events DROP PARTITION 202611;
 ```
 
 **Through a backup.** Both installations need access to the destination of the backup, here a disk named `backups`, and the
-target needs a disk with the name in the table's definition (`shared_s3`). Do not create the table first, `RESTORE` does:
+target needs a disk with the name in the table's definition (`ceph`). Do not create the table first, `RESTORE` does:
 
 ```sql
 BACKUP TABLE demo.events TO Disk('backups', 'events');     -- in the source installation
@@ -526,6 +528,7 @@ SELECT count(), sum(cityHash64(*)), groupBitXor(cityHash64(*)) FROM demo.events;
 * An in-place backup is not a copy: it is lost with the storage or with Keeper, and it can be restored only to the same disk.
 * A server serves the `SharedCatalogMergeTree` tables of one Keeper cluster, its main one (`<zookeeper>`), and only servers on that cluster can share a table. The engine takes no Keeper path: `'<name>:<path>'` of an auxiliary ZooKeeper in its arguments is refused. To grow beyond one Keeper cluster, run a separate installation, and [copy the data](#copying-data-to-another-installation).
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
+* `SharedCatalogMergeTree` on a `rados` disk: garbage collection does not search the data pool for objects that belong to no table yet (plan item `P3.2`). Such objects can stay after a server was killed or lost its connection to Keeper; they take space and do no other harm.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
 
 ## Testing

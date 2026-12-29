@@ -1,5 +1,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosMetaObjects.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosRequest.h>
 
 #include <Common/Exception.h>
@@ -85,7 +86,7 @@ RadosMetaObjects::RadosMetaObjects(RadosClusterPtr cluster_, rados_ioctx_t ioctx
 
 void RadosMetaObjects::throwError(int code, const String & operation, const String & key) const
 {
-    throw Exception(radosErrorCode(code), "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
+    throw RadosException(code, "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
 }
 
 template <typename Fill>
