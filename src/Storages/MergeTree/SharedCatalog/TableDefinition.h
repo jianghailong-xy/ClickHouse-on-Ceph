@@ -18,6 +18,14 @@ using DiskPtr = std::shared_ptr<IDisk>;
 namespace DB::SharedCatalog
 {
 
+/// How long the deduplication hashes of a table live: `replicated_deduplication_window` and
+/// `replicated_deduplication_window_seconds`. A hash that is outside of either of them is removed, as in `ReplicatedMergeTree`.
+struct DeduplicationWindow
+{
+    UInt64 hashes = 0;
+    UInt64 seconds = 0;
+};
+
 /// The definition of a `SharedCatalog*MergeTree` table in its catalog and the stub statement of a `Replicated` database
 /// (work item `P1.19`; design section 5.12).
 ///
@@ -58,6 +66,9 @@ namespace TableDefinition
     /// the `merge_tree` section of the server). GC finds the snapshots of a table with it, on a node that may not have the
     /// table (`P1.17`). A custom disk of the definition that the node does not have yet is created.
     DiskPtr disk(const String & definition, const ContextPtr & context);
+
+    /// The deduplication window of the table with `definition`, for GC (`P1.10`).
+    DeduplicationWindow deduplicationWindow(const String & definition, const ContextPtr & context);
 }
 
 /// The table metadata text of the catalog: `T/metadata`, and the metadata of the `CREATE_TABLE` group (protocol section

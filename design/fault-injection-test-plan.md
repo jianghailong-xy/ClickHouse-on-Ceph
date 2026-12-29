@@ -69,6 +69,7 @@ sit at every boundary:
 | `scmt_commit_record_before_write` | P | Commit applied, commit record not written. | Not acknowledged before the record exists (protocol 8.11); if Keeper is restored meanwhile: `UNKNOWN_STATUS_OF_INSERT`. gtest `CatalogCommitRecord.NotAcknowledgedAfterARestoreOfKeeper` covers the restore. | sh, gtest |
 | `scmt_commit_record_write_error` | `ONCE` | The write of the commit record fails. | `UNKNOWN_STATUS_OF_INSERT`; the rows are there; the repetition is deduplicated and writes the record (`06377_scmt_commit_record`). | sh |
 | `scmt_insert_dedup_conflict` | `REGULAR` | The dedup node exists at commit. | `ZNODEEXISTS` on dedup → abandon, return the existing part's result (7.1 "On failure"). | sh |
+| asynchronous inserts | A, B, L, commit record | A flush of which some sub-inserts are duplicates: response or request lost, a late copy from before the rewrite (also when its hash is gone), no commit record. | One version of the part is committed; nobody is acknowledged without the records (`06395_scmt_async_insert_unknown_outcome`, `ScmtFaultInjection.InsertCommitRewritesPartsWithDuplicates`). | sh, gtest |
 
 The table is repeated for the other blobset writers with the same positions, substituting the commit: `M-MERGE` (7.2,
 interim path), `M-PATCH` (7.11), `M-ATTACH-COPY`/`M-OP-REF` (9.3) and `M-RESTORE-ATTACH` (9.7). Each gets
@@ -101,8 +102,8 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
 - `scmt_m_op_commit_move_before`, `_after` and `_late` (`P5.4`): one group in the log of the source and one in that of the target, and the
   rows are in the target only. The late copy fails on the guard. `scmt_op_before_final_commit` (P) stops the move before the commit, and
   every write of the table in protocol section 9.9 runs meanwhile: the rows are in exactly one of the tables, or were
-  dropped (`06395_scmt_move_partition_to_table_late_commits`). GC abandons the move at each pauseable failpoint of an operation
-  (`06396_scmt_move_partition_to_table_gc`).
+  dropped (`06398_scmt_move_partition_to_table_late_commits`). GC abandons the move at each pauseable failpoint of an operation
+  (`06399_scmt_move_partition_to_table_gc`).
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
   keeps the first `multi` back as the lost copy, and `scmt_drop_range_before_late_copy` (P) pauses after the drop is
@@ -175,7 +176,7 @@ commit (atomic `REPLACE`).
 | Node registry | `scmt_m_node_start_after`, `scmt_m_node_heartbeat_after`, `scmt_node_zombie` (P: heartbeat paused past session expiry, then resumed) | Process ID in the node decides applied/taken over (3.7, 11.1); zombie stops all catalog work. |
 | Leaders | `scmt_m_leader_candidate_after`, `scmt_leader_paused_after_win` (P), `scmt_m_assign_after`, `scmt_m_claim_after`, `scmt_m_cancel_after`, `scmt_m_reassign_after` | Duplicate candidates removed; a paused ex-leader's writes fail on its fence; duplicate assignments are harmless (one consuming commit wins). `P2.9` runs `_before` and `_after` of the writes of the merge queue: `06331_scmt_merge_queue_keeper_faults`, and with `M-REASSIGN` in `SharedCatalogMergeScheduler.UnknownOutcomesOfQueueWrites`. |
 | Table lifecycle | `scmt_m_table_create_after`, `scmt_m_table_drop_after`, `scmt_m_table_undrop_after`, `scmt_table_purge_between_steps` (X; `REGULAR`, so that a test holds its own table in `purging` whatever other catalogs the server purges), `scmt_table_purge_after_log_removed` and `scmt_table_purge_before_snapshots_removed` (X; `06362_scmt_snapshot_purge`), `scmt_m_bootstrap_after`, `scmt_m_bucket_map_after` | Read-and-resolve per 3.7; purge resumes; readers of a table being purged stop (10.6, N6). |
-| Dedup | `scmt_m_dedup_cleanup_after`, `scmt_m_dedup_clear_after` | Cleanup of a node that a lost commit later wants: step 2 of 3.6's exception holds (every reaction ends in a commit of the same blobset or `M-ABANDON-OWN`). |
+| Dedup | `scmt_m_dedup_cleanup_after`, `scmt_m_dedup_clear_after` | Cleanup of a node that a lost commit later wants: step 2 of 3.6's exception holds (every reaction ends in a commit of the same blobset or `M-ABANDON-OWN`). `_before`, `_after` and `_late` of the cleanup: `CatalogSnapshotGc/*.DeduplicationHashesOutsideOfTheWindowAreRemoved` (`P1.10`). |
 
 ## 4. Keeper-level fault paths {#keeper-faults}
 

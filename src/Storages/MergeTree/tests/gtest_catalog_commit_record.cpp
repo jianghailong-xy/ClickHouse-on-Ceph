@@ -224,7 +224,7 @@ TYPED_TEST(CatalogCommitRecord, RecordsAreDeletedWithTheirBlobsets)
     settings.orphans.grace_ms = 0;
     const BlobsetStorage storage{env.object_storage, env.meta_store};
     GarbageCollector gc(env.root, env.gc_registry.owner(), env.getter(),
-        [storage](const String &, const String &) { return storage; }, [storage](const String &) { return storage; }, settings, getLogger("CommitRecordTest"));
+        [storage](const String &, const String &) { return storage; }, [storage](const String &) { return storage; }, settings, getLogger("CommitRecordTest"), testDeduplicationWindow);
     for (size_t i = 0; i < 100 && env.hasRecord(zombie); ++i)
         EXPECT_FALSE(gc.runRound().latched);
     EXPECT_FALSE(env.hasRecord(zombie));

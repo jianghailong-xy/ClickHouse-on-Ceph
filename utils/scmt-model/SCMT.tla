@@ -4328,6 +4328,12 @@ WitDedupCleaned == ~\E t \in Tables : \E i, j \in 1..Len(log[t]) :
                        i < j /\ log[t][i].kind = "H" /\ log[t][i].type = "ADD_PARTS"
                        /\ log[t][j].kind = "H" /\ log[t][j].type = "ADD_PARTS"
                        /\ GroupHashes(t, i) \cap GroupHashes(t, j) # {}
+\* An insert that rewrote its part without a duplicated sub-insert (P1.10) is
+\* committed by a copy of its multi from before that: the hash was removed in
+\* between.
+WitDedupOldCopy == ~\E c \in Clients_("insert") :
+    /\ "dedup" \in cl[c].fl /\ cl[c].out = "applied"
+    /\ \E i \in 1..Len(L1) : L1[i].kind = "P" /\ L1[i].rec.uuid[1] = c /\ L1[i].rec.uuid[2] < cl[c].att
 \* A rebalance failed on the version of T/bucket_map (a concurrent one).
 WitBmapConflict == ~\E c \in Clients_("rebalance") : cl[c].out = "notApplied"
 \* A second M-BOOTSTRAP or M-TABLE-CREATE found it done by another node.

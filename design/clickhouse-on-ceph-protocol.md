@@ -653,12 +653,14 @@ On failure:
   3.6, step 3. If abandoned: retryable exception to the client.
 - 2, `ZNODEEXISTS`: a duplicate. Call `sync`, read which of the commit's hashes exist, and drop from the commit every
   part whose hashes all exist; for an asynchronous insert, filter out the duplicated sub-inserts and rewrite the part
-  into `b`, which is still `writing`. Retry with the rest, with the same blobset `b`. If nothing remains,
+  into `b`, which is still `writing`, with a new part UUID. Its previous objects stay in `b`: if the outcome of an earlier copy of the
+  `multi` was unknown and the hash is removed meanwhile (section 11.6), that copy can still apply, and then the previous version of
+  the part is the committed one (section 3.6, step 4 finds it by `commit_id`). Retry with the rest, with the same blobset `b`. If nothing remains,
   `M-ABANDON-OWN(b)` and report the block as deduplicated, as today, after the commit records of the duplicates (section 8.11). Never move the rest to a new blobset while `b`
   is `writing` (section 3.5): the deduplication node is the one check that does not only grow, and a lost copy of the
   first `multi` could apply later and bring the dropped rows back.
 - 3, `ZBADVERSION`: a layout-changing `ALTER` committed after the basis. Definitive; retryable exception to the
-  client (asynchronous inserts rewrite from their buffer, design §5.5).
+  client, and to all clients of a flush of asynchronous inserts (design §5.5).
 - 4: `ZNODEEXISTS` on `T/parts/<u_i>` (UUID collision) or `ZNONODE` on a reference (`b` is committed by operation 1
   of the same `multi`, so `refs` exists): violation.
 - 5, `ZNONODE`: `T/log` is gone, the table was purged. Definitive.
@@ -2378,13 +2380,18 @@ by operations 1 and 4 of section 7.2. No write is added or changed.
 
 ### 11.6 `M-DEDUP-CLEANUP` (design §5.11)
 
-By GC, per partition: the last `replicated_deduplication_window` hashes by `ctime`, and the hashes younger than
-`replicated_deduplication_window_seconds` in Keeper time, are kept.
+By GC, in the pass over a table, per partition: a hash is kept if it is one of the last `replicated_deduplication_window` hashes (in
+the order of `czxid`) and it is younger than `replicated_deduplication_window_seconds` in Keeper time (`M-GC-CLOCK`). The windows are
+those of `T/metadata`. GC may be late: it lists a partition again only when it has 1% more hashes than the window, or when its oldest
+hash is older than the window by 1/60 of it, and a table without changes waits for its next complete pass.
 
-1. `GC-FENCE`.
+1. `GC-FENCE`, `PASS-CHECK`.
 2. `remove T/dedup/<q>/<h>` for every other hash of the batch.
 
-For an empty partition: `GC-FENCE`, `remove T/dedup/<q>`; `ZNOTEMPTY` means a new hash appeared, and the node stays.
+`ZNONODE`: removed meanwhile, by an attempt whose response was lost or by `M-DEDUP-CLEAR`; retry without it. For an empty partition:
+`GC-FENCE`, `PASS-CHECK`, `remove T/dedup/<q>`; `ZNOTEMPTY` means a new hash appeared, and the node stays. A late copy of a batch
+can remove only the hashes it names. One of them exists again only if a range drop removed it and the same data was inserted
+once more, all in one round of GC; that hash is then forgotten early, as if it had left the window.
 Nothing else depends on deduplication nodes: outcome resolution uses the blobset (section 3.6).
 
 `M-DEDUP-CLEAR`, by the issuer of `M-DROP-RANGE` (and of `M-OP-COMMIT-REPLACE`, `M-ATTACH-COPY` with a drop) right

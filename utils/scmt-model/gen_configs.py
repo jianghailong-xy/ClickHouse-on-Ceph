@@ -665,6 +665,10 @@ cfg("purge_shared", ["q1"], {"i1": INS("q1", "a"), "dr": TDROP("t1", 1)},
 cfg("dedup_cleanup", ["q1"], {"x": INS("q1", "a"), "y": INS("q1", "a")},
     "M-DEDUP-CLEANUP removing hashes and an empty T/dedup/<q> at any time: the same data inserted again once its "
     "hash is gone, the removal of T/dedup/<q> failing on a new hash", on=["gc", "dclean"])
+cfg("dedup_cleanup_async", ["q1"], {"x": INS("q1", "a", "b"), "y": INS("q1", "a")},
+    "an asynchronous insert that is rewritten without a duplicated sub-insert, while M-DEDUP-CLEANUP removes the hash it "
+    "conflicted with: the copy of its first multi whose response was lost applies late, before or after the rewritten one",
+    on=["gc", "dclean"], lost=2, retries=2)
 cfg("bucket_map", ["q1"], {"rb1": REBAL, "rb2": REBAL},
     "two concurrent rebalances (M-BUCKET-MAP) with lost responses: the second fails on the version", lost=2)
 cfg("boot", ["q1"], {"b1": BOOT, "b2": BOOT},
@@ -964,6 +968,8 @@ witness("w_attach_given_up", "db_given_up", "WitAttachGivenUp",
 witness("w_purge_shared", "purge_shared", "WitPurgeShared", "a blobset shared with another table survives the purge")
 witness("w_pin_purged", "purge_shared", "WitPinPurged", "M-OP-PIN fails on the log check of a table being purged")
 witness("w_dedup_cleaned", "dedup_cleanup", "WitDedupCleaned", "the same data is inserted again after its hash is gone")
+witness("w_dedup_old_copy", "dedup_cleanup_async", "WitDedupOldCopy",
+        "the copy with the duplicated sub-insert applies although the part was rewritten without it")
 witness("w_bmap_conflict", "bucket_map", "WitBmapConflict", "a rebalance fails on the version")
 witness("w_boot_race", "boot", "WitBootRace", "the second M-BOOTSTRAP finds the cluster bootstrapped")
 witness("w_live_stale_node", "live_stale", "WitStaleNode", "a late registration creates a node of a closed session")

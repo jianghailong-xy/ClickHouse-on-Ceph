@@ -481,7 +481,7 @@ struct SnapshotEnv : OpEnv
         return std::make_unique<GarbageCollector>(root, registry.owner(), getter(),
             [storage = object_storage, meta = meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
             [storage = object_storage, meta = meta_store](const String &) { return BlobsetStorage{storage, meta}; },
-            gc_settings, getLogger("CatalogSnapshotTest"));
+            gc_settings, getLogger("CatalogSnapshotTest"), testDeduplicationWindow);
     }
 
     /// Commits one group, with the records and references of its parts, and `extra` in the same `multi`.
@@ -822,7 +822,7 @@ TYPED_TEST(CatalogSnapshotGc, CollectsIndependentBlobsetsConcurrently)
     env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(),
         [pausing, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{pausing, meta}; },
         [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
-        settings, getLogger("CatalogSnapshotTest"));
+        settings, getLogger("CatalogSnapshotTest"), testDeduplicationWindow);
 
     auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
     ASSERT_TRUE(pausing->waitPaused());
@@ -957,7 +957,7 @@ TYPED_TEST(CatalogSnapshotGc, SynchronizesEveryWorkerSession)
     env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), getter,
         [storage = env.object_storage, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
         [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
-        settings, getLogger("CatalogSnapshotTest"));
+        settings, getLogger("CatalogSnapshotTest"), testDeduplicationWindow);
 
     const auto stats = env.gcRound();
     EXPECT_EQ(stats.errors, 0u);
@@ -1008,7 +1008,7 @@ TYPED_TEST(CatalogSnapshotGc, BoundsWorkerSessionsAcrossRounds)
     env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), getter,
         [storage = env.object_storage, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
         [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
-        settings, getLogger("CatalogSnapshotTest"));
+        settings, getLogger("CatalogSnapshotTest"), testDeduplicationWindow);
 
     constexpr size_t rounds = 6;
     for (size_t i = 0; i < rounds; ++i)
@@ -1125,7 +1125,7 @@ TYPED_TEST(CatalogSnapshotGc, StopsOtherWorkersWhenOneLatches)
     env.gc->resign();
     env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(), resolver,
         [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
-        settings, getLogger("CatalogSnapshotTest"));
+        settings, getLogger("CatalogSnapshotTest"), testDeduplicationWindow);
 
     auto round = std::async(std::launch::async, [&] { return env.gcRound(); });
     bool latch_seen = false;
@@ -1946,6 +1946,75 @@ TYPED_TEST(CatalogSnapshotGc, DeduplicationHashesOfATruncatedDropAreCleared)
         EXPECT_FALSE(env.exists(hash("before")));
         EXPECT_TRUE(env.exists(hash("after")));
         EXPECT_FALSE(env.exists(env.paths.part(part.part_uuid)));
+    }
+}
+
+/// `M-DEDUP-CLEANUP` (protocol section 11.6, `P1.10`): the hashes outside of either window are removed, also when the response of a
+/// `multi` is lost or a copy of it is late, and the node of an empty partition goes away.
+TYPED_TEST(CatalogSnapshotGc, DeduplicationHashesOutsideOfTheWindowAreRemoved)
+{
+    for (const String fault : {"", "scmt_m_dedup_cleanup_before", "scmt_m_dedup_cleanup_after", "scmt_m_dedup_cleanup_late"})
+    {
+        SCOPED_TRACE(fault);
+        SnapshotEnv env;
+        DeduplicationWindow window{.hashes = 3, .seconds = 3600};
+        size_t resolved = 0;
+        env.gc->resign();
+        env.gc = std::make_unique<GarbageCollector>(env.root, env.gc_registry.owner(), env.getter(),
+            [storage = env.object_storage, meta = env.meta_store](const String &, const String &) { return BlobsetStorage{storage, meta}; },
+            [storage = env.object_storage, meta = env.meta_store](const String &) { return BlobsetStorage{storage, meta}; },
+            env.gc->getSettings(), getLogger("CatalogSnapshotTest"),
+            [&](const String & metadata)
+            {
+                EXPECT_EQ(metadata, env.zk->get(env.paths.metadata()));
+                ++resolved;
+                return window;
+            });
+        const auto add_hashes = [&](const String & partition_id, size_t begin, size_t end)
+        {
+            env.zk->createAncestors(env.paths.dedupEntry(partition_id, ""));
+            for (size_t i = begin; i < end; ++i)
+                env.zk->create(env.paths.dedupEntry(partition_id, fmt::format("h{}", i)), "", zkutil::CreateMode::Persistent);
+        };
+        const auto hashes = [&](const String & partition_id)
+        {
+            auto names = env.zk->getChildren(env.paths.dedupPartition(partition_id));
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+        /// A partition has hashes but no part: its parts can be dropped or moved.
+        env.add("p1", "a");
+        add_hashes("a", 0, 5);
+        add_hashes("b", 0, 3);
+
+        if (!fault.empty())
+            FailPointInjection::enableFailPoint(fault);
+        auto stats = env.gcRound();
+        FailPointInjection::disableAllFailPoints();
+        EXPECT_EQ(stats.errors, 0u);
+        /// After a lost response the round does not know that its `multi` removed them.
+        EXPECT_EQ(stats.dedup_hashes_expired, fault == "scmt_m_dedup_cleanup_after" ? 0u : 2u);
+        EXPECT_EQ(hashes("a"), (Strings{"h2", "h3", "h4"}));
+        EXPECT_EQ(hashes("b"), (Strings{"h0", "h1", "h2"}));
+
+        /// The limit is per partition, and the newest ones stay.
+        add_hashes("b", 3, 4);
+        stats = env.gcRound();
+        EXPECT_EQ(stats.dedup_hashes_expired, 1u);
+        EXPECT_EQ(hashes("b"), (Strings{"h1", "h2", "h3"}));
+        EXPECT_EQ(resolved, 1u);
+
+        /// `ALTER TABLE ... MODIFY SETTING` changes `T/metadata`. Every hash is older than zero seconds.
+        window.seconds = 0;
+        env.zk->set(env.paths.metadata(), env.zk->get(env.paths.metadata()) + " ");
+        stats = env.gcRound();
+        EXPECT_EQ(resolved, 2u);
+        EXPECT_EQ(stats.errors, 0u);
+        EXPECT_EQ(stats.dedup_hashes_expired, 6u);
+        EXPECT_FALSE(env.exists(env.paths.dedupPartition("a")));
+        EXPECT_FALSE(env.exists(env.paths.dedupPartition("b")));
+        EXPECT_TRUE(env.exists(env.paths.dedup()));
+        env.gc->resign();
     }
 }
 

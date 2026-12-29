@@ -1,0 +1,24 @@
+-- the response of the commit without the duplicate is lost, or its request
+acknowledged
+acknowledged
+lost response: 1a 2b
+acknowledged
+acknowledged
+lost request: 1a 2b 3c
+-- Keeper holds back the commit, the session is lost, and the flush commits in a new session
+acknowledged
+acknowledged
+late copy: 1a 2b 3c 4d 5e
+-- the record of the first commit is not written: the client of (6, 'f') is not acknowledged
+UNKNOWN_STATUS_OF_INSERT
+records +0
+-- a flush repeats it, but no record is written: nobody is acknowledged, although the rows are there
+(UNKNOWN_STATUS_OF_INSERT)
+(UNKNOWN_STATUS_OF_INSERT)
+without a record: 1a 2b 3c 4d 5e 6f 7g
+-- the next one writes the records of both blobsets that it repeats, and its own
+acknowledged
+acknowledged
+acknowledged
+records +3
+with a record: 1a 2b 3c 4d 5e 6f 7g 8h

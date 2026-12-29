@@ -31,7 +31,7 @@ cleanup()
 }
 trap cleanup EXIT
 
-# Pin `async_insert = 0` (until `P1.10`), `insert_deduplicate = 1`, single-part inserts (`max_insert_threads = 1`, `optimize_on_insert = 0`),
+# Pin `async_insert = 0`, `insert_deduplicate = 1`, single-part inserts (`max_insert_threads = 1`, `optimize_on_insert = 0`),
 # zero random Keeper fault injection (this test injects explicit failpoints), and strict `OPTIMIZE` no-op checks under randomized settings.
 SETTINGS="--async_insert=0 --insert_deduplicate=1 --max_insert_threads=1 --optimize_on_insert=0 --insert_keeper_fault_injection_probability=0 --scmt_keeper_fault_injection_probability=0 --optimize_throw_if_noop=1 --optimize_skip_merged_partitions=0"
 

@@ -20,6 +20,7 @@
 #include <Storages/MergeTree/SharedCatalog/CommitRecord.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
+#include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
@@ -38,6 +39,8 @@ namespace ProfileEvents
 {
     extern const Event DuplicatedInsertedBlocks;
     extern const Event DuplicatedAsyncInserts;
+    extern const Event DuplicationElapsedMicroseconds;
+    extern const Event SelfDuplicatedAsyncInserts;
 }
 
 namespace DB
@@ -67,7 +70,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int INSERT_WAS_DEDUPLICATED;
-    extern const int NOT_IMPLEMENTED;
+    extern const int LOGICAL_ERROR;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
@@ -86,8 +89,15 @@ struct PendingPart
 
 struct WrittenPart
 {
-    MergeTreeTemporaryPartPtr temp_part;
-    SharedCatalog::InsertCommitPart commit_part;
+    struct Version
+    {
+        MergeTreeTemporaryPartPtr temp_part;
+        SharedCatalog::InsertCommitPart commit_part;
+    };
+
+    size_t pending_index = 0;
+    /// More than one if duplicated sub-inserts were filtered out: every version but the last has more rows.
+    VectorWithMemoryTracking<Version> versions;
     bool is_async_insert = false;
 };
 
@@ -95,6 +105,7 @@ struct WrittenPart
 struct UnfinishedPart
 {
     size_t pending_index = 0;
+    UUID part_uuid;
     MergeTreeTemporaryPartPtr temp_part;
 };
 
@@ -170,6 +181,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
         auto result = current_deduplication_info->deduplicateSelf(deduplicate, current_block.partition_id, context);
         if (result.removed_rows > 0)
         {
+            ProfileEvents::increment(ProfileEvents::SelfDuplicatedAsyncInserts, result.removed_tokens);
             current_block.block = std::move(result.filtered_block);
             current_deduplication_info = std::move(result.deduplication_info);
         }
@@ -268,20 +280,21 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             {
                 ProfileEvents::increment(
                     written_entry.is_async_insert ? ProfileEvents::DuplicatedAsyncInserts : ProfileEvents::DuplicatedInsertedBlocks,
-                    written_entry.commit_part.dedup_hashes.size());
-                Strings block_ids(written_entry.commit_part.dedup_hashes.begin(), written_entry.commit_part.dedup_hashes.end());
+                    written_entry.versions.back().commit_part.dedup_hashes.size());
+                const auto & dropped = written_entry.versions.back();
+                Strings block_ids(dropped.commit_part.dedup_hashes.begin(), dropped.commit_part.dedup_hashes.end());
                 PartLog::addNewPart(
                     storage.getContext(),
-                    PartLog::PartLogEntry(written_entry.temp_part->part, elapsed_ns, counters_snapshot),
+                    PartLog::PartLogEntry(dropped.temp_part->part, elapsed_ns, counters_snapshot),
                     std::move(block_ids),
                     ExecutionStatus(ErrorCodes::INSERT_WAS_DEDUPLICATED, "The part was deduplicated"));
             };
 
             /// Waits for the uploads of the part and seals it.
-            const auto finish_part = [&](UnfinishedPart & unfinished_part)
+            const auto finish_part = [&](UnfinishedPart & unfinished_part) -> WrittenPart::Version
             {
                 auto & current = pending[unfinished_part.pending_index];
-                const UUID part_uuid = part_uuids[unfinished_part.pending_index - begin];
+                const UUID part_uuid = unfinished_part.part_uuid;
                 auto & temp_part = unfinished_part.temp_part;
                 auto & part = temp_part->part;
                 part->uuid = part_uuid;
@@ -289,7 +302,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 /// Seals the manifest: it is complete before the commit can reference it (design section 5.3).
                 part->getDataPartStorage().commitTransaction();
 
-                WrittenPart entry;
+                WrittenPart::Version entry;
                 auto & record = entry.commit_part.record;
                 record.part_uuid = part_uuid;
                 record.partition_id = part->info.getPartitionId();
@@ -312,23 +325,19 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
                 for (const auto & block_id : getDeduplicationBlockIds(current.deduplication_info->getDeduplicationHashes(current.block.partition_id, deduplicate)))
                     entry.commit_part.dedup_hashes.push_back(block_id);
-                /// Several hashes per part are the sub-inserts of an asynchronous insert (a flush of the queue, or an
-                /// `INSERT SELECT` under `async_insert = 1` whose blocks were squashed): their filtering and rewrite into
-                /// the same blobset is work item `P1.10` (protocol section 7.1, operation 2).
-                if (entry.commit_part.dedup_hashes.size() > 1)
-                    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-                        "A part with {} deduplication hashes (sub-inserts of an asynchronous insert) is not implemented yet for {} "
-                        "(work item P1.10); insert with `async_insert = 0`",
-                        entry.commit_part.dedup_hashes.size(), storage.getName());
-
                 entry.temp_part = std::move(temp_part);
-                entry.is_async_insert = current.deduplication_info->isAsyncInsert();
-                written.push_back(std::move(entry));
+                return entry;
             };
             const auto finish_unfinished_parts = [&]
             {
                 for (auto & unfinished_part : unfinished)
-                    finish_part(unfinished_part);
+                {
+                    WrittenPart entry;
+                    entry.pending_index = unfinished_part.pending_index;
+                    entry.is_async_insert = pending[entry.pending_index].deduplication_info->isAsyncInsert();
+                    entry.versions.push_back(finish_part(unfinished_part));
+                    written.push_back(std::move(entry));
+                }
                 unfinished.clear();
             };
 
@@ -342,26 +351,29 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             const auto process_list_element = context->getProcessListElement();
 
             MergeTreeDataWriter writer(storage);
-            for (size_t i = begin; i < end; ++i)
+            /// Returns no part if an insert-time merge left nothing to write.
+            const auto write_part = [&](size_t pending_index, const UUID & part_uuid)
             {
                 if (process_list_element)
                     process_list_element->checkTimeLimit();
-                auto & current = pending[i];
-                const UUID part_uuid = part_uuids[i - begin];
                 auto temp_part = writer.writeTempPartToStorage(
-                    current.block, metadata_snapshot, context,
+                    pending[pending_index].block, metadata_snapshot, context,
                     [&](const String & part_dir) -> MutableDataPartStoragePtr
                     {
                         return std::make_shared<DataPartStorageFromManifest>(
                             storage.getRelativeDataPath(), part_dir, storage.manifest_store, journal, part_uuid, storage.object_storage,
                             fail_blob_write_after_n);
                     });
-                /// An insert-time merge can leave nothing to write.
+                /// GC removes the objects of the attempt (design section 5.6), never the part itself.
+                if (temp_part->part)
+                    temp_part->part->is_temp = false;
+                return temp_part;
+            };
+            for (size_t i = begin; i < end; ++i)
+            {
+                auto temp_part = write_part(i, part_uuids[i - begin]);
                 if (!temp_part->part)
                     continue;
-
-                /// GC removes the objects of the attempt (design section 5.6), never the part itself.
-                temp_part->part->is_temp = false;
 
                 size_t streams = 0;
                 for (const auto & stream : temp_part->streams)
@@ -371,7 +383,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                     finish_unfinished_parts();
                     delayed_streams = 0;
                 }
-                unfinished.push_back({.pending_index = i, .temp_part = std::move(temp_part)});
+                unfinished.push_back({.pending_index = i, .part_uuid = part_uuids[i - begin], .temp_part = std::move(temp_part)});
                 delayed_streams += streams;
             }
             finish_unfinished_parts();
@@ -395,7 +407,7 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             };
             request.parts.reserve(written.size());
             for (const auto & entry : written)
-                request.parts.push_back(entry.commit_part);
+                request.parts.push_back(entry.versions.back().commit_part);
 
             CommitRecorder recorder(
                 storage.catalogMetaStore(), node.root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_INSERT);
@@ -406,12 +418,50 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 StorageSharedCatalogMergeTree::NewPartSizes sizes;
                 sizes.reserve(parts_of_commit.size());
                 for (const size_t index : parts_of_commit)
-                    sizes.emplace_back(written[index].temp_part->part);
+                    sizes.emplace_back(written[index].versions.back().temp_part->part);
                 if (auto message = storage.findExceededTableSizeLimitForNewParts(sizes, &size_reservation))
                     return std::move(message->text);
                 return std::nullopt;
             };
-            InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries, check_size_limits);
+            /// Some sub-inserts of an asynchronous insert are duplicates (a flush of the queue, or an `INSERT SELECT` under
+            /// `async_insert = 1` whose blocks were squashed): the same filtering as in `ReplicatedMergeTreeSink`, but the
+            /// part is written again into the same blobset (protocol section 7.1, operation 2).
+            const auto rewrite_part = [&](size_t index, const VectorWithMemoryTracking<String> & existing_hashes) -> std::optional<InsertCommitPart>
+            {
+                auto & entry = written[index];
+                auto & current = pending[entry.pending_index];
+                {
+                    ProfileEventTimeIncrement<Microseconds> duplication_elapsed(ProfileEvents::DuplicationElapsedMicroseconds);
+                    auto filtered = current.deduplication_info->deduplicateBlock(
+                        std::vector<std::string>(existing_hashes.begin(), existing_hashes.end()), current.block.partition_id, context);
+                    if (!filtered.filtered_block)
+                        throw Exception(ErrorCodes::LOGICAL_ERROR, "None of {} duplicated sub-inserts is in part {}",
+                            existing_hashes.size(), entry.versions.back().commit_part.record.part_uuid);
+                    ProfileEvents::increment(
+                        entry.is_async_insert ? ProfileEvents::DuplicatedAsyncInserts : ProfileEvents::DuplicatedInsertedBlocks,
+                        filtered.removed_tokens);
+                    LOG_DEBUG(log, "Removed {} of {} rows and {} of {} sub-inserts from part {}, left {} rows", filtered.removed_rows,
+                        current.deduplication_info->getRows(), filtered.removed_tokens, current.deduplication_info->getCount(),
+                        entry.versions.back().commit_part.record.part_uuid, filtered.filtered_block->rows());
+                    current.block.block = std::move(filtered.filtered_block);
+                    current.deduplication_info = std::move(filtered.deduplication_info);
+                }
+                if (current.block.block->rows() == 0)
+                    return std::nullopt;
+
+                current.block.partition = MergeTreePartition(entry.versions.back().temp_part->part->partition.value);
+                const UUID part_uuid = UUIDHelpers::generateV4();
+                journal.expectManifest(part_uuid);
+                auto temp_part = write_part(entry.pending_index, part_uuid);
+                if (!temp_part->part)
+                    return std::nullopt;
+                /// In `unfinished`, so that its uploads are cancelled if it cannot be finished.
+                unfinished.push_back({.pending_index = entry.pending_index, .part_uuid = part_uuid, .temp_part = std::move(temp_part)});
+                entry.versions.push_back(finish_part(unfinished.back()));
+                unfinished.clear();
+                return entry.versions.back().commit_part;
+            };
+            InsertCommit commit(std::move(request), get_zookeeper, tailer, max_retries, check_size_limits, rewrite_part);
             const auto result = commit.run();
             committed = true;
 
@@ -426,8 +476,9 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 profile_events_scope.reset();
                 const UInt64 elapsed_ns = watch.elapsed();
                 auto counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(batch_counters.getPartiallyAtomicSnapshot());
-                for (const auto & entry : written)
-                    record_duplicated(entry, elapsed_ns, counters_snapshot);
+                for (size_t i = 0; i < written.size(); ++i)
+                    if (result.parts[i].outcome == InsertCommitPartOutcome::Deduplicated)
+                        record_duplicated(written[i], elapsed_ns, counters_snapshot);
                 LOG_INFO(log, "Every part of blobset {} is a duplicate, the block is deduplicated", blobset.id());
                 continue;
             }
@@ -444,8 +495,8 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
 
             for (size_t i = 0; i < written.size(); ++i)
             {
-                const auto & part = written[i].temp_part->part;
                 const auto & outcome = result.parts[i];
+                const auto & part = written[i].versions.at(outcome.version).temp_part->part;
                 if (outcome.outcome != InsertCommitPartOutcome::Committed)
                     LOG_INFO(log, "Part {} in partition {} is a duplicate", part->uuid, part->info.getPartitionId());
                 else
@@ -468,10 +519,12 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
             {
                 if (result.parts[i].outcome != InsertCommitPartOutcome::Committed)
                 {
-                    record_duplicated(written[i], elapsed_ns, counters_snapshot);
+                    if (result.parts[i].outcome == InsertCommitPartOutcome::Deduplicated)
+                        record_duplicated(written[i], elapsed_ns, counters_snapshot);
                     continue;
                 }
-                const auto & part = written[i].temp_part->part;
+                const auto & version = written[i].versions.at(result.parts[i].version);
+                const auto & part = version.temp_part->part;
                 const MergeTreePartInfo committed_info(
                     part->info.getPartitionId(),
                     static_cast<Int64>(result.parts[i].block_number),
@@ -480,8 +533,8 @@ void SharedCatalogMergeTreeSink::consume(Chunk & chunk)
                 auto active_part = storage.getActiveContainingPart(committed_info.getPartNameV1());
                 const bool matched_active = active_part && active_part->uuid == part->uuid;
                 if (matched_active)
-                    written[i].temp_part->prewarmCachesForPart(*active_part);
-                Strings block_ids(written[i].commit_part.dedup_hashes.begin(), written[i].commit_part.dedup_hashes.end());
+                    version.temp_part->prewarmCachesForPart(*active_part);
+                Strings block_ids(version.commit_part.dedup_hashes.begin(), version.commit_part.dedup_hashes.end());
                 storage.writeNewPartLog(part, committed_info.getPartNameV1(), elapsed_ns, counters_snapshot, std::move(block_ids));
                 StorageSharedCatalogMergeTree::incrementInsertedPartsProfileEvent(part->getType());
             }

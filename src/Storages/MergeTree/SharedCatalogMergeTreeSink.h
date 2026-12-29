@@ -22,7 +22,8 @@ using StorageSnapshotPtr = std::shared_ptr<StorageSnapshot>;
   *     manifest (design section 5.3);
   *  3. the `multi` of `M-INSERT` commits the parts with their deduplication nodes, the `layout_version` check, the part
   *     records, the references, and the `ADD_PARTS` group (`SharedCatalog::InsertCommit`); its unknown outcome is
-  *     resolved through the guard and the log;
+  *     resolved through the guard and the log. Every sub-insert of an asynchronous insert has a deduplication node per
+  *     part; the duplicated ones are filtered out, and the part is written again into the same blobset (design section 5.11);
   *  4. the block number of each part is `2 · seq` of its part node, from `path_created`;
   *  5. the insert is acknowledged only after the node applied its own group, and the parts join the working set.
   * A commit that fails before it applies abandons its blobset (`M-ABANDON-OWN`), so the owner ends every attempt.

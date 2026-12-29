@@ -7,7 +7,9 @@
 
 SET max_insert_threads = 1, optimize_on_insert = 0, async_insert = 0, insert_keeper_fault_injection_probability = 0;
 SET scmt_keeper_fault_injection_probability = 0, mutations_sync = 2, alter_sync = 1, enable_lightweight_update = 1;
-SET alter_partition_verbose_result = 0, apply_patch_parts = 1, insert_deduplicate = 1, deduplicate_insert = 'backward_compatible_choice';
+SET alter_partition_verbose_result = 0, apply_patch_parts = 1;
+-- An `INSERT SELECT` is deduplicated only when its `SELECT` is stable (`deduplicate_insert_select`), hence `ORDER BY ALL`.
+SET insert_deduplicate = 1, deduplicate_insert = 'backward_compatible_choice', deduplicate_insert_select = 'enable_when_possible';
 
 DROP TABLE IF EXISTS src;
 DROP TABLE IF EXISTS dst;
@@ -27,8 +29,8 @@ INSERT INTO src SELECT number, 0, '2100-01-01 00:00:00', 'a' FROM numbers(10);
 INSERT INTO src SELECT 10 + number, 0, '2100-01-01 00:00:00', 'b' FROM numbers(10);
 -- A merge stores the block numbers of the rows, which are not valid in another table.
 OPTIMIZE TABLE src PARTITION 0 FINAL;
-INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10);
-INSERT INTO src SELECT 100 + number, 1, '2100-01-01 00:00:00', 'd' FROM numbers(10);
+INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10) ORDER BY ALL;
+INSERT INTO src SELECT 100 + number, 1, '2100-01-01 00:00:00', 'd' FROM numbers(10) ORDER BY ALL;
 INSERT INTO dst SELECT 1000 + number, 0, '2100-01-01 00:00:00', 'old' FROM numbers(5);
 
 SELECT '-- the partition is moved, and the parts of the target stay';
@@ -51,12 +53,12 @@ OPTIMIZE TABLE dst PARTITION 0 FINAL;
 SELECT v, count(), sum(k) FROM dst GROUP BY v ORDER BY v;
 
 SELECT '-- the source does not deduplicate the moved data any more, and other partitions still do';
-INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10);
-INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10);
-INSERT INTO src SELECT 100 + number, 1, '2100-01-01 00:00:00', 'd' FROM numbers(10);
+INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10) ORDER BY ALL;
+INSERT INTO src SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10) ORDER BY ALL;
+INSERT INTO src SELECT 100 + number, 1, '2100-01-01 00:00:00', 'd' FROM numbers(10) ORDER BY ALL;
 SELECT p, count(), sum(k) FROM src GROUP BY p ORDER BY p;
 SELECT '-- the hashes are not moved';
-INSERT INTO dst SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10);
+INSERT INTO dst SELECT 20 + number, 0, '2100-01-01 00:00:00', 'c' FROM numbers(10) ORDER BY ALL;
 SELECT v, count() FROM dst WHERE v = 'c' GROUP BY v;
 
 SELECT '-- there and back';

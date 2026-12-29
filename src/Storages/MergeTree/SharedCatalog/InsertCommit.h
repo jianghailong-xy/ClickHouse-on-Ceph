@@ -23,7 +23,8 @@ struct InsertCommitPart
     /// The catalog record of the part node. The block range, level and data version follow from the sequence number
     /// of the part node (protocol section 3.1); `has_explicit_range` must be false.
     CatalogPartRecord record;
-    /// The deduplication hashes of the part: one for a synchronous insert, none with deduplication disabled.
+    /// The deduplication hashes of the part: one for a synchronous insert, one per sub-insert for an asynchronous one, none with
+    /// deduplication disabled.
     VectorWithMemoryTracking<String> dedup_hashes;
 };
 
@@ -34,6 +35,9 @@ enum class InsertCommitPartOutcome : UInt8
     Committed,
     /// Every deduplication hash of the part existed already: the part was dropped from the commit.
     Deduplicated,
+    /// Some sub-inserts of the part were duplicates, and the rows of the others left nothing to write (an insert-time merge
+    /// removed them): the part was dropped from the commit.
+    Empty,
 };
 
 struct InsertCommitResult
@@ -42,6 +46,9 @@ struct InsertCommitResult
     {
         InsertCommitPartOutcome outcome = InsertCommitPartOutcome::Deduplicated;
         UInt64 block_number = 0;
+        /// Of a committed part: which version of it is in the catalog. 0 is the part of the request, `n` is the result of the `n`-th
+        /// call of `PartRewriter` for it.
+        size_t version = 0;
     };
 
     /// Aligned with `InsertCommitRequest::parts`.
@@ -49,7 +56,7 @@ struct InsertCommitResult
     /// The end of the `ADD_PARTS` group: the insert's position. Empty if every part was deduplicated and the blobset
     /// was abandoned.
     std::optional<UInt64> position;
-    /// The blobsets of other commits whose data the dropped parts repeat, and which were still `committed`: the commit record of
+    /// The blobsets of other commits whose data the dropped parts and the filtered sub-inserts repeat, and which were still `committed`: the commit record of
     /// each must exist before the duplicate is acknowledged (protocol section 8.11), because its own committer may have failed
     /// before it wrote the record.
     VectorWithMemoryTracking<UUID> duplicated_blobsets;
@@ -87,7 +94,8 @@ struct InsertCommitRequest
 ///  4. per part `ADD-PART(u, {b})`: `create T/parts/{u} {active, {b}}`, `create R/blobsets/{b}/refs/{u}`;
 ///  5. `GROUP(ADD_PARTS {blobset: b}; u_1, ..., u_k)`.
 ///
-/// Reactions (section 7.1): a duplicate (`ZNODEEXISTS` on a dedup node) drops the parts whose hashes all exist and
+/// Reactions (section 7.1): a duplicate (`ZNODEEXISTS` on a dedup node) drops the parts whose hashes all exist, rewrites the
+/// parts of which only some exist without the duplicated sub-inserts (`PartRewriter`), and
 /// retries with the same blobset, or abandons the blobset (`M-ABANDON-OWN`) if nothing remains; a changed layout is
 /// definitive: the blobset is abandoned and a retryable exception is thrown; `ZNONODE` on `T/log` or on
 /// `T/layout_version` means the table is being purged: definitive; a collision of part UUIDs or a missing reference
@@ -105,10 +113,15 @@ public:
     using ZooKeeperGetter = std::function<ZooKeeperWithFaultInjectionPtr()>;
     /// Whether the table has room for the given parts, indices into `InsertCommitRequest::parts`: the reason if it has not.
     using SizeLimitCheck = std::function<std::optional<String>(const VectorWithMemoryTracking<size_t> &)>;
+    /// Writes the part `index` of `InsertCommitRequest::parts` again without the sub-inserts of `existing_hashes`, with a new part
+    /// UUID and into the same blobset: a new blobset would leave this one `writing` (protocol section 7.1). Returns nothing if no
+    /// row is left. The objects of the previous version must stay: after an unknown outcome, a late copy of the `multi` with the
+    /// previous version can still apply. They are deleted with the blobset.
+    using PartRewriter = std::function<std::optional<InsertCommitPart>(size_t index, const VectorWithMemoryTracking<String> & existing_hashes)>;
 
     InsertCommit(
         InsertCommitRequest request_, ZooKeeperGetter get_zookeeper_, CatalogLogTailer & tailer_, size_t max_retries_,
-        SizeLimitCheck check_size_limits_ = {});
+        SizeLimitCheck check_size_limits_ = {}, PartRewriter rewrite_part_ = {});
     ~InsertCommit();
 
     /// Runs the commit. Throws on a definitive failure, after abandoning the blobset. The size limits are checked before the
@@ -154,8 +167,21 @@ private:
     InsertCommitResult resultFromResponses(const Coordination::Responses & responses) const;
     /// Resolves an applied commit through the log applier: its group was applied, find the block numbers.
     InsertCommitResult resultFromApplier();
-    /// Called after a `ZNODEEXISTS` on a dedup node. Returns false if nothing remains.
-    bool dropDuplicates(ZooKeeperWithFaultInjection & zookeeper);
+
+    /// The deduplication hashes of the remaining parts that exist in the catalog.
+    struct Duplicates
+    {
+        /// Aligned with `remaining`.
+        VectorWithMemoryTracking<VectorWithMemoryTracking<String>> hashes;
+        /// See `InsertCommitResult::duplicated_blobsets`.
+        SetWithMemoryTracking<UUID> blobsets;
+    };
+    /// Called after a `ZNODEEXISTS` on a dedup node. Only reads Keeper.
+    Duplicates readDuplicates(ZooKeeperWithFaultInjection & zookeeper) const;
+    /// Drops or rewrites the parts with duplicates. Does not use Keeper. Returns false if there were no duplicates.
+    bool removeDuplicates(const Duplicates & duplicates);
+    /// Nothing remains: abandons the blobset.
+    InsertCommitResult finishWithoutCommit();
     /// The reason to refuse the commit because of the size limits of the table, if any. Duplicates add nothing to the table, so if
     /// there is no room for all parts, they are dropped first; `remaining` can be empty then. Called before the first `multi`.
     std::optional<String> findExceededSizeLimit();
@@ -177,11 +203,15 @@ private:
     CatalogLogTailer & tailer;
     const size_t max_retries;
     const SizeLimitCheck check_size_limits;
+    const PartRewriter rewrite_part;
     LoggerPtr log;
 
     /// The parts still in the commit, indices into `request.parts`.
     VectorWithMemoryTracking<size_t> remaining;
-    VectorWithMemoryTracking<bool> deduplicated;
+    /// Why a part is not in `remaining`, aligned with `request.parts`.
+    VectorWithMemoryTracking<std::optional<InsertCommitPartOutcome>> dropped;
+    /// The UUIDs of the versions of every part, aligned with `request.parts`; the last one is in the commit.
+    VectorWithMemoryTracking<VectorWithMemoryTracking<UUID>> versions;
     /// See `InsertCommitResult::duplicated_blobsets`.
     SetWithMemoryTracking<UUID> duplicated_blobsets;
     Coordination::Requests ops;

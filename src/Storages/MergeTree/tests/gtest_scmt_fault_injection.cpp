@@ -771,7 +771,7 @@ TEST(ScmtFaultInjection, InsertCommitResolvedAfterMergeOrDetach)
         InsertCommit::ZooKeeperGetter detaching_getter = [&]()
         {
             ++calls;
-            /// Attempt 1 hits `ZNODEEXISTS` on `h-dup` (call 1), `dropDuplicates` drops part 0 (call 2),
+            /// Attempt 1 hits `ZNODEEXISTS` on `h-dup` (call 1), `removeDuplicates` drops part 0 (call 2),
             /// and attempt 2 sends only part 1 (call 3). Arm the `ONCE` failpoint for attempt 2 so attempt 1
             /// does not consume it before `code == ZOK`.
             if (calls == 3)
@@ -821,6 +821,190 @@ TEST(ScmtFaultInjection, InsertCommitResolvedAfterMergeOrDetach)
         EXPECT_EQ(writer_state.findActivePart(fresh_uuid), nullptr);
         EXPECT_NE(writer_state.findDetachedPart(fresh_uuid), nullptr);
     }
+}
+
+/// Asynchronous inserts (`P1.10`, protocol section 7.1, operation 2): a part with several deduplication hashes, of which some exist,
+/// is rewritten into the same blobset, also after an unknown outcome of the `multi` with its previous version.
+TEST(ScmtFaultInjection, InsertCommitRewritesPartsWithDuplicates)
+{
+    enum class LateCopy
+    {
+        None,
+        /// The first copy of the `multi` arrives after the part was rewritten and the hash that it failed on was removed.
+        BeforeRewritten,
+        /// It arrives after the rewritten part was committed.
+        AfterCommit,
+    };
+
+    for (const auto late : {LateCopy::None, LateCopy::BeforeRewritten, LateCopy::AfterCommit})
+    {
+        SCOPED_TRACE(static_cast<int>(late));
+        scmt_test::SharedKeeperHarness harness;
+        const auto & paths = harness.table_paths;
+        const auto & root = harness.catalog_root;
+        const auto getter = [&] { return std::make_shared<ZooKeeperWithFaultInjection>(harness.newSession().first); };
+        CatalogNode::bootstrap(getter, root);
+        NodeRegistry registry(root, "node-1", "proc-1", "host", "query");
+        registry.start(getter);
+        harness.bootstrapTable();
+        CatalogLogTailer tailer(paths, [&] { return harness.newSession().first; });
+        ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+        const auto make_part = [&](const Blobset & blobset, const String & seed, std::initializer_list<const char *> hashes)
+        {
+            InsertCommitPart part;
+            part.record = scmt_test::makePart(seed, "0");
+            part.record.manifest_blobset = blobset.id();
+            part.record.blobsets = {blobset.id()};
+            part.dedup_hashes.assign(hashes.begin(), hashes.end());
+            return part;
+        };
+        const auto make_request = [&](const Blobset & blobset, InsertCommitPart part)
+        {
+            const auto basis = tailer.commitBasis();
+            InsertCommitRequest request{
+                .root = root,
+                .paths = paths,
+                .blobset = blobset,
+                .owner_node = registry.nodeId(),
+                .owner_incarnation = registry.incarnation(),
+                .basis_position = basis->position,
+                .layout_version = basis->layout_version,
+                .commit_id = UUIDHelpers::generateV4(),
+                .parts = {},
+            };
+            request.parts.push_back(std::move(part));
+            return request;
+        };
+        const auto new_blobset = [&] { return Blobset::create(*getter(), root, registry, harness.table_uuid, "insert", "local", ""); };
+        const auto commit_first = [&]
+        {
+            const auto blobset = new_blobset();
+            InsertCommit first(make_request(blobset, make_part(blobset, "first", {"h-a"})), getter, tailer, /*max_retries=*/ 0);
+            EXPECT_TRUE(first.run().position.has_value());
+            return blobset.id();
+        };
+
+        UUID first_blobset{};
+        if (late == LateCopy::None)
+            first_blobset = commit_first();
+        const auto blobset = new_blobset();
+
+        /// The session keeps the first `multi` of the insert instead of sending it.
+        auto [session, control] = harness.newSession();
+        Coordination::Requests kept;
+        size_t inserts_seen = 0;
+        control->on_multi = [&](std::span<const Coordination::RequestPtr> ops) -> std::optional<Coordination::Error>
+        {
+            if (late == LateCopy::None || ops.front()->getPath() != CatalogPaths::blobsetPath(root, blobset.id()))
+                return std::nullopt;
+            ++inserts_seen;
+            if (inserts_seen == 1)
+            {
+                kept.assign(ops.begin(), ops.end());
+                first_blobset = commit_first();
+                return Coordination::Error::ZCONNECTIONLOSS;
+            }
+            if (inserts_seen == 3 && late == LateCopy::BeforeRewritten)
+            {
+                /// The window cleanup, or `DROP PARTITION`.
+                auto other = harness.newSession().first;
+                other->remove(paths.dedupEntry("0", "h-a"));
+                Coordination::Responses responses;
+                EXPECT_EQ(other->tryMulti(kept, responses), Coordination::Error::ZOK);
+            }
+            return std::nullopt;
+        };
+        const auto session_getter = [&] { return std::make_shared<ZooKeeperWithFaultInjection>(session); };
+
+        size_t rewrites = 0;
+        const auto rewrite = [&](size_t index, const VectorWithMemoryTracking<String> & existing) -> std::optional<InsertCommitPart>
+        {
+            ++rewrites;
+            EXPECT_EQ(index, 0u);
+            EXPECT_EQ(existing, VectorWithMemoryTracking<String>{"h-a"});
+            return make_part(blobset, "rewritten", {"h-b", "h-c"});
+        };
+        /// The attempt that finds the duplicate is not a failed one: one retry is for the lost `multi`.
+        InsertCommit commit(make_request(blobset, make_part(blobset, "original", {"h-a", "h-b", "h-c"})), session_getter, tailer,
+            /*max_retries=*/ late == LateCopy::None ? 0 : (late == LateCopy::BeforeRewritten ? 2 : 1), {}, rewrite);
+        const auto result = commit.run();
+        EXPECT_EQ(rewrites, 1u);
+        ASSERT_TRUE(result.position.has_value());
+        ASSERT_EQ(result.parts.size(), 1u);
+        EXPECT_EQ(result.parts[0].outcome, InsertCommitPartOutcome::Committed);
+        EXPECT_EQ(result.parts[0].version, late == LateCopy::BeforeRewritten ? 0u : 1u);
+        EXPECT_EQ(result.duplicated_blobsets, VectorWithMemoryTracking<UUID>{first_blobset});
+
+        if (late == LateCopy::AfterCommit)
+        {
+            auto other = harness.newSession().first;
+            Coordination::Responses responses;
+            EXPECT_EQ(other->tryMulti(kept, responses), Coordination::Error::ZBADVERSION);
+        }
+
+        /// Exactly one version is in the catalog, with the block number of the result.
+        ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+        const auto state = tailer.stateSnapshot();
+        const auto * original = state.findActivePart(scmt_test::makePart("original", "0").part_uuid);
+        const auto * rewritten = state.findActivePart(scmt_test::makePart("rewritten", "0").part_uuid);
+        EXPECT_EQ(original != nullptr, late == LateCopy::BeforeRewritten);
+        EXPECT_EQ(rewritten != nullptr, late != LateCopy::BeforeRewritten);
+        EXPECT_EQ((original ? original : rewritten)->min_block, result.parts[0].block_number);
+        for (const char * hash : {"h-a", "h-b", "h-c"})
+            EXPECT_TRUE(getter()->exists(paths.dedupEntry("0", hash)));
+        EXPECT_EQ(getter()->getChildren(CatalogPaths::blobsetRefsPath(root, blobset.id())).size(), 1u);
+    }
+}
+
+/// The rows that are left after the filtering vanish in the insert-time merge: nothing is committed, and the blobset is abandoned.
+TEST(ScmtFaultInjection, InsertCommitDropsPartsThatAreEmptyWithoutDuplicates)
+{
+    scmt_test::SharedKeeperHarness harness;
+    const auto getter = [&] { return std::make_shared<ZooKeeperWithFaultInjection>(harness.newSession().first); };
+    CatalogNode::bootstrap(getter, harness.catalog_root);
+    NodeRegistry registry(harness.catalog_root, "node-1", "proc-1", "host", "query");
+    registry.start(getter);
+    harness.bootstrapTable();
+    CatalogLogTailer tailer(harness.table_paths, [&] { return harness.newSession().first; });
+    ASSERT_EQ(tailer.syncAndApplyToTip(), CatalogTailerStatus::Running);
+
+    const auto insert = [&](const String & seed, std::initializer_list<const char *> hashes, UUID & blobset_id)
+    {
+        const auto blobset = Blobset::create(*getter(), harness.catalog_root, registry, harness.table_uuid, "insert", "local", "");
+        blobset_id = blobset.id();
+        InsertCommitPart part;
+        part.record = scmt_test::makePart(seed, "0");
+        part.record.manifest_blobset = blobset.id();
+        part.record.blobsets = {blobset.id()};
+        part.dedup_hashes.assign(hashes.begin(), hashes.end());
+        InsertCommitRequest request{
+            .root = harness.catalog_root,
+            .paths = harness.table_paths,
+            .blobset = blobset,
+            .owner_node = registry.nodeId(),
+            .owner_incarnation = registry.incarnation(),
+            .basis_position = 0,
+            .layout_version = tailer.commitBasis()->layout_version,
+            .commit_id = UUIDHelpers::generateV4(),
+            .parts = {},
+        };
+        request.parts.push_back(std::move(part));
+        InsertCommit commit(std::move(request), getter, tailer, /*max_retries=*/ 0, {},
+            [](size_t, const VectorWithMemoryTracking<String> &) -> std::optional<InsertCommitPart> { return std::nullopt; });
+        return commit.run();
+    };
+
+    UUID first{};
+    UUID second{};
+    ASSERT_TRUE(insert("first", {"h-a"}, first).position.has_value());
+    const auto result = insert("second", {"h-a", "h-b"}, second);
+    EXPECT_FALSE(result.position.has_value());
+    ASSERT_EQ(result.parts.size(), 1u);
+    EXPECT_EQ(result.parts[0].outcome, InsertCommitPartOutcome::Empty);
+    EXPECT_EQ(result.duplicated_blobsets, VectorWithMemoryTracking<UUID>{first});
+    EXPECT_EQ(Blobset::parseState(getter()->get(CatalogPaths::blobsetPath(harness.catalog_root, second))), BlobsetState::Abandoned);
+    EXPECT_FALSE(getter()->exists(harness.table_paths.dedupEntry("0", "h-b")));
 }
 
 TEST(ScmtFaultInjection, ObjectStorageFaultPaths)

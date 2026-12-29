@@ -893,6 +893,7 @@ every reachable state, no violation; `live_stale` also checks the liveness prope
 | `db_given_up` | `M-TABLE-CREATE`, 2 × attachment registration (one of a query that is given up), record, commit and `DROP TABLE` of later queries, removal of a `Replicated` database, its cleanup | `gc`, `purge` | 2 tables | 1 | 3,398 | 26 | 2 |
 | `purge_shared` | insert, `DROP TABLE`, operation `attach` from `t1` to `t2` | `gc`, `purge` | 2 tables | 1 | 192,038 | 37 | 36 |
 | `dedup_cleanup` | 2 × insert | `gc`, `dclean` |  | 1 | 4,184 | 18 | 4 |
+| `dedup_cleanup_async` | insert of two sub-inserts, insert of one of them | `gc`, `dclean` |  | 2 | 63,571 | 23 | 12 |
 | `bucket_map` | 2 × `M-BUCKET-MAP` |  |  | 2 | 680 | 13 | 1 |
 | `boot` | 2 × `M-BOOTSTRAP` |  |  | 2 | 386 | 13 | 2 |
 | `live_stale` | insert, `DROP PART` | `gc`, `rdLoss` | 1 reader; `reg`=2, `ses`=1, `q`=1 | 0 | 14,462 | 25 | 4 |
@@ -994,6 +995,7 @@ The mutants and the witnesses of part 3: TLC reported the expected invariant as 
 | `w_purge_shared` | `WitPurgeShared` | 51,575 |
 | `w_pin_purged` | `WitPinPurged` | 361 |
 | `w_dedup_cleaned` | `WitDedupCleaned` | 135 |
+| `w_dedup_old_copy` | `WitDedupOldCopy` | 7,451 |
 | `w_bmap_conflict` | `WitBmapConflict` | 46 |
 | `w_boot_race` | `WitBootRace` | 42 |
 | `w_live_stale_node` | `WitStaleNode` | 42 |
@@ -1256,7 +1258,7 @@ applies it at any later time (`DeliverC`), and `ConnLoss`, `Resolve`, and `Reiss
 
 | Write | Code | Model | Configurations |
 |-------|------|-------|----------------|
-| `M-INSERT` | `InsertCommit::run` | `StartBlob` (`InsOps`), `Dedup` | `ingest`, `dedup` |
+| `M-INSERT` | `InsertCommit::run` | `StartBlob` (`InsOps`), `Dedup` | `ingest`, `dedup`, `dedup_cleanup_async` |
 | `M-MERGE` | `MergeCommit::run` | `WorkerCommit`, `StartMerge` (`MergeOps`; results `MergeRes`, `MutateRes`, `PatchMergeRes`) | `assign`, `assign_local`, `mutation`, `patch_merge`, `patch_mutate`, `patch_sides` |
 | `M-PART-DROP` | `DropCommit::run` | `StartPlain` (`DropPartOps`) for `DROP PART`; `WorkerCommit` (`DropPartsOps`) for the assignments `TTL` and `DROP_PATCHES` and for a TTL merge without rows | `drop`, `assign_drop`, `assign_empty`, `patch_merge` |
 | `M-DROP-RANGE` | `DropCommit::run` | `StartPlain` (`DropRangeOps`) | `drop`, `truncate` |
@@ -1291,6 +1293,7 @@ Garbage collection, operations, and readers:
 | `M-HORIZON-ADVANCE` | `advanceGcHorizon` (`ReaderRegistration.cpp`) | `GCHzPass`, `GCHzList`, `GCHzWrite` | `reader`, `trunc`, `restore_b_horizon_*` |
 | `M-SNAPSHOT-PUBLISH` | `GarbageCollector::publishSnapshot` | `GCSnapshot`; `PurgeLog` for a purged table | `trunc`, `op_trunc`, `reader`; `lifecycle` |
 | `M-TRUNCATE` | `truncateCatalogLog` (`ReaderRegistration.cpp`) | `GCTruncPass`, `GCTruncList`, `GCTruncWrite` | `trunc`, `op_trunc`, `readers2`, `restore_b_trunc` |
+| `M-DEDUP-CLEANUP` | `GarbageCollector::cleanupDeduplication` | `GCDedupCleanup` | `dedup_cleanup`, `dedup_cleanup_async` |
 | `M-LOG-DELETE` | `GarbageCollector::deleteLogEntries` | `GCLogDelete`; `PurgeLog` for a purged table | `trunc`; `lifecycle` |
 | `M-TABLE-PURGE` | `purgeTable`, `purgeLog`, `removeSubtree` | `PurgeRead`, `PurgePoint`, `PurgeResume`, `PurgeLog`, `PurgeOpsList`, `PurgeRest`; `PurgeCheck` in the operation, part, blobset, and subtree writes | `lifecycle`, `purge_shared`, `restore_b_purge_undrop`, `mut_purge_no_drop_check`, `mut_purge_checks_version_only` |
 | `M-OP-PIN` | `MultiStepOperation::doPin` | `OpPin`, `OpCurrent`; backup | `op_*`, `purge_shared`, `restore_live_op` |
@@ -1357,11 +1360,17 @@ change of the model:
 - Also in the code only: the snapshots of a purged table, with a tombstone of the table; objects that no journal of this catalog root
   names are counted and kept; tombstones expire, after which the scan latches GC instead of deleting.
 
-One write has a `CatalogWriteId` but no code yet. The model has it:
+The deduplication of asynchronous inserts and `M-DEDUP-CLEANUP` (`P1.10`) were compared with these actions on 2026-12-29. The operation
+lists are the same: `InsOps` with the hashes of all sub-inserts, for the rewritten part again with the same blobset and a new part UUID
+(`Dedup`; the mutant with a new blobset is `f2`); `GC-FENCE`, then the removals. These differences need no change of the model:
 
-| Write | Model | Plan item |
-|-------|-------|-----------|
-| `M-DEDUP-CLEANUP` | `GCDedupCleanup` | `P1.10` |
+- The code also has `PASS-CHECK` in `M-DEDUP-CLEANUP`, so it removes nothing where the model would not.
+- `GCDedupCleanup` removes any hash at any time. This includes the hashes outside of the windows, batches of them, a repetition after
+  a lost response, and a late copy. `ZNONODE`, which the code gets when `M-DEDUP-CLEAR` was faster, changes nothing.
+- `Dedup` reads the hashes in one step. The code reads them after `sync` with several requests. A hash that appears or goes away in
+  between is found by the next `multi`, or was a duplicate when it was read.
+
+Every write with a `CatalogWriteId` has code now.
 
 Three requests have no `CatalogWriteId`, because they are not part of a write of the specification: a leader removes its own
 candidate when it resigns or finds a second one (`LeaderElection.cpp`; `LCandFind`, and as a session loss `LExpire`), a node
