@@ -1,0 +1,57 @@
+# Logical hash ranges against physical buckets (`P4.1`, decision D3) {#bucket-benchmark}
+
+Can a table of `SharedCatalogMergeTree` be split between shards by a range of the sharding hash alone, or are physical buckets
+(design section 7.1) worth their extra parts? This benchmark is the gate of decision D3.
+
+## Layouts {#layouts}
+
+The same rows in three tables. No engine change is needed: the buckets are an explicit partition key, and `bucket_count = 1` everywhere.
+
+| Layout | Definition | Read by shard `i` of `n` |
+|---|---|---|
+| `logical` | `ORDER BY (sipHash64(key), <sorting key>)` | the range `i` of `n` of `sipHash64(key)`, a prefix of the primary key |
+| `buckets` | `PARTITION BY sipHash64(key) % 16 ORDER BY (<sorting key>)` | the range `i` of `n` of `sipHash64(key) % 16`, whole partitions |
+| `plain` | `ORDER BY (<sorting key>)` | as `logical`, but every shard has to read and hash the key of all rows. Reference only, never judged |
+
+Both splits use the same mechanism, `parallel_replicas_custom_key` with the `range` filter on a `Distributed` table over one shard with
+`n` replicas, so that only the layout differs. For `buckets` the filter is on the partition expression and prunes partitions, as the
+bucket list of design section 7.4 will.
+
+## Workloads {#workloads}
+
+The target workloads are those of the performance targets of the project (`P0.12`, plan section 7), at their scale:
+
+| Workload | Procedure |
+|---|---|
+| ClickBench, 4 shards | 43 queries on 10 million rows of `hits`, sharding key `UserID`. The initiator is shard 1 |
+| TPC-H SF1, one node | 22 queries. Sharding keys: order key for `lineitem` and `orders`, part key for `part` and `partsupp`, the primary key for `customer` and `supplier`; `nation` and `region` are not split. One node reads everything: this measures the layout, because the custom-key filter splits one table only and cannot express a co-located join |
+| Bulk load | `INSERT ... SELECT` of `hits` from a Native file |
+| Merge | `OPTIMIZE TABLE ... FINAL` of 10 inserts of 0.5 million rows of `hits` each, cold; the time is the sum of the merges in `system.part_log` |
+| Inserts | `clickhouse-benchmark`, 4 clients: `sync_10rows` (batched by the server, the default), `strictsync_10rows` and `strictsync_1000rows` (`async_insert = 0`) |
+
+Every table is merged with `OPTIMIZE TABLE ... FINAL` before the queries. A query has 3 cold runs per layout (all caches of ClickHouse with
+the filesystem cache, of the OS and of BlueStore dropped), one warm-up and 5 hot rounds that alternate between the layouts. Loads and merges
+are repeated 3 times, inserts 5 times. ClickBench on 1, 2 and 3 shards is reported, not judged. Before the measurement, `bench.py verify`
+compares the rows and the answers of all queries between the layouts and shard counts.
+
+## Decision rule {#decision-rule}
+
+Fixed before the measurement (risk R6): this section was committed before the first measured run. All values are `buckets` / `logical`, times.
+
+**Reads.** A query set is won if both the sum and the geometric mean of the per-query hot medians are at most 0.90, and both are below 1.00
+in every one of the 5 rounds. Buckets win the reads if they win ClickBench or TPC-H and neither value of the other set is above 1.05.
+
+**Guards.** What buckets may cost:
+
+| Guard | Bound |
+|---|---|
+| ClickBench cold, sum and geometric mean | 1.10 |
+| Bulk load, time per row; merge, time per uncompressed MiB | 1.25 |
+| p99 of each of the three insert workloads | 1.25 |
+
+**Outcomes.**
+
+1. Buckets win the reads and every guard holds: D3 is confirmed, `bucket_count = 16` stays the default.
+2. Buckets win the reads and a guard fails: physical buckets are kept (`P4.2`, `P4.5`, `P4.8` in full scope), and the owner decides the
+   default `bucket_count` with the failed guards in view.
+3. Otherwise, also if the result is inconclusive: logical ranges, `bucket_count = 1`, and the smaller scope of R6.
