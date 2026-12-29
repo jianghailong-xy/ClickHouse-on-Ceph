@@ -101,7 +101,8 @@ constexpr std::string_view IMMUTABLE_SETTINGS[] = {
     "bucket_count", "disk", "merges_executor", "shared_bucket_map", "storage_policy", "table_disk",
 };
 
-/// The settings marked safe (design section 9.2): they decide when something happens (merges, throttling, retries, expiry), and
+/// The settings marked safe (design section 9.2): they decide when something happens (merges, throttling, retries, expiry) or, for
+/// `manifest_inline_value_max_bytes`, where in its object a manifest has a small file, which every reader finds, and
 /// nothing about the content or the format of a part, so a part written before the change is valid after it. Any other
 /// setting changes the layout, which costs the inserts and merges in flight a retry (fail closed).
 constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
@@ -114,6 +115,7 @@ constexpr std::string_view METADATA_ONLY_SETTINGS[] = {
     "inactive_parts_to_delay_insert",
     "inactive_parts_to_throw_insert",
     "lock_acquire_timeout_for_background_operations",
+    "manifest_inline_value_max_bytes",
     "max_avg_part_size_for_too_many_parts",
     "max_bytes_to_merge_at_max_space_in_pool",
     "max_bytes_to_merge_at_min_space_in_pool",
@@ -184,6 +186,8 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Setting '{}' is not supported for storage '{}'", name, getName());
         if (name == "max_parts_per_commit" && SettingFieldUInt64{new_value}.value == 0)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
+        if (name == "manifest_inline_value_max_bytes")
+            checkManifestInlineValueMaxBytes(SettingFieldUInt64{new_value}.value);
     };
     for (const auto & command : commands)
     {

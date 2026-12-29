@@ -460,7 +460,10 @@ See the [cephx deployment notes](clickhouse-on-ceph-cephx.md) for exact caps and
 Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
 not per table, which allows per-tenant caps (`namespace=` in `osd` caps). Blobs shared between tables
 (`ATTACH PARTITION FROM`, `REPLACE PARTITION FROM`) stay in their tenant's namespace; sharing across tenants is not
-allowed and copies the data instead (section 5.6). Every blob reference in a manifest carries its namespace.
+allowed and copies the data instead (section 5.6). Every blob reference in a manifest carries its namespace: the data pool
+and the RADOS namespace (`clickhouse-data/prod/default`), or the bucket on S3. The namespace is compared with that of the
+table's disk when a part is committed and when its manifest is read. A difference is refused with `INVALID_CONFIG_PARAMETER`, because
+all blobs are read through that disk: another namespace would give a wrong object, or none.
 
 ### 4.11 What G1 alone delivers
 
@@ -575,8 +578,10 @@ attribute every manifest to a blobset by its key.
   - `h` is the format version as `UInt32` (1), the number of other keys as `UInt32`, and a `UInt64` checksum. The
     checksum is 64-bit FNV-1a of every other key and value, each length-prefixed with a `UInt64`, and of the payload,
     also length-prefixed. `read` verifies it. `readSmallFiles` and `readFileList` do not.
-  - The inline limit is a constructor argument of `PartManifestStoreRados` (default 64 KiB) until `P3.1` wires
-    `manifest_inline_value_max_bytes`.
+  - The inline limit is the table setting `manifest_inline_value_max_bytes` (at most 4 MiB). It can be changed with `ALTER`,
+    and applies to the manifests that are written after that: the tag of a value says how to read it.
+  - The layout of a part's manifest is in its catalog record (`storage_type`: `RadosOmap` or `PlainObject`). A server whose disk
+    keeps manifests in the other layout has the wrong disk, and refuses the part with `INVALID_CONFIG_PARAMETER`.
 
   A manifest with a few hundred keys is written with one `rados_write_op` (`rados_write_op_create` exclusive,
   `rados_write_op_write_full` for the payload, `rados_write_op_omap_set2`). Larger manifests are written with
@@ -1390,6 +1395,10 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
     thrown. Without the reader node of its pin, the node cannot tell a lost blob from a collected one: a failed part is reported
     only if that reader node still exists after the failure (`ReaderRegistration::isPinProtected`); otherwise the query fails
     with the retryable `ABORTED`.
+  - **On RADOS** the `errno` of librados decides (`RadosException`). `ENOENT`, `ENODATA` and `EIO` are errors of the data, so the part
+    fails. `EIO` is one because the OSD repairs an object from an intact copy, or from enough shards, while it serves the read, and
+    answers `EIO` only when there is none; the exception is a pool with the flag `eio`, which an operator sets by hand. A timeout,
+    a lost connection, a client on the blocklist, missing capabilities, and a full pool are errors of the access, so the query fails.
 - `SYSTEM CHECK SCMT CATALOG [db.]table` is the catalog invariant checker of the fault-injection test plan (section 2,
   item 3). It returns one row per violation, with the columns `invariant` (the name in protocol section 6, or
   `RULE-4.3-1`), `path` (the Keeper node), and `found`; no row means that every invariant it checks holds. A violation
@@ -2069,6 +2078,27 @@ Status and evidence of each: plan section 7, "Decision record".
 
 ## 13. Changes
 
+### The engine on a `rados` disk (`P3.1`, 2026-12-30)
+
+- **`SharedCatalogMergeTree` runs on a `rados` disk.** Blobs are in the data pool; manifests, journals, snapshots and the GC state are
+  in the meta pool, which the disk must have (`meta_pool`). A server with only a `rados` disk creates, fills, mutates, merges, reads and
+  checks a table without one S3 request. One factory, `createPartManifestStore`, selects the manifest layout for the engine and for
+  `clickhouse disks`.
+- **The namespace of a blob reference is checked** (section 4.10) when a part is committed and when a manifest is read, on every storage.
+  The manifest layout in the catalog record is checked too (section 5.3).
+- **New table setting `manifest_inline_value_max_bytes`** (section 5.3).
+- **Errors of the access to Ceph are told from errors of the data** (section 5.13), in `CHECK TABLE` and in `isRetryableException`, which
+  also decides whether a part of a plain `MergeTree` table is broken. `EIO` is an error of the data. Before, every RADOS error was
+  taken for a damaged part.
+- **`CHECK TABLE` on a server whose disk is another pool or namespace** fails with `INVALID_CONFIG_PARAMETER`; it does not call healthy parts
+  damaged.
+- **The orphan scan does not list the blobs of a `rados` disk until `P3.2`**, which scans the pool for all tables with the GC user. It would
+  list the RADOS objects of all tenants for every table. It lists the meta pool as before. Until then, blobs whose journal is
+  gone stay in the data pool, and so do the stripes `<key>.<n>` of a write that was killed before it wrote the head `<key>`. Nothing is
+  deleted by mistake.
+- **Tests:** `06510_scmt_rados_table`, `06511_scmt_rados_manifest_inline_values`, `06512_scmt_rados_check_table`, and
+  `install.sh --scmt --rados`, which makes a `rados` disk the default of all tables for the full suite (`P3.3`).
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 ### Changes in `P5.4` follow-up (`MOVE PARTITION ... TO TABLE`, 2026-12-29)
 
 - **New write `M-OP-COMMIT-MOVE`** (section 5.7; protocol section 9.9): the final commit of an operation of the new kind `move`. One `multi` adds the

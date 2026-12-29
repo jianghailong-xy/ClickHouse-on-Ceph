@@ -4,7 +4,9 @@
 #include <Storages/MergeTree/MergeSharedCatalogTask.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
+#include <Storages/MergeTree/SharedCatalog/IPartManifestStore.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
 #include <Common/CurrentMetrics.h>
@@ -421,6 +423,13 @@ private:
     /// record.
     MutableDataPartPtr loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const;
 
+    /// Throws if `value` is not valid for the setting `manifest_inline_value_max_bytes`.
+    static void checkManifestInlineValueMaxBytes(UInt64 value);
+    /// The store that a writer creates the manifest of a new part with, with the settings of the table now.
+    SharedCatalog::PartManifestStorePtr manifestStoreForWrite() const;
+    /// The layout of the manifests on the disk of the table, for the catalog records of new parts.
+    SharedCatalog::CatalogPartStorageType storageTypeOfParts() const;
+
     /// Loads the active parts of `state` whose bucket is not marked in `skip_buckets` (one element per bucket),
     /// outside the working set (work item `P4.5`).
     DataPartsVector loadActivePartsOutsideBuckets(const SharedCatalog::CatalogState & state, const VectorWithMemoryTracking<UInt8> & skip_buckets) const;
@@ -810,7 +819,8 @@ private:
     ObjectStoragePtr object_storage;
     String disk_name;
     std::shared_ptr<SharedCatalog::ICatalogMetaStore> meta_store;
-    std::shared_ptr<SharedCatalog::IPartManifestStore> manifest_store;
+    /// Reads the manifests of this table. A writer of parts takes `manifestStoreForWrite`.
+    SharedCatalog::PartManifestStorePtr manifest_store;
     MergeTreeDataMergerMutator merger_mutator;
     /// Declared before `tailer`: the applier schedules the task until it is stopped.
     BackgroundSchedulePoolTaskHolder working_set_task;

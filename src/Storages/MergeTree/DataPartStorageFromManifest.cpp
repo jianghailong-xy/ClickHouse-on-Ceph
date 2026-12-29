@@ -29,6 +29,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int FILE_DOESNT_EXIST;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int NOT_IMPLEMENTED;
     extern const int LOGICAL_ERROR;
 }
@@ -72,6 +73,27 @@ namespace
 {
 
 const SharedCatalog::PartManifest empty_projection_metadata;
+
+/// Every blob of a part is in the namespace of the disk that has its manifest: the bucket, or on RADOS the data pool with the
+/// namespace of the tenant (design section 4.10). A blob of another namespace is never shared but copied, and all reads go to the
+/// object storage of the disk, so a reference to another namespace would read a wrong object, or none.
+void checkNamespaces(const SharedCatalog::PartManifest & manifest, const String & manifest_key, const IObjectStorage & object_storage)
+{
+    const String expected = object_storage.getObjectsNamespace();
+    const auto check = [&](const String & file, const SharedCatalog::ManifestBlobRef & ref)
+    {
+        if (ref.blob_namespace != expected)
+            throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER,
+                "File {} of manifest {} is blob {} in the namespace `{}`, and the disk `{}` of this server is in the namespace `{}`: the disk "
+                "is not the one that the part was written to",
+                file, manifest_key, ref.blob_key, ref.blob_namespace, object_storage.getDiskName(), expected);
+    };
+    for (const auto & [name, ref] : manifest.files)
+        check(name, ref);
+    for (const auto & [projection, files] : manifest.projection_files)
+        for (const auto & [name, ref] : files)
+            check(projection + ".proj/" + name, ref);
+}
 
 class ManifestFileWriter final : public WriteBufferFromFileDecorator
 {
@@ -193,6 +215,7 @@ DataPartStorageFromManifest::DataPartStorageFromManifest(
     , projection_files(state->manifest.projection_files)
 {
     state->manifest = manifest_store_->read(manifest_key);
+    checkNamespaces(state->manifest, manifest_key, *object_storage);
     state->sealed = true;
 }
 
@@ -1018,6 +1041,7 @@ void DataPartStorageFromManifest::commitTransaction()
     {
         fiu_do_on(FailPoints::scmt_insert_between_blobs_and_manifest, { throw Exception(ErrorCodes::ABORTED, "Injected failure before manifest write"); });
     }
+    checkNamespaces(state->manifest, manifest_key, *object_storage);
     const auto key = state->journal->recordManifest(state->part_uuid);
     if (!state->store->create(key, state->manifest))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest {} already exists", key);

@@ -1,5 +1,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosRequest.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/ReadBufferFromRados.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/WriteBufferFromRados.h>
@@ -248,7 +249,7 @@ UInt64 RadosCluster::getPoolObjectCount(rados_ioctx_t ioctx) const
 {
     rados_pool_stat_t usage{};
     if (int rc = rados.ioctx_pool_stat(ioctx, &usage); rc < 0)
-        throw Exception(radosErrorCode(rc), "Cannot get the usage of a RADOS pool: {}", errnoToString(-rc));
+        throw RadosException(rc, "Cannot get the usage of a RADOS pool: {}", errnoToString(-rc));
     return usage.num_objects;
 }
 
@@ -287,7 +288,7 @@ double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) 
     SCOPE_EXIT(if (reply) rados.buffer_free(reply));
     int rc = rados.mon_command(cluster, &command_ptr, 1, nullptr, 0, &reply, &reply_size, nullptr, nullptr);
     if (rc < 0)
-        throw Exception(radosErrorCode(rc), "Cannot get the quota of RADOS pool '{}': {}", pool, errnoToString(-rc));
+        throw RadosException(rc, "Cannot get the quota of RADOS pool '{}': {}", pool, errnoToString(-rc));
     if (!reply || !reply_size)
         throw Exception(ErrorCodes::RADOS_ERROR, "Ceph returned an empty quota for RADOS pool '{}'", pool);
 
@@ -308,11 +309,11 @@ double RadosCluster::getPoolUsedRatio(const String & pool, rados_ioctx_t ioctx) 
         rados_pool_stat_t usage{};
         rc = rados.ioctx_pool_stat(ioctx, &usage);
         if (rc < 0)
-            throw Exception(radosErrorCode(rc), "Cannot get RADOS pool '{}' usage: {}", pool, errnoToString(-rc));
+            throw RadosException(rc, "Cannot get RADOS pool '{}' usage: {}", pool, errnoToString(-rc));
         rados_cluster_stat_t capacity{};
         rc = rados.cluster_stat(cluster, &capacity);
         if (rc < 0)
-            throw Exception(radosErrorCode(rc), "Cannot get RADOS cluster capacity: {}", errnoToString(-rc));
+            throw RadosException(rc, "Cannot get RADOS cluster capacity: {}", errnoToString(-rc));
         if (!capacity.kb)
             throw Exception(ErrorCodes::RADOS_ERROR, "Ceph reports zero cluster capacity");
         byte_ratio = static_cast<double>(usage.num_bytes) / (1024.0 * static_cast<double>(capacity.kb));
@@ -378,7 +379,7 @@ String RadosStripedObjects::generateObjectID()
 
 void RadosStripedObjects::throwError(int code, const String & operation, const String & key) const
 {
-    throw Exception(radosErrorCode(code), "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
+    throw RadosException(code, "RADOS {} of {} in {} failed: {}", operation, key, description, errnoToString(-code));
 }
 
 void RadosStripedObjects::startRead(
@@ -715,7 +716,7 @@ bool RadosObjectLister::nextBatch(VectorWithMemoryTracking<RadosListedObject> & 
         const int count = radosRequest(ProfileEvents::RadosListRequests, [&]
             { return rados.object_list(ioctx, current, finish, items.size(), nullptr, 0, items.data(), &current); });
         if (count < 0)
-            throw Exception(radosErrorCode(count), "RADOS listing of {} failed: {}", description, errnoToString(-count));
+            throw RadosException(count, "RADOS listing of {} failed: {}", description, errnoToString(-count));
         /// The strings of the items belong to librados.
         SCOPE_EXIT(rados.object_list_free(static_cast<size_t>(count), items.data()));
 

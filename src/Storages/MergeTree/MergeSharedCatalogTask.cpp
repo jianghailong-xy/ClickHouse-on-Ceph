@@ -313,7 +313,7 @@ void MergeSharedCatalogTask::prepare()
         return std::make_shared<DataPartStorageFromManifest>(
             storage_ref.getRelativeDataPath(),
             part_dir,
-            storage_ref.manifest_store,
+            storage_ref.manifestStoreForWrite(),
             journal,
             part_uuid,
             storage_ref.object_storage,
@@ -512,7 +512,7 @@ void MergeSharedCatalogTask::finish()
     }
     for (const auto & [projection_name, _] : new_part->getProjectionParts())
         record.projections.push_back(projection_name);
-    record.storage_type = CatalogPartStorageType::PlainObject;
+    record.storage_type = storage.storageTypeOfParts();
     record.creation_time_sec = static_cast<UInt64>(::time(nullptr));
     record.manifest_blobset = blobset->id();
     const auto & result_storage = typeid_cast<const DataPartStorageFromManifest &>(new_part->getDataPartStorage());

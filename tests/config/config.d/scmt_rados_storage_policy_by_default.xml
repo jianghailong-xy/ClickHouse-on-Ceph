@@ -1,0 +1,7 @@
+<clickhouse>
+    <!-- With the `scmt` and `rados` options of `install.sh`: the tables of `SharedCatalogMergeTree`, the default engine then, are on the
+         `rados` disk of rados.xml. -->
+    <merge_tree>
+        <storage_policy>rados</storage_policy>
+    </merge_tree>
+</clickhouse>

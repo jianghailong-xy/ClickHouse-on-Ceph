@@ -3414,6 +3414,12 @@ Only for the `SharedCatalogMergeTree` family. The maximum number of parts in one
 (one per partition) is committed in several commits, each with its own blobset, so it is atomic only up to this number of parts.
 )", 0, \
         {"26.12", 1000, 1000, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, manifest_inline_value_max_bytes, 64 * 1024, R"(
+Only for the `SharedCatalogMergeTree` family on a `rados` disk. The manifest of a part has the small files of the part (`columns.txt`,
+`checksums.txt` and so on) inside. A file up to this size is a value of the omap of the manifest object, and a larger one is in the data of
+the object. At most 4194304. The setting changes only the manifests that are written after the change.
+)", 0, \
+        {"26.12", 64 * 1024, 64 * 1024, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
     DECLARE(String, merges_executor, "local", R"(
 Only for the `SharedCatalogMergeTree` family. Where the merges of the table run. `'local'`: the server that wins the table's scheduler
 election (`T/leaders/scheduler`) schedules merges as assignments in `T/merges/queue` and executes them itself, claiming each one.

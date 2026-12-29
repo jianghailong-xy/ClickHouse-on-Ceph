@@ -1,6 +1,5 @@
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 #include <Storages/MergeTree/SharedCatalog/IPartManifestStore.h>
-#include <Storages/MergeTree/SharedCatalog/PartManifestStorePlain.h>
 #include <Storages/MergeTree/SharedCatalog/PartManifestStoreRados.h>
 #include <Common/VectorWithMemoryTracking.h>
 
@@ -51,11 +50,7 @@ public:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The disk {} is read-only", disk->getName());
 
         const auto meta = SharedCatalog::createCatalogMetaStore(disk->getObjectStorage(), "scmt/");
-        SharedCatalog::PartManifestStorePtr store;
-        if (meta->hasNativeMaps())
-            store = std::make_shared<SharedCatalog::PartManifestStoreRados>(meta);
-        else
-            store = std::make_shared<SharedCatalog::PartManifestStorePlain>(meta);
+        const auto store = SharedCatalog::createPartManifestStore(meta);
 
         WriteBufferFromFileDescriptor out(STDOUT_FILENO);
         execute(*store, action, options, out);

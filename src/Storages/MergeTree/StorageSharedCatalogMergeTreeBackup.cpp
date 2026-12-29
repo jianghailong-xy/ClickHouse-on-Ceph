@@ -679,7 +679,7 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
     using namespace SharedCatalog;
     const String part_dir = fmt::format("tmp_restore_{}_{}", source.name, part_uuid);
     DataPartStorageFromManifest part_storage(
-        storage->getRelativeDataPath(), part_dir, storage->manifest_store, journal, part_uuid, storage->object_storage,
+        storage->getRelativeDataPath(), part_dir, storage->manifestStoreForWrite(), journal, part_uuid, storage->object_storage,
         /*fail_blob_write_after_n_=*/ 1,
         source.source ? DataPartStorageFromManifest::WriteKind::RestoreInPlace : DataPartStorageFromManifest::WriteKind::RestoreCopy);
     part_storage.createDirectories();

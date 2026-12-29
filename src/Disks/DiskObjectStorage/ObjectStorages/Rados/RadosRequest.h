@@ -36,9 +36,6 @@ int radosRequest(ProfileEvents::Event requests, Call && call)
     return rc;
 }
 
-/// The error code of ClickHouse for a failed librados request.
-int radosErrorCode(int rados_code);
-
 /// Owns a `rados_write_op_t`.
 class RadosWriteOperation
 {

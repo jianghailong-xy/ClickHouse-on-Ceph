@@ -330,7 +330,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
-| P3.1 | Catalog on a `rados` disk: meta pool and data pool wiring, tenant namespace in every manifest blob reference | `SharedCatalog/`, `ObjectStorages/Rados/` | P1 exit, P1R.13, P1R.14 | M, 2 | `sql` on `rados` |
+| P3.1 | Catalog on a `rados` disk: meta pool and data pool wiring, tenant namespace in every manifest blob reference. As done: also the setting `manifest_inline_value_max_bytes`, the classification of RADOS errors for `CHECK TABLE`, and the default storage policy of `install.sh --scmt --rados`; the orphan scan skips the data pool until `P3.2` | `SharedCatalog/`, `ObjectStorages/Rados/`, `StorageSharedCatalogMergeTree*.cpp`, `checkDataPart.cpp`, `tests/config/` | P1 exit, P1R.13, P1R.14 | M, 2 | `sql` on `rados` |
 | P3.2 | GC on RADOS: separate cephx user and keyring, pool-wide sliced orphan scan for all tables | `GarbageCollector.*`, `OrphanScanner.*` | P3.1, P1R.11 | M, 2 | `integration` |
 | P3.3 | Stateless suite on `rados` as a CI job, with glibc release and ASan build types (`-DUSE_MUSL=OFF -DENABLE_RADOS=1`), a stateless-test image that can run the Ceph cluster of `setup_ceph.sh` (Ceph daemons or Docker), and `test_rados_disk` in the integration jobs of those builds | `ci/jobs/functional_tests.py`, `ci/defs/`, `ci/docker/stateless-test/`, `tests/config/` | P3.1, P1R.2 | M, 2 | suite run |
 | P3.4 | P1 and P2 integration tests parameterized by object storage; fixes | `tests/integration/test_shared_catalog/` | P3.2, P2.10 | L, 3 | `integration` |
@@ -586,8 +586,7 @@ One OSD with one copy matches the reference, one MinIO process with one copy. Tw
 every ratio: the OSD has an NVMe of its own while MinIO shares the one of the server, and the engine's binary is a
 glibc build while the pinned reference is a musl build.
 
-**Prerequisite.** The engine refuses a `rados` disk today (it accepts `s3` and `local_blob_storage`): `P3.1` puts the
-catalog on `rados`, so T1-T6 can be measured only after it.
+**Prerequisite.** The engine runs on a `rados` disk since `P3.1` (2026-12-30), so T1-T6 can be measured.
 
 The values in the last column are those of the recorded result sets (`python3 design/perf-baseline/scripts/targets.py`
 derives them from the raw files) and show the size of each bound.

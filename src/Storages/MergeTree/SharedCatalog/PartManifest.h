@@ -10,8 +10,10 @@
 namespace DB::SharedCatalog
 {
 
-/// A reference to a blob that holds the contents of one part file (design section 5.3). The namespace is part of the
-/// reference, because a blob may live in the namespace of another tenant (design section 4.10).
+/// A reference to a blob that holds the contents of one part file (design section 5.3). `blob_namespace` is
+/// `IObjectStorage::getObjectsNamespace` of the writer: the bucket, or on RADOS the data pool with the namespace of the tenant.
+/// A manifest never refers to another namespace than that of its disk, which its writer and its readers check: blobs are not
+/// shared across tenants but copied (design section 4.10).
 struct ManifestBlobRef
 {
     String blob_key;

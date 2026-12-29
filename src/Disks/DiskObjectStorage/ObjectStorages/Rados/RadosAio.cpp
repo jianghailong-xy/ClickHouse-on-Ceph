@@ -1,5 +1,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosAio.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosException.h>
+
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -103,7 +105,7 @@ void RadosAioOperation::prepareStart(ProfileEvents::Event requests)
     if (int rc = rados.aio_create_completion2(this, &RadosAioOperation::onComplete, &completion); rc < 0)
     {
         completion = nullptr;
-        throw Exception(ErrorCodes::RADOS_ERROR, "Cannot create a RADOS completion for {}: {}", object_key, errnoToString(-rc));
+        throw RadosException(rc, "Cannot create a RADOS completion for {}: {}", object_key, errnoToString(-rc));
     }
 
     metric_increment.emplace(CurrentMetrics::RadosAioOperations);
