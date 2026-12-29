@@ -90,6 +90,13 @@ function gc_until_log_is()
     echo "log entries: ${entries}"
 }
 
+# The metric is the maximum over the tables of the server, but no other test runs at the same time (`no-parallel`).
+function catalog_lag()
+{
+    $CLICKHOUSE_CLIENT -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
+    $CLICKHOUSE_CLIENT -q "SELECT value $1 FROM system.asynchronous_metrics WHERE metric = 'SharedCatalogMergeTreeMaxCatalogLagSeconds'"
+}
+
 catalog="SELECT status, applied_position, snapshot_position, truncated_below, lag FROM system.scmt_catalog WHERE database = currentDatabase() AND table = 'scmt_lag'"
 
 $CLICKHOUSE_CLIENT -q "SYSTEM ENABLE FAILPOINT ${snapshot_failpoint}"
@@ -112,6 +119,7 @@ ${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_di
     SELECT count(), sum(k) FROM d.scmt_lag;"
 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT ${applier_failpoint} PAUSE"
 $CLICKHOUSE_CLIENT -q "$catalog"
+echo "lag metric: $(catalog_lag '> 0')"
 
 echo "-- no reader holds the log: GC truncates it past the server"
 gc_until_log_is "[6]"
@@ -127,5 +135,11 @@ for _ in $(seq 1 600); do
 done
 echo "$result"
 $CLICKHOUSE_CLIENT -q "$catalog"
+for _ in $(seq 1 600); do
+    lag_is_zero=$(catalog_lag '= 0')
+    [ "$lag_is_zero" == 1 ] && break
+    sleep 0.1
+done
+echo "lag metric is zero: ${lag_is_zero}"
 $CLICKHOUSE_CLIENT -q "INSERT INTO scmt_lag SETTINGS async_insert = 0, insert_keeper_fault_injection_probability = 0 SELECT 300"
 $CLICKHOUSE_CLIENT -q "SELECT count(), sum(k) FROM scmt_lag"

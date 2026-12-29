@@ -38,6 +38,8 @@
 
 #include <Storages/StorageProxy.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
+#include <Storages/MergeTree/StorageSharedCatalogMergeTree.h>
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
 #if CLICKHOUSE_CLOUD
@@ -500,6 +502,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         size_t max_absolute_delay = 0;
         size_t max_relative_delay = 0;
 
+        double max_catalog_lag = 0;
+
         size_t max_part_count_for_partition = 0;
 
         size_t number_of_databases = 0;
@@ -553,6 +557,11 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 if (auto table_merge_tree = castStorage<MergeTreeData>(table, DeferredTable::Skip))
                 {
                     calculateMax(max_part_count_for_partition, table_merge_tree->getMaxPartsCountAndSizeForPartition().first);
+
+                    /// Before the check below: a table that does not serve, because its catalog is not applied, lags the most.
+                    if (const auto * table_shared_catalog = typeid_cast<const StorageSharedCatalogMergeTree *>(table_merge_tree.get()))
+                        if (const auto * tailer = table_shared_catalog->getTailerIfActivated())
+                            max_catalog_lag = std::max(max_catalog_lag, tailer->lagSeconds());
 
                     /// A `SharedCatalogMergeTree` table that does not serve does not know its rows.
                     const auto total_bytes = table_merge_tree->totalBytes(getContext());
@@ -661,6 +670,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
 
         new_values["ReplicasMaxAbsoluteDelay"] = { max_absolute_delay, "Maximum difference in seconds between the most fresh replicated part and the most fresh data part still to be replicated, across Replicated tables. A very high value indicates a replica with no data." };
         new_values["ReplicasMaxRelativeDelay"] = { max_relative_delay, "Maximum difference between the replica delay and the delay of the most up-to-date replica of the same table, across Replicated tables." };
+
+        new_values["SharedCatalogMergeTreeMaxCatalogLagSeconds"] = { max_catalog_lag, "Maximum time in seconds since the state of the catalog that this server applied fell behind the catalog log, across `SharedCatalogMergeTree` tables. 0 means that every table is up to date. It grows while the server cannot apply the log, for example without a connection to Keeper. The number of log entries that a table lags behind is in the column `lag` of `system.scmt_catalog`." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 

@@ -2,6 +2,7 @@
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
 
@@ -114,6 +115,7 @@ void CatalogLogTailer::start()
         throw Exception(ErrorCodes::LOGICAL_ERROR, "CatalogLogTailer for `{}` is already started", paths.root);
     stop_requested.store(false, std::memory_order_relaxed);
     started = true;
+    markBehind();
     worker_thread = ThreadFromGlobalPool([this]() { workerLoop(); });
 }
 
@@ -136,8 +138,25 @@ void CatalogLogTailer::notify()
     wake_event->set();
 }
 
+void CatalogLogTailer::markBehind()
+{
+    UInt64 at_tip = 0;
+    behind_since_ns.compare_exchange_strong(at_tip, clock_gettime_ns(), std::memory_order_relaxed);
+}
+
+double CatalogLogTailer::lagSeconds() const
+{
+    const UInt64 since = behind_since_ns.load(std::memory_order_relaxed);
+    if (since == 0 || status() == CatalogTailerStatus::Purging)
+        return 0;
+    return static_cast<double>(clock_gettime_ns() - since) / 1e9;
+}
+
 void CatalogLogTailer::transitionStatus(CatalogTailerStatus new_status, int error_code, String error_message)
 {
+    /// Nothing is applied in any other status.
+    if (new_status != CatalogTailerStatus::Running)
+        markBehind();
     bool changed = false;
     {
         std::lock_guard lock(state_mutex);
@@ -397,8 +416,12 @@ void CatalogLogTailer::applyGroup(
 
 CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
 {
+    /// Only the background thread marks: it tries again until it reaches the tip, and a query that fails here does not.
     if (arm_watches)
+    {
         watched_nodes.reset();
+        markBehind();
+    }
 
     UInt64 next_seq = 0;
     {
@@ -514,6 +537,8 @@ CatalogTailerStatus CatalogLogTailer::stepImpl(bool arm_watches)
             /// Re-check `T/snapshot`, `T/dropped`, and `T/log` after observing the missing entry on the same
             /// session so a concurrent truncation or purge is detected immediately (protocol sections 2 K9, 10.6).
             const auto tip_status = checkSnapshotAndLifecycle(*zk, next_seq, arm_watches);
+            if (tip_status == CatalogTailerStatus::Running)
+                behind_since_ns.store(0, std::memory_order_relaxed);
             if (arm_watches && tip_status == CatalogTailerStatus::Running)
                 watched_nodes = WatchedNodes{.next_seq = next_seq, .snapshot = last_snapshot_node, .dropped = last_dropped_node};
             return tip_status;
@@ -677,6 +702,9 @@ void CatalogLogTailer::workerLoop()
     {
         CatalogTailerStatus cur_status = CatalogTailerStatus::Running;
         bool had_transient_error = false;
+        /// Before anything that can take long: the fail point, `io_mutex`, and the requests.
+        if (woken)
+            markBehind();
 
         /// A node that lags behind the catalog (work item `P1.15`): GC may then move `gc_horizon` above the applied
         /// position of a node without a reader node. Outside of `io_mutex`, so that `pollOnce` and the readers still work.
