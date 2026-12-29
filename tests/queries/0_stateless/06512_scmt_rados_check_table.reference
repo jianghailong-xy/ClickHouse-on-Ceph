@@ -1,0 +1,34 @@
+-- healthy
+1
+-- Ceph refuses the reads of the blobs
+(ACCESS_DENIED)
+Operation not permitted
+(ACCESS_DENIED)
+Operation not permitted
+1
+-- Ceph puts the client on its blocklist
+blocklisting
+(RADOS_ERROR)
+RADOS omap read of
+blocklisting
+(RADOS_ERROR)
+RADOS omap read of
+1
+-- the disk has another data pool than the one the parts were written to
+(ABORTED)
+(INVALID_CONFIG_PARAMETER)
+is not the one that the part was written to
+(ABORTED)
+(INVALID_CONFIG_PARAMETER)
+is not the one that the part was written to
+1
+-- damaged objects
+partition 1: passed
+partition 2: failed, missing blob
+partition 3: failed, missing blob
+partition 4: failed
+partition 5: failed
+partition 6: failed
+partition 7: failed
+0
+a read of the part with the missing stripe: (CORRUPTED_DATA)

@@ -1,0 +1,13 @@
+default: II payload: 0
+0: PP payload: 1
+10, an insert: PI payload: 1
+10, a mutation and a merge: PI payload: 1
+10, a mutation and a merge: PI payload: 1
+default again: II payload: 0
+-- the limit
+BAD_ARGUMENTS
+BAD_ARGUMENTS
+1	10	45	10
+2	10	45	0
+3	20	90	0
+1
