@@ -1,0 +1,22 @@
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>@DIR@/log/keeper.log</log>
+        <errorlog>@DIR@/log/keeper.err.log</errorlog>
+    </logger>
+    <listen_host>127.0.0.1</listen_host>
+    <path>@DIR@/data/</path>
+    <keeper_server>
+        <tcp_port>@KEEPER@</tcp_port>
+        <server_id>1</server_id>
+        <log_storage_path>@DIR@/log_storage</log_storage_path>
+        <snapshot_storage_path>@DIR@/snapshots</snapshot_storage_path>
+        <coordination_settings>
+            <operation_timeout_ms>10000</operation_timeout_ms>
+            <session_timeout_ms>30000</session_timeout_ms>
+        </coordination_settings>
+        <raft_configuration>
+            <server><id>1</id><hostname>127.0.0.1</hostname><port>@RAFT@</port></server>
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>

@@ -1,0 +1,195 @@
+== logical, shard 2 of 4: sipHash64(UserID) >= 4611686018427387904 AND sipHash64(UserID) < 9223372036854775808
+Output: uniq(URL)
+
+Aggregating
+│  Keys:
+│  Aggregates: uniq(URL)
+│  Skip merging: 0
+└──ReadFromMergeTree (logical.hits)
+      Read type: Default
+      Parts: 1 | Granules: 306
+      Output: URL
+      Prewhere filter
+      Prewhere filter column:  sipHash64(UserID) < 9223372036854775808 AND sipHash64(UserID) >= 4611686018427387904
+      Indexes:
+        PrimaryKey
+          Keys:
+            sipHash64(UserID)
+          Condition: and((sipHash64(UserID) in (-Inf, 9223372036854775807]), (sipHash64(UserID) in [4611686018427387904, +Inf)))
+          Parts: 1/1
+          Granules: 306/1230
+          Search Algorithm: binary search
+        Ranges: 1
+-- the initiator
+Output: SearchPhrase, uniq(UserID)
+
+Limit (preliminary LIMIT)
+│  Limit 10
+│  Offset 0
+└──Sorting (Sorting for ORDER BY)
+   │  Sort description: uniq(UserID) DESC
+   │  Limit 10
+   └──MergingAggregated
+      │  Keys: SearchPhrase
+      │  Aggregates: uniq(UserID)
+      │  Mode: memory-efficient
+      └──Union
+         ├──Aggregating
+         │  │  Keys: SearchPhrase
+         │  │  Aggregates: uniq(UserID)
+         │  │  Skip merging: 0
+         │  └──ReadFromMergeTree (logical.hits)
+         │        Read type: Default
+         │        Parts: 1 | Granules: 305
+         │        Output: UserID, SearchPhrase
+         │        Prewhere filter
+         │        Prewhere filter column:  sipHash64(UserID) < 4611686018427387904
+         └──ReadFromRemote (Read from remote replica)
+== buckets, shard 2 of 4: _partition_value.1 IN (4, 5, 6, 7)
+Output: uniq(URL)
+
+Aggregating
+│  Keys:
+│  Aggregates: uniq(URL)
+│  Skip merging: 0
+└──ReadFromMergeTree (buckets.hits)
+      Read type: Default
+      Parts: 4 | Granules: 340
+      Output: URL
+      Prewhere filter
+      Prewhere filter column:  _partition_value.1 IN (4, 5, 6, 7)
+      Indexes:
+        Min-Max
+          Condition: true
+          Parts: 4/4
+          Granules: 340/340
+        Partition
+          Condition: true
+          Parts: 4/4
+          Granules: 340/340
+        PrimaryKey
+          Condition: true
+          Parts: 4/4
+          Granules: 340/340
+        Ranges: 4
+-- the initiator
+Output: SearchPhrase, uniq(UserID)
+
+Limit (preliminary LIMIT)
+│  Limit 10
+│  Offset 0
+└──Sorting (Sorting for ORDER BY)
+   │  Sort description: uniq(UserID) DESC
+   │  Limit 10
+   └──MergingAggregated
+      │  Keys: SearchPhrase
+      │  Aggregates: uniq(UserID)
+      │  Mode: memory-efficient
+      └──Union
+         ├──Aggregating
+         │  │  Keys: SearchPhrase
+         │  │  Aggregates: uniq(UserID)
+         │  │  Skip merging: 0
+         │  └──ReadFromMergeTree (buckets.hits)
+         │        Read type: Default
+         │        Parts: 4 | Granules: 337
+         │        Output: UserID, SearchPhrase
+         │        Prewhere filter
+         │        Prewhere filter column:  _partition_value.1 IN (0, 1, 2, 3)
+         └──ReadFromRemote (Read from remote replica)
+== buckets_key, shard 2 of 4: sipHash64(UserID) % 16 >= 4 AND sipHash64(UserID) % 16 < 8
+Output: uniq(URL)
+
+Aggregating
+│  Keys:
+│  Aggregates: uniq(URL)
+│  Skip merging: 0
+└──ReadFromMergeTree (buckets.hits)
+      Read type: Default
+      Parts: 16 | Granules: 1340
+      Output: URL
+      Prewhere filter
+      Prewhere filter column:  sipHash64(UserID) MOD 16 < 8 AND sipHash64(UserID) MOD 16 >= 4
+      Indexes:
+        Min-Max
+          Condition: true
+          Parts: 16/16
+          Granules: 1340/1340
+        Partition
+          Condition: true
+          Parts: 16/16
+          Granules: 1340/1340
+        PrimaryKey
+          Condition: true
+          Parts: 16/16
+          Granules: 1340/1340
+        Ranges: 16
+-- the initiator
+Output: SearchPhrase, uniq(UserID)
+
+Limit (preliminary LIMIT)
+│  Limit 10
+│  Offset 0
+└──Sorting (Sorting for ORDER BY)
+   │  Sort description: uniq(UserID) DESC
+   │  Limit 10
+   └──MergingAggregated
+      │  Keys: SearchPhrase
+      │  Aggregates: uniq(UserID)
+      │  Mode: memory-efficient
+      └──Union
+         ├──Aggregating
+         │  │  Keys: SearchPhrase
+         │  │  Aggregates: uniq(UserID)
+         │  │  Skip merging: 0
+         │  └──ReadFromMergeTree (buckets.hits)
+         │        Read type: Default
+         │        Parts: 16 | Granules: 1340
+         │        Output: UserID, SearchPhrase
+         │        Prewhere filter
+         │        Prewhere filter column:  sipHash64(UserID) MOD 16 < 4
+         └──ReadFromRemote (Read from remote replica)
+== plain, shard 2 of 4: sipHash64(UserID) >= 4611686018427387904 AND sipHash64(UserID) < 9223372036854775808
+Output: uniq(URL)
+
+Aggregating
+│  Keys:
+│  Aggregates: uniq(URL)
+│  Skip merging: 0
+└──ReadFromMergeTree (plain.hits)
+      Read type: Default
+      Parts: 1 | Granules: 1244
+      Output: URL
+      Prewhere filter
+      Prewhere filter column:  sipHash64(UserID) < 9223372036854775808 AND sipHash64(UserID) >= 4611686018427387904
+      Indexes:
+        PrimaryKey
+          Condition: true
+          Parts: 1/1
+          Granules: 1244/1244
+        Ranges: 1
+-- the initiator
+Output: SearchPhrase, uniq(UserID)
+
+Limit (preliminary LIMIT)
+│  Limit 10
+│  Offset 0
+└──Sorting (Sorting for ORDER BY)
+   │  Sort description: uniq(UserID) DESC
+   │  Limit 10
+   └──MergingAggregated
+      │  Keys: SearchPhrase
+      │  Aggregates: uniq(UserID)
+      │  Mode: memory-efficient
+      └──Union
+         ├──Aggregating
+         │  │  Keys: SearchPhrase
+         │  │  Aggregates: uniq(UserID)
+         │  │  Skip merging: 0
+         │  └──ReadFromMergeTree (plain.hits)
+         │        Read type: Default
+         │        Parts: 1 | Granules: 1244
+         │        Output: UserID, SearchPhrase
+         │        Prewhere filter
+         │        Prewhere filter column:  sipHash64(UserID) < 4611686018427387904
+         └──ReadFromRemote (Read from remote replica)

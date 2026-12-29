@@ -1,0 +1,28 @@
+# Where the time of a split query goes: `scripts/split_overhead.sh`, 2026-12-29, pinned codec, second of two runs
+== WatchID, ClientIP
+one node, whole table: 271 ms cpu 985 rows 10000000 sent 21.26 KiB recv 0.00 B
+one node, a quarter by WHERE: 91 ms cpu 332 rows 2498560 sent 77.00 B recv 0.00 B
+one node, a quarter by view: 127 ms cpu 342 rows 2498560 sent 14.33 KiB recv 0.00 B
+a quarter by view, to mergeable state: 189 ms cpu 701 rows 2498560 sent 13.18 KiB recv 0.00 B
+a quarter by WHERE, to mergeable state: 191 ms cpu 692 rows 2498560 sent 13.42 KiB recv 0.00 B
+4 shards: 1052 ms cpu 3894 rows 10024576 sent 99.60 KiB recv 88.49 MiB
+4 shards, buckets: 1044 ms cpu 3798 rows 10000000 sent 96.98 KiB recv 88.40 MiB
+== UserID
+one node, whole table: 148 ms cpu 376 rows 10000000 sent 12.36 KiB recv 0.00 B
+one node, a quarter by WHERE: 61 ms cpu 149 rows 2498560 sent 60.00 B recv 0.00 B
+one node, a quarter by view: 44 ms cpu 151 rows 2498560 sent 60.00 B recv 0.00 B
+a quarter by view, to mergeable state: 50 ms cpu 164 rows 2498560 sent 126.00 B recv 0.00 B
+a quarter by WHERE, to mergeable state: 48 ms cpu 163 rows 2498560 sent 126.00 B recv 0.00 B
+4 shards: 174 ms cpu 509 rows 10024576 sent 17.18 KiB recv 10.18 MiB
+4 shards, buckets: 161 ms cpu 488 rows 10000000 sent 17.41 KiB recv 10.18 MiB
+Output: avg(UserID)
+
+Aggregating
+│  Keys:
+│  Aggregates: avg(UserID)
+│  Skip merging: 0
+└──ReadFromPreparedSource (_statistics_projection)
+distributed_aggregation_memory_efficient	1
+network_compression_method	ZSTD
+use_query_cache	0
+use_query_condition_cache	1
