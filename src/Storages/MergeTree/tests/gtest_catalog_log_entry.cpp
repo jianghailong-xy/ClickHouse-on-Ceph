@@ -252,6 +252,15 @@ TEST(CatalogLogHeader, RoundTripEveryType)
         EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
     }
     {
+        auto header = makeHeader(CatalogLogGroupType::Move);
+        header.part_count = 0;
+        header.part_uuids = {makeUUID("part-1"), makeUUID("part-2")};
+        header.fence_versions = {{"2026-12", 2}};
+        header.attach_table = makeUUID("target-table");
+        header.attach_operation = "op-1";
+        EXPECT_EQ(CatalogLogHeader::parse(header.serialize()), header);
+    }
+    {
         auto header = makeHeader(CatalogLogGroupType::DropDetached);
         header.part_count = 0;
         header.part_uuids = {makeUUID("part-1")};

@@ -98,6 +98,11 @@ For `M-PART-DROP` (7.3), `M-DETACH` (7.4), `M-DROP-DETACHED` (7.5), `M-ATTACH-DE
 - `scmt_detach_after_basis` (P, `P5.3`): the three writes pause after their basis is taken; meanwhile the parts are merged, a
   row is inserted, or another command takes the part. The paused commit chooses its parts again on a new basis
   (`06345_scmt_detach_dedup_concurrent`).
+- `scmt_m_op_commit_move_before`, `_after` and `_late` (`P5.4`): one group in the log of the source and one in that of the target, and the
+  rows are in the target only. The late copy fails on the guard. `scmt_op_before_final_commit` (P) stops the move before the commit, and
+  every write of the table in protocol section 9.9 runs meanwhile: the rows are in exactly one of the tables, or were
+  dropped (`06395_scmt_move_partition_to_table_late_commits`). GC abandons the move at each pauseable failpoint of an operation
+  (`06396_scmt_move_partition_to_table_gc`).
 - `_late` for `M-DROP-RANGE` against a concurrent insert: the late copy fails on the fence; no row of the insert is
   dropped by a stale basis. `P1.14` runs it in a stateless test without a Keeper-side hold: `scmt_m_drop_range_late`
   keeps the first `multi` back as the lost copy, and `scmt_drop_range_before_late_copy` (P) pauses after the drop is

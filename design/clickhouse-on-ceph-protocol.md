@@ -1729,7 +1729,8 @@ It checks these properties of the design:
 The rows leave the source table `T_s` and appear in the target table `T_t` in one `multi`. That needs both tables on one Keeper
 cluster, which is so for every statement (a server serves the tables of one cluster, design §6). Two commits on two clusters
 would have a moment with the rows in both tables or in neither, so a move between clusters is refused with `SUPPORT_IS_DISABLED`
-before anything is written; there is no `M-ATTACH-COPY` for a move.
+before anything is written; there is no `M-ATTACH-COPY` for a move. A move of a partition to the same table does nothing, as in every
+`MergeTree` engine: it writes nothing to Keeper.
 
 **Preparation.** `M-OP-PIN` on `T_s` with kind `move`, the choice of the source parts, `M-OP-REF`, `M-INTENT` of `b'` and the new
 manifests are those of an attach (sections 9.2 to 9.4). If the tables have different disks or object namespaces, the files are
