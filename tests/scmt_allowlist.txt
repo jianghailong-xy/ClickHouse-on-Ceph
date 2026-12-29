@@ -521,6 +521,7 @@
 03522_nullable_partition_key  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 03531_insert_removing_sparse_transform  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 03552_filesystem_read_prefetches_log  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+03555_inconsistent_formatting_ttl  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 03566_inconsistent_formatting_functions_codecs  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 03569_materialize_alias_issue  # [non-goal | replicated-mergetree-internals] test runs SYSTEM RESTART REPLICA, which applies to ReplicatedMergeTree only
 03577_temporary_table_as  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
@@ -612,6 +613,7 @@
 04005_dedup_cleanup_consistent_across_directories  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04008_skip_empty_columns_lifecycle  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 04011_detach_rename_attach_column  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+04024_pr_read_in_order_through_join  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 04027_json_input_format  # [non-goal | default-insert-deduplication] default_table_engine=SharedCatalogMergeTree enables block deduplication on CREATE TABLE without ENGINE
 04029_ttl_delete_filter_vertical_merge_subquery  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 04032_commit_order_projection  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
@@ -949,6 +951,7 @@
 05042_rename_full_database_error_order  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 05042_streaming_queries_lazy_materialization  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05042_streaming_queries_watermark_filter_push_down  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+05043_distributed_alias_column_window_order  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05044_clear_column_materialized_by_merge  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05044_transactional_count_snapshot  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05045_leader_election_shared_snapshot_and_dry_run  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
@@ -1102,6 +1105,7 @@
 05260_streaming_queries_shared_lambda  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05260_ttl_constant_delete_where_non_uint8_condition  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05261_reader_executor_request_map_parallel_replicas_patch_parts  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
+05262_autopr_statistics_follow_coordinated_read  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05272_streaming_queries_parallel_replicas_final_table_function  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05280_merge_tree_deduplication_after_partition_removal  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
 05288_ast_fuzzer_skips_collaborative_worker  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -1259,6 +1263,7 @@
 05499_truncate_keeps_parts_for_old_parts_lifetime_transaction  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05502_create_or_replace_view_over_table  # [non-goal | ordinary-database] SharedCatalogMergeTree needs a table UUID (Atomic or Replicated database)
 05502_create_or_replace_view_over_table_race  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names or a hash of the query with them
+05507_autopr_direct_read_from_text_index  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05507_mv_source_merge_loop_executable_crash  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05507_part_move_to_shard_after_unpulled_insert  # [non-goal | replicated-mergetree-internals] MOVE PART TO SHARD moves parts between the replicas of ReplicatedMergeTree
 05508_ubsan_unsigned_overflow_review_cases_6  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1330,6 +1335,7 @@
 05832_force_primary_key_reverse_order_drop_database_replica  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05832_plain_rewritable_readonly_refresh_removes_vanished_parts  # [non-goal | plain-rewritable-disk] test checks a disk of metadata type plain_rewritable, which keeps the parts of MergeTree as directories
 05832_projection_insert_ignores_query_settings  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
+05836_alias_parallel_replicas_memory_efficient_merge  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05836_parallel_replicas_array_join_then_join  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05836_streaming_queries_explain_substrait_rejected  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05836_unique_key_preserves_insert_order  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
@@ -1486,6 +1492,7 @@
 06169_plain_rewritable_readonly_refresh_keeps_lightweight_delete_flag  # [non-goal | plain-rewritable-disk] test checks a disk of metadata type plain_rewritable, which keeps the parts of MergeTree as directories
 06169_system_merges_optimize_waiting_for_pool_slot  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06170_system_merges_replicated_waiting_for_pool_slot  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06173_distributed_set_subquery_column_unused_after_passes  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06182_partition_commands_refused_under_row_policy  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE are not executed through the DDL log (design section 9.2): the catalog brings the change to every node
 06186_quorum_insert_precondition_in_writing_sinks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06186_quorum_insert_retry_deduplicated_against_lost_quorum  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
