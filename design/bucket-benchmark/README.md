@@ -9,13 +9,22 @@ The same rows in three tables. No engine change is needed: the buckets are an ex
 
 | Layout | Definition | Read by shard `i` of `n` |
 |---|---|---|
-| `logical` | `ORDER BY (sipHash64(key), <sorting key>)` | the range `i` of `n` of `sipHash64(key)`, a prefix of the primary key |
-| `buckets` | `PARTITION BY sipHash64(key) % 16 ORDER BY (<sorting key>)` | the range `i` of `n` of `sipHash64(key) % 16`, whole partitions |
+| `logical` | `ORDER BY (sipHash64(key), <sorting key>)` | `sipHash64(key)` in the range `i` of `n`: a prefix of the primary key |
+| `buckets` | `PARTITION BY sipHash64(key) % 16 ORDER BY (<sorting key>)` | `_partition_value.1 IN (<list of buckets>)`: whole partitions, as the bucket list of design section 7.4 |
 | `plain` | `ORDER BY (<sorting key>)` | as `logical`, but every shard has to read and hash the key of all rows. Reference only, never judged |
 
-Both splits use the same mechanism, `parallel_replicas_custom_key` with `parallel_replicas_mode = 'custom_key_range'` over a cluster of one
-shard with `n` replicas (`cluster_for_parallel_replicas`), so that only the layout differs. For `buckets` the filter is on the partition expression and prunes partitions, as the
-bucket list of design section 7.4 will.
+`buckets_key` in the results is the table `buckets` read with a range of `sipHash64(key) % 16` instead of the partition list. Not judged.
+
+A query goes to a `Distributed` table over `n` shards; on each shard it reads a view that adds the filter of that shard, and the initiator
+merges the partial results, as `P4.4` will. The ranges are those of `parallel_replicas_custom_key` with `parallel_replicas_mode =
+'custom_key_range'` (`getCustomKeyFilterForParallelReplica`), but the setting itself cannot run these queries:
+
+- on a `Distributed` table over the replicas of one shard it forces `distributed_group_by_no_merge = 2`, so that `count()` returns one row
+  per replica: it is meant for keys that keep every group on one replica;
+- on a `SharedCatalogMergeTree` table it is ignored, and one node reads everything, because the engine does not declare
+  `supportsReplication`.
+
+The harness fails if a query did not run on every shard.
 
 ## Workloads {#workloads}
 
@@ -24,7 +33,7 @@ The target workloads are those of the performance targets of the project (`P0.12
 | Workload | Procedure |
 |---|---|
 | ClickBench, 4 shards | 43 queries on 10 million rows of `hits`, sharding key `UserID`. The initiator is shard 1 |
-| TPC-H SF1, one node | 22 queries. Sharding keys: order key for `lineitem` and `orders`, part key for `part` and `partsupp`, the primary key for `customer` and `supplier`; `nation` and `region` are not split. One node reads everything: this measures the layout, because the custom-key filter splits one table only and cannot express a co-located join |
+| TPC-H SF1, one node | 22 queries. Sharding keys: order key for `lineitem` and `orders`, part key for `part` and `partsupp`, the primary key for `customer` and `supplier`; `nation` and `region` are not split. One node reads everything: this measures the layout, because a view per shard cannot express the plan of a co-located join |
 | Bulk load | `INSERT ... SELECT` of `hits` from a Native file |
 | Merge | `OPTIMIZE TABLE ... FINAL` of 10 inserts of 0.5 million rows of `hits` each, cold; the time is the sum of the merges in `system.part_log` |
 | Inserts | `clickhouse-benchmark`, 4 clients: `sync_10rows` (batched by the server, the default), `strictsync_10rows` and `strictsync_1000rows` (`async_insert = 0`) |

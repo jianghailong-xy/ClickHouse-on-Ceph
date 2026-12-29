@@ -2,7 +2,7 @@
 """`P4.1`: logical hash ranges against physical buckets (decision D3). See ../README.md for the method and the decision rule.
 
 Usage (as root on the benchmark machine, with the Ceph cluster of design/rados-vs-rgw/scripts/run_rados_bench.sh running):
-    bench.py start | stop | env | load | tpch_load | layout | verify | clickbench | tpch | shards | merge | insert  [...]
+    bench.py start | stop | env | load | tpch_load | layout | verify | explain | clickbench | tpch | shards | merge | insert  [...]
 
 Environment: WORK [/work/p41], OUT [$WORK/results], REPO [$WORK/repo], CH [$WORK/bin/clickhouse], HITS (rows of hits to load; 0: all),
 COLD (cold runs) [3], HOT (hot rounds) [5], REPS (repetitions of load, merge and insert) [3, insert 5], INSERTS (INSERTs per repetition) [400].
@@ -42,7 +42,6 @@ TCP, HTTP, INTER, KEEPER, RAFT = 9100, 8200, 9200, 9181, 9234
 # logical: `bucket_count = 1` and the sharding hash as the prefix of the sorting key. buckets: the sharding hash modulo 16 as the partition key.
 # plain: neither, the reference of what a table that cannot be split costs. Only logical and buckets are judged.
 LAYOUTS = E("LAYOUTS", "logical buckets plain").split()
-JUDGED = [layout for layout in LAYOUTS if layout != "plain"]
 SETTINGS = "storage_policy = 'rados_cache', bucket_count = 1"
 
 
@@ -120,7 +119,7 @@ def start():
     render("keeper.xml", f"{WORK}/run/keeper/config.xml", DIR=f"{WORK}/run/keeper", KEEPER=KEEPER, RAFT=RAFT)
     spawn([CH, "keeper", "--config-file", f"{WORK}/run/keeper/config.xml"], f"{WORK}/run/keeper")
     clusters = "\n".join(
-        f"<s{n}><shard>" + "".join(f"<replica><host>127.0.0.1</host><port>{TCP + i}</port></replica>" for i in range(1, n + 1)) + f"</shard></s{n}>"
+        f"<s{n}>" + "".join(f"<shard><replica><host>127.0.0.1</host><port>{TCP + i}</port></replica></shard>" for i in range(1, n + 1)) + f"</s{n}>"
         for n in range(1, NODES + 1))
     for n in range(1, NODES + 1):
         directory = f"{WORK}/run/node{n}"
@@ -131,7 +130,7 @@ def start():
         with open(f"{directory}/etc/users.d/bench.xml", "w") as f:
             f.write("<clickhouse><profiles><default><max_threads>4</max_threads></default></profiles></clickhouse>\n")
         render("node.xml", f"{directory}/etc/config.d/node.xml", DIR=directory, WORK=WORK, N=n, TCP=TCP + n, HTTP=HTTP + n, INTER=INTER + n,
-               KEEPER=KEEPER, MEMORY=11_000_000_000, CLUSTERS=clusters, TENANT=tenant)
+               KEEPER=KEEPER, MEMORY=11_000_000_000, SCHEDULER="true" if n == 1 else "false", CLUSTERS=clusters, TENANT=tenant)
         # vCPUs i and i + 8 are the two threads of one core: a node has two whole cores.
         i = 2 * (n - 1)
         spawn([CH, "server", "--config-file", f"{directory}/etc/config.xml"], directory, cpus=f"{i},{i + 1},{i + 8},{i + 9}")
@@ -193,17 +192,40 @@ def keys(layout, hash_column, sorting_key):
     return f"PARTITION BY sipHash64({hash_column}) % {BUCKETS} ORDER BY ({sorting_key})"
 
 
-def shard_settings(layout, shards, hash_column="UserID"):
-    """Splits a table between the shards. The same `range` filter for every layout: over the hash, or over the bucket number, where it
-    is a range of whole partitions."""
-    if shards == 1:
-        return {}
-    key, upper = (f"sipHash64({hash_column}) % {BUCKETS}", BUCKETS - 1) if layout == "buckets" else (f"sipHash64({hash_column})", 0)
-    return {
-        "enable_parallel_replicas": 1, "max_parallel_replicas": shards, "parallel_replicas_mode": "custom_key_range",
-        "parallel_replicas_custom_key": key, "parallel_replicas_custom_key_range_upper": upper,
-        # Not a `Distributed` table: with a custom key it returns the results of the shards without merging them (see README.md).
-        "cluster_for_parallel_replicas": f"s{shards}"}
+# How the shards read hits. buckets_key is the table of buckets with the filter that the logical layout needs, on the key.
+READS = {"logical": "logical", "buckets": "buckets", "buckets_key": "buckets", "plain": "plain"}
+
+
+def bounds(read, shards):
+    """The bounds of the shards, as `getCustomKeyFilterForParallelReplica` computes them for `custom_key_range`."""
+    size = BUCKETS if READS[read] == "buckets" else 1 << 64
+    return [size * i // shards for i in range(shards + 1)]
+
+
+def shard_filter(read, shards, shard):
+    lower, upper = bounds(read, shards)[shard - 1:shard + 1]
+    if read == "buckets":
+        # The bucket list of design section 7.4 selects partitions. It is not a condition on the rows.
+        return f"_partition_value.1 IN ({', '.join(map(str, range(lower, upper)))})"
+    key = f"sipHash64(UserID) % {BUCKETS}" if read == "buckets_key" else "sipHash64(UserID)"
+    conditions = ([f"{key} >= {lower}"] if shard > 1 else []) + ([f"{key} < {upper}"] if shard < shards else [])
+    return " AND ".join(conditions)
+
+
+def split():
+    """`d<n>_<read>.hits` on node 1 is a `Distributed` table over n shards. On shard i it reads the view `v<n>_<read>.hits`, which has the
+    filter of that shard."""
+    for shards in range(2, NODES + 1):
+        for read, layout in READS.items():
+            for shard in range(1, shards + 1):
+                query(f"CREATE DATABASE IF NOT EXISTS v{shards}_{read} ENGINE = Atomic", shard)
+                query(f"CREATE OR REPLACE VIEW v{shards}_{read}.hits AS SELECT * FROM {layout}.hits WHERE {shard_filter(read, shards, shard)}", shard)
+            query(f"CREATE DATABASE IF NOT EXISTS d{shards}_{read} ENGINE = Atomic")
+            query(f"CREATE OR REPLACE TABLE d{shards}_{read}.hits AS {layout}.hits ENGINE = Distributed(s{shards}, v{shards}_{read}, hits)")
+
+
+def database(read, shards):
+    return READS[read] if shards == 1 else f"d{shards}_{read}"
 
 
 def hits_schema():
@@ -255,6 +277,7 @@ def load():
                 optimize(layout, "hits")
     for layout in LAYOUTS:
         wait_parts(layout, "hits")
+    split()
 
 
 TPCH_HASH = {"lineitem": "l_orderkey", "orders": "o_orderkey", "customer": "c_custkey", "part": "p_partkey", "partsupp": "ps_partkey",
@@ -270,7 +293,8 @@ def tpch_load():
             create(layout, name, columns, TPCH_HASH[name], sorting_key)
             query(f"INSERT INTO {layout}.{name} SELECT * FROM file('tpch/{name}.tbl', CSV)", node, format_csv_delimiter="|",
                   input_format_defaults_for_omitted_fields=1, input_format_csv_empty_as_default=1)
-            query(f"OPTIMIZE TABLE {layout}.{name} FINAL", node)
+            wait_parts(layout, name)
+            optimize(layout, name)
 
     # Not a measurement: every layout is loaded by a node of its own, at the same time.
     with cf.ThreadPoolExecutor(NODES) as pool:
@@ -291,12 +315,16 @@ def layout():
         f.write("layout\tshards\trows_per_shard\n")
         for name in LAYOUTS:
             for shards in range(2, NODES + 1):
-                # The bounds of `getCustomKeyFilterForParallelReplica`.
-                size = BUCKETS if name == "buckets" else 1 << 64
-                key = f"sipHash64(UserID) % {BUCKETS}" if name == "buckets" else "sipHash64(UserID)"
-                bounds = [size * i // shards for i in range(1, shards)]
-                counts = rows("SELECT " + " + ".join(f"({key} >= {bound})" for bound in bounds) + " AS shard, count() FROM hits GROUP BY shard ORDER BY shard", database=name)
-                f.write(f"{name}\t{shards}\t" + ",".join(count for _, count in counts) + "\n")
+                counts = [query(f"SELECT count() FROM v{shards}_{name}.hits", shard).strip() for shard in range(1, shards + 1)]
+                f.write(f"{name}\t{shards}\t" + ",".join(counts) + "\n")
+
+
+def explain():
+    """What the filter of a shard selects, and where a ClickBench query runs."""
+    with open(f"{OUT}/explain.txt", "w") as f:
+        for read in READS:
+            f.write(f"== {read}, shard 2 of 4: {shard_filter(read, 4, 2)}\n" + query("EXPLAIN indexes = 1 SELECT uniq(URL) FROM hits", 2, database=f"v4_{read}"))
+            f.write("-- the initiator\n" + query("EXPLAIN SELECT SearchPhrase, uniq(UserID) AS u FROM hits GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10", database=f"d4_{read}"))
 
 
 # Queries
@@ -333,8 +361,7 @@ def run_set(name, queries, shards, layouts, cold):
         statements = queries[number - 1]
         for i, statement in enumerate([statements] if isinstance(statements, str) else statements):
             query_id = f"{prefix}-{layout}-{shards}-{number}-{kind}-{rep}-{i}"
-            query(statement, database=layout, query_id=query_id, default_format="Null",
-                  **shard_settings(layout, shards), **extra)
+            query(statement, database=database(layout, shards), query_id=query_id, default_format="Null", **extra)
             runs.append(query_id)
 
     for number in range(1, len(queries) + 1):
@@ -357,31 +384,33 @@ def run_set(name, queries, shards, layouts, cold):
     path = f"{OUT}/{name}_runs.tsv"
     counters = {}
     for lines in every_node(f"""
-        SELECT initial_query_id, sum(ProfileEvents['SelectedMarks']), sum(ProfileEvents['SelectedRows']), sum(ProfileEvents['RadosReadRequests']),
+        SELECT initial_query_id, countIf(NOT is_initial_query), sum(ProfileEvents['SelectedMarks']), sum(ProfileEvents['SelectedRows']), sum(ProfileEvents['RadosReadRequests']),
             sum(ProfileEvents['RadosReadBytes']), sum(ProfileEvents['OSCPUVirtualTimeMicroseconds'])
         FROM system.query_log WHERE type = 'QueryFinish' AND startsWith(initial_query_id, '{prefix}') GROUP BY 1"""):
         for line in lines.splitlines():
             query_id, *values = line.split("\t")
-            counters[query_id] = [a + int(b) for a, b in zip(counters.get(query_id, [0] * 5), values)]
+            counters[query_id] = [a + int(b) for a, b in zip(counters.get(query_id, [0] * 6), values)]
     times = dict(rows(f"""SELECT query_id, dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds)
         FROM system.query_log WHERE type = 'QueryFinish' AND is_initial_query AND startsWith(query_id, '{prefix}')"""))
     if set(times) != set(runs):
         raise RuntimeError(f"{len(set(runs) - set(times))} runs are not in the query log")
+    if wrong := [query_id for query_id in runs if counters[query_id][0] != shards - 1]:
+        raise RuntimeError(f"not split between {shards} shards: {wrong[:5]}")
     header = not os.path.exists(path)
     with open(path, "a") as f:
         if header:
-            f.write("set\tlayout\tshards\tquery\tkind\trep\tmicroseconds\tselected_marks\tselected_rows\trados_read_requests\trados_read_bytes\tcpu_microseconds\n")
+            f.write("set\tlayout\tshards\tquery\tkind\trep\tmicroseconds\tremote_queries\tselected_marks\tselected_rows\trados_read_requests\trados_read_bytes\tcpu_microseconds\n")
         totals = {}
         for query_id in runs:
             key = tuple(query_id[len(prefix) + 1:].split("-")[:5])
             values = [int(times[query_id])] + counters[query_id]
-            totals[key] = [a + b for a, b in zip(totals.get(key, [0] * 6), values)]
+            totals[key] = [a + b for a, b in zip(totals.get(key, [0] * 7), values)]
         for key, values in totals.items():
             f.write("\t".join([name, *key, *map(str, values)]) + "\n")
 
 
 def clickbench():
-    run_set("clickbench", clickbench_queries(), 4, LAYOUTS, COLD)
+    run_set("clickbench", clickbench_queries(), 4, list(READS), COLD)
 
 
 def shards():
@@ -404,7 +433,7 @@ def verify():
         name, number, layout, n = task
         extra = {"join_use_nulls": 1} if name == "tpch" else {}
         statements = checks if name == "rows" else sets[name][0][number - 1]
-        texts = [query(statement, database=layout, **shard_settings(layout, n), **extra)
+        texts = [query(statement, database=database(layout, n), **extra)
                  for statement in ([statements] if isinstance(statements, str) else statements)]
         # TPC-H 15 creates and drops a view; the output of that is not an answer.
         return texts[len(texts) // 2]
@@ -413,11 +442,11 @@ def verify():
         """All rows that the LIMIT of a ClickBench query chooses from, in any order."""
         _, number, layout, n = task
         statement = re.sub(r"( ORDER BY (?!.* GROUP BY ).*?)? LIMIT \d+( OFFSET \d+)?$", "", sets["clickbench"][0][number - 1].rstrip("; "))
-        return "\n".join(sorted(query(statement, database=layout, **shard_settings(layout, n)).splitlines()))
+        return "\n".join(sorted(query(statement, database=database(layout, n)).splitlines()))
 
-    tasks = [("rows", 1, layout, n) for layout in LAYOUTS for n in range(1, NODES + 1)]
+    tasks = [("rows", 1, layout, n) for layout in READS for n in range(1, NODES + 1)]
     for name, (queries, counts) in sets.items():
-        tasks += [(name, number, layout, n) for number in range(1, len(queries) + 1) for layout in LAYOUTS for n in counts]
+        tasks += [(name, number, layout, n) for number in range(1, len(queries) + 1) for layout in (READS if name == "clickbench" else LAYOUTS) for n in counts]
     with cf.ThreadPoolExecutor(3) as pool:
         answers = dict(zip(tasks, pool.map(ask, tasks)))
     with open(f"{OUT}/verify.txt", "w") as f:
@@ -518,4 +547,4 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for phase in sys.argv[1:]:
         log("phase", phase)
-        {f.__name__: f for f in (start, stop, env, load, tpch_load, layout, verify, clickbench, tpch, shards, merge, insert)}[phase]()
+        {f.__name__: f for f in (start, stop, env, load, tpch_load, layout, explain, verify, clickbench, tpch, shards, merge, insert)}[phase]()

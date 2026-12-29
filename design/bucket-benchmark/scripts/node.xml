@@ -32,6 +32,11 @@
         <flush_interval_milliseconds>1000</flush_interval_milliseconds>
     </part_log>
 
+    <!-- Node 1 schedules and runs all merges: `OPTIMIZE` works only on the scheduler leader of the table. -->
+    <shared_catalog>
+        <scheduler_eligible>@SCHEDULER@</scheduler_eligible>
+    </shared_catalog>
+
     <zookeeper>
         <node><host>127.0.0.1</host><port>@KEEPER@</port></node>
     </zookeeper>
