@@ -79,6 +79,9 @@ void WriteBufferFromRados::preFinalize()
     try
     {
         emitLast();
+        /// A delayed stream (`supportParallelWrite`) waits here for the other streams, without the memory it does not need.
+        memory = {};
+        WriteBuffer::set(fake_buffer_when_prefinalized, sizeof(fake_buffer_when_prefinalized));
         if (schedule)
         {
             /// The job uses only members of this buffer, which waits for the job before it is cancelled or destroyed.

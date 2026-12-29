@@ -24,7 +24,8 @@ namespace DB
 /// handle; stripes that were written stay in the pool without a head: with the shared catalog the garbage collection
 /// removes them, with `metadata_type = local` they leak (section 4.4).
 ///
-/// Memory: the head, the stripe being filled, and up to `max_inflight_ops` stripes in flight.
+/// Memory: the head, the stripe being filled, and up to `max_inflight_ops` stripes in flight. After `preFinalize` only the head
+/// and the stripes in flight are left, and each is released when its write completes.
 ///
 /// The end of the write (the wait for the last stripes, then the head) runs on a thread of the scheduler when the
 /// buffer is pre-finalized, so that the thread producing the data does not wait for Ceph: a part writer pre-finalizes
@@ -89,6 +90,9 @@ private:
     const ThreadPoolCallbackRunnerUnsafe<void> schedule;
     /// Set by `preFinalize`: no more data, the last stripe was handed over.
     bool last_emitted = false;
+    /// The working buffer after `preFinalize`, which releases the memory. Not empty, so that a write by mistake reaches
+    /// `nextImpl`, which throws.
+    char fake_buffer_when_prefinalized[1] = {};
     /// The end of the write running on the scheduler. While it is valid and not ready, the job uses the window, the
     /// head and the members above, and nothing else here touches them.
     std::future<void> completion_job;
