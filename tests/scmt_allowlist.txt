@@ -429,10 +429,14 @@
 03100_lwu_35_lock_profile_events  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 03100_lwu_40_cleanup_race  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03100_lwu_51_replace_partition_pending_patch  # [P5.7 | move-partition-to-table] MOVE PARTITION TO TABLE is refused: the catalog has no commit that moves parts between two tables
+03100_lwu_55_patch_merge_spanning_hidden_part_version  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 03100_lwu_56_mutation_clone_keeps_invalidated_columns  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage: no Full or Packed parts, no packed skip index archive, and a uuid.txt in each part
 03100_lwu_57_lock_acquire_timeout  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 03100_lwu_58_pruning_empty_partition_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03100_lwu_59_freeze_detach_keep_invalidated_columns  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+03100_lwu_60_replicated_mutation_wait_lwu  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+03100_lwu_62_replicated_lost_block_number_lock  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+03100_lwu_63_replicated_commit_lost_block_number_lock  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03127_system_unload_primary_key_table  # [non-goal | primary-key-lifecycle] SYSTEM LOAD/UNLOAD PRIMARY KEY semantics are specific to MergeTree/local part memory management
 03128_argMin_combinator_projection  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 03128_system_unload_primary_key  # [non-goal | primary-key-lifecycle] SYSTEM LOAD/UNLOAD PRIMARY KEY semantics are specific to MergeTree/local part memory management
@@ -881,8 +885,10 @@
 04811_merge_table_function_in_mutation_on_cluster  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE with ON CLUSTER are refused (design section 9.2): the catalog brings the change to every node
 04812_alter_modify_projection_settings_index_projection  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 04812_incremental_refreshable_mv_at_least_once  # [non-goal | incremental-refresh-mv] incremental refreshable materialized views do not support SharedCatalogMergeTree
+04812_kill_mutation_racing_transaction_commit  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04812_merge_over_gap_with_mutated_part  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 04812_rename_swap_checksums  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
+04812_txn_rollback_keeps_removal_lock  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04813_merge_over_rolled_back_gap_part  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04820_mutation_pruning_analyzed_partition_not_widened  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 04830_pr_plan_based_clone_marked_read  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
@@ -969,6 +975,7 @@
 05076_lazy_load_tables_replicated_commands  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05076_merge_refused_before_pending_rename_column  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05076_streaming_queries_concurrent_pipeline_removal  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+05078_tx_rolled_back_removal_tid_reset_duplicates_row  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 05081_ill_typed_skip_index_expression_attach  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 05100_system_remote_data_paths_disk_name_filter  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 05104_disk_unknown_config_element  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1039,6 +1046,7 @@
 05227_mutation_waits_for_lightweight_update  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05227_part_virtual_column_shadowing  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 05227_readonly_table_concurrently_removed_mutation_entry  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
+05227_readonly_table_concurrently_removed_mutation_entry_azure  # [non-goal | azure-blob-storage] the table is on Azure Blob Storage, and this engine needs a disk with S3 or RADOS (design section 5.15)
 05227_rename_swap_keeps_statistics_full_rewrite  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 05227_streaming_queries_time_attribute_filter  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05227_system_tables_filter_by_in  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -1154,6 +1162,7 @@
 05341_text_index_stale_substreams_after_redefinition  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 05343_text_index_stale_positions_after_redefinition  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 05345_blob_killer_on_cached_readonly_plain_disk  # [non-goal | table-disk] test checks the directory layout or the single writer of table_disk, while the parts of this engine are objects of the catalog
+05345_kill_mutation_before_its_task_starts  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05346_hypothetical_projection_with_where  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05353_table_readonly_attach_partition_source  # [non-goal | outdated-parts-not-loaded-on-attach] a table loads the active parts of the catalog state: there are no outdated parts to load at startup, ATTACH TABLE or the end of table_readonly
 05355_mutation_in_set_build_and_wait_observe_cancellation  # [non-goal | cancelled-assignment-between-steps] a merge task whose assignment REPLACE PARTITION cancelled stops at its next step, not inside the step that builds the set; its commit is refused in any case
@@ -1212,6 +1221,7 @@
 05454_statistics_min_max_stale_part_type  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 05455_json_shared_typed_paths_regions_cache_bounds  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
 05456_json_shared_typed_paths_regions_spill  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05457_json_shared_typed_paths_regions_spill_lost_data  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
 05457_merge_tree_small_read_streams  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05459_leader_election_attach_as_replicated_rejected  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05459_text_index_merge_delete_only_pending_rename  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
@@ -1237,6 +1247,7 @@
 05493_unique_key_disk_without_append  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 05494_attach_as_replicated_requires_table_engine_grant  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
 05494_transaction_succeeded_jobs_removed_after_log_trim  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
+05495_json_shared_typed_paths_regions_spill_part_disk_leftovers  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
 05495_part_moves_between_shards_step_retry  # [non-goal | replicated-mergetree-internals] MOVE PART TO SHARD moves parts between the replicas of ReplicatedMergeTree
 05496_dynamic_disk_wrapper_of_server_credentials_disk  # [non-goal | local-disk-storage-policy] SharedCatalogMergeTree rejects dynamically attached/unconfigured disk storage policies in favor of configured shared disks
 05496_mutation_recalculate_ttl_reads_all_ttl_inputs  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1480,6 +1491,7 @@
 06186_quorum_insert_retry_deduplicated_against_lost_quorum  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06186_streaming_queries_create_view_analysis  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06186_streaming_queries_tumble_aggregation  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
+06186_unique_key_merge_and_mutation_skip_an_uncommitted_part  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06188_hypothetical_object_revalidation  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
 06191_database_backup_recreated_reads_its_backups  # [non-goal | part-naming] test asserts the part name all_1_1_0; the data that it reads from the backups is right
 06191_hypothetical_object_lives_as_long_as_its_table  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
@@ -1504,6 +1516,7 @@
 06251_modify_column_to_nested_array_with_shared_offsets  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 06251_system_parts_ttl_info_access  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06252_explain_whatif_full_report  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
+06252_optimize_final_wait_respects_concurrent_alter  # [non-goal | retry-after-alter] an INSERT or OPTIMIZE concurrent with a layout-changing ALTER fails with a retryable error by design (section 9.2)
 06254_backup_of_many_small_replicated_tables_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 06254_unique_key_outdated_parts_leave_the_part_set  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06264_projection_parts_frozen_and_remove_time  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
