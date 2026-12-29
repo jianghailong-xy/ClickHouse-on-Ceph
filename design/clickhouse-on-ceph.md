@@ -1766,14 +1766,36 @@ work and decides nothing about safety.
 `merge_failure_backoff_initial_ms` and `merge_failure_backoff_max_ms`. A worker does not claim it before that time.
 The next scheduler round `M-CANCEL`s an unclaimed assignment whose `attempts` reached `max_merge_attempts` and
 excludes the partition from selection until its active part set changes. `system.merge_assignments` lists the queue
-of every activated table; `CurrentMetrics::MergeQueueDepth` is the number of those assignments on this node.
+of every activated table; `CurrentMetrics::MergeQueueDepth` counts them on the scheduler leader (section 8.5).
 
 ### 8.5 Scheduling and scaling
 
 - Small merges first per partition (they reduce part count fastest); large merges limited by per-worker memory and
   size budgets.
 - `parts_to_delay_insert` / `parts_to_throw_insert` are evaluated on the catalog index, which every node has.
-- The metric `MergeQueueDepth` (and the bytes of pending merges) is the autoscaling signal for merge nodes.
+- The metrics `MergeQueueDepth` and `MergeQueueBytes` (the estimated size of the source parts) of `system.metrics` are the
+  autoscaling signal for merge nodes. They count every assignment in the queue: waiting, executing, or in backoff.
+  Only the scheduler leader of a table counts its queue, after each of its rounds, so the **sum over all nodes** is the
+  backlog of the cluster, also when different nodes lead the schedulers of different tables. A node that does not lead, or runs no
+  rounds (merges stopped, table read-only), counts 0. A leader that cannot reach Keeper keeps its last value, so that an outage does not
+  look like an empty queue; until it notices that it lost the leadership, a table can be counted twice.
+
+### 8.6 Health metrics (`P6.2`)
+
+| Metric | Where | Meaning |
+|--------|-------|---------|
+| `MergeQueueDepth`, `MergeQueueBytes` | `system.metrics` | backlog of merges and mutations (section 8.5); sum over the nodes |
+| `SharedCatalogMergeTreeMaxCatalogLagSeconds` | `system.asynchronous_metrics` | how long this node has been behind the catalog log, maximum over its tables |
+| `SharedCatalogMergeTreeGCLatched` | `system.metrics` | 1 on the GC leader while GC is stopped by the latch (section 5.6); alert on the maximum over the nodes |
+| `Rados*` | `system.events` | requests, bytes, errors, timeouts and time of the `rados` disks (section 4.9) |
+
+- **Catalog lag is a time, measured without Keeper.** The applier notes when its background thread learns of a change, loses its session or
+  stops applying (`truncated`, `log_lost`, `failed_closed`), and forgets it when a step finds the end of the log. So the metric also grows
+  during a Keeper outage, when the number of missing entries cannot be known, and an idle table still sends nothing to Keeper
+  (section 5.4). A change whose watch was lost is not counted until the fallback check finds it. The number of entries is in the
+  column `lag` of `system.scmt_catalog`, which asks Keeper. A table that is not activated has no applier and is not counted.
+- **The GC latch** is reported by the last GC round of the leader, so it follows the creation or removal of `gc/latch` within one
+  `gc.interval_ms`. If no node leads GC, no node reports it; `system.scmt_gc` reads `gc/latch` itself on every node.
 
 ## 9. Mutations, `ALTER`, lightweight updates
 
@@ -2021,6 +2043,17 @@ Status and evidence of each: plan section 7, "Decision record".
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Changes in `P6.2` (metrics and autoscaling signal, 2026-12-29)
+
+- **New metrics** (section 8.6): `MergeQueueBytes`, `SharedCatalogMergeTreeGCLatched`, and the asynchronous metric
+  `SharedCatalogMergeTreeMaxCatalogLagSeconds`. The `Rados*` profile events of section 4.9 were complete since `P1R.7`.
+- **`MergeQueueDepth` is counted by the scheduler leader only** (section 8.5). Before, every merge node counted the whole queue, and so did
+  any node on which someone read `system.merge_assignments`, which then kept the old value: neither the sum nor the maximum over
+  the nodes was the backlog. Reading the system table does not change the metric any more.
+- **No protocol change.** No Keeper request was added or changed, and no commit check, fence, `refs` rule (R1), or GC horizon rule.
+- **Verification** by the existing tests, with a check of each new metric added: `06304_06256_scmt_merge_failure_handling` (queue),
+  `06363_scmt_snapshot_lagging_node` (lag), `06368_scmt_gc_keeper_regression` (latch).
 
 ### A purge that continues after `UNDROP` in a restored Keeper (follow-up of `P1.16`, 2026-12-29)
 
