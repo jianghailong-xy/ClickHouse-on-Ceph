@@ -8,6 +8,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Interpreters/Context_fwd.h>
 
+#include <array>
 #include <optional>
 #include <string_view>
 
@@ -23,8 +24,16 @@ const char * catalogWriteBeforeFailPoint(CatalogWriteId write_id);
 /// The Class A (`_after`) failpoint name of `write_id` (for example `scmt_m_insert_after`).
 const char * catalogWriteAfterFailPoint(CatalogWriteId write_id);
 
-/// Throws `SUPPORT_IS_DISABLED` naming the missing feature unless Keeper has every feature the protocol requires
-/// (`CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS`, protocol section 2). A catalog node does not start without them.
+/// The optional Keeper features without which some write of the protocol has no correct path (protocol section 2 lists the
+/// writes). A new request that needs another feature either has a path without it, or adds the feature here.
+inline constexpr std::array REQUIRED_KEEPER_FEATURES{
+    KeeperFeatureFlag::CHECK_NOT_EXISTS,
+    KeeperFeatureFlag::CREATE_IF_NOT_EXISTS,
+    KeeperFeatureFlag::CHECK_STAT,
+};
+
+/// Throws `SUPPORT_IS_DISABLED` naming the missing features unless Keeper has all of `REQUIRED_KEEPER_FEATURES`. A catalog node
+/// does not start without them.
 void checkRequiredKeeperFeatures(const ZooKeeperWithFaultInjection & zk);
 
 /// The first optional Keeper feature that a request of `ops` needs and the Keeper of `zk` does not have. Keeper answers

@@ -12,6 +12,7 @@
 #include <Storages/StorageInMemoryMetadata.h>
 
 #include <Common/VectorWithMemoryTracking.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
 #include <atomic>
@@ -72,7 +73,8 @@ using SharedCatalogMergeEntryPtr = std::shared_ptr<SharedCatalogMergeEntry>;
 /// by `M-CLAIM`), seals the manifest, and commits `REPLACE_PARTS` (`M-MERGE`) with the basis of the assignment, removing
 /// the assignment (operation 5); the local executor works in the scheduler leader's role and fences its commit by the
 /// scheduler candidate path (`SCHED-FENCE`, operation 0), a worker of the merge service does not. While it executes, the
-/// task checks that the claim is still its lease (`MergeWorker::leaseLostReason`) and stops early if not. Any failure, cancellation, or destruction before commit releases
+/// task checks between its steps that the claim is still its lease (`MergeWorker::leaseLostReason`) and stops early if not. A step
+/// that is running stops when this node applies a change that makes the assignment stale (`cancelStaleMerges`). Any failure, cancellation, or destruction before commit releases
 /// the claim (`M-RELEASE`), which also abandons the blobset while it is `writing`; an assignment that `OPTIMIZE`
 /// created for itself is then cancelled (`M-CANCEL`).
 ///
@@ -180,6 +182,9 @@ private:
     std::atomic<bool> committed{false};
     std::atomic<bool> abandoned{false};
     LoggerPtr log;
+    /// Until the commit: the storage cancels the running step once the assignment is stale (`cancelStaleMerges`). The last member,
+    /// as it refers to `merge_list_entry`.
+    scope_guard running_merge;
 };
 
 using MergeSharedCatalogTaskPtr = std::shared_ptr<MergeSharedCatalogTask>;

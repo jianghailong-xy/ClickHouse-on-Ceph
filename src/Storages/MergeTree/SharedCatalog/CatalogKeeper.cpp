@@ -9,6 +9,7 @@
 #include <base/EnumReflection.h>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 namespace DB
 {
@@ -142,9 +143,16 @@ std::optional<KeeperFeatureFlag> requiredKeeperFeature(const Coordination::Reque
 
 void checkRequiredKeeperFeatures(const ZooKeeperWithFaultInjection & zk)
 {
-    for (const auto feature : {KeeperFeatureFlag::CHECK_NOT_EXISTS, KeeperFeatureFlag::CREATE_IF_NOT_EXISTS})
+    /// All of them, so that the configuration of Keeper is changed once.
+    Strings missing;
+    for (const auto feature : REQUIRED_KEEPER_FEATURES)
         if (!zk.isFeatureEnabled(feature))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", missingKeeperFeatureMessage("SharedCatalog", feature));
+            missing.push_back(fmt::format("`{}`", magic_enum::enum_name(feature)));
+    if (!missing.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The engine `SharedCatalogMergeTree` cannot work without the Keeper features {}, which the connected Keeper does not support or has "
+            "disabled; it requires ClickHouse Keeper with these feature flags enabled (`keeper_server.feature_flags`)",
+            fmt::join(missing, ", "));
 }
 
 std::optional<KeeperFeatureFlag> findMissingKeeperFeature(const ZooKeeperWithFaultInjection & zk, const Coordination::Requests & ops)

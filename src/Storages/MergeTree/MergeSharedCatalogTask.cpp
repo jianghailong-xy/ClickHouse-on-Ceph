@@ -133,6 +133,8 @@ MergeSharedCatalogTask::MergeSharedCatalogTask(
         task_context,
         thread_group);
     (*merge_list_entry)->setAssigned();
+    if (merge_entry->claim)
+        running_merge = storage.registerRunningMerge(merge_entry->claim->assignment, *merge_list_entry->operator->());
 }
 
 MergeSharedCatalogTask::~MergeSharedCatalogTask()
@@ -422,6 +424,9 @@ void MergeSharedCatalogTask::checkMutationsNotKilled() const
 void MergeSharedCatalogTask::finish()
 {
     using namespace SharedCatalog;
+
+    /// Its own commit makes the assignment stale.
+    running_merge.reset();
 
     /// A kill may come after this check: the result of the mutation then stays, as in `MergeTree` (protocol section 7.9).
     checkMutationsNotKilled();

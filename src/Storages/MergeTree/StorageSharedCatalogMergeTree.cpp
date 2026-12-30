@@ -88,6 +88,7 @@ namespace DB::FailPoints
 {
     extern const char scmt_activation_fail_before_attachment[];
     extern const char scmt_merge_executor_idle[];
+    extern const char scmt_optimize_pause_before_state[];
 }
 
 namespace ProfileEvents
@@ -189,6 +190,9 @@ constexpr size_t MAX_NEW_ASSIGNMENTS_PER_ROUND = 4;
 /// While `OPTIMIZE ... FINAL` waits for the merges of its partition, it lists the queue again at this interval: a merge
 /// claimed by another node does not notify it.
 constexpr UInt64 OPTIMIZE_WAIT_RECHECK_MS = 500;
+
+/// Why `OPTIMIZE ... DEDUPLICATE` merges nothing, as in `StorageMergeTree`.
+constexpr auto DEDUPLICATE_STRUCTURE_CHANGED = "The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running";
 
 /// Attempts of `M-READER-REGISTER` at startup; the registry thread retries after that.
 constexpr size_t STARTUP_REGISTER_ATTEMPTS = 10;
@@ -1082,11 +1086,46 @@ void StorageSharedCatalogMergeTree::syncWorkingSet()
         /// Before its `CREATE_TABLE` group the table has neither metadata nor parts: build at a later position.
         if (!working_set_position && state.metadata().empty())
             return;
+        cancelStaleMerges(state);
         had_removals = bringWorkingSetTo(state);
     }
 
     if (had_removals)
         removeOutdatedPartsAfterSync();
+}
+
+void StorageSharedCatalogMergeTree::cancelStaleMerges(const SharedCatalog::CatalogState & state)
+{
+    std::lock_guard lock(running_merges_mutex);
+    for (const auto & [element, assignment] : running_merges)
+    {
+        /// Taken before the merge was claimed: the next state is not.
+        if (!state.hasPosition() || *state.position() < assignment.basis_position)
+            continue;
+        if (element->is_cancelled.load(std::memory_order_relaxed))
+            continue;
+        if (const auto reason = SharedCatalog::MergeScheduler::staleReason(assignment, state))
+        {
+            LOG_INFO(log, "Cancelling the running merge of {}: {}", element->result_part_name, *reason);
+            element->is_cancelled.store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
+scope_guard StorageSharedCatalogMergeTree::registerRunningMerge(const SharedCatalog::MergeAssignment & assignment, MergeListElement & element)
+{
+    {
+        std::lock_guard lock(running_merges_mutex);
+        running_merges.emplace(&element, assignment);
+    }
+    scope_guard registration = [this, &element]
+    {
+        std::lock_guard lock(running_merges_mutex);
+        running_merges.erase(&element);
+    };
+    /// A state applied since the claim may not come again.
+    cancelStaleMerges(tailer->stateSnapshot());
+    return registration;
 }
 
 void StorageSharedCatalogMergeTree::removeOutdatedPartsAfterSync()
@@ -2799,6 +2838,7 @@ bool StorageSharedCatalogMergeTree::merge(
     bool final,
     bool deduplicate,
     const Names & deduplicate_by_columns,
+    const StorageMetadataPtr & deduplicate_metadata_snapshot,
     bool cleanup,
     const ContextPtr & local_context,
     TableLockHolder & table_lock_holder,
@@ -2847,6 +2887,7 @@ bool StorageSharedCatalogMergeTree::merge(
         auto event = std::make_shared<Poco::Event>();
         while (true)
         {
+            CurrentThread::checkIfNotCancelled();
             if (shutting_down.load(std::memory_order_acquire) || merger_mutator.merges_blocker.isCancelledForPartition(partition_id))
                 throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
 
@@ -2876,6 +2917,9 @@ bool StorageSharedCatalogMergeTree::merge(
 
     while (true)
     {
+        /// `OPTIMIZE` calls this per partition, and waits here for other merges.
+        CurrentThread::checkIfNotCancelled();
+
         std::optional<String> candidate;
         if (!is_service)
         {
@@ -2942,6 +2986,7 @@ bool StorageSharedCatalogMergeTree::merge(
 
         if (!merge_entry)
         {
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_optimize_pause_before_state);
             /// After the queue was listed, as in a round of the scheduler (`MergeScheduler::needsStateAtTip`).
             if (MergeScheduler::needsStateAtTip(getTailer().stateSnapshot()))
                 catalogStateAtTip();
@@ -3000,6 +3045,21 @@ bool StorageSharedCatalogMergeTree::merge(
             /// `DEDUPLICATE` and `CLEANUP` are about the rows of the table, not about those of patch parts.
             if (!isPatchPartitionId(selected->partition_id))
             {
+                if (deduplicate)
+                {
+                    /// Whoever claims the assignment executes it with the layout of its basis `state`. A projection added after `state` is in
+                    /// none of the sources.
+                    if (static_cast<UInt64>(metadata_snapshot->getMetadataVersion()) != state.metadataVersion())
+                        continue;
+                    if (metadata_snapshot->getColumns() != deduplicate_metadata_snapshot->getColumns()
+                        || metadata_snapshot->getProjections() != deduplicate_metadata_snapshot->getProjections())
+                    {
+                        out_disable_reason = PreformattedMessage::create(DEDUPLICATE_STRUCTURE_CHANGED);
+                        return false;
+                    }
+                    /// The setting may have changed. A change after this is a new layout, with which nobody claims the assignment.
+                    checkProjectionsAllowDeduplicate(*metadata_snapshot);
+                }
                 selected->deduplicate = deduplicate;
                 selected->deduplicate_by_columns = deduplicate_by_columns;
                 selected->cleanup = cleanup;
@@ -3074,9 +3134,22 @@ bool StorageSharedCatalogMergeTree::merge(
     }
 }
 
+void StorageSharedCatalogMergeTree::checkProjectionsAllowDeduplicate(const StorageInMemoryMetadata & metadata) const
+{
+    const auto mode = (*getSettings())[MergeTreeSetting::deduplicate_merge_projection_mode];
+    if (metadata.hasProjections() && (mode == DeduplicateMergeProjectionMode::THROW || mode == DeduplicateMergeProjectionMode::IGNORE))
+    {
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "OPTIMIZE DEDUPLICATE query is not supported for table {} as it has projections. "
+            "Please drop all projections manually before running the query, "
+            "or set setting 'deduplicate_merge_projection_mode' to 'drop' or 'rebuild'",
+            getStorageID().getTableName());
+    }
+}
+
 bool StorageSharedCatalogMergeTree::optimize(
     const ASTPtr & /*query*/,
-    const StorageMetadataPtr & /*metadata_snapshot*/,
+    const StorageMetadataPtr & query_metadata_snapshot,
     const ASTPtr & partition,
     bool final,
     bool deduplicate,
@@ -3091,17 +3164,25 @@ bool StorageSharedCatalogMergeTree::optimize(
     auto & catalog_tailer = getTailer();
     catalog_node->checkNotZombie();
 
-    auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
-    const auto mode = (*getSettings())[MergeTreeSetting::deduplicate_merge_projection_mode];
-    if (deduplicate && metadata_snapshot->hasProjections()
-        && (mode == DeduplicateMergeProjectionMode::THROW || mode == DeduplicateMergeProjectionMode::IGNORE))
+    const auto metadata_snapshot_handle = getInMemoryMetadataPtr(local_context, false);
+    const StorageMetadataPtr metadata_snapshot = metadata_snapshot_handle;
+    if (deduplicate)
+        checkProjectionsAllowDeduplicate(*metadata_snapshot);
+
+    const auto refuse = [&](const PreformattedMessage & reason)
     {
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "OPTIMIZE DEDUPLICATE query is not supported for table {} as it has projections. "
-            "Please drop all projections manually before running the query, "
-            "or set setting 'deduplicate_merge_projection_mode' to 'drop' or 'rebuild'",
-            getStorageID().getTableName());
-    }
+        constexpr auto message = "Cannot OPTIMIZE table: {}";
+        LOG_INFO(log, message, reason.text);
+        if (local_context->getSettingsRef()[Setting::optimize_throw_if_noop])
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, message, reason.text);
+        return false;
+    };
+
+    /// `deduplicate_by_columns` are from `query_metadata_snapshot`, which is an earlier read without
+    /// `enable_shared_storage_snapshot_in_query`. `merge` compares with `metadata_snapshot`.
+    if (deduplicate && !deduplicate_by_columns.empty() && query_metadata_snapshot
+        && query_metadata_snapshot->getColumns().getNamesOfPhysical() != metadata_snapshot->getColumns().getNamesOfPhysical())
+        return refuse(PreformattedMessage::create(DEDUPLICATE_STRUCTURE_CHANGED));
 
     if (cleanup)
     {
@@ -3151,6 +3232,7 @@ bool StorageSharedCatalogMergeTree::optimize(
                     /*final=*/true,
                     deduplicate,
                     deduplicate_by_columns,
+                    metadata_snapshot,
                     cleanup,
                     local_context,
                     table_lock_holder,
@@ -3164,13 +3246,7 @@ bool StorageSharedCatalogMergeTree::optimize(
         }
 
         if (failure_reason)
-        {
-            constexpr auto message = "Cannot OPTIMIZE table: {}";
-            LOG_INFO(log, message, failure_reason->text);
-            if (local_context->getSettingsRef()[Setting::optimize_throw_if_noop])
-                throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, message, failure_reason->text);
-            return false;
-        }
+            return refuse(*failure_reason);
     }
     else
     {
@@ -3184,19 +3260,14 @@ bool StorageSharedCatalogMergeTree::optimize(
                 final,
                 deduplicate,
                 deduplicate_by_columns,
+                metadata_snapshot,
                 cleanup,
                 local_context,
                 table_lock_holder,
                 query_thread_group,
                 disable_reason,
                 optimize_skip_merged_partitions))
-        {
-            constexpr auto message = "Cannot OPTIMIZE table: {}";
-            LOG_INFO(log, message, disable_reason.text);
-            if (local_context->getSettingsRef()[Setting::optimize_throw_if_noop])
-                throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, message, disable_reason.text);
-            return false;
-        }
+            return refuse(disable_reason);
     }
 
     return true;
