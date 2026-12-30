@@ -33,6 +33,11 @@ public:
     /// Returns the stored value, which is `current` if there was none.
     String getOrCreateClusterId(const String & current);
 
+    /// The stored value, if any.
+    std::optional<String> clusterId();
+    /// `gc_state/{root}/cluster_id`: a namespace of a RADOS pool that has it was used by GC of a catalog with this root.
+    const String & clusterIdKey() const { return cluster_id_key; }
+
     std::optional<UInt64> generation();
     /// Never lowers the value.
     void raiseGeneration(UInt64 value);
@@ -46,6 +51,9 @@ public:
     /// Whether this catalog root wrote the journal of the blobset (`BlobsetJournal`).
     bool ownsJournal(const UUID & blobset);
 
+    /// `tombstones/{root}`.
+    const String & tombstonesDirectory() const { return tombstones_directory; }
+
     /// `orphans/{root}`.
     const String & orphansDirectory() const { return orphans_directory; }
     ICatalogMetaStore & metaStore() { return *store; }
@@ -56,6 +64,7 @@ private:
     std::shared_ptr<ICatalogMetaStore> store;
     const String catalog_root;
     const String state_directory;
+    const String cluster_id_key;
     const String tombstones_directory;
     const String orphans_directory;
 };

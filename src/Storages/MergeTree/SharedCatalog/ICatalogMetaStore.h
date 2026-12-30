@@ -61,8 +61,9 @@ public:
 };
 
 /// The meta store of the disk with the object storage `storage`: in the meta pool for a `rados` disk, otherwise the plain
-/// layout below `catalog_root`.
-std::shared_ptr<ICatalogMetaStore> createCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root);
+/// layout below `catalog_root`. On a `rados` disk, it deletes objects only with the object storage of GC
+/// (`RadosObjectStorage::getGcObjectStorage`), or for an operator (`clickhouse disks`).
+std::shared_ptr<ICatalogMetaStore> createCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root, bool for_operator = false);
 
 /// Uses the configured object storage for both S3 and local blob storage.
 std::shared_ptr<ICatalogMetaStore> createPlainCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root);

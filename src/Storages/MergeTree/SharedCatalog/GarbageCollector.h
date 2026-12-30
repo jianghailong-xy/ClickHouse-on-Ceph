@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/BlobsetStorage.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogWriteId.h>
 #include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
@@ -120,14 +121,6 @@ struct GarbageCollectorRoundStats
     String toString() const;
 };
 
-/// Where the objects of a blobset are: the object storage of the disk named in the blobset record, and the meta store
-/// with its journal and manifests (design sections 5.3, 5.15).
-struct BlobsetStorage
-{
-    ObjectStoragePtr object_storage;
-    std::shared_ptr<ICatalogMetaStore> meta_store;
-};
-
 /// Resolves the `storage` (disk name) and `namespace` of a blobset record. Throws if the disk is not known on this
 /// node or its namespace differs: GC then deletes nothing of that blobset (fail closed).
 using BlobsetStorageResolver = std::function<BlobsetStorage(const String & storage, const String & objects_namespace)>;
@@ -171,7 +164,9 @@ using DeduplicationWindowResolver = std::function<DeduplicationWindow(const Stri
 ///     owner is dead in Keeper time, then the deletion of every `abandoned` blobset and its attempt entry.
 ///  6. `M-GC-RELEASED`: step 2 for the blobsets of every `R/gc/released/*` record, which is removed once each of them is
 ///     still referenced or deleted (protocol section 8.7).
-///  7. Step 4: the orphan scan (`OrphanScanner`), which can latch GC too.
+///  7. Step 4: the orphan scan (`OrphanScanner`), which can latch GC too. The disks with the same pools of a Ceph cluster are scanned at once.
+///
+/// On a `rados` disk, everything here goes through the cephx user of GC (work item `P3.2`): `CatalogNode` gives the collector such storages only.
 ///
 /// Before GC removes the node of a blobset or of a table, it leaves a tombstone in the meta store (`GcMetaState`).
 ///
@@ -256,6 +251,7 @@ private:
     /// Compares the `cluster_id` and the `gc_generation` of Keeper with those of the meta store, once per round. Everything that
     /// a round deletes is in a storage that went through here before. Throws if the meta store cannot be read.
     void useStorage(Round & round, const BlobsetStorage & storage);
+    void useMetaStore(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store);
     /// Records the generation of the round in the meta store, once per round.
     void recordGeneration(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store);
     /// Reads, with one multi-read for many tables, the nodes that tell whether the log of a table still has the last entry

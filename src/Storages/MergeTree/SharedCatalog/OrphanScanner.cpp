@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/ObjectListing.h>
+#include <Storages/MergeTree/SharedCatalog/RadosGcPools.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -51,7 +52,10 @@ struct OrphanScanner::Object
         Meta = 'M',
     };
 
+    /// The name of the tenant in `Storage::tenants`.
+    String tenant;
     Place place = Place::Blob;
+    /// In the pools of a `rados` disk, the name of a RADOS object: also of a stripe.
     String key;
     GcMetaState::Kind kind = GcMetaState::Kind::Blobset;
     UUID id;
@@ -60,12 +64,12 @@ struct OrphanScanner::Object
     bool is_probe = false;
 
     /// Returns nothing for the key of an object that is not of a catalog, or does not name its owner.
-    static std::optional<Object> tryParse(Place place, const String & key)
+    static std::optional<Object> tryParse(const String & tenant, Place place, const String & key)
     {
         std::string_view rest = key;
         /// The omap of a journal, and the index of the snapshots of a table, are one object of the RADOS layout.
         bool may_be_whole_map = false;
-        Object object{.place = place, .key = key, .kind = GcMetaState::Kind::Blobset, .id = UUIDHelpers::Nil, .is_probe = false};
+        Object object{.tenant = tenant, .place = place, .key = key, .kind = GcMetaState::Kind::Blobset, .id = UUIDHelpers::Nil, .is_probe = false};
         if (place == Place::Meta)
         {
             const size_t directory_end = rest.find('/');
@@ -107,12 +111,26 @@ struct OrphanScanner::Object
 
 struct OrphanScanner::Scan
 {
+    /// What the scan found of one tenant.
+    struct Found
+    {
+        /// Logical objects: the stripes of a blob are not counted.
+        UInt64 objects_scanned = 0;
+        VectorWithMemoryTracking<Object> candidates;
+    };
+
     Int64 started_ms = 0;
-    /// The position of the listing: the index in `LISTINGS`, and the cursor of its next page (for blobs, the last key).
+    /// The position of the listing: the index in `LISTINGS` or `POOL_LISTINGS`, and the cursor of its next page (for blobs, the last key), or
+    /// for pools its next slice.
     size_t listing = 0;
     String cursor;
-    UInt64 objects_scanned = 0;
-    VectorWithMemoryTracking<Object> candidates;
+    UInt64 slice = 0;
+    /// Of the pool that is listed; 0 before its first slice.
+    UInt64 slice_count = 0;
+    /// The tenants that the scan covers: those known when it started.
+    MapWithMemoryTracking<String, Found> tenants;
+    size_t candidates = 0;
+    UInt64 objects_of_other_catalogs = 0;
 };
 
 struct OrphanScanner::RecordedScan
@@ -130,12 +148,24 @@ struct OrphanScanner::RecordedScan
     VectorWithMemoryTracking<Chunk> chunks;
 };
 
-struct OrphanScanner::Disk
+/// The objects of one namespace of the pools, or of a whole disk that is not on RADOS.
+struct OrphanScanner::Tenant
 {
-    bool loaded = false;
-    std::optional<Scan> scan;
+    std::shared_ptr<ICatalogMetaStore> meta_store;
     /// Oldest first. The last one tells when the last scan finished.
     VectorWithMemoryTracking<RecordedScan> recorded;
+};
+
+/// What one scan covers.
+struct OrphanScanner::Storage
+{
+    /// Null for pools.
+    ObjectStoragePtr object_storage;
+    std::shared_ptr<RadosGcPools> pools;
+    bool loaded = false;
+    /// By RADOS namespace; a disk that is not on RADOS has one, with an empty name.
+    MapWithMemoryTracking<String, Tenant> tenants;
+    std::optional<Scan> scan;
 };
 
 namespace
@@ -149,6 +179,22 @@ constexpr auto DONE = "done";
 
 /// What a scan lists, in this order. The blobs are in the object storage of the disk, the rest in the meta store.
 constexpr std::array<std::string_view, 6> LISTINGS{"", "manifests", "journals", "commits", "snapshots", PROBES};
+
+/// The walks of a scan over pools. A walk over the meta pool sees all its directories at once. The last one begins after the candidates
+/// were recorded, and removes the tombstones that have served.
+enum class PoolListing : uint8_t
+{
+    Blobs,
+    Meta,
+    Tombstones,
+};
+constexpr size_t POOL_LISTINGS = 3;
+
+/// The blob that a RADOS object of the data pool is a part of: the name without the number of the stripe.
+std::string_view logicalKey(const String & key)
+{
+    return RadosStripedObjects::isHeadKey(key) ? std::string_view(key) : std::string_view(key).substr(0, key.rfind('.'));
+}
 
 String scanId(Int64 finished_ms, UInt64 generation)
 {
@@ -174,35 +220,126 @@ OrphanScanner::~OrphanScanner() = default;
 
 void OrphanScanner::reset()
 {
-    disks.clear();
+    storages_by_identity.clear();
 }
 
-void OrphanScanner::run(
-    const ObjectStoragePtr & object_storage, const std::shared_ptr<ICatalogMetaStore> & meta_store, const Round & round, OrphanScannerStats & stats)
+void OrphanScanner::run(const VectorWithMemoryTracking<BlobsetStorage> & storages, const Round & round, OrphanScannerStats & stats)
 {
     if (settings.scan_interval_ms <= 0)
         return;
 
-    auto & known = disks[meta_store->identity()];
+    const auto & first = storages.at(0);
+    auto & known = storages_by_identity[first.pools ? first.pools->identity() : first.meta_store->identity()];
     if (!known)
-        known = std::make_unique<Disk>();
-    auto & disk = *known;
-    GcMetaState state(meta_store, root);
-    if (!disk.loaded)
-        loadRecordedScans(disk, state);
-    deleteCandidates(disk, state, object_storage, round, stats);
-    scan(disk, state, object_storage, round, stats);
-    for (const auto & recorded : disk.recorded)
-        for (const auto & chunk : recorded.chunks)
-            stats.candidates += chunk.candidates;
+    {
+        known = std::make_unique<Storage>();
+        known->pools = first.pools;
+        if (!first.pools)
+            known->object_storage = first.object_storage;
+    }
+    auto & storage = *known;
+    /// A tenant that appears later has no record of a scan: only a leader that used its meta store before could have written one, and the
+    /// first round of this leader found those (`loadPools`).
+    for (const auto & disk : storages)
+        storage.tenants[disk.pools_namespace].meta_store = disk.meta_store;
+
+    if (!storage.loaded)
+    {
+        if (storage.pools)
+            loadPools(storage, round);
+        else
+        {
+            auto & tenant = storage.tenants.at("");
+            loadRecordedScans(tenant, tenant.meta_store->listKeys(GcMetaState(tenant.meta_store, root).orphansDirectory()));
+        }
+        storage.loaded = true;
+    }
+
+    for (const auto & [name, _] : storage.tenants)
+        deleteCandidates(storage, name, round, stats);
+
+    if (!storage.scan && isScanDue(storage, round))
+    {
+        storage.scan.emplace().started_ms = round.clock_ms;
+        for (const auto & [name, _] : storage.tenants)
+            storage.scan->tenants[name];
+    }
+    if (storage.scan)
+    {
+        if (storage.pools)
+            scanPools(storage, round, stats);
+        else
+            scanPlain(storage, round, stats);
+    }
+
+    for (const auto & [_, tenant] : storage.tenants)
+        for (const auto & recorded : tenant.recorded)
+            for (const auto & chunk : recorded.chunks)
+                stats.candidates += chunk.candidates;
 }
 
-void OrphanScanner::loadRecordedScans(Disk & disk, GcMetaState & state)
+bool OrphanScanner::isScanDue(const Storage & storage, const Round & round) const
 {
-    disk.recorded.clear();
+    return std::ranges::any_of(storage.tenants, [&](const auto & item)
+    {
+        const auto & recorded = item.second.recorded;
+        return recorded.empty() || round.clock_ms - recorded.back().finished_ms >= settings.scan_interval_ms;
+    });
+}
+
+/// Finds the tenants of this catalog, and the scans that former leaders recorded, with one walk over the meta pool.
+void OrphanScanner::loadPools(Storage & storage, const Round & round)
+{
+    /// The names of the keys are the same in every namespace.
+    const GcMetaState names(storage.tenants.begin()->second.meta_store, root);
+    const String recorded_prefix = names.orphansDirectory() + "/";
+    SetWithMemoryTracking<String> used_by_gc;
+    MapWithMemoryTracking<String, VectorWithMemoryTracking<String>> recorded_keys;
+
+    const UInt64 slice_count = storage.pools->sliceCount(RadosGcPools::Pool::Meta, settings.objects_per_slice);
+    for (UInt64 slice = 0; slice < slice_count; slice += settings.listing_threads)
+    {
+        round.check_stop();
+        const size_t count = std::min<UInt64>(settings.listing_threads, slice_count - slice);
+        for (auto & objects : storage.pools->listSlices(RadosGcPools::Pool::Meta, slice, count, slice_count))
+        {
+            for (auto & object : objects)
+            {
+                if (object.key == names.clusterIdKey())
+                    used_by_gc.insert(object.nspace);
+                else if (object.key.starts_with(recorded_prefix))
+                    recorded_keys[object.nspace].push_back(std::move(object.key));
+            }
+        }
+    }
+
+    for (const auto & nspace : used_by_gc)
+    {
+        if (storage.tenants.contains(nspace))
+            continue;
+        const auto meta_store = storage.pools->metaStore(nspace);
+        /// Catalogs in different Keeper clusters can have the same root and share the pools.
+        if (GcMetaState(meta_store, root).clusterId() != round.cluster_id)
+        {
+            LOG_INFO(log, "The orphan scan leaves out the namespace `{}` of {}: it belongs to another catalog", nspace, storage.pools->identity());
+            continue;
+        }
+        storage.tenants[nspace].meta_store = meta_store;
+    }
+
+    for (auto & [name, tenant] : storage.tenants)
+    {
+        round.use_meta_store(tenant.meta_store);
+        loadRecordedScans(tenant, recorded_keys[name]);
+    }
+}
+
+void OrphanScanner::loadRecordedScans(Tenant & tenant, const VectorWithMemoryTracking<String> & keys)
+{
+    tenant.recorded.clear();
+    GcMetaState state(tenant.meta_store, root);
     MapWithMemoryTracking<String, RecordedScan> scans;
     const String prefix = state.orphansDirectory() + "/";
-    VectorWithMemoryTracking<String> keys = state.metaStore().listKeys(state.orphansDirectory());
     for (const auto & key : keys)
     {
         const auto name_begin = key.rfind('/') + 1;
@@ -237,18 +374,19 @@ void OrphanScanner::loadRecordedScans(Disk & disk, GcMetaState & state)
             state.metaStore().removeKeys(unfinished);
             continue;
         }
-        disk.recorded.push_back(std::move(recorded));
+        tenant.recorded.push_back(std::move(recorded));
     }
-    disk.loaded = true;
 }
 
-void OrphanScanner::deleteCandidates(
-    Disk & disk, GcMetaState & state, const ObjectStoragePtr & object_storage, const Round & round, OrphanScannerStats & stats)
+void OrphanScanner::deleteCandidates(Storage & storage, const String & tenant_name, const Round & round, OrphanScannerStats & stats)
 {
-    for (auto & recorded : disk.recorded)
+    auto & tenant = storage.tenants.at(tenant_name);
+    GcMetaState state(tenant.meta_store, root);
+    for (auto & recorded : tenant.recorded)
     {
-        if (round.clock_ms - recorded.finished_ms < settings.grace_ms)
+        if (recorded.chunks.empty() || round.clock_ms - recorded.finished_ms < settings.grace_ms)
             continue;
+        round.use_meta_store(tenant.meta_store);
 
         while (!recorded.chunks.empty())
         {
@@ -270,7 +408,7 @@ void OrphanScanner::deleteCandidates(
                     readStringBinary(key, in);
                     if (place != static_cast<char>(Object::Place::Blob) && place != static_cast<char>(Object::Place::Meta))
                         throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown place of a candidate in `{}`", chunk.key);
-                    auto object = Object::tryParse(static_cast<Object::Place>(place), key);
+                    auto object = Object::tryParse(tenant_name, static_cast<Object::Place>(place), key);
                     if (!object)
                         throw Exception(ErrorCodes::CORRUPTED_DATA, "The candidate `{}` in `{}` names no blobset", key, chunk.key);
                     by_node[object->nodePath(root)].push_back(std::move(*object));
@@ -281,7 +419,7 @@ void OrphanScanner::deleteCandidates(
             {
                 round.check_stop();
                 std::vector<String> paths;
-                StoredObjects blobs;
+                VectorWithMemoryTracking<String> blobs;
                 VectorWithMemoryTracking<String> keys;
                 for (; it != by_node.end() && paths.size() < settings.delete_batch; ++it)
                 {
@@ -290,7 +428,7 @@ void OrphanScanner::deleteCandidates(
                     for (const auto & object : it->second)
                     {
                         if (object.place == Object::Place::Blob)
-                            blobs.emplace_back(object.key);
+                            blobs.push_back(object.key);
                         else
                             keys.push_back(object.key);
                     }
@@ -299,9 +437,12 @@ void OrphanScanner::deleteCandidates(
                 /// For probes it only checks that this round still leads.
                 round.recheck(paths);
 
-                for (size_t begin = 0; begin < blobs.size(); begin += settings.delete_batch)
-                    object_storage->removeObjectsIfExist(
-                        StoredObjects(blobs.begin() + begin, blobs.begin() + std::min(blobs.size(), begin + settings.delete_batch)));
+                if (storage.pools)
+                    storage.pools->removeRawObjects(tenant_name, blobs);
+                else
+                    for (size_t begin = 0; begin < blobs.size(); begin += settings.delete_batch)
+                        storage.object_storage->removeObjectsIfExist(
+                            StoredObjects(blobs.begin() + begin, blobs.begin() + std::min(blobs.size(), begin + settings.delete_batch)));
                 state.metaStore().removeKeys(keys);
                 stats.objects_deleted += blobs.size() + keys.size();
                 LOG_INFO(log, "Deleted {} orphaned objects of {} deleted blobsets and tables", blobs.size() + keys.size(), paths.size());
@@ -313,26 +454,20 @@ void OrphanScanner::deleteCandidates(
     }
 
     /// The last record stays, because it tells when the next scan is due.
-    while (disk.recorded.size() > 1 && disk.recorded.front().chunks.empty())
+    while (tenant.recorded.size() > 1 && tenant.recorded.front().chunks.empty())
     {
-        state.metaStore().remove(state.orphansDirectory() + "/" + disk.recorded.front().id + "/" + DONE);
-        disk.recorded.erase(disk.recorded.begin());
+        round.use_meta_store(tenant.meta_store);
+        state.metaStore().remove(state.orphansDirectory() + "/" + tenant.recorded.front().id + "/" + DONE);
+        tenant.recorded.erase(tenant.recorded.begin());
     }
 }
 
-void OrphanScanner::scan(
-    Disk & disk, GcMetaState & state, const ObjectStoragePtr & object_storage, const Round & round, OrphanScannerStats & stats)
+void OrphanScanner::scanPlain(Storage & storage, const Round & round, OrphanScannerStats & stats)
 {
-    if (!disk.scan)
-    {
-        if (!disk.recorded.empty() && round.clock_ms - disk.recorded.back().finished_ms < settings.scan_interval_ms)
-            return;
-        disk.scan.emplace().started_ms = round.clock_ms;
-    }
-
-    auto & current = *disk.scan;
+    auto & current = *storage.scan;
+    const auto & meta_store = storage.tenants.at("").meta_store;
     /// The keys of blobs are relative to the bucket for `S3`, and to the directory of the disk for `Local`.
-    String blob_prefix = object_storage->getType() == ObjectStorageType::Local ? object_storage->getCommonKeyPrefix() : "";
+    String blob_prefix = storage.object_storage->getType() == ObjectStorageType::Local ? storage.object_storage->getCommonKeyPrefix() : "";
     if (!blob_prefix.empty() && !blob_prefix.ends_with('/'))
         blob_prefix += '/';
 
@@ -343,32 +478,18 @@ void OrphanScanner::scan(
             return;
         round.check_stop();
 
-        /// The meta store of RADOS makes no probes, and a listing there walks over the whole pool.
-        if (LISTINGS[current.listing] == PROBES && state.metaStore().hasNativeMaps())
-        {
-            ++current.listing;
-            continue;
-        }
-
         const bool blobs = current.listing == 0;
-        /// A data pool has no ordered listing, and every tenant's listing walks over the whole pool. Until the scan of whole pools
-        /// (work item `P3.2`), orphaned blobs of a `rados` disk stay, and nothing is deleted that a listing did not show.
-        if (blobs && object_storage->getType() == ObjectStorageType::Rados)
-        {
-            ++current.listing;
-            continue;
-        }
         const size_t limit = std::min<UInt64>(PAGE, settings.objects_per_round - listed);
         ListedPage page;
         if (blobs)
         {
-            page.objects = listObjectsAfter(object_storage, blob_prefix, current.cursor, limit);
+            page.objects = listObjectsAfter(storage.object_storage, blob_prefix, current.cursor, limit);
             if (page.objects.size() >= limit)
                 page.next = page.objects.back().key;
             page.walked = page.objects.size();
         }
         else
-            page = state.metaStore().listPage(String(LISTINGS[current.listing]), current.cursor, limit, /*with_time=*/ false);
+            page = meta_store->listPage(String(LISTINGS[current.listing]), current.cursor, limit, /*with_time=*/ false);
         listed += page.walked;
 
         FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_orphan_scan_between_list_and_recheck);
@@ -379,64 +500,155 @@ void OrphanScanner::scan(
             if (blobs && !entry.key.starts_with(blob_prefix))
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of `{}` has the object `{}`", blob_prefix, entry.key);
             const String key = blobs ? entry.key.substr(blob_prefix.size()) : entry.key;
-            if (auto object = Object::tryParse(blobs ? Object::Place::Blob : Object::Place::Meta, key))
+            if (auto object = Object::tryParse("", blobs ? Object::Place::Blob : Object::Place::Meta, key))
                 objects.push_back(std::move(*object));
         }
-        classify(current, state, std::move(objects), round, stats);
+        classify(storage, std::move(objects), round, stats);
 
         if (page.next.empty())
             ++current.listing;
         current.cursor = std::move(page.next);
     }
-    finish(disk, state, round, stats);
+    finish(storage, round, stats);
+
+    /// The scan that ended looked at every object that a zombie wrote before it started, so tombstones older than it have served.
+    const Int64 expire_before = std::min(current.started_ms, round.clock_ms - settings.tombstone_lifetime_ms);
+    storage.scan.reset();
+    stats.tombstones_expired += GcMetaState(meta_store, root).expireTombstones(expire_before, round.check_stop);
+}
+
+void OrphanScanner::scanPools(Storage & storage, const Round & round, OrphanScannerStats & stats)
+{
+    auto & current = *storage.scan;
+    const auto & pools = *storage.pools;
+    const String tombstones_prefix = GcMetaState(storage.tenants.begin()->second.meta_store, root).tombstonesDirectory() + "/";
+    /// As in `scanPlain`.
+    const Int64 expire_before = std::min(current.started_ms, round.clock_ms - settings.tombstone_lifetime_ms);
+
+    UInt64 listed = 0;
+    while (current.listing < POOL_LISTINGS)
+    {
+        const auto listing = static_cast<PoolListing>(current.listing);
+        if (current.slice_count > 0 && current.slice == current.slice_count)
+        {
+            if (listing == PoolListing::Meta)
+                finish(storage, round, stats);
+            ++current.listing;
+            current.slice = 0;
+            current.slice_count = 0;
+            continue;
+        }
+        if (listed >= settings.objects_per_round)
+            return;
+        round.check_stop();
+
+        const auto pool = listing == PoolListing::Blobs ? RadosGcPools::Pool::Data : RadosGcPools::Pool::Meta;
+        /// The size of a slice does not depend on what is left for this round. Otherwise a walk that begins at the end of a round would have as
+        /// many slices as objects.
+        if (current.slice_count == 0)
+            current.slice_count = pools.sliceCount(pool, settings.objects_per_slice);
+        const size_t count = std::min<UInt64>(settings.listing_threads, current.slice_count - current.slice);
+        const auto slices = pools.listSlices(pool, current.slice, count, current.slice_count);
+
+        if (listing != PoolListing::Tombstones)
+            FailPointInjection::pauseFailPoint(FailPoints::scmt_gc_orphan_scan_between_list_and_recheck);
+
+        VectorWithMemoryTracking<Object> objects;
+        MapWithMemoryTracking<String, VectorWithMemoryTracking<String>> tombstones;
+        for (const auto & slice : slices)
+        {
+            /// An empty slice is a request too.
+            listed += std::max<size_t>(slice.size(), 1);
+            for (const auto & entry : slice)
+            {
+                const bool ours = current.tenants.contains(entry.nspace);
+                if (listing == PoolListing::Tombstones)
+                {
+                    if (ours && entry.key.starts_with(tombstones_prefix))
+                        tombstones[entry.nspace].push_back(entry.key);
+                    continue;
+                }
+                auto object = Object::tryParse(
+                    entry.nspace, listing == PoolListing::Blobs ? Object::Place::Blob : Object::Place::Meta, entry.key);
+                if (!object)
+                    continue;
+                if (ours)
+                    objects.push_back(std::move(*object));
+                else
+                    ++current.objects_of_other_catalogs;
+            }
+        }
+        classify(storage, std::move(objects), round, stats);
+        for (const auto & [name, keys] : tombstones)
+        {
+            round.check_stop();
+            round.use_meta_store(storage.tenants.at(name).meta_store);
+            stats.tombstones_expired += pools.removeMetaObjectsWrittenBefore(name, keys, expire_before);
+        }
+
+        current.slice += count;
+    }
+    storage.scan.reset();
 }
 
 void OrphanScanner::classify(
-    Scan & current, GcMetaState & state, VectorWithMemoryTracking<Object> objects, const Round & round, OrphanScannerStats & stats)
+    Storage & storage, VectorWithMemoryTracking<Object> objects, const Round & round, OrphanScannerStats & stats)
 {
-    current.objects_scanned += objects.size();
+    auto & current = *storage.scan;
     stats.objects_scanned += objects.size();
 
-    const auto check_count = [&]
+    const auto add_candidate = [&](Object object)
     {
-        if (current.candidates.size() > settings.max_count)
+        auto & candidates = current.tenants.at(object.tenant).candidates;
+        candidates.push_back(std::move(object));
+        ++current.candidates;
+        if (current.candidates > settings.max_count)
             round.latch("orphan_count", fmt::format("The orphan scan found more than {} orphaned objects", settings.max_count));
     };
 
-    MapWithMemoryTracking<String, VectorWithMemoryTracking<Object>> by_node;
+    /// By tenant and node: the objects of one blobset are in one namespace.
+    MapWithMemoryTracking<std::pair<String, String>, VectorWithMemoryTracking<Object>> by_node;
     for (auto & object : objects)
     {
+        if (!storage.pools || object.place == Object::Place::Meta || RadosStripedObjects::isHeadKey(object.key))
+            ++current.tenants.at(object.tenant).objects_scanned;
         /// A probe that is still in use is gone long before `orphan_grace` has passed.
         if (object.is_probe)
-            current.candidates.push_back(std::move(object));
+            add_candidate(std::move(object));
         else
-            by_node[object.nodePath(root)].push_back(std::move(object));
+        {
+            std::pair key(object.tenant, object.nodePath(root));
+            by_node[std::move(key)].push_back(std::move(object));
+        }
     }
-    check_count();
     if (by_node.empty())
         return;
 
     std::vector<String> paths;
     paths.reserve(by_node.size());
-    for (const auto & [path, _] : by_node)
-        paths.push_back(path);
+    for (const auto & [key, _] : by_node)
+        paths.push_back(key.second);
     /// After the listing: the node of a blobset is created before its first object.
     const auto exists = round.exists(paths);
 
-    for (size_t i = 0; i < paths.size(); ++i)
+    size_t position = 0;
+    for (auto & [key, orphans] : by_node)
     {
-        if (exists.at(i))
+        if (exists.at(position++))
             continue;
         round.check_stop();
 
-        auto & orphans = by_node.at(paths[i]);
+        const auto & meta_store = storage.tenants.at(key.first).meta_store;
+        /// Before its tombstones are believed.
+        round.use_meta_store(meta_store);
+        GcMetaState state(meta_store, root);
         const auto kind = orphans.front().kind;
         const UUID id = orphans.front().id;
         /// After the check of the node: GC writes the tombstone before it removes the node.
         if (state.hasTombstone(kind, id))
         {
-            std::ranges::move(orphans, std::back_inserter(current.candidates));
-            check_count();
+            for (auto & orphan : orphans)
+                add_candidate(std::move(orphan));
             continue;
         }
 
@@ -450,53 +662,68 @@ void OrphanScanner::classify(
     }
 }
 
-void OrphanScanner::finish(Disk & disk, GcMetaState & state, const Round & round, OrphanScannerStats & stats)
+void OrphanScanner::finish(Storage & storage, const Round & round, OrphanScannerStats & stats)
 {
-    auto & current = *disk.scan;
-    const auto & candidates = current.candidates;
+    auto & current = *storage.scan;
 
-    bool too_many = candidates.size() > settings.fraction_min_count
-        && static_cast<double>(candidates.size()) > settings.max_fraction * static_cast<double>(current.objects_scanned);
-    fiu_do_on(FailPoints::scmt_gc_orphan_fraction_trip, { too_many = true; });
-    if (too_many)
-        round.latch("orphan_fraction", fmt::format(
-            "The orphan scan found {} orphaned objects among {}, more than the fraction {}",
-            candidates.size(), current.objects_scanned, settings.max_fraction));
-
-    RecordedScan recorded;
-    recorded.id = scanId(round.clock_ms, round.generation);
-    recorded.finished_ms = round.clock_ms;
-    recorded.done = true;
-    const String directory = state.orphansDirectory() + "/" + recorded.id + "/";
-    auto & store = state.metaStore();
-    for (size_t begin = 0; begin < candidates.size(); begin += CANDIDATES_PER_CHUNK)
+    /// Of every tenant, before anything is recorded: many objects of the others do not hide what happened to one.
+    for (const auto & [name, found] : current.tenants)
     {
-        round.check_stop();
-        const size_t end = std::min(candidates.size(), begin + CANDIDATES_PER_CHUNK);
-        WriteBufferFromOwnString out;
-        writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
-        for (size_t i = begin; i < end; ++i)
-        {
-            writeChar(static_cast<char>(candidates[i].place), out);
-            writeStringBinary(candidates[i].key, out);
-        }
-        const String key = fmt::format("{}{}-{}", directory, begin / CANDIDATES_PER_CHUNK, end - begin);
-        if (!store.putIfAbsent(key, out.str()))
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The orphan candidates `{}` exist already", key);
-        recorded.chunks.push_back({key, end - begin});
+        /// The stripes of one blob count once, as a blob does on the other storages.
+        SetWithMemoryTracking<std::pair<Object::Place, std::string_view>> logical;
+        for (const auto & object : found.candidates)
+            logical.emplace(object.place, storage.pools && object.place == Object::Place::Blob ? logicalKey(object.key) : object.key);
+        bool too_many = logical.size() > settings.fraction_min_count
+            && static_cast<double>(logical.size()) > settings.max_fraction * static_cast<double>(found.objects_scanned);
+        fiu_do_on(FailPoints::scmt_gc_orphan_fraction_trip, { too_many = true; });
+        if (too_many)
+            round.latch("orphan_fraction", fmt::format(
+                "The orphan scan found {} orphaned objects among {}{}, more than the fraction {}",
+                logical.size(), found.objects_scanned, name.empty() ? "" : fmt::format(" of the namespace `{}`", name), settings.max_fraction));
     }
-    /// Without this object the candidates are not used.
-    store.putIfAbsent(directory + DONE, fmt::format(
-        "format version: 1\nstarted: {}\nobjects: {}\ncandidates: {}\n", current.started_ms, current.objects_scanned, candidates.size()));
 
-    LOG_INFO(log, "Orphan scan done: {} objects, {} candidates", current.objects_scanned, candidates.size());
+    UInt64 objects_scanned = 0;
+    for (const auto & [name, found] : current.tenants)
+    {
+        auto & tenant = storage.tenants.at(name);
+        round.use_meta_store(tenant.meta_store);
+        const auto & candidates = found.candidates;
+        auto & store = *tenant.meta_store;
+
+        RecordedScan recorded;
+        recorded.id = scanId(round.clock_ms, round.generation);
+        recorded.finished_ms = round.clock_ms;
+        recorded.done = true;
+        const String directory = GcMetaState(tenant.meta_store, root).orphansDirectory() + "/" + recorded.id + "/";
+        for (size_t begin = 0; begin < candidates.size(); begin += CANDIDATES_PER_CHUNK)
+        {
+            round.check_stop();
+            const size_t end = std::min(candidates.size(), begin + CANDIDATES_PER_CHUNK);
+            WriteBufferFromOwnString out;
+            writeChar(static_cast<char>(CATALOG_FORMAT_VERSION), out);
+            for (size_t i = begin; i < end; ++i)
+            {
+                writeChar(static_cast<char>(candidates[i].place), out);
+                writeStringBinary(candidates[i].key, out);
+            }
+            const String key = fmt::format("{}{}-{}", directory, begin / CANDIDATES_PER_CHUNK, end - begin);
+            if (!store.putIfAbsent(key, out.str()))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The orphan candidates `{}` exist already", key);
+            recorded.chunks.push_back({key, end - begin});
+        }
+        /// Without this object the candidates are not used.
+        store.putIfAbsent(directory + DONE, fmt::format(
+            "format version: 1\nstarted: {}\nobjects: {}\ncandidates: {}\n", current.started_ms, found.objects_scanned, candidates.size()));
+        tenant.recorded.push_back(std::move(recorded));
+        objects_scanned += found.objects_scanned;
+    }
+
+    LOG_INFO(log, "Orphan scan done: {} objects of {} tenants, {} candidates, {} objects of other catalogs",
+        objects_scanned, current.tenants.size(), current.candidates, current.objects_of_other_catalogs);
     ++stats.scans_finished;
-    const Int64 started_ms = current.started_ms;
-    disk.recorded.push_back(std::move(recorded));
-    disk.scan.reset();
-
-    /// The scan that ended looked at every object that a zombie wrote before it started, so tombstones older than it have served.
-    stats.tombstones_expired += state.expireTombstones(std::min(started_ms, round.clock_ms - settings.tombstone_lifetime_ms), round.check_stop);
+    /// The walk over the tombstones does not need them.
+    for (auto & [_, found] : current.tenants)
+        found = {};
 }
 
 }

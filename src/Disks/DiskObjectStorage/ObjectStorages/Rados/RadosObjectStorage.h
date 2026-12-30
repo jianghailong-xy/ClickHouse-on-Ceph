@@ -31,6 +31,11 @@ struct RadosSettings
     /// The full cephx name, `client.<id>`.
     String client_name = "client.admin";
     String keyring;
+    /// The cephx user of the garbage collection of the catalog engine and its keyring (`P3.2`, design section 4.10), both or none. It
+    /// needs `rw` on both pools without a namespace. The disk itself never uses it. A server whose keyring file does not exist or
+    /// cannot be read is not a candidate for the GC leader, so all servers can have the same configuration.
+    String gc_client_name;
+    String gc_keyring;
     String data_pool;
     /// For the meta store of the catalog engine (section 5.15); optional for `MergeTree` and `ReplicatedMergeTree`.
     String meta_pool;
@@ -54,6 +59,9 @@ struct RadosSettings
     static RadosSettings fromConfig(const Poco::Util::AbstractConfiguration & config, const String & config_prefix);
 
     String getNamespace() const;
+
+    /// Whether this server has the credential of the garbage collection; if not, `reason` says what is missing.
+    bool hasGcCredential(String & reason) const;
 };
 
 /// One `rados_t` cluster handle per disk (thread-safe, multiplexes the connections), and one `rados_ioctx_t` per
@@ -251,7 +259,8 @@ private:
 class RadosObjectStorage : public IObjectStorage
 {
 public:
-    RadosObjectStorage(String disk_name_, RadosSettings settings_);
+    /// `for_gc_`: see `getGcObjectStorage`.
+    RadosObjectStorage(String disk_name_, RadosSettings settings_, bool for_gc_ = false);
 
     std::string getName() const override { return "RadosObjectStorage"; }
 
@@ -350,12 +359,20 @@ public:
 
     const RadosStripedObjects & getStripedObjects() const { return objects; }
 
+    /// The same pools and namespace as the cephx user of the garbage collection (`gc_client_name`), with a cluster handle of its own,
+    /// created on first use. Throws `INVALID_CONFIG_PARAMETER` if this server does not have the credential.
+    std::shared_ptr<RadosObjectStorage> getGcObjectStorage() const;
+    bool isForGc() const { return for_gc; }
+
 private:
     static RadosStripedObjects connect(const String & disk_name, const RadosSettings & settings);
 
     const String disk_name;
     const RadosSettings settings;
+    const bool for_gc;
     const RadosStripedObjects objects;
+    mutable std::mutex gc_object_storage_mutex;
+    mutable std::shared_ptr<RadosObjectStorage> gc_object_storage;
 
     void pollPoolUsage();
     /// No observation before the first poll. A failed poll does not overwrite the last valid sample.

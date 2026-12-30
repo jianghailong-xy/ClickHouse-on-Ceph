@@ -777,6 +777,11 @@ private:
             add("/etc/ceph", Access::ReadOnly, source);
         else
             addLocation(absolute(keyring, runtime_directory), Access::ReadOnly, source);
+        /// The file exists only on the servers that may lead the garbage collection.
+        const std::string gc_keyring = config.getString(prefix + ".gc_keyring", "");
+        std::error_code error;
+        if (!gc_keyring.empty() && fs::exists(absolute(gc_keyring, runtime_directory), error))
+            addLocation(absolute(gc_keyring, runtime_directory), Access::ReadOnly, source);
     }
 
     void addKeeper()

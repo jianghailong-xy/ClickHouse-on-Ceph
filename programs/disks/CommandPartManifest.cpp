@@ -49,7 +49,7 @@ public:
         if (disk->isReadOnly() && std::ranges::find(read_actions, action) == read_actions.end())
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The disk {} is read-only", disk->getName());
 
-        const auto meta = SharedCatalog::createCatalogMetaStore(disk->getObjectStorage(), "scmt/");
+        const auto meta = SharedCatalog::createCatalogMetaStore(disk->getObjectStorage(), "scmt/", /*for_operator=*/ true);
         const auto store = SharedCatalog::createPartManifestStore(meta);
 
         WriteBufferFromFileDescriptor out(STDOUT_FILENO);

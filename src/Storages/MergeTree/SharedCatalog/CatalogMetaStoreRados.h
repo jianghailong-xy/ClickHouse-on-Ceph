@@ -20,6 +20,9 @@ struct RadosCatalogMetaStoreSettings
     /// The bound of the concurrent removals of `removeKeys`.
     size_t max_inflight_ops = 64;
     bool read_only = false;
+    /// Only the garbage collection deletes objects, with its own cephx user (`P3.2`, design section 4.10). Ceph's capability `w` includes
+    /// the deletion, so the meta store of the tables refuses it.
+    bool allow_removals = true;
 };
 
 /// The meta store in the meta pool of a `rados` disk (work item `P1R.14`; design section 5.15). A key is the name of a RADOS object:

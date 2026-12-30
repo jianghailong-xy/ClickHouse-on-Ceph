@@ -41,6 +41,7 @@ public:
     size_t max_omap_entries_per_request = 1024;
     size_t write_requests = 0;
     size_t read_requests = 0;
+    size_t list_requests = 0;
 
     /// The functions. Every `create2` makes a cluster of its own, with any pool that is asked for.
     static const RadosAPI & api()
@@ -408,6 +409,7 @@ private:
                                  const char *, const size_t, rados_object_list_item * results, rados_object_list_cursor * next)
         {
             std::lock_guard lock(of(io).mutex);
+            ++of(io).list_requests;
             std::map<Cursor, std::pair<std::string, std::string>> walked;
             for (const auto & [name, _] : of(io).pools[context(io).pool])
                 if (const Cursor at = position(name); at >= cursor(start) && at < cursor(finish))

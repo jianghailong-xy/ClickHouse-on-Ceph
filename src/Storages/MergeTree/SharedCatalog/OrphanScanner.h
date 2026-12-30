@@ -1,12 +1,11 @@
 #pragma once
 
+#include <Storages/MergeTree/SharedCatalog/BlobsetStorage.h>
 #include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
-#include <Storages/MergeTree/SharedCatalog/ICatalogMetaStore.h>
 
 #include <Common/Logger.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
-#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 #include <base/UUID.h>
 
 #include <functional>
@@ -35,6 +34,9 @@ struct OrphanScannerSettings
     Int64 tombstone_lifetime_ms = 7LL * 24 * 3600 * 1000;
     /// Objects per delete request, and blobsets per `M-GC-ORPHAN-RECHECK`.
     size_t delete_batch = 100;
+    /// The pools of a `rados` disk are listed by slices of about so many objects, `listing_threads` of them at once.
+    UInt64 objects_per_slice = 10'000;
+    size_t listing_threads = 4;
 };
 
 struct OrphanScannerStats
@@ -66,6 +68,13 @@ struct OrphanScannerStats
 /// candidates in the meta store. After `orphan_grace` a later round checks them again with `GC-FENCE`
 /// (`M-GC-ORPHAN-RECHECK`) and deletes them.
 ///
+/// On a `rados` disk (work item `P3.2`), one scan covers the data pool and the meta pool for all tables and all tenants of the catalog root
+/// that have their objects there (`RadosGcPools`), whichever disks they use: a listing of one namespace walks the whole pool anyway. The
+/// tenants are the namespaces of the disks that GC uses, and every other namespace where GC of this very catalog (root and `cluster_id`) left
+/// its state, for example of a tenant whose last table was dropped. The objects of other namespaces belong to other catalogs and are left alone.
+/// The scan sees RADOS objects, so it also finds the stripes of a blob whose head was never written. Every tenant keeps its own record of
+/// candidates in its own namespace.
+///
 /// The scanner belongs to one GC leader. A new leader reads the recorded candidates, and starts an unfinished scan again.
 class OrphanScanner
 {
@@ -76,6 +85,11 @@ public:
         /// The Keeper time of the round.
         Int64 clock_ms = 0;
         UInt64 generation = 0;
+        /// The content of `R/cluster_id`.
+        String cluster_id;
+        /// The regression checks, and the record of the generation, of the meta store of a tenant that no disk of this round led to. Called
+        /// before anything in it is changed. Does not return if they latch GC.
+        std::function<void(const std::shared_ptr<ICatalogMetaStore> & meta_store)> use_meta_store;
         /// Calls `sync`, then tells for each path whether the node exists.
         std::function<std::vector<bool>(const std::vector<String> & paths)> exists;
         /// `M-GC-ORPHAN-RECHECK`: succeeds if the round still leads and none of the nodes exists, throws otherwise.
@@ -89,8 +103,9 @@ public:
     OrphanScanner(String root_, OrphanScannerSettings settings_, LoggerPtr log_);
     ~OrphanScanner();
 
-    /// Works on one disk: deletes the candidates whose grace has passed, then scans.
-    void run(const ObjectStoragePtr & object_storage, const std::shared_ptr<ICatalogMetaStore> & meta_store, const Round & round, OrphanScannerStats & stats);
+    /// Works on one disk, or on all disks with the same `BlobsetStorage::pools` at once: deletes the candidates whose grace has passed, then
+    /// scans.
+    void run(const VectorWithMemoryTracking<BlobsetStorage> & storages, const Round & round, OrphanScannerStats & stats);
 
     /// Forgets the unfinished scans and what is recorded: another process may have led GC since the last round.
     void reset();
@@ -99,20 +114,26 @@ private:
     struct Object;
     struct Scan;
     struct RecordedScan;
-    struct Disk;
+    struct Tenant;
+    struct Storage;
 
-    void loadRecordedScans(Disk & disk, GcMetaState & state);
-    void deleteCandidates(Disk & disk, GcMetaState & state, const ObjectStoragePtr & object_storage, const Round & round, OrphanScannerStats & stats);
-    void scan(Disk & disk, GcMetaState & state, const ObjectStoragePtr & object_storage, const Round & round, OrphanScannerStats & stats);
-    void classify(Scan & current, GcMetaState & state, VectorWithMemoryTracking<Object> objects, const Round & round, OrphanScannerStats & stats);
-    void finish(Disk & disk, GcMetaState & state, const Round & round, OrphanScannerStats & stats);
+    void loadPools(Storage & storage, const Round & round);
+    /// `keys`: the objects below `orphans/{root}` of the tenant.
+    void loadRecordedScans(Tenant & tenant, const VectorWithMemoryTracking<String> & keys);
+    void deleteCandidates(Storage & storage, const String & tenant_name, const Round & round, OrphanScannerStats & stats);
+    bool isScanDue(const Storage & storage, const Round & round) const;
+    void scanPlain(Storage & storage, const Round & round, OrphanScannerStats & stats);
+    void scanPools(Storage & storage, const Round & round, OrphanScannerStats & stats);
+    void classify(Storage & storage, VectorWithMemoryTracking<Object> objects, const Round & round, OrphanScannerStats & stats);
+    /// Records the candidates of the scan.
+    void finish(Storage & storage, const Round & round, OrphanScannerStats & stats);
 
     const String root;
     const OrphanScannerSettings settings;
     const LoggerPtr log;
 
-    /// By `ICatalogMetaStore::identity`.
-    MapWithMemoryTracking<String, std::unique_ptr<Disk>> disks;
+    /// By `RadosGcPools::identity`, or `ICatalogMetaStore::identity` for other disks.
+    MapWithMemoryTracking<String, std::unique_ptr<Storage>> storages_by_identity;
 };
 
 }

@@ -41,6 +41,8 @@
 #include <cstring>
 #include <random>
 
+#include <unistd.h>
+
 namespace CurrentMetrics
 {
     extern const Metric RadosRollbackThreads;
@@ -68,6 +70,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
     extern const int FILE_DOESNT_EXIST;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int NO_ELEMENTS_IN_CONFIG;
     extern const int NOT_ENOUGH_SPACE;
@@ -141,6 +144,13 @@ RadosSettings RadosSettings::fromConfig(const Poco::Util::AbstractConfiguration 
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS, "The setting `client_name` of a rados disk must be a cephx name `client.<id>`, got '{}'", settings.client_name);
     settings.keyring = config.getString(config_prefix + ".keyring", "");
+    settings.gc_client_name = config.getString(config_prefix + ".gc_client_name", "");
+    settings.gc_keyring = config.getString(config_prefix + ".gc_keyring", "");
+    if (settings.gc_client_name.empty() != settings.gc_keyring.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The settings `gc_client_name` and `gc_keyring` of a rados disk must be set together");
+    if (!settings.gc_client_name.empty() && (!settings.gc_client_name.starts_with("client.") || settings.gc_client_name.size() == strlen("client.")))
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS, "The setting `gc_client_name` of a rados disk must be a cephx name `client.<id>`, got '{}'", settings.gc_client_name);
     settings.data_pool = config.getString(config_prefix + ".data_pool", "");
     if (settings.data_pool.empty())
         throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG, "The setting `data_pool` of a rados disk is required");
@@ -171,6 +181,21 @@ RadosSettings RadosSettings::fromConfig(const Poco::Util::AbstractConfiguration 
 String RadosSettings::getNamespace() const
 {
     return namespace_prefix.empty() ? tenant : namespace_prefix + "/" + tenant;
+}
+
+bool RadosSettings::hasGcCredential(String & reason) const
+{
+    if (gc_client_name.empty())
+    {
+        reason = "it has no `gc_client_name` and `gc_keyring`";
+        return false;
+    }
+    if (0 != access(gc_keyring.c_str(), R_OK))
+    {
+        reason = fmt::format("its `gc_keyring` {} cannot be read: {}", gc_keyring, errnoToString());
+        return false;
+    }
+    return true;
 }
 
 
@@ -842,9 +867,10 @@ private:
 }
 
 
-RadosObjectStorage::RadosObjectStorage(String disk_name_, RadosSettings settings_)
+RadosObjectStorage::RadosObjectStorage(String disk_name_, RadosSettings settings_, bool for_gc_)
     : disk_name(std::move(disk_name_))
     , settings(std::move(settings_))
+    , for_gc(for_gc_)
     , objects(connect(disk_name, settings))
     , rollback_pool(
         CurrentMetrics::RadosRollbackThreads,
@@ -951,6 +977,26 @@ rados_ioctx_t RadosObjectStorage::getMetaIoCtx() const
     if (settings.meta_pool.empty())
         throw Exception(ErrorCodes::NO_ELEMENTS_IN_CONFIG, "The rados disk {} has no `meta_pool`", disk_name);
     return objects.getCluster()->getIoCtx(settings.meta_pool, settings.getNamespace());
+}
+
+std::shared_ptr<RadosObjectStorage> RadosObjectStorage::getGcObjectStorage() const
+{
+    std::lock_guard lock(gc_object_storage_mutex);
+    if (!gc_object_storage)
+    {
+        String reason;
+        if (!settings.hasGcCredential(reason))
+            throw Exception(
+                ErrorCodes::INVALID_CONFIG_PARAMETER,
+                "Garbage collection cannot use the rados disk `{}` on this server, because {}", disk_name, reason);
+        RadosSettings gc_settings = settings;
+        gc_settings.client_name = settings.gc_client_name;
+        gc_settings.keyring = settings.gc_keyring;
+        /// GC inserts no data, so it does not need the usage of the pool.
+        gc_settings.max_pool_used_ratio = 1;
+        gc_object_storage = std::make_shared<RadosObjectStorage>(disk_name, std::move(gc_settings), /*for_gc_=*/ true);
+    }
+    return gc_object_storage;
 }
 
 bool RadosObjectStorage::exists(const StoredObject & object) const

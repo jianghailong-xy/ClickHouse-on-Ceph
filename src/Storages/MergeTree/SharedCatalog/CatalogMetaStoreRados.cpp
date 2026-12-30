@@ -11,6 +11,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int ACCESS_DENIED;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
     extern const int CORRUPTED_DATA;
@@ -67,7 +68,7 @@ public:
 
     bool remove(const String & key) override
     {
-        checkWritable();
+        checkRemovable(key);
         const bool removed = objects.remove(key);
         if (const auto indexed = Indexed::tryParse(key))
             objects.removeOmapEntries(indexed->index, {indexed->name});
@@ -159,7 +160,9 @@ public:
 
     void removeKeys(const VectorWithMemoryTracking<String> & keys) override
     {
-        checkWritable();
+        if (keys.empty())
+            return;
+        checkRemovable(keys.front());
         VectorWithMemoryTracking<RadosStripedObjects::Removal> to_remove;
         MapWithMemoryTracking<String, VectorWithMemoryTracking<String>> index_entries;
         to_remove.reserve(keys.size());
@@ -236,6 +239,14 @@ private:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The catalog objects in {} are read-only for this disk", objects.getDescription());
     }
 
+    void checkRemovable(const String & key) const
+    {
+        checkWritable();
+        if (!settings.allow_removals)
+            throw Exception(ErrorCodes::ACCESS_DENIED,
+                "The catalog object `{}` in {} can be removed only by the garbage collection", key, objects.getDescription());
+    }
+
     bool createIndexed(const String & key, const String & payload, const CatalogMap & entries)
     {
         checkWritable();
@@ -256,7 +267,7 @@ std::shared_ptr<ICatalogMetaStore> createRadosCatalogMetaStore(std::shared_ptr<R
     return std::make_shared<CatalogMetaStoreRados>(std::move(cluster), std::move(settings));
 }
 
-std::shared_ptr<ICatalogMetaStore> createCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root)
+std::shared_ptr<ICatalogMetaStore> createCatalogMetaStore(ObjectStoragePtr storage, const String & catalog_root, bool for_operator)
 {
     const auto raw = unwrapUnderlyingObjectStorage(storage);
     if (const auto * rados = dynamic_cast<const RadosObjectStorage *>(raw.get()))
@@ -268,7 +279,8 @@ std::shared_ptr<ICatalogMetaStore> createCatalogMetaStore(ObjectStoragePtr stora
             .pool = disk.meta_pool,
             .nspace = disk.getNamespace(),
             .max_inflight_ops = disk.max_inflight_ops,
-            .read_only = disk.read_only});
+            .read_only = disk.read_only,
+            .allow_removals = for_operator || rados->isForGc()});
     }
     return createPlainCatalogMetaStore(std::move(storage), catalog_root);
 }

@@ -4,10 +4,12 @@
 #include <Storages/MergeTree/SharedCatalog/CatalogLogEntry.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogPaths.h>
 #include <Storages/MergeTree/SharedCatalog/FaultInjectingObjectStorage.h>
+#include <Storages/MergeTree/SharedCatalog/RadosGcPools.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 #include <Storages/MergeTree/SharedCatalog/TableDefinition.h>
 
 #include <Core/ServerSettings.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosObjectStorage.h>
 #include <Disks/IDisk.h>
 
 #include <Common/Exception.h>
@@ -31,6 +33,7 @@ namespace DB::ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int INVALID_CONFIG_PARAMETER;
     extern const int NOT_A_LEADER;
     extern const int SUPPORT_IS_DISABLED;
 }
@@ -140,6 +143,67 @@ void CatalogNode::bootstrap(zkutil::ZooKeeper & zookeeper, const String & root)
     bootstrap([wrapper]() { return wrapper; }, root);
 }
 
+namespace
+{
+
+/// The storages through which GC works on a disk. On a `rados` disk they have the cephx user of GC, for everything that GC does: this is the only
+/// way to delete an object of the catalog there (design section 4.10). They bypass a filesystem cache of the disk; what the cache of
+/// this server has of a deleted blob is never read again, and is evicted as on every other server.
+BlobsetStorage storageForGc(const ObjectStoragePtr & disk_storage)
+{
+    auto raw_storage = unwrapUnderlyingObjectStorage(disk_storage);
+    if (const auto * rados = dynamic_cast<const RadosObjectStorage *>(raw_storage.get()))
+    {
+        const auto for_gc = rados->getGcObjectStorage();
+        const auto object_storage = std::make_shared<FaultInjectingObjectStorage>(for_gc);
+        return {
+            .object_storage = object_storage,
+            .meta_store = createCatalogMetaStore(object_storage, "scmt/"),
+            .pools = createRadosGcPools(*for_gc),
+            .pools_namespace = for_gc->getSettings().getNamespace()};
+    }
+
+    auto object_storage = std::make_shared<FaultInjectingObjectStorage>(disk_storage);
+    auto meta_object_storage = raw_storage == disk_storage ? object_storage : std::make_shared<FaultInjectingObjectStorage>(raw_storage);
+    return {object_storage, createCatalogMetaStore(meta_object_storage, "scmt/")};
+}
+
+}
+
+bool CatalogNode::canLeadGarbageCollection(const ContextPtr & context, String & reason)
+{
+    const auto & config = context->getGlobalContext()->getConfigRefSlow();
+    constexpr auto setting = "shared_catalog.gc_leader_eligible";
+    const bool is_explicit = config.has(setting);
+    if (!config.getBool(setting, context->getApplicationType() == Context::ApplicationType::SERVER))
+    {
+        reason = fmt::format("`{}` is {}", setting, is_explicit ? "false" : "false by default");
+        return false;
+    }
+
+    /// The disks of the configuration, without opening them. A disk that a query defined is not among them: what is on it
+    /// is not deleted while the leader has no credential for it (`RadosObjectStorage::getGcObjectStorage`).
+    const String disks = "storage_configuration.disks";
+    Poco::Util::AbstractConfiguration::Keys names;
+    config.keys(disks, names);
+    for (const auto & name : names)
+    {
+        const String prefix = disks + "." + name;
+        /// Without a meta pool, the disk cannot have tables of this engine.
+        if (config.getString(prefix + ".type", "") != "object_storage" || config.getString(prefix + ".object_storage_type", "") != "rados"
+            || config.getString(prefix + ".meta_pool", "").empty())
+            continue;
+        String missing;
+        if (RadosSettings::fromConfig(config, prefix).hasGcCredential(missing))
+            continue;
+        reason = fmt::format("this server does not have the cephx user of the garbage collection for the rados disk `{}`: {}", name, missing);
+        if (is_explicit)
+            throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, "`{}` is true, but {}", setting, reason);
+        return false;
+    }
+    return true;
+}
+
 CatalogNode::CatalogNode(
     ContextPtr global_context_,
     String root_,
@@ -189,16 +253,11 @@ CatalogNode::CatalogNode(
             if (description.type != DataSourceType::ObjectStorage || description.is_encrypted)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "The disk `{}` of a blobset is not an unencrypted object storage", storage);
             auto disk_storage = disk->getObjectStorage();
-            auto object_storage = std::make_shared<FaultInjectingObjectStorage>(disk_storage);
-            auto raw_storage = unwrapUnderlyingObjectStorage(disk_storage);
-            auto meta_object_storage = raw_storage == disk_storage
-                ? object_storage
-                : std::make_shared<FaultInjectingObjectStorage>(raw_storage);
-            if (object_storage->getObjectsNamespace() != objects_namespace)
+            if (disk_storage->getObjectsNamespace() != objects_namespace)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The disk `{}` has the namespace `{}`, a blobset names `{}`: its objects are not deleted",
-                    storage, object_storage->getObjectsNamespace(), objects_namespace);
-            return {object_storage, createCatalogMetaStore(meta_object_storage, "scmt/")};
+                    storage, disk_storage->getObjectsNamespace(), objects_namespace);
+            return storageForGc(disk_storage);
         };
         /// The same storages as those of the table (`StorageSharedCatalogMergeTree`).
         auto resolve_table_storage = [context = global_context](const String & table_metadata) -> BlobsetStorage
@@ -207,11 +266,7 @@ CatalogNode::CatalogNode(
             if (definition.empty())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The catalog of the table has no definition (it was created before work item P1.19): GC does not know the disk of its snapshots");
-            auto disk_storage = TableDefinition::disk(definition, context)->getObjectStorage();
-            auto raw_storage = unwrapUnderlyingObjectStorage(disk_storage);
-            return {
-                std::make_shared<FaultInjectingObjectStorage>(disk_storage),
-                createCatalogMetaStore(std::make_shared<FaultInjectingObjectStorage>(raw_storage), "scmt/")};
+            return storageForGc(TableDefinition::disk(definition, context)->getObjectStorage());
         };
         garbage_collector = std::make_unique<GarbageCollector>(
             catalog_root,
@@ -317,8 +372,8 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     if (reader_position_update_interval_ms == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.reader_position_update_interval_ms` must be positive");
 
-    const bool gc_leader_eligible = config.getBool(
-        "shared_catalog.gc_leader_eligible", global_context->getApplicationType() == Context::ApplicationType::SERVER);
+    String not_gc_leader_reason;
+    const bool gc_leader_eligible = canLeadGarbageCollection(global_context, not_gc_leader_reason);
     const bool scheduler_eligible = config.getBool(
         "shared_catalog.scheduler_eligible", global_context->getApplicationType() == Context::ApplicationType::SERVER);
     GarbageCollectorSettings gc_settings;
@@ -348,6 +403,11 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
             "`shared_catalog.gc.orphan_scan_interval_ms`, `orphan_grace_ms` and `tombstone_lifetime_ms` must not be negative");
     if (!(orphans.max_fraction >= 0 && orphans.max_fraction <= 1))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.gc.orphan_max_fraction` must be between 0 and 1");
+    orphans.objects_per_slice = config.getUInt64("shared_catalog.gc.orphan_scan_objects_per_slice", orphans.objects_per_slice);
+    orphans.listing_threads = config.getUInt64("shared_catalog.gc.orphan_scan_threads", orphans.listing_threads);
+    if (orphans.objects_per_slice == 0 || orphans.listing_threads == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "`shared_catalog.gc.orphan_scan_objects_per_slice` and `shared_catalog.gc.orphan_scan_threads` must be positive");
     if (orphans.objects_per_round == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`shared_catalog.gc.orphan_scan_objects_per_round` must be positive");
     gc_settings.drop_delay_ms = 1000 * config.getInt64("shared_catalog.gc.drop_delay_sec",
@@ -364,6 +424,9 @@ std::shared_ptr<CatalogNode> CatalogNode::get(const ContextPtr & context)
     std::shared_ptr<CatalogNode> created(new CatalogNode(
         global_context, std::move(root), std::move(node_id), reader_position_update_interval_ms, gc_leader_eligible, scheduler_eligible,
         gc_settings, self_cleanup_interval_ms, watch_fallback_interval_ms));
+    created->not_gc_leader_reason = not_gc_leader_reason;
+    if (!gc_leader_eligible)
+        LOG_INFO(created->log, "This node is not a candidate for the GC leader: {}", not_gc_leader_reason);
     instance = created;
     if (gc_leader_eligible && global_context->getApplicationType() == Context::ApplicationType::SERVER)
         global_context->holdSharedCatalogNode(created);
@@ -418,7 +481,7 @@ GarbageCollectorRoundStats CatalogNode::runGarbageCollection()
 {
     if (!garbage_collector)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "The catalog node `{}` is not eligible as the GC leader (`shared_catalog.gc_leader_eligible`)", node_registry.nodeId());
+            "The catalog node `{}` is not eligible as the GC leader: {}", node_registry.nodeId(), not_gc_leader_reason);
     /// A zombie stops all catalog work (protocol section 11.1).
     checkNotZombie();
     auto stats = garbage_collector->runRound();

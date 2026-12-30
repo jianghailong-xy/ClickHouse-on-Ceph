@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/SharedCatalog/DropCommit.h>
 #include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
 #include <Storages/MergeTree/SharedCatalog/MultiStepOperation.h>
+#include <Storages/MergeTree/SharedCatalog/RadosGcPools.h>
 #include <Storages/MergeTree/SharedCatalog/ReaderRegistration.h>
 
 #include <Common/Exception.h>
@@ -556,9 +557,18 @@ const BlobsetStorage & GarbageCollector::tableStorage(Round & round, const Catal
 void GarbageCollector::useStorage(Round & round, const BlobsetStorage & storage)
 {
     const String identity = storage.meta_store->identity();
+    const bool first_in_round = !round.checked_stores.contains(identity);
+    useMetaStore(round, storage.meta_store);
+    if (first_in_round)
+        known_storages.insert_or_assign(identity, storage);
+}
+
+void GarbageCollector::useMetaStore(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store)
+{
+    const String identity = meta_store->identity();
     if (!round.checked_stores.contains(identity))
     {
-        GcMetaState state(storage.meta_store, root);
+        GcMetaState state(meta_store, root);
         if (state.getOrCreateClusterId(round.cluster_id) != round.cluster_id)
             latch(round, "cluster_id", fmt::format(
                 "the `cluster_id` of `{}` in Keeper is not the one recorded in the meta store: Keeper was replaced", root));
@@ -571,12 +581,11 @@ void GarbageCollector::useStorage(Round & round, const BlobsetStorage & storage)
                 known_generation, *recorded));
         verified_stores.insert(identity);
         round.checked_stores.insert(identity);
-        known_storages.insert_or_assign(identity, storage);
     }
 
     /// The generation of the round is not written yet while the round still checks the tables.
     if (round.generation_version >= 0)
-        recordGeneration(round, storage.meta_store);
+        recordGeneration(round, meta_store);
 }
 
 void GarbageCollector::recordGeneration(Round & round, const std::shared_ptr<ICatalogMetaStore> & meta_store)
@@ -873,6 +882,8 @@ void GarbageCollector::scanForOrphans(Round & round)
     OrphanScanner::Round scan;
     scan.clock_ms = round.clock_ms;
     scan.generation = round.stats.generation;
+    scan.cluster_id = round.cluster_id;
+    scan.use_meta_store = [&](const std::shared_ptr<ICatalogMetaStore> & meta_store) { useMetaStore(round, meta_store); };
     scan.exists = [&](const std::vector<String> & paths)
     {
         round.zk->sync(root);
@@ -900,14 +911,17 @@ void GarbageCollector::scanForOrphans(Round & round)
             throw Exception(ErrorCodes::ABORTED, "The GC round stops in the orphan scan: this catalog node shuts down");
     };
 
-    /// A copy: `useStorage` changes the map.
-    const auto storages = known_storages;
-    for (const auto & [_, storage] : storages)
+    /// What one scan covers: a disk, or all disks with the same pools.
+    MapWithMemoryTracking<String, VectorWithMemoryTracking<BlobsetStorage>> scans;
+    for (const auto & [identity, storage] : known_storages)
+        scans[storage.pools ? storage.pools->identity() : identity].push_back(storage);
+    for (const auto & [identity, storages] : scans)
     {
         try
         {
-            useStorage(round, storage);
-            orphan_scanner.run(storage.object_storage, storage.meta_store, scan, round.stats.orphans);
+            for (const auto & storage : storages)
+                useMetaStore(round, storage.meta_store);
+            orphan_scanner.run(storages, scan, round.stats.orphans);
         }
         catch (const Exception & e)
         {
@@ -916,7 +930,7 @@ void GarbageCollector::scanForOrphans(Round & round)
             if (const auto * keeper_error = dynamic_cast<const Coordination::Exception *>(&e); keeper_error && isSessionGone(*keeper_error, *round.zk))
                 throw;
             ++round.stats.errors;
-            tryLogCurrentException(log, fmt::format("The orphan scan of disk `{}` failed", storage.object_storage->getDiskName()));
+            tryLogCurrentException(log, fmt::format("The orphan scan of `{}` failed", identity));
         }
     }
 }

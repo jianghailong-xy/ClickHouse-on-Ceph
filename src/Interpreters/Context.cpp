@@ -9948,6 +9948,12 @@ void Context::startSharedCatalogNodeIfNeeded() const
                     return;
                 try
                 {
+                    String not_eligible_reason;
+                    if (!SharedCatalog::CatalogNode::canLeadGarbageCollection(global_context, not_eligible_reason))
+                    {
+                        LOG_INFO(log, "This server does not start SharedCatalog garbage collection: {}", not_eligible_reason);
+                        return;
+                    }
                     auto component_guard = Coordination::setCurrentComponent("SharedCatalog::CatalogNode::startupCheck");
                     auto zookeeper = global_context->getZooKeeper();
                     const String root = SharedCatalog::CatalogNode::rootFromConfig(global_context);

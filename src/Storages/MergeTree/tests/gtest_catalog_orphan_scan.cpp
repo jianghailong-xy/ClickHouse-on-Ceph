@@ -5,9 +5,12 @@
 
 #include <Storages/MergeTree/SharedCatalog/GcMetaState.h>
 #include <Storages/MergeTree/SharedCatalog/OrphanScanner.h>
+#include <Storages/MergeTree/SharedCatalog/RadosGcPools.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Rados/RadosMetaObjects.h>
 
 #include <future>
+#include <set>
 
 using namespace DB;
 using namespace DB::SharedCatalog;
@@ -16,6 +19,7 @@ using namespace scmt_test;
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
+    extern const int ACCESS_DENIED;
     extern const int NETWORK_ERROR;
 }
 
@@ -45,11 +49,15 @@ struct OrphanEnv : OpEnv
     bool journalExists(const UUID & blobset) const { return !meta_store->mapRead("journals/" + toString(blobset), std::nullopt).empty(); }
 
     /// One call of `scanner` at the Keeper time `clock_ms`.
-    OrphanScannerStats run(OrphanScanner & scanner, Int64 clock_ms)
+    OrphanScannerStats run(OrphanScanner & scanner, Int64 clock_ms) { return run(scanner, clock_ms, {{object_storage, meta_store}}); }
+
+    OrphanScannerStats run(OrphanScanner & scanner, Int64 clock_ms, const VectorWithMemoryTracking<BlobsetStorage> & storages)
     {
         OrphanScanner::Round round;
         round.clock_ms = clock_ms;
         round.generation = 1;
+        round.cluster_id = "this cluster";
+        round.use_meta_store = [&](const std::shared_ptr<ICatalogMetaStore> & used) { used_stores.insert(used->identity()); };
         round.exists = [&](const std::vector<String> & nodes)
         {
             std::vector<bool> result;
@@ -70,9 +78,10 @@ struct OrphanEnv : OpEnv
         };
         round.check_stop = [] {};
         OrphanScannerStats stats;
-        scanner.run(object_storage, meta_store, round, stats);
+        scanner.run(storages, round, stats);
         return stats;
     }
+    std::set<String> used_stores;
     bool refuse_recheck = false;
 
     OrphanScanner scanner(const OrphanScannerSettings & settings) const { return OrphanScanner(root, settings, getLogger("OrphanScannerTest")); }
@@ -525,4 +534,306 @@ TEST(CatalogOrphanScanStores, MetaStoreIsReadOnly)
     EXPECT_EQ(stats.errors, 0u);
     EXPECT_EQ(horizonOf(env.paths), horizonOf(other));
     EXPECT_TRUE(state.generation().has_value());
+}
+
+namespace
+{
+
+/// The pools of a Ceph cluster with the objects of several tenants (work item `P3.2`). The stateless test `*_scmt_rados_orphan_scan` and the
+/// integration test `test_shared_catalog_rados` use a real cluster.
+struct PoolsEnv : OrphanEnv
+{
+    std::shared_ptr<RadosCluster> cluster = std::make_shared<RadosCluster>(RadosSettings{}, FakeRados::api());
+    std::shared_ptr<RadosGcPools> pools = std::make_shared<RadosGcPools>(cluster, "data", "meta", /*max_inflight_ops_=*/ 4);
+    FakeRados & fake = FakeRados::of(cluster->getIoCtx("data", "alice"));
+
+    RadosMetaObjects data(const String & tenant) const { return {cluster, cluster->getIoCtx("data", tenant), "data/" + tenant}; }
+    GcMetaState stateOf(const String & tenant) const { return {pools->metaStore(tenant), root}; }
+    BlobsetStorage disk(const String & tenant) const { return {object_storage, pools->metaStore(tenant), pools, tenant}; }
+
+    /// The RADOS objects `blob` with these suffixes, and a journal, of a new blobset. `node`: Keeper has the blobset. `tombstone`: GC deleted it.
+    UUID blobset(const String & tenant, bool node, bool tombstone, const Strings & suffixes = {""}) const
+    {
+        const UUID id = UUIDHelpers::generateV4();
+        const String blob = toString(id) + "/blob";
+        for (const auto & suffix : suffixes)
+            data(tenant).create(blob + suffix, "x");
+        pools->metaStore(tenant)->mapAppend("journals/" + toString(id), {{blob, root}});
+        if (node)
+            zk->create(CatalogPaths::blobsetPath(root, id), "", zkutil::CreateMode::Persistent);
+        if (tombstone)
+            stateOf(tenant).writeTombstone(GcMetaState::Kind::Blobset, id);
+        return id;
+    }
+
+    bool rawExists(const String & tenant, const UUID & id, const String & suffix = "") const
+    {
+        return data(tenant).size(toString(id) + "/blob" + suffix).has_value();
+    }
+    bool journalOf(const String & tenant, const UUID & id) const
+    {
+        return !pools->metaStore(tenant)->mapRead("journals/" + toString(id), std::nullopt).empty();
+    }
+
+    /// Calls `run` until a scan has finished and its tombstones were visited.
+    OrphanScannerStats scanCompletely(OrphanScanner & scanner, Int64 clock_ms, const VectorWithMemoryTracking<BlobsetStorage> & disks)
+    {
+        OrphanScannerStats total;
+        for (size_t i = 0; i < 1000; ++i)
+        {
+            const auto stats = run(scanner, clock_ms, disks);
+            total.scans_finished += stats.scans_finished;
+            total.objects_scanned += stats.objects_scanned;
+            total.objects_deleted += stats.objects_deleted;
+            total.objects_unattributed += stats.objects_unattributed;
+            total.tombstones_expired += stats.tombstones_expired;
+            total.candidates = stats.candidates;
+            if (total.scans_finished && stats.scans_finished == 0 && stats.objects_scanned == 0)
+                return total;
+        }
+        ADD_FAILURE() << "The scan does not end";
+        return total;
+    }
+};
+
+OrphanScannerSettings poolSettings()
+{
+    OrphanScannerSettings settings;
+    settings.grace_ms = HOUR;
+    settings.scan_interval_ms = 24 * HOUR;
+    return settings;
+}
+
+}
+
+/// One scan finds the orphans of every tenant, also stripes without a head, and leaves everything else alone.
+TEST(CatalogOrphanScanPools, OneScanForAllTenants)
+{
+    for (const UInt64 objects_per_slice : {1, 3, 10'000})
+    {
+        PoolsEnv env;
+        const UUID used = env.blobset("alice", /*node=*/ true, /*tombstone=*/ false, {"", ".1", ".2"});
+        const UUID whole = env.blobset("alice", false, true, {"", ".1", ".12"});
+        const UUID headless = env.blobset("bob", false, true, {".1", ".7"});
+        env.data("alice").create(".ch.layout", "");
+        env.data("alice").create("abc/abcdefghijklmnopqrstuvwxyzabc", "x");
+        const VectorWithMemoryTracking<BlobsetStorage> disks{env.disk("alice"), env.disk("bob")};
+
+        auto settings = poolSettings();
+        settings.objects_per_slice = objects_per_slice;
+        settings.objects_per_round = objects_per_slice == 1 ? 1 : 100'000;
+        settings.listing_threads = 3;
+        auto scanner = env.scanner(settings);
+        auto stats = env.scanCompletely(scanner, 1000, disks);
+        EXPECT_EQ(stats.scans_finished, 1u);
+        /// Eight RADOS objects of blobs, and three journals: each of them once, however the pools are divided.
+        EXPECT_EQ(stats.objects_scanned, 11u);
+        EXPECT_EQ(stats.candidates, 7u);
+        EXPECT_EQ(stats.objects_deleted, 0u);
+
+        /// Another leader, which knows only one of the disks, finds the candidates of both tenants.
+        env.stateOf("bob").getOrCreateClusterId("this cluster");
+        auto next = env.scanner(settings);
+        env.used_stores.clear();
+        stats = env.run(next, 1000 + HOUR, {env.disk("alice")});
+        EXPECT_EQ(stats.objects_deleted, 7u);
+        EXPECT_EQ(stats.candidates, 0u);
+        EXPECT_TRUE(env.used_stores.contains(env.pools->metaStore("bob")->identity()));
+        for (const auto * suffix : {"", ".1", ".12"})
+            EXPECT_FALSE(env.rawExists("alice", whole, suffix));
+        for (const auto * suffix : {".1", ".7"})
+            EXPECT_FALSE(env.rawExists("bob", headless, suffix));
+        EXPECT_FALSE(env.journalOf("alice", whole));
+        EXPECT_FALSE(env.journalOf("bob", headless));
+        for (const auto * suffix : {"", ".1", ".2"})
+            EXPECT_TRUE(env.rawExists("alice", used, suffix));
+        EXPECT_TRUE(env.journalOf("alice", used));
+        EXPECT_TRUE(env.data("alice").size(".ch.layout"));
+        EXPECT_TRUE(env.data("alice").size("abc/abcdefghijklmnopqrstuvwxyzabc"));
+    }
+}
+
+/// A tenant without a disk is scanned if GC of this very catalog used it before. A catalog of another Keeper with the same root is left alone,
+/// although Keeper has none of its blobsets, and its journals name the same root.
+TEST(CatalogOrphanScanPools, TenantsWithoutADisk)
+{
+    PoolsEnv env;
+    env.stateOf("bob").getOrCreateClusterId("this cluster");
+    env.stateOf("carol").getOrCreateClusterId("another cluster");
+    const UUID bob = env.blobset("bob", false, true);
+    const UUID carol_used = env.blobset("carol", false, false);
+    const UUID carol_deleted = env.blobset("carol", false, true);
+    /// GC never used this namespace.
+    const UUID dave = env.blobset("dave", false, true);
+
+    auto settings = poolSettings();
+    settings.grace_ms = 0;
+    auto scanner = env.scanner(settings);
+    const auto stats = env.scanCompletely(scanner, 1000, {env.disk("alice")});
+    EXPECT_EQ(stats.scans_finished, 1u);
+    EXPECT_EQ(stats.objects_deleted, 2u);
+    EXPECT_EQ(stats.objects_unattributed, 0u);
+    EXPECT_EQ(env.latched, "");
+    EXPECT_FALSE(env.rawExists("bob", bob));
+    EXPECT_TRUE(env.rawExists("carol", carol_used));
+    EXPECT_TRUE(env.rawExists("carol", carol_deleted));
+    EXPECT_TRUE(env.rawExists("dave", dave));
+    EXPECT_TRUE(env.pools->metaStore("carol")->listKeys("orphans").empty());
+    EXPECT_FALSE(env.used_stores.contains(env.pools->metaStore("carol")->identity()));
+
+    /// A tenant whose first table is created later is due at once.
+    const auto later = env.scanCompletely(scanner, 2000, {env.disk("alice"), env.disk("dave")});
+    EXPECT_EQ(later.scans_finished, 1u);
+    EXPECT_FALSE(env.rawExists("dave", dave));
+}
+
+/// A blobset that Keeper forgot latches GC, whichever tenant it is of.
+TEST(CatalogOrphanScanPools, LostBlobsetOfOneTenant)
+{
+    PoolsEnv env;
+    const UUID zombie = env.blobset("alice", false, true);
+    const UUID lost = env.blobset("bob", false, false, {".1"});
+    auto scanner = env.scanner(poolSettings());
+    EXPECT_TRUE(aborts([&] { env.scanCompletely(scanner, 1000, {env.disk("alice"), env.disk("bob")}); }));
+    EXPECT_EQ(env.latched, "lost_blobset");
+    EXPECT_TRUE(env.rawExists("alice", zombie));
+    EXPECT_TRUE(env.rawExists("bob", lost, ".1"));
+}
+
+/// The number of requests of a walk depends on the size of the pool, not on what was left for the round when it began.
+TEST(CatalogOrphanScanPools, RequestsWhenTheBudgetEndsBeforeAWalk)
+{
+    constexpr size_t meta_objects = 3000;
+    PoolsEnv env;
+    for (size_t i = 0; i < 99; ++i)
+        env.data("alice").create("other/" + toString(i), "");
+    for (size_t i = 0; i < meta_objects; ++i)
+        env.pools->metaStore("alice")->putIfAbsent("other/" + toString(i), "");
+
+    auto settings = poolSettings();
+    settings.objects_per_slice = 1000;
+    settings.listing_threads = 1;
+    /// The walk over the data pool leaves 1.
+    settings.objects_per_round = 100;
+    auto scanner = env.scanner(settings);
+    size_t rounds = 1;
+    while (env.run(scanner, 1000, {env.disk("alice")}).scans_finished == 0)
+        ASSERT_LT(++rounds, 20u);
+    /// One slice of the data pool and three of the meta pool, which is also walked by `loadPools`; a slice of more than 1000 objects takes two requests.
+    EXPECT_LE(env.fake.list_requests, 1u + 2 * 3 * 2);
+
+    /// An empty slice counts for the round too: a round makes no more requests than it may look at objects.
+    PoolsEnv empty;
+    for (size_t i = 0; i < 50; ++i)
+        empty.data("alice").create("other/" + toString(i), "");
+    settings.objects_per_slice = 1;
+    settings.objects_per_round = 10;
+    auto next = empty.scanner(settings);
+    empty.run(next, 1000, {empty.disk("alice")});
+    const size_t before = empty.fake.list_requests;
+    empty.run(next, 1000, {empty.disk("alice")});
+    EXPECT_GT(empty.fake.list_requests, before);
+    EXPECT_LE(empty.fake.list_requests, before + 10);
+}
+
+TEST(CatalogOrphanScanPools, TombstonesOfAllTenantsExpire)
+{
+    PoolsEnv env;
+    env.stateOf("bob").getOrCreateClusterId("this cluster");
+    env.stateOf("carol").getOrCreateClusterId("another cluster");
+    std::map<String, UUID> ids;
+    for (const auto * tenant : {"alice", "bob", "carol"})
+        ids[tenant] = env.blobset(tenant, false, true, {});
+    const auto exists = [&](const String & tenant) { return env.stateOf(tenant).hasTombstone(GcMetaState::Kind::Blobset, ids.at(tenant)); };
+
+    const Int64 now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    auto settings = poolSettings();
+    settings.grace_ms = 0;
+    settings.scan_interval_ms = HOUR;
+    settings.tombstone_lifetime_ms = 10 * HOUR;
+    auto scanner = env.scanner(settings);
+    EXPECT_EQ(env.scanCompletely(scanner, now + 9 * HOUR, {env.disk("alice")}).tombstones_expired, 0u);
+    EXPECT_TRUE(exists("alice") && exists("bob") && exists("carol"));
+    EXPECT_EQ(env.scanCompletely(scanner, now + 11 * HOUR, {env.disk("alice")}).tombstones_expired, 2u);
+    EXPECT_FALSE(exists("alice") || exists("bob"));
+    EXPECT_TRUE(exists("carol"));
+}
+
+/// The fraction is that of each tenant, and the stripes of one blob count once.
+TEST(CatalogOrphanScanPools, OrphanFraction)
+{
+    const auto latched = [](size_t zombies, const Strings & suffixes)
+    {
+        PoolsEnv env;
+        for (size_t i = 0; i < 40; ++i)
+            env.blobset("alice", /*node=*/ true, false);
+        for (size_t i = 0; i < zombies; ++i)
+            env.blobset("bob", false, true, suffixes);
+        auto settings = poolSettings();
+        settings.fraction_min_count = 5;
+        settings.max_fraction = 0.5;
+        auto scanner = env.scanner(settings);
+        aborts([&] { env.scanCompletely(scanner, 1000, {env.disk("alice"), env.disk("bob")}); });
+        return env.latched;
+    };
+    /// Of all objects these are fewer than a half.
+    EXPECT_EQ(latched(3, {""}), "orphan_fraction");
+    /// A blob and a journal per blobset.
+    EXPECT_EQ(latched(2, {""}), "");
+    EXPECT_EQ(latched(2, {".1", ".2", ".3", ".4", ".5"}), "");
+}
+
+/// The meta store of the tables on a `rados` disk deletes nothing.
+TEST(CatalogOrphanScanPools, OnlyGcRemoves)
+{
+    PoolsEnv env;
+    const auto store = createRadosCatalogMetaStore(env.cluster, {.pool = "meta", .nspace = "alice", .allow_removals = false});
+    ASSERT_TRUE(store->putIfAbsent("manifests/m", "x"));
+    store->mapAppend("journals/j", {{"a", "b"}});
+    const auto denied = [](auto && remove)
+    {
+        try
+        {
+            remove();
+            return false;
+        }
+        catch (const Exception & e)
+        {
+            return e.code() == ErrorCodes::ACCESS_DENIED;
+        }
+    };
+    EXPECT_TRUE(denied([&] { store->remove("manifests/m"); }));
+    EXPECT_TRUE(denied([&] { store->removeKeys({"manifests/m"}); }));
+    EXPECT_TRUE(denied([&] { store->mapRemove("journals/j"); }));
+    EXPECT_TRUE(denied([&] { store->removeDirectory("manifests"); }));
+    EXPECT_TRUE(store->size("manifests/m"));
+    EXPECT_TRUE(env.pools->metaStore("alice")->remove("manifests/m"));
+}
+
+/// A complete round of the collector over two disks in the same pools.
+TEST(CatalogOrphanScanPools, RoundOfTheCollector)
+{
+    PoolsEnv env;
+    const UUID alice = env.blobset("alice", false, true);
+    const UUID bob = env.blobset("bob", false, true, {".3"});
+    /// GC knows the disk of `bob` from an abandoned blobset on it.
+    {
+        auto session = env.getter()();
+        auto abandoned = Blobset::create(*session, env.root, env.owner_registry, env.harness.table_uuid, "insert", "bob_disk", "");
+        const String node = CatalogPaths::blobsetPath(env.root, abandoned.id());
+        env.zk->multi({
+            zkutil::makeSetRequest(node, abandoned.recordWithState(BlobsetState::Abandoned), 0),
+            zkutil::makeRemoveRequest(node + "/refs", -1)});
+    }
+    auto gc = env.scanningGc([&](const String &) { return env.disk("alice"); }, [&](const String &, const String &) { return env.disk("bob"); });
+    auto stats = gc->runRound();
+    EXPECT_EQ(stats.errors, 0u);
+    /// One scan for both disks.
+    EXPECT_EQ(stats.orphans.scans_finished, 1u);
+    EXPECT_EQ(stats.orphans.candidates, 4u);
+    stats = gc->runRound();
+    EXPECT_EQ(stats.errors, 0u);
+    EXPECT_EQ(stats.orphans.objects_deleted, 4u);
+    EXPECT_FALSE(env.rawExists("alice", alice));
+    EXPECT_FALSE(env.rawExists("bob", bob, ".3"));
 }

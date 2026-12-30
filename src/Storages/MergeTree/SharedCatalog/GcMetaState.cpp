@@ -26,6 +26,7 @@ GcMetaState::GcMetaState(std::shared_ptr<ICatalogMetaStore> store_, const String
     : store(std::move(store_))
     , catalog_root(catalog_root_)
     , state_directory("gc_state/" + escapeForFileName(catalog_root))
+    , cluster_id_key(state_directory + "/cluster_id")
     , tombstones_directory("tombstones/" + escapeForFileName(catalog_root))
     , orphans_directory("orphans/" + escapeForFileName(catalog_root))
 {
@@ -33,7 +34,7 @@ GcMetaState::GcMetaState(std::shared_ptr<ICatalogMetaStore> store_, const String
 
 String GcMetaState::getOrCreateClusterId(const String & current)
 {
-    const String key = state_directory + "/cluster_id";
+    const String & key = cluster_id_key;
     if (auto stored = store->get(key))
         return *stored;
     if (store->putIfAbsent(key, current))
@@ -42,6 +43,11 @@ String GcMetaState::getOrCreateClusterId(const String & current)
     if (!stored)
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "The object `{}` disappeared", key);
     return *stored;
+}
+
+std::optional<String> GcMetaState::clusterId()
+{
+    return store->get(cluster_id_key);
 }
 
 std::optional<UInt64> GcMetaState::generation()

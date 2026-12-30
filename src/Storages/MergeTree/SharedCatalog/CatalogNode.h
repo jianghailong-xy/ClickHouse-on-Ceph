@@ -56,8 +56,8 @@ namespace DB::SharedCatalog
 ///         <watch_fallback_interval_ms>60000</watch_fallback_interval_ms>
 ///     </shared_catalog>
 ///
-/// The GC leader (work item `P1.15`, design section 5.16): a node with `gc_leader_eligible` (default: true in a server,
-/// false in `clickhouse-local`) is a candidate under `R/leaders/gc`, and the leader runs a GC round every
+/// The GC leader (work item `P1.15`, design section 5.16): a node with `gc_leader_eligible` (default: true in a server that has the
+/// `gc_keyring` of all its `rados` disks with a meta pool, see `canLeadGarbageCollection`; false in `clickhouse-local`) is a candidate under `R/leaders/gc`, and the leader runs a GC round every
 /// `gc.interval_ms`, or when `SYSTEM SCMT GC` asks for one:
 ///     <shared_catalog>
 ///         <gc_leader_eligible>true</gc_leader_eligible>
@@ -78,6 +78,9 @@ namespace DB::SharedCatalog
 ///             <orphan_fraction_min_count>1000</orphan_fraction_min_count>
 ///             <orphan_max_count>1000000</orphan_max_count>
 ///             <orphan_scan_objects_per_round>100000</orphan_scan_objects_per_round>
+///             <!-- On `rados` disks: a scan lists the pools by slices of about so many objects, several at once. -->
+///             <orphan_scan_objects_per_slice>10000</orphan_scan_objects_per_slice>
+///             <orphan_scan_threads>4</orphan_scan_threads>
 ///             <!-- How long GC remembers a deleted blobset; must exceed the time that a process works on without noticing
 ///                  that it lost its node record. -->
 ///             <tombstone_lifetime_ms>604800000</tombstone_lifetime_ms>
@@ -99,6 +102,12 @@ public:
     /// The catalog root `R` of the server configuration (`shared_catalog.root`), without starting the node: the paths of
     /// a table are known before the node talks to Keeper (work item `P1.19`, startup without Keeper).
     static String rootFromConfig(const ContextPtr & context);
+
+    /// Whether this server is a candidate for the GC leader (`shared_catalog.gc_leader_eligible`, work item `P3.2`): only a server that has the
+    /// cephx user of GC for every `rados` disk of its configuration that has a meta pool. Another one could not delete, and
+    /// garbage collection would stand still while it leads. Otherwise `reason` says why not. Throws `INVALID_CONFIG_PARAMETER` if
+    /// the setting is true explicitly and a credential is missing.
+    static bool canLeadGarbageCollection(const ContextPtr & context, String & reason);
 
     ~CatalogNode();
 
@@ -197,6 +206,8 @@ private:
     std::unique_ptr<ReaderRegistry> reader_registry;
     /// The GC of this node if it is eligible as the GC leader; empty otherwise.
     std::unique_ptr<GarbageCollector> garbage_collector;
+    /// Set before the node is published.
+    String not_gc_leader_reason;
     /// Declared after the members it uses: it is deactivated first in the destructor.
     BackgroundSchedulePoolTaskHolder gc_task;
     const UInt64 self_cleanup_interval_ms;
