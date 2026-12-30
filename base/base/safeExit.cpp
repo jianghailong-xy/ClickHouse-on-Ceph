@@ -8,6 +8,7 @@
 #include <base/defines.h> /// for THREAD_SANITIZER
 
 #if defined(ADDRESS_SANITIZER)
+#    include <base/phdr_cache.h>
 #    include <sanitizer/lsan_interface.h>
 #endif
 
@@ -36,10 +37,15 @@ void setSafeExitCallback(void (*callback)())
     /// This is the only leak check that can happen: `_exit(2)` below bypasses `atexit`, so
     /// skipping here skips the check entirely rather than deferring it to LSan's at-exit handler.
     if (leak_check == LeakCheck::Run)
+    {
+        /// Refresh the program-header cache in case an optional library was loaded with `dlopen` after the
+        /// last `updatePHDRCache` call (for example `libnuma.so.1` in `USE_RADOS` builds where `dlclose` is a no-op).
+        updatePHDRCache();
         /// Check now, while all memory is still reachable through global pointers: `_exit()` skips
         /// static destructors, so cleanup routines (e.g. OPENSSL_cleanup) never run and their
         /// global state would look leaked.
         __lsan_do_leak_check();
+    }
     else if (leak_check == LeakCheck::SkipAndReport)
     {
         /// write(2), not stderr: nothing here may allocate or take a lock.

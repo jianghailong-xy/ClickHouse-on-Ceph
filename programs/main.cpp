@@ -422,6 +422,23 @@ extern "C"
     }
 }
 #pragma GCC visibility pop
+#elif USE_RADOS && !defined(USE_MUSL) && !defined(OS_WASM)
+/// `USE_RADOS` enables `dlopen` for `librados.so.2` and its Ceph plugins, and other bundled libraries (such as
+/// `aws-c-common` probing `libnuma.so.1`) then `dlopen` optional libraries too. Neither `phdr_cache` nor
+/// `__cxa_thread_atexit_impl` supports unloading a shared object once loaded (design/clickhouse-on-ceph.md
+/// section 4.2): `dlclose` would unmap program headers cached by `updatePHDRCache` and fault the unwinder or
+/// LeakSanitizer. Keep `dlclose` a no-op.
+#pragma GCC visibility push(default)
+extern "C"
+{
+    int dlclose(void *);
+
+    int dlclose(void *)
+    {
+        return 0;
+    }
+}
+#pragma GCC visibility pop
 #endif
 
 #if USE_JEMALLOC && defined(OS_LINUX) && !defined(USE_MUSL)
@@ -728,6 +745,12 @@ int main(int argc_, char ** argv_)
     ///  will work only after additional call of this function.
     /// Note: we forbid dlopen in our code, except for librados in builds with USE_RADOS (see `RadosAPI`).
     updatePHDRCache();
+#if USE_RADOS && !defined(USE_MUSL) && !defined(OS_WASM)
+    /// Because `dlclose` is a no-op above, any optional library loaded after the last `updatePHDRCache` call
+    /// stays mapped at exit without running its unload destructor; refresh `phdr_cache` before `atexit`
+    /// LeakSanitizer scans global and `.bss` roots.
+    SCOPE_EXIT({ updatePHDRCache(); });
+#endif
 
 #if !defined(USE_MUSL)
     checkHarmfulEnvironment(argv_);
