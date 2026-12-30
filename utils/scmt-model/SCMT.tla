@@ -48,7 +48,7 @@ EXTENDS KeeperMulti
 
 CONSTANTS
     Tables,         \* part 3: table UUIDs; "t1" is the table of parts 1 and 2
-    Partitions,     \* partition IDs of every table (buckets included)
+    Partitions,     \* partition IDs of every table (buckets are not partitions)
     Clients,        \* one client per logical request
     W,              \* W[c]: the request of client c (see README.md)
     MaxLost,        \* connection losses (unknown outcomes) in one behaviour

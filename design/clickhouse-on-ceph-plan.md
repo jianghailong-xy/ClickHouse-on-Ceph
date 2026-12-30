@@ -201,13 +201,14 @@ Exit:
 
 - [x] Benchmark report: logical key ranges against physical buckets on the target workloads; D3 decided.
       The [report](bucket-benchmark/README.md) is of 2026-12-29. The owner decided the same day: ranges of the hash, the data is not split (§7.1).
-- [ ] Reads divided by ranges of the hash return every row exactly once, with the hash in the sorting key and without it. A statement
-      after which that would not hold is refused (§7.2).
+- [x] Reads divided by ranges of the hash return every row exactly once, with the hash in the sorting key and without it. A statement
+      after which that would not hold is refused (§7.2). (`P4.2`: stateless tests `06516`–`06521` with 1 to 4 shards; the queries that the
+      initiator divides itself come with `P4.4`.)
 - [ ] Rebalance 2 → 4 → 3 shards under continuous insert and select load: every result exact.
 - [ ] Each bucket is read exactly once when the map changes during a query.
 - [ ] Shard removal waits until the minimum bucket-map epoch over `readers/*` reaches the new epoch.
-- [ ] An insert writes one part per user partition, and partition commands (`DROP PARTITION`, `system.parts.partition`) work on user
-      partition values.
+- [x] An insert writes one part per user partition, and partition commands (`DROP PARTITION`, `system.parts.partition`) work on user
+      partition values (`P4.2`: `06516_scmt_read_buckets`).
 
 ### P5 — Remaining features (16 ew)
 

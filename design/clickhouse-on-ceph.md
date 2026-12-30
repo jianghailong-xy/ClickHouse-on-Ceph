@@ -1684,7 +1684,8 @@ SETTINGS sharding_key = 'UserID'
   is refused because the hash of `NULL` is `NULL`, which is in no range; floating-point types because `0.0` and `-0.0` are equal and have different
   hashes; `SimpleAggregateFunction` because merges change its values.
 - **Stored** like every setting, in the definition of the table in `T/metadata` (section 5.12), so there is no new Keeper record. It cannot be
-  changed. A node whose own statement has another key than the catalog does not use the table (`METADATA_MISMATCH`).
+  changed. A node whose own statement has another key than the catalog does not use the table (`METADATA_MISMATCH`). It is read from the statement of
+  the table only: a default for it in the configuration of a server has no effect, because the nodes could have different ones.
 - **Without a sharding key the table is not divided.** This is the default. The table has a map, which nothing uses, and the node that gets a query
   reads the whole table.
 
@@ -1714,9 +1715,9 @@ column of its expression changes, in a mutation, a lightweight update, or a merg
 | `MATERIALIZE COLUMN`, `CLEAR COLUMN`, `DROP COLUMN`, `RENAME COLUMN` | refused |
 | `TTL` of a column, also at `CREATE` | refused: a merge resets the values |
 | `MODIFY COLUMN` with another type, for a column of the sharding key | refused, unless the stored values and their hash stay: new values of an `Enum` |
-| `MODIFY COLUMN` with a `MATERIALIZED` or `ALIAS` expression that adds columns to `D` | refused: an update of such a column can be pending |
-| `MODIFY COLUMN` of anything else (default, codec, comment) | allowed |
-| `MODIFY SETTING sharding_key`, `RESET SETTING sharding_key` | refused for every table |
+| Any `ALTER` that adds a column to `D` or takes one out of it: another `MATERIALIZED` or `ALIAS` expression, another kind of default | refused: an update of this column can be pending, or can be read with the older metadata |
+| `MODIFY COLUMN` of anything else (another expression of the same columns, a `DEFAULT`, codec, comment) | allowed |
+| `MODIFY SETTING sharding_key`, `RESET SETTING sharding_key` | refused for every table, unless the key stays as it is |
 
 A part that comes from elsewhere (`ATTACH PARTITION`, `ATTACH PART`, `ATTACH PARTITION FROM`, `REPLACE PARTITION FROM`, `MOVE PARTITION TO TABLE`,
 `RESTORE`) must store all columns of the sharding key. A column that a part does not store is computed by every read from its default expression,
@@ -1753,8 +1754,9 @@ the first rebalance names the shards. On a node, the tables of one map share one
 on the current snapshot, and the node publishes in `readers/*` the oldest epoch still leased (section 5.9). Formats and
 writes are in the protocol specification (sections 11.4, 11.7, 11.8 and Appendix A).
 
-The map is the authority for `bucket_count`: the definition of a table has only the settings that its statement names. So a node compares the
-setting with the map only if the statement names it; a table that was created with an older default keeps its number of buckets.
+The map is the authority for `bucket_count` and `shared_bucket_map`: the definition of a table has only the settings that its statement names. So a
+node compares a setting with the map only if the statement names it, and a table that was created with an older default keeps its number of buckets.
+`MODIFY SETTING` and `RESET SETTING` of the two are compared with the map as well, and refused if the value is another one.
 
 `system.bucket_map` shows for every bucket its shard, the sharding key of the table, and the first and the last hash of the bucket (`hash_min`,
 `hash_max`).
@@ -1762,15 +1764,22 @@ setting with the map only if the statement names it; a table that was created wi
 ### 7.4 Reading a set of buckets, and distributed queries
 
 **On one node** (`P4.2`). The query setting `scmt_read_buckets = {'<table>': '<buckets>'}`, for example `{'db.hits': '0-63,200'}`, restricts the reads of a
-table to a set of its buckets. The table is named as in `additional_table_filters`. A table without a sharding key refuses it.
+table to a set of its buckets. A table without a sharding key refuses it.
 
 - The table adds the condition itself, as a filter step of the plan directly above the read of its parts. So no read of the table in the query
   goes around it: it is below joins, `WHERE` and aggregation with both analyzers, and also if the table is read through a view or a `Merge` table.
 - The condition is `sipHash64(<sharding key>) >= lower AND ... < upper` for each run of neighbouring buckets, joined by `OR`. The primary key prunes by it
   if the hash is in the sorting key, and it moves to `PREWHERE` like any other filter. The plan optimizer sees it, so whatever ignores filters is not used; the
   trivial `count`, `min` and `max`, which are answered before there is a plan, are switched off for such a query.
+- **A set that has no effect would be a wrong result**, because the query would read all buckets. So the name in the setting must be that of a
+  table of the family, `table` of the current database or `database.table`, that the user can see. An alias, a view, a `Distributed` or `Merge` table and a
+  misspelt name are refused (`UNKNOWN_TABLE`), and so are two entries for one table. The setting is marked `IMPORTANT`: an older server refuses a query with it.
+- For the same reason **no mutation of any engine is accepted with the setting**: mutations are executed in the background without the settings of the
+  query, so a subquery would read all buckets, and the mutation would change other rows than the query asked for. An `UPDATE` of the named table itself is
+  refused, because the setting is for reads. `INSERT ... SELECT` and statements that are executed at once apply it to the tables that they read.
 - The setting tells in which bucket a row is, so the user needs `SELECT` on the columns of the key, as for a condition in `WHERE`. In a view with
   `SQL SECURITY DEFINER` or `NONE` the table refuses the setting: its user could otherwise get the results of the view for parts of the data.
+- Table functions that show the internals of a table, such as `mergeTreeProjection`, do not read rows of the table and ignore the setting.
 - `getCustomKeyFilterForParallelReplica`, which `P4.1` used, does not fit: it makes one of `n > 1` equal parts of the range, and the buckets of a
   shard can be several intervals of different length. The form of the condition is the same.
 
@@ -2221,7 +2230,16 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
   unchanged. The default of `bucket_count` is 256 instead of 16.
 - **New table setting `sharding_key`** (section 7.1), and the statements that it rules out (section 7.2).
 - **New query setting `scmt_read_buckets`** (section 7.4): the filter of a set of buckets on one node. Sending it to the shards is `P4.4`.
-- **The lazy state of `P4.5` is removed** (section 7.6): every node has all parts, as a part can have rows of every bucket.
+- **`bucket_count` and `shared_bucket_map` are checked against the bucket map** and only if the statement of a table names them (section 7.3). Before, a
+  server with another default refused a table whose statement did not name them.
+- **The lazy state of `P4.5` is removed** (section 7.6): every node has all parts, as a part can have rows of every bucket. With it go the column `bucket` of
+  `system.parts` and `system.merge_assignments`, the setting `scmt_system_parts_all_buckets`, and the tests `05995` and `06336`; `06515` has the case of `06336`
+  that is left, a drop of a part that the node has not loaded. The field `bucket` of the part record and of the merge assignment is reserved now: it is always 0.
+- **Limits.** The metadata of all parts is in the memory of every node (section 7.6). The key is chosen at `CREATE` and cannot be added or changed
+  later. Until `P4.4` nothing divides a query between the nodes: each of them has to get its own `scmt_read_buckets`.
+- **Tests:** `06516` (every row once for 1 to 4 shards, pruning, one part per partition, `DROP PARTITION`), `06517` (the key and the refused statements),
+  `06518` (30 forms of queries), `06519` (names, privileges, mutations), `06520` (two nodes that each read half of the buckets), `06521` (parts from
+  elsewhere), and `BucketMap.HashRanges`.
 - **`P4.4`, `P4.6` and `P4.7` are redefined in the plan**, and nothing is left of `P4.8`. A rebalance needs no phase of preparation (section 7.5).
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
