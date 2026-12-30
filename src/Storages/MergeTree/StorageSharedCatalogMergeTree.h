@@ -172,7 +172,6 @@ public:
     /// The query setting `scmt_read_buckets` (work item `P4.2`), in `StorageSharedCatalogMergeTreeBuckets.cpp`. `read` applies it, or refuses
     /// it, so a query with the setting is never answered from the totals or the statistics of the table.
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
-    std::optional<ColumnDefaultnessStats> getColumnDefaultnessStats(const String & column_name, ContextPtr query_context) const override;
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
     void checkInsertIsAllowed(ContextPtr context) const override;

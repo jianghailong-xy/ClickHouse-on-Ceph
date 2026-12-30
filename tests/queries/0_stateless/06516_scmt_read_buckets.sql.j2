@@ -29,7 +29,7 @@ INSERT INTO scmt_no_hash SELECT * FROM scmt_hash_first ORDER BY id;
 INSERT INTO scmt_two_columns SELECT * FROM scmt_hash_first ORDER BY id;
 
 SELECT '-- one part for each user partition';
-SELECT table, partition_id, count(), sum(rows) FROM system.parts
+SELECT table, partition, count(), sum(rows) FROM system.parts
 WHERE database = currentDatabase() AND active GROUP BY ALL ORDER BY ALL;
 
 SELECT '-- the buckets are neighbouring ranges of the whole hash';
@@ -94,7 +94,7 @@ FROM
 SELECT '-- merges join the parts of a user partition, whatever the buckets are';
 INSERT INTO scmt_hash_first SELECT user, city, d, id + 30000 FROM scmt_hash_first;
 OPTIMIZE TABLE scmt_hash_first FINAL;
-SELECT partition_id, count(), sum(rows) FROM system.parts
+SELECT partition, count(), sum(rows) FROM system.parts
 WHERE database = currentDatabase() AND table = 'scmt_hash_first' AND active GROUP BY ALL ORDER BY ALL;
 SELECT count(), uniqExact(id) FROM
 (
@@ -104,7 +104,7 @@ SELECT count(), uniqExact(id) FROM
 
 SELECT '-- `DROP PARTITION` removes the rows of all buckets of one user partition';
 ALTER TABLE scmt_hash_first DROP PARTITION 202611;
-SELECT partition_id, count(), sum(rows) FROM system.parts
+SELECT partition, count(), sum(rows) FROM system.parts
 WHERE database = currentDatabase() AND table = 'scmt_hash_first' AND active GROUP BY ALL ORDER BY ALL;
 SELECT toYYYYMM(d) AS month, count(), uniqExact(id), sumMap(map(shard, 1)) FROM
 (

@@ -208,12 +208,4 @@ bool StorageSharedCatalogMergeTree::supportsTrivialCountOptimization(const Stora
         && MergeTreeData::supportsTrivialCountOptimization(storage_snapshot, query_context);
 }
 
-std::optional<IStorage::ColumnDefaultnessStats> StorageSharedCatalogMergeTree::getColumnDefaultnessStats(
-    const String & column_name, ContextPtr query_context) const
-{
-    if (!query_context->getSettingsRef()[Setting::scmt_read_buckets].value.empty())
-        return std::nullopt;
-    return MergeTreeData::getColumnDefaultnessStats(column_name, query_context);
-}
-
 }

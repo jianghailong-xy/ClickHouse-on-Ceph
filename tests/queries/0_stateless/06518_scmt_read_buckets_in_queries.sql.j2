@@ -15,7 +15,7 @@ DROP TABLE IF EXISTS scmt_by_id SYNC;
 DROP TABLE IF EXISTS scmt_by_hash SYNC;
 DROP TABLE IF EXISTS rows_of_buckets SYNC;
 
-{% for table, order_by, settings in [('scmt_by_id', 'id', "sharding_key = 'user',"), ('scmt_by_hash', '(sipHash64(user), id)', "sharding_key = 'user',"), ('rows_of_buckets', 'id', '')] -%}
+{% for table, order_by, settings in [('scmt_by_id', 'id', "sharding_key = 'user',"), ('scmt_by_hash', '(sipHash64(user), id) SAMPLE BY sipHash64(user)', "sharding_key = 'user',"), ('rows_of_buckets', 'id', '')] -%}
 CREATE TABLE {{ table }}
 (
     id UInt64, d Date, user UInt32, city LowCardinality(String), v UInt64, z UInt64,
@@ -60,6 +60,7 @@ ORDER BY id;
     ('the sharding key as prewhere', 'SELECT id, city FROM T PREWHERE user WHERE v % 2 = 0 ORDER BY id'),
     ('the sharding key as prewhere and result', 'SELECT id, user, user + 1 FROM T PREWHERE user ORDER BY id'),
     ('the sharding key as where', 'SELECT count(), sum(user) FROM T WHERE user'),
+    ('another column with the name of the sharding key', 'SELECT id, v AS user FROM T PREWHERE user < 700 ORDER BY id, user'),
     ('all columns', 'SELECT * FROM T ORDER BY id'),
     ('virtual columns', 'SELECT _partition_id, count() FROM T GROUP BY _partition_id ORDER BY _partition_id'),
     ('join', 'SELECT count(), sum(a.v + b.v) FROM T AS a INNER JOIN T AS b ON a.id = b.id'),
@@ -84,6 +85,19 @@ SELECT '-- table, analyzer, query, rows of the result, the result is right';
 {{ compare('scmt_by_id', 0) }}
 {{ compare('scmt_by_id', 1) }}
 {{ compare('scmt_by_hash', 1) }}
+
+SELECT '-- the same query with other buckets: neither a cached condition nor a cached result of the first one is used';
+{% for table in ['scmt_by_id', 'scmt_by_hash'] -%}
+{% for buckets in ['0-99', '100-255', '0-99', '100-255', '0-255'] -%}
+SELECT '{{ table }}', '{{ buckets }}', count(), sum(id) FROM {{ table }} WHERE v < 1000
+    SETTINGS scmt_read_buckets = {'{{ table }}': '{{ buckets }}'}, use_query_cache = 1;
+{% endfor -%}
+{% endfor -%}
+
+SELECT '-- a sample of some of the buckets has the rows of the sample that are in them';
+{% for buckets in ['0-31', '32-255', '0-255'] -%}
+SELECT '{{ buckets }}', count(), sum(id) FROM scmt_by_hash SAMPLE 1/4 WHERE id < 6000 SETTINGS scmt_read_buckets = {'scmt_by_hash': '{{ buckets }}'};
+{% endfor -%}
 
 SELECT '-- with deleted rows, a patch part and a pending mutation';
 {% for table in ['scmt_by_id', 'scmt_by_hash', 'rows_of_buckets'] -%}

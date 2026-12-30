@@ -1,8 +1,8 @@
 -- the server has buckets 0 and 2
-2	0	server_	[\'server\']
-2	1	local	[\'-node2\']
-2	2	server_	[\'server\']
-2	3	local	[\'-node2\']
+2	0	shard1	1	0
+2	1	shard2	0	1
+2	2	shard1	1	0
+2	3	shard2	0	1
 4	20000	2
 20000
 20000

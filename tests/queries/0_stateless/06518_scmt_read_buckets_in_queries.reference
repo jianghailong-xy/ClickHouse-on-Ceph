@@ -22,6 +22,7 @@ scmt_by_id	0	prewhere on the sharding key	2664	1
 scmt_by_id	0	the sharding key as prewhere	2687	1
 scmt_by_id	0	the sharding key as prewhere and result	5336	1
 scmt_by_id	0	the sharding key as where	1	1
+scmt_by_id	0	another column with the name of the sharding key	40	1
 scmt_by_id	0	all columns	5336	1
 scmt_by_id	0	virtual columns	2	1
 scmt_by_id	0	join	1	1
@@ -52,6 +53,7 @@ scmt_by_id	1	prewhere on the sharding key	2664	1
 scmt_by_id	1	the sharding key as prewhere	2687	1
 scmt_by_id	1	the sharding key as prewhere and result	5336	1
 scmt_by_id	1	the sharding key as where	1	1
+scmt_by_id	1	another column with the name of the sharding key	40	1
 scmt_by_id	1	all columns	5336	1
 scmt_by_id	1	virtual columns	2	1
 scmt_by_id	1	join	1	1
@@ -82,6 +84,7 @@ scmt_by_hash	1	prewhere on the sharding key	2664	1
 scmt_by_hash	1	the sharding key as prewhere	2687	1
 scmt_by_hash	1	the sharding key as prewhere and result	5336	1
 scmt_by_hash	1	the sharding key as where	1	1
+scmt_by_hash	1	another column with the name of the sharding key	40	1
 scmt_by_hash	1	all columns	5336	1
 scmt_by_hash	1	virtual columns	2	1
 scmt_by_hash	1	join	1	1
@@ -89,6 +92,21 @@ scmt_by_hash	1	join on the sharding key	1	1
 scmt_by_hash	1	subquery	1160	1
 scmt_by_hash	1	union	1	1
 scmt_by_hash	1	window	100	1
+-- the same query with other buckets: neither a cached condition nor a cached result of the first one is used
+scmt_by_id	0-99	45	259241
+scmt_by_id	100-255	60	379845
+scmt_by_id	0-99	45	259241
+scmt_by_id	100-255	60	379845
+scmt_by_id	0-255	105	639086
+scmt_by_hash	0-99	45	259241
+scmt_by_hash	100-255	60	379845
+scmt_by_hash	0-99	45	259241
+scmt_by_hash	100-255	60	379845
+scmt_by_hash	0-255	105	639086
+-- a sample of some of the buckets has the rows of the sample that are in them
+0-31	776	2281988
+32-255	716	2155920
+0-255	1492	4437908
 -- with deleted rows, a patch part and a pending mutation
 scmt_by_hash	1	count	1	1
 scmt_by_hash	1	count of a column	1	1
@@ -113,6 +131,7 @@ scmt_by_hash	1	prewhere on the sharding key	2288	1
 scmt_by_hash	1	the sharding key as prewhere	2316	1
 scmt_by_hash	1	the sharding key as prewhere and result	4584	1
 scmt_by_hash	1	the sharding key as where	1	1
+scmt_by_hash	1	another column with the name of the sharding key	38	1
 scmt_by_hash	1	all columns	4584	1
 scmt_by_hash	1	virtual columns	2	1
 scmt_by_hash	1	join	1	1

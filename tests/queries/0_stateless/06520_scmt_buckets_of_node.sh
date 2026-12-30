@@ -81,8 +81,10 @@ q "
     INSERT INTO scmt_nodes SELECT number % 700, number, toDate('2026-11-15') + INTERVAL number % 2 MONTH FROM numbers(10000);
     INSERT INTO scmt_nodes SELECT number % 700, number, toDate('2026-11-15') + INTERVAL number % 2 MONTH FROM numbers(10000, 10000);
 "
+# The name of the reader node of a server is its node ID, `-` and 16 digits.
+name1=$(q "SELECT substring(name, 1, length(name) - 17) FROM system.zookeeper WHERE path = '/clickhouse/scmt/tables/$(uuid_of scmt_nodes)/readers'")
 name2="${CLICKHOUSE_TEST_UNIQUE_NAME}-node2"
-set_map scmt_nodes 2 "concat(char(2), char(7), 'server_', char(1), char(6), 'server', char(5), 'local', char(1), char(${#name2}), '$name2')" "concat(char(4), char(0), char(1), char(0), char(1))"
+set_map scmt_nodes 2 "concat(char(2), char(6), 'shard1', char(1), char(${#name1}), '$name1', char(6), 'shard2', char(1), char(${#name2}), '$name2')" "concat(char(4), char(0), char(1), char(0), char(1))"
 definition=$(definition_of scmt_nodes)
 
 queries="
@@ -94,7 +96,7 @@ queries="
     SELECT 'buckets of the second node', count(), sum(id) FROM scmt_nodes SETTINGS scmt_read_buckets = {'scmt_nodes': '1,3'};
 "
 echo "-- the server has buckets 0 and 2"
-q "SELECT epoch, bucket, shard, replaceAll(toString(shard_replicas), '${CLICKHOUSE_TEST_UNIQUE_NAME}', '') FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_nodes' ORDER BY bucket"
+q "SELECT epoch, bucket, shard, shard_replicas = ['$name1'], shard_replicas = ['$name2'] FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_nodes' ORDER BY bucket"
 q "$queries"
 echo "-- the second node has buckets 1 and 3"
 node2 scmt_nodes "$definition" "$queries"
