@@ -185,8 +185,9 @@ Exit:
 
 - [ ] P1 exit criteria hold on `rados` (stateless suite, 3-node test, GC tests).
 - [ ] P2 exit criteria hold on `rados`.
-- [ ] GC runs with its own cephx user. Read-only query credentials cannot delete; tenant writer credentials
+- [x] GC runs with its own cephx user. Read-only query credentials cannot delete; tenant writer credentials
       cannot delete across tenant namespaces. The catalog engine routes physical deletion only through GC (§4.10).
+      (`P3.2`, 2026-12-31: `test_shared_catalog_rados`, `06527_scmt_rados_gc_credential`, `test_rados_disk`.)
 - [ ] Pool-wide orphan scan with PG slices completes on a pool with at least 10 million objects within a recorded
       time.
 - [ ] Meta pool omap usage per part measured.
@@ -337,7 +338,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
 | P3.1 | Catalog on a `rados` disk: meta pool and data pool wiring, tenant namespace in every manifest blob reference. As done: also the setting `manifest_inline_value_max_bytes`, the classification of RADOS errors for `CHECK TABLE`, and the default storage policy of `install.sh --scmt --rados`; the orphan scan skips the data pool until `P3.2` | `SharedCatalog/`, `ObjectStorages/Rados/`, `StorageSharedCatalogMergeTree*.cpp`, `checkDataPart.cpp`, `tests/config/` | P1 exit, P1R.13, P1R.14 | M, 2 | `sql` on `rados` |
-| P3.2 | GC on RADOS: separate cephx user and keyring, pool-wide sliced orphan scan for all tables | `GarbageCollector.*`, `OrphanScanner.*` | P3.1, P1R.11 | M, 2 | `integration` |
+| P3.2 | GC on RADOS: separate cephx user and keyring, pool-wide sliced orphan scan for all tables. As done: also that only a server with the keyring can lead GC | `GarbageCollector.*`, `OrphanScanner.*` | P3.1, P1R.11 | M, 2 | `integration` |
 | P3.3 | Stateless suite on `rados` as a CI job, with glibc release and ASan build types (`-DUSE_MUSL=OFF -DENABLE_RADOS=1`), a stateless-test image that can run the Ceph cluster of `setup_ceph.sh` (Ceph daemons or Docker), and `test_rados_disk` in the integration jobs of those builds | `ci/jobs/functional_tests.py`, `ci/defs/`, `ci/docker/stateless-test/`, `tests/config/` | P3.1, P1R.2 | M, 2 | suite run |
 | P3.4 | P1 and P2 integration tests parameterized by object storage; fixes | `tests/integration/test_shared_catalog/` | P3.2, P2.10 | L, 3 | `integration` |
 | P3.5 | Small-file and cache tuning on Ceph: packed parts, `min_bytes_for_wide_part`, omap bytes per part, scan time on 10 million objects | settings defaults, report | P3.3 | M, 2 | bench |
