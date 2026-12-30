@@ -60,7 +60,7 @@ function optimize_meets()
     for statement in "$@"; do q "$statement"; done
     q "SYSTEM DISABLE FAILPOINT ${failpoint}"
     wait $optimize && echo "OPTIMIZE merged"
-    grep -o -m1 'The table columns or projections changed.*(CANNOT_ASSIGN_OPTIMIZE)' "$out" || cat "$out"
+    grep -o -m1 'The table columns or projections changed.*(CANNOT_ASSIGN_OPTIMIZE)\|SUPPORT_IS_DISABLED' "$out" || cat "$out"
 }
 
 for snapshot in 0 1; do
@@ -115,6 +115,16 @@ optimize_meets $before_table dedup_projection "DEDUPLICATE" "enable_shared_stora
 q "SELECT id, count() FROM dedup_projection GROUP BY id SETTINGS optimize_use_projections = 0"
 q "SELECT id, count() FROM dedup_projection GROUP BY id SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
 
+echo "-- the mode of the projections becomes one that does not allow it"
+create_table dedup_mode ", deduplicate_merge_projection_mode = 'rebuild'"
+q "ALTER TABLE dedup_mode ADD PROJECTION agg (SELECT id, count() GROUP BY id)"
+q "INSERT INTO dedup_mode VALUES (1, 'a')"
+q "INSERT INTO dedup_mode VALUES (1, 'a')"
+optimize_meets $before_state dedup_mode "DEDUPLICATE" "enable_shared_storage_snapshot_in_query = 1" \
+    "ALTER TABLE dedup_mode MODIFY SETTING deduplicate_merge_projection_mode = 'ignore'"
+q "SELECT id, count() FROM dedup_mode GROUP BY id SETTINGS optimize_use_projections = 0"
+q "SELECT id, count() FROM dedup_mode GROUP BY id SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
+
 echo "-- nothing changes, or only a comment"
 create_table dedup_same
 q "INSERT INTO dedup_same VALUES (1, 'a')"
@@ -122,4 +132,4 @@ optimize_meets $before_table dedup_same "DEDUPLICATE BY *" "enable_shared_storag
     "INSERT INTO dedup_same VALUES (1, 'a')" "ALTER TABLE dedup_same MODIFY COMMENT 'c'"
 q "SELECT * FROM dedup_same ORDER BY ALL"
 
-q "DROP TABLE dedup_column SYNC; DROP TABLE dedup_state SYNC; DROP TABLE dedup_wait SYNC; DROP TABLE dedup_projection SYNC; DROP TABLE dedup_same SYNC"
+q "DROP TABLE dedup_column SYNC; DROP TABLE dedup_state SYNC; DROP TABLE dedup_wait SYNC; DROP TABLE dedup_projection SYNC; DROP TABLE dedup_mode SYNC; DROP TABLE dedup_same SYNC"

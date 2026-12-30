@@ -20,6 +20,10 @@ The table columns or projections changed while OPTIMIZE with DEDUPLICATE was run
 The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
 1	2
 1	2
+-- the mode of the projections becomes one that does not allow it
+SUPPORT_IS_DISABLED
+1	2
+1	2
 -- nothing changes, or only a comment
 OPTIMIZE merged
 1	a
