@@ -5,8 +5,7 @@
 # its reason was compared with the failure. Count and phase/feature breakdown are printed at startup by
 # `tests/clickhouse-test`. The owner accepted the groups of the `non-goal` entries as limits (2026-12-27): design section 1
 # names them; section 13, entry of `P5.7`, has the counts. An entry whose reason says NOT an accepted limit is a defect.
-# The merge of upstream 5c034c374b94 (2026-12-29) added three groups that the owner has not accepted yet:
-# `serialization-spill-part-disk`, `cancelled-assignment-between-steps` and `optimize-cancel-between-partitions`.
+# The owner accepted the group `serialization-spill-part-disk`, which came with the merge of upstream 5c034c374b94, on 2026-12-29.
 #
 # Every entry MUST follow the strict format (enforced fail-closed by `load_scmt_allowlist`):
 #   <test_name>  # [<phase> | <feature>] <reason>
@@ -1161,7 +1160,6 @@
 05345_kill_mutation_before_its_task_starts  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05346_hypothetical_projection_with_where  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05353_table_readonly_attach_partition_source  # [non-goal | outdated-parts-not-loaded-on-attach] a table loads the active parts of the catalog state: there are no outdated parts to load at startup, ATTACH TABLE or the end of table_readonly
-05355_mutation_in_set_build_and_wait_observe_cancellation  # [non-goal | cancelled-assignment-between-steps] a merge task whose assignment REPLACE PARTITION cancelled stops at its next step, not inside the step that builds the set; its commit is refused in any case
 05355_replicated_pending_mixed_partition_scopes  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05361_force_primary_key_reverse_order_time_series_view  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 05361_streaming_queries_spilled_round_teardown  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
@@ -1218,15 +1216,15 @@
 05452_refreshable_mv_subcolumn_codecs  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 05454_statistics_min_max_stale_part_type  # [non-goal | kill-alter-conversion] KILL MUTATION of the conversion of an ALTER is refused (design section 9.1): the metadata is already changed
 05455_json_shared_typed_paths_regions_cache_bounds  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Full or Packed parts
-05456_json_shared_typed_paths_regions_spill  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
-05457_json_shared_typed_paths_regions_spill_lost_data  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05456_json_shared_typed_paths_regions_spill  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
+05457_json_shared_typed_paths_regions_spill_lost_data  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
 05457_merge_tree_small_read_streams  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05459_leader_election_attach_as_replicated_rejected  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
 05459_text_index_merge_delete_only_pending_rename  # [non-goal | mergetree-failpoint] test holds or breaks a code path of MergeTree or ReplicatedMergeTree with a failpoint that this engine does not have
 05460_fsync_error_dedup_log_sync_error  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
-05460_json_shared_typed_paths_regions_spill_s3  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05460_json_shared_typed_paths_regions_spill_s3  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
 05460_text_index_merge_delete_only_positionless_source  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
-05476_json_shared_typed_paths_regions_spill_bytes  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05476_json_shared_typed_paths_regions_spill_bytes  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
 05480_autopr_plan_based_group_by_order_by_top_k  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05480_fsync_error_evicted_dedup_record  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 05480_query_condition_cache_table_created_again_with_same_uuid  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
@@ -1236,7 +1234,7 @@
 05483_check_all_tables_alias_access  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05484_hypothetical_aggregate_projection_group_limit  # [non-goal | part-naming] hardcoded MergeTree block numbers / part names (catalog uses sequence-based block numbers)
 05487_shuffle_injection_parallel_replicas  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
-05492_json_shared_typed_paths_regions_spill_reserve_steps  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05492_json_shared_typed_paths_regions_spill_reserve_steps  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
 05493_join_runtime_filters_index_analysis_global_row_index  # [non-goal | part-naming] hardcoded MergeTree block numbers/part names (all_1_1_0 vs catalog sequence numbers) or sparse/part layout assumptions
 05493_merge_prefetch_limits  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 05493_time_series_samples_downsampling_periods  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
@@ -1245,7 +1243,7 @@
 05493_unique_key_disk_without_append  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 05494_attach_as_replicated_requires_table_engine_grant  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
 05494_transaction_succeeded_jobs_removed_after_log_trim  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
-05495_json_shared_typed_paths_regions_spill_part_disk_leftovers  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server (design section 5.3)
+05495_json_shared_typed_paths_regions_spill_part_disk_leftovers  # [non-goal | serialization-spill-part-disk] the serialized data of a merge is not spilled next to the part, which is in object storage, but to the temporary storage of the server: accepted permanent limit, owner's decision of 2026-12-29 (design sections 1 and 5.3)
 05495_part_moves_between_shards_step_retry  # [non-goal | replicated-mergetree-internals] MOVE PART TO SHARD moves parts between the replicas of ReplicatedMergeTree
 05496_dynamic_disk_wrapper_of_server_credentials_disk  # [non-goal | local-disk-storage-policy] SharedCatalogMergeTree rejects dynamically attached/unconfigured disk storage policies in favor of configured shared disks
 05496_mutation_recalculate_ttl_reads_all_ttl_inputs  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
@@ -1317,7 +1315,6 @@
 05814_parallel_replicas_insert_select_grouping  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 05814_single_replica_auto_quorum_finalize  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 05814_ttl_merge_timeout_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
-05816_optimize_final_cancelled_stops_partition_merges  # [non-goal | optimize-cancel-between-partitions] OPTIMIZE TABLE ... FINAL does not look at the cancellation of the query between two partitions; MergeTree does so since https://github.com/ClickHouse/ClickHouse/commit/13db2bc14fb7
 05816_query_condition_cache_part_name_reused_after_attach  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 05816_streaming_queries_lazy_load_source  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 05828_merge_tree_read_end_tasks_per_stream  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
