@@ -1773,7 +1773,8 @@ table to a set of its buckets. A table without a sharding key refuses it.
   trivial `count`, `min` and `max`, which are answered before there is a plan, are switched off for such a query.
 - **A set that has no effect would be a wrong result**, because the query would read all buckets. So the name in the setting must be that of a
   table of the family, `table` of the current database or `database.table`, that the user can see. An alias, a view, a `Distributed` or `Merge` table and a
-  misspelt name are refused (`UNKNOWN_TABLE`), and so are two entries for one table. The setting is marked `IMPORTANT`: an older server refuses a query with it.
+  misspelt name are refused (`UNKNOWN_TABLE`), and so are two entries for one table. The tables of the family check this when they are read, so a query
+  that reads none of them ignores the setting. It is marked `IMPORTANT`: an older server refuses a query with it.
 - For the same reason **no mutation of any engine is accepted with the setting**: mutations are executed in the background without the settings of the
   query, so a subquery would read all buckets, and the mutation would change other rows than the query asked for. An `UPDATE` of the named table itself is
   refused, because the setting is for reads. `INSERT ... SELECT` and statements that are executed at once apply it to the tables that they read.
