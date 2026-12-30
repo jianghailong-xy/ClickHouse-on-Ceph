@@ -69,3 +69,27 @@ $CLICKHOUSE_CLIENT -q "
 $CLICKHOUSE_CLIENT -q "$CREATE"
 overlap "1\t10\t0" "ALTER TABLE t RENAME COLUMN a TO b" "2\t12\t0" "nothing" 2>&1 | grep -o -m1 "ABORTED"
 $CLICKHOUSE_CLIENT -q "SELECT * FROM t ORDER BY ALL; DROP TABLE t SYNC"
+
+# A replica that does not know the late part yet does not remove the entry either.
+$CLICKHOUSE_CLIENT -q "
+    ${CREATE/_to_keep = 0/_to_keep = 100};
+    CREATE TABLE lagging (p UInt8, a UInt64, v UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t', '2') PARTITION BY p ORDER BY tuple()
+    SETTINGS finished_mutations_to_keep = 100, cleanup_delay_period = 1, max_cleanup_delay_period = 1,
+        cleanup_delay_period_random_add = 0, cleanup_thread_preferred_points_per_iteration = 0;
+"
+overlap "1\t10\t0" "
+    ALTER TABLE t RENAME COLUMN a TO b;
+    SYSTEM SYNC REPLICA lagging;
+    SYSTEM STOP PULLING REPLICATION LOG lagging;
+" "2\t12\t0"
+$CLICKHOUSE_CLIENT -q "ALTER TABLE lagging MODIFY SETTING finished_mutations_to_keep = 0"
+# Several rounds of the cleanup. Nothing shows that it has run, because it must not remove anything.
+sleep 3
+$CLICKHOUSE_CLIENT -q "
+    SYSTEM START PULLING REPLICATION LOG lagging;
+    SYSTEM SYNC REPLICA lagging;
+    SELECT * FROM t ORDER BY ALL;
+    SELECT * FROM lagging ORDER BY ALL;
+    DROP TABLE t SYNC;
+    DROP TABLE lagging SYNC;
+"

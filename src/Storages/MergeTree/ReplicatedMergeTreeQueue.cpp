@@ -2442,26 +2442,32 @@ size_t ReplicatedMergeTreeQueue::countFinishedMutations() const
     return count;
 }
 
-ReplicatedMergeTreeQueue::StringSet ReplicatedMergeTreeQueue::getMetadataMutationsRequiredByParts() const
+ReplicatedMergeTreeQueue::StringSet ReplicatedMergeTreeQueue::getMetadataMutationsRequiredByParts(zkutil::ZooKeeperPtr zookeeper)
 {
     std::vector<ReplicatedMergeTreeMutationEntryPtr> metadata_mutations;
-    bool has_parts_to_fetch = false;
     {
         std::shared_lock lock(state_mutex);
 
         for (const auto & [_, status] : mutations_by_znode)
             if (status.entry->isAlterMutation() && !getMetadataMutationCommands(status.entry->commands).empty())
                 metadata_mutations.push_back(status.entry);
-
-        has_parts_to_fetch = std::ranges::any_of(queue, [](const auto & entry)
-        {
-            return entry->type == LogEntry::GET_PART || entry->type == LogEntry::ATTACH_PART;
-        });
     }
 
     StringSet result;
     if (metadata_mutations.empty())
         return result;
+
+    /// This replica may lag behind and not know the parts that other replicas have committed.
+    pullLogsToQueue(std::move(zookeeper), {}, OTHER);
+
+    bool has_parts_to_fetch = false;
+    {
+        std::shared_lock lock(state_mutex);
+        has_parts_to_fetch = std::ranges::any_of(queue, [](const auto & entry)
+        {
+            return entry->type == LogEntry::GET_PART || entry->type == LogEntry::ATTACH_PART;
+        });
+    }
 
     /// Nothing is known about the columns of a part that is not fetched yet.
     if (has_parts_to_fetch)

@@ -588,7 +588,7 @@ size_t ReplicatedMergeTreeCleanupThread::clearOldMutations()
     entries.erase(entries.end() - (*storage_settings)[MergeTreeSetting::finished_mutations_to_keep], entries.end());
 
     /// Do not remove entries that have to be applied on the fly to parts committed after them.
-    auto required_entries = storage.queue.getMetadataMutationsRequiredByParts();
+    auto required_entries = storage.queue.getMetadataMutationsRequiredByParts(storage.getZooKeeperAndAssertNotReadonly());
     std::erase_if(entries, [&](const String & entry) { return required_entries.contains(entry); });
 
     if (entries.empty())

@@ -499,7 +499,8 @@ public:
 
     /// Returns the mutations that rename or drop columns that the parts of this replica, or the parts it has yet to fetch, may
     /// still store under the old names. Such a part was committed after the mutation, which therefore has not rewritten it.
-    StringSet getMetadataMutationsRequiredByParts() const;
+    /// Pulls the log if there are such mutations at all.
+    StringSet getMetadataMutationsRequiredByParts(zkutil::ZooKeeperPtr zookeeper);
 
     /// Throws if a mutation that renamed or dropped columns after `metadata_version` is already removed: it could not be applied
     /// on the fly to a new part written with this version.
