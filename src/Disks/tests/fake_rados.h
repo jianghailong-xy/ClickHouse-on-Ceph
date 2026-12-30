@@ -42,6 +42,10 @@ public:
     size_t write_requests = 0;
     size_t read_requests = 0;
     size_t list_requests = 0;
+    /// The error of a read of the object with this name, or 0.
+    std::function<int(const std::string &)> read_error;
+    /// The error of every request of a listing, or 0.
+    int list_error = 0;
 
     /// The functions. Every `create2` makes a cluster of its own, with any pool that is asked for.
     static const RadosAPI & api()
@@ -170,6 +174,8 @@ private:
         auto & cluster = of(io);
         std::lock_guard lock(cluster.mutex);
         ++cluster.read_requests;
+        if (const int error = cluster.read_error ? cluster.read_error(oid) : 0)
+            return error;
         const auto & objects = cluster.pools[context(io).pool];
         const auto it = objects.find({context(io).nspace, oid});
         return it == objects.end() ? -ENOENT : read(it->second);
@@ -410,6 +416,8 @@ private:
         {
             std::lock_guard lock(of(io).mutex);
             ++of(io).list_requests;
+            if (of(io).list_error)
+                return of(io).list_error;
             std::map<Cursor, std::pair<std::string, std::string>> walked;
             for (const auto & [name, _] : of(io).pools[context(io).pool])
                 if (const Cursor at = position(name); at >= cursor(start) && at < cursor(finish))

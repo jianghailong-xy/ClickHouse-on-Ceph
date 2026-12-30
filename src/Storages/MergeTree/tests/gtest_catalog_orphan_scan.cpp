@@ -786,6 +786,41 @@ TEST(CatalogOrphanScanPools, OrphanFraction)
     EXPECT_EQ(latched(2, {".1", ".2", ".3", ".4", ".5"}), "");
 }
 
+/// An error of Ceph does not say that an object is gone: the scan neither latches nor deletes, and goes on when Ceph answers again.
+TEST(CatalogOrphanScanPools, ErrorsOfCeph)
+{
+    PoolsEnv env;
+    const UUID zombie = env.blobset("alice", false, true);
+    auto scanner = env.scanner(poolSettings());
+    const auto fails = [&]
+    {
+        try
+        {
+            env.run(scanner, 1000, {env.disk("alice")});
+            return false;
+        }
+        catch (const Exception & e)
+        {
+            return e.message().contains("Input/output error");
+        }
+    };
+
+    env.fake.list_error = -EIO;
+    EXPECT_TRUE(fails());
+    env.fake.list_error = 0;
+    /// Taken for absent, the tombstone would be a lost blobset.
+    env.fake.read_error = [](const std::string & name) { return name.contains("tombstones/") ? -EIO : 0; };
+    EXPECT_TRUE(fails());
+    EXPECT_EQ(env.latched, "");
+    EXPECT_TRUE(env.pools->metaStore("alice")->listKeys("orphans").empty());
+
+    env.fake.read_error = nullptr;
+    EXPECT_EQ(env.scanCompletely(scanner, 1000, {env.disk("alice")}).candidates, 2u);
+    EXPECT_TRUE(env.rawExists("alice", zombie));
+    EXPECT_EQ(env.run(scanner, 1000 + HOUR, {env.disk("alice")}).objects_deleted, 2u);
+    EXPECT_FALSE(env.rawExists("alice", zombie));
+}
+
 /// The meta store of the tables on a `rados` disk deletes nothing.
 TEST(CatalogOrphanScanPools, OnlyGcRemoves)
 {
