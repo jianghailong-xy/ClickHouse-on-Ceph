@@ -93,8 +93,9 @@ compute over that catalog**:
   service. The catalog is first built on S3/MinIO and `local_blob_storage`, which stay supported as options.
 - A **shared part catalog** in Keeper is the single source of truth for which parts exist, ordered by a
   **catalog log**. There is no per-replica part set and no zero-copy.
-- Data can be split into **buckets**. A shard is only "the set of nodes that serves a subset of buckets for
-  reads". Changing the number of shards changes a small bucket → shard map; no data moves (G2).
+- A table can be divided between shards by ranges of a hash, called **buckets**; its parts are not divided. A shard is only
+  "the set of nodes that reads a subset of the buckets". Changing the number of shards changes a small bucket → shard map; no
+  data moves (G2).
 - A merge is a catalog commit "replace parts A, B, C by part D". Any node with access to the object storage and
   Keeper can perform it, including dedicated merge nodes (G3).
 
@@ -105,7 +106,7 @@ collection protocols) first, and keeps Ceph off the critical path.
 
 ```
                  ┌──────────── query / insert nodes (stateless) ────────────┐
-   clients ──►   │  node-1 (buckets 0..7)     node-2 (8..15)     node-3 ...  │
+   clients ──►   │  node-1 (buckets 0..85)    node-2 (86..170)   node-3 ...  │
                  └──────┬──────────────────────────┬──────────────────────────┘
                         │ catalog log / commits    │ part data, manifests, journals (librados)
                         ▼                          ▼
@@ -335,7 +336,7 @@ Mitigations, in order of preference:
 3. Large wide parts keep one object per file; those files are large, so striping applies.
 
 Packed parts buffer the whole part in memory; the number of parts written concurrently by one insert is bounded
-by the number of partitions × buckets touched (section 7.1), which is why the default `bucket_count` is low.
+by the number of user partitions that it touches (section 7.1).
 
 ### 4.6 Listing
 
@@ -600,7 +601,7 @@ attribute every manifest to a blobset by its key.
   document with a footer index. This is the layout used in P1, before the RADOS track lands.
 
 The catalog log entry for an added part carries what the merge scheduler and query planning need without reading
-the manifest: part UUID, partition ID, bucket, level, data version, metadata version, rows, bytes, TTL min/max
+the manifest: part UUID, partition ID, level, data version, metadata version, rows, bytes, TTL min/max
 infos, projection names, creation time, manifest key and checksum. This is about 400–500 bytes per part. For tables with
 a TTL it also carries the part's full TTL infos (the text of `ttl.txt`) and, with a `RECOMPRESS` TTL, the part's default
 codec, so that the scheduler runs every TTL selector, recompression included, over the applied state (`P5.2`).
@@ -761,7 +762,7 @@ happened in the partition) or *present with version `v`*. Both are known from th
   avoids a version reset that nodes could not observe in the log.
 
 **Insert.** Each insert **block** is committed atomically, up to `max_parts_per_commit` parts (below): all parts of
-the block (one per partition, where the partition includes the bucket, section 7.1) in one `multi`. (Today
+the block (one per user partition, section 7.1) in one `multi`. (Today
 `ReplicatedMergeTree` commits a block part by part.) A multi-block `INSERT` or `INSERT SELECT` commits
 block by block, so its parts become visible to merges and to `parts_to_throw_insert` progressively, as today. The
 `multi` for a block:
@@ -779,9 +780,8 @@ block by block, so its parts become visible to merges and to `parts_to_throw_ins
 Each insert block uses its own blobset, so a blobset is always committed exactly once, by exactly one `multi`.
 `max_request_size` of Keeper defaults to 0 (unlimited; the hard bound is the 256 MiB array limit of the protocol),
 but large `multi`s hurt Keeper latency, so the engine caps a commit at `max_parts_per_commit` (default 1000) parts. A
-block with more parts (the defaults allow 100 user partitions × 16 buckets) is committed in several commits, each with
-its own blobset, split between user partitions where possible; a block is therefore atomic up to
-`max_parts_per_commit` parts. `max_partitions_per_insert_block` counts **user** partitions, before bucket splitting.
+block with more parts (the default of `max_partitions_per_insert_block` allows 100, so it must be raised for that) is committed in
+several commits, each with its own blobset; a block is therefore atomic up to `max_parts_per_commit` parts.
 
 **Size limits of a table** (`max_table_size_rows`, `max_table_size_bytes_*`). The rule is that of `MergeTree`: a part is refused if
 the table, with the parts before it, is over a limit already, so the last part of a table can cross it. As a commit is atomic, all its
@@ -1171,16 +1171,17 @@ and would never free the parts removed by the last group of a table that gets no
 
 ### 5.10 Read path and consistency
 
-Every node keeps the catalog index (part records from the log and snapshot) of every table in memory; it loads
-manifests, marks, and primary indexes only for the buckets it serves, lazily.
+Every node keeps in memory the catalog index (part records from the log and snapshot) of every table, and every active part
+with its columns, checksums and index granularity from the manifest (section 7.6). The primary index of a part is loaded when a query
+first needs it.
 
 Consistency, decided per query:
 
 - **Default: per-bucket snapshot.** Each bucket is read by exactly one node at one catalog position. A shard reads
   at `max(initiator position, own applied position)` (it waits if it is behind the initiator). Results contain every
   part the initiator had applied when the query started, each bucket is internally consistent, and no row is read
-  twice; but different buckets may be read at slightly different positions, so one insert block or one
-  `REPLACE PARTITION` spanning several buckets can be partly visible (as with `Distributed` today). In this mode a
+  twice (section 7.2 has the conditions); but different buckets may be read at slightly different positions, so one insert block or one
+  `REPLACE PARTITION`, whose rows are in several buckets, can be partly visible (as with `Distributed` today). In this mode a
   bucket is never split between replicas (no parallel replicas inside a bucket), because replicas at different
   positions could read a merge's sources and its result. No multi-version part set is needed.
 - A node applies its own commit before acknowledging an insert, so a later query from the same connection through the
@@ -1198,13 +1199,12 @@ position with `scmtCatalogPosition(database, table)` on the node of the insert (
 
 ### 5.11 Deduplication
 
-- Path: `dedup/<partition_id>/<hash>`; the partition ID includes the bucket.
+- Path: `dedup/<partition_id>/<hash>`.
 - **Hash definition.** As in `ReplicatedMergeTree`, every part produced from an insert block has its own block ID,
-  computed from that part's data (rows after splitting by partition and bucket), or, with
-  `insert_deduplication_token`, from the token and the part's partition ID. Since the partition ID includes the
-  bucket, one insert block split into `k` bucket parts creates `k` dedup nodes, all in the same `multi`. A retry of
-  the same block produces the same split (the bucket function and `bucket_count` never change for a table), so the
-  same IDs, and the whole retry is detected as a duplicate atomically.
+  computed from that part's data (the rows of its user partition), or, with
+  `insert_deduplication_token`, from the token and the part's partition ID. One insert block with rows of `k` partitions
+  creates `k` dedup nodes, all in the same `multi`. A retry of the same block produces the same parts, so the
+  same IDs, and the whole retry is detected as a duplicate atomically. Buckets have no part in this (section 7.1).
 - Window: GC keeps a hash while it is among the last `replicated_deduplication_window` hashes of its partition **and** younger
   than `replicated_deduplication_window_seconds`, like `ReplicatedMergeTree` (`M-DEDUP-CLEANUP`, protocol section 11.6). The age is
   measured with the clock of Keeper; `ReplicatedMergeTree` measures it from the newest hash of the table instead, so there the
@@ -1384,11 +1384,11 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
 
 ### 5.13 System tables and logs
 
-- `system.parts` shows catalog parts of the buckets the node serves, plus a column `bucket`; a setting shows all.
+- `system.parts` shows all active parts of the catalog on every node (section 7.6).
 - `system.part_log` entries are written by the node that performed the operation (a merge node for merges), and only by it.
   `RemovePart` is written once per part, when the commit that removes it from the catalog succeeds, by the node of that
   commit: the sources of a merge or mutation by the node that executed it, the parts of `DROP PART`, `DROP PARTITION` and
-  `TRUNCATE` by the node that ran the query, also those of buckets it does not serve. A node that only forgets a part it
+  `TRUNCATE` by the node that ran the query. A node that only forgets a part it
   has in memory, and GC, which deletes the blobs later, write nothing; `DROP TABLE` writes nothing either.
 - New: `system.scmt_catalog` (applied position, snapshot, lag, skipped groups), `system.scmt_blobsets`,
   `system.merge_assignments`, `system.bucket_map`, `system.scmt_gc` (latch state and reason, last round,
@@ -1398,8 +1398,7 @@ Stateless query nodes and merge nodes need the same table definitions, user-defi
   - **What is checked.** The active parts, with projections and patch parts, of one state of the catalog: the log is applied to
     its tip after `sync`, a query pin is taken (section 5.9), and then the state. The pin lasts as long as the check, so merges,
     drops and GC meanwhile neither fail the check nor add parts to it. The parts come from the catalog records, not from the
-    parts the node has in memory, so parts of buckets the node does not serve are checked too, and also a part whose manifest
-    is damaged, which no node can load. `PARTITION` includes the patch parts that update the partition.
+    parts the node has in memory, so a part whose manifest is damaged, which no node can load, is checked too. `PARTITION` includes the patch parts that update the partition.
   - **How.** The manifest is read again and compared with `manifest_checksum` of the catalog record; every file is read from the
     object storage, not from a cache of the node, and compared with `checksums.txt`; of a blob that `checksums.txt` does not list,
     the existence and size are compared with the manifest.
@@ -1640,50 +1639,110 @@ installations by copying (`README.md`, "Copying data to another installation").
 
 ## 7. G2 — Elastic shards
 
-### 7.1 Buckets as part of the partition key
+### 7.1 Buckets are ranges of the hash of the sharding key
 
-`bucket_count` is set at `CREATE TABLE` (default **16**; 1 for small tables; a power of two). The engine appends
-an implicit last component `_bucket = sipHash64(<sharding key>) % bucket_count` to the partition key. Every bucket is
-therefore a distinct partition, so:
+**Decision D3 (owner, 2026-12-29): logical ranges.** A table is divided between the shards by ranges of `sipHash64(<sharding key>)`; its
+data is not divided. [`P4.1`](bucket-benchmark/README.md) compared this with 16 physical buckets: with them loads took 2.1 times as long,
+merges 1.8 times, and the p99 of small inserts was 7 to 9 times as high, because every insert wrote 16 parts instead of one. So:
 
-- part naming, `ActiveDataPartSet`, and "merges never cross buckets" work with existing code;
-- partition pruning prunes buckets: a filter on the sharding key with a constant or `IN` list reads only the
-  matching buckets (the evaluation is shared with `optimize_skip_unused_shards`);
-- `parts_to_delay_insert` / `parts_to_throw_insert` apply per bucket.
+- an insert writes one part per user partition, and merges join the parts of a user partition, whatever the ranges are;
+- partition IDs, partition commands, fences, deduplication hashes and the limits on parts work on user partitions: nothing is expanded;
+- one part can have rows of every range. A range is only a condition on the rows that a node reads.
 
-The partition ID of a tuple partition key is the components joined by `-` only when all components are integral
-(for example `202612-5`); otherwise it is a hash (`MergeTreePartition`). The engine therefore never constructs
-partition IDs as strings: it expands a user partition value to the tuples `(value, b)` for all buckets `b` and
-computes each partition ID with `MergeTreePartition`. User-level partition commands (`DROP PARTITION 202612`,
-`system.parts.partition`) refer to the user partition value; the engine expands them and commits one group with one
-fence bump per bucket partition.
+**The ranges.** The values of the hash are divided into `bucket_count` (`N`) equal ranges, called buckets: bucket `b` is
+`[b · 2^64 / N, (b + 1) · 2^64 / N)`. The map of section 7.3 gives every bucket to a shard. A bucket has no parts, no files and no Keeper nodes;
+`N` is only the size of the pieces in which a table moves between shards. More buckets therefore cost no parts any more, and the default is
+**256** (it was 16), so that the shares of the shards are even for any small number of shards. Largest share / mean:
 
-Cost: an insert produces up to `min(bucket_count, distinct sharding-key hashes)` parts per user partition, and the
-minimum part count is `bucket_count × partitions`. The default 16 keeps this moderate; 256 would be too expensive
-for objects, Keeper (section 6), and the packed-part memory buffer.
+| Shards | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `N` = 16 | 1 | 1.125 | 1 | 1.25 | 1.125 | 1.31 | 1 | 1.25 | 1.5 | 1 |
+| `N` = 64 | 1 | 1.031 | 1 | 1.016 | 1.031 | 1.094 | 1 | 1.094 | 1.125 | 1 |
+| `N` = 256 | 1 | 1.008 | 1 | 1.016 | 1.008 | 1.012 | 1 | 1.016 | 1.031 | 1 |
 
-### 7.2 Alternative to benchmark first: logical key ranges
+With 256 it is at most 1.055 for up to 16 shards; 1024 would make that 1.012. Rows per key add a skew of their own. A bucket costs one byte
+in the map node, 4 bytes of memory per map on each node, and a row of `system.bucket_map`. It costs nothing in a query: neighbouring buckets
+are read as one range (section 7.4). `bucket_count` is a power of two up to 65536, fixed at `CREATE`. Nothing in the data depends on
+it, so changing it later would be a change of the map only; out of scope.
 
-Before implementing physical buckets, P4 benchmarks a baseline: `bucket_count = 1`, the sharding hash as the
-primary-key prefix, and each shard reading a hash range with the `range` filter of `parallel_replicas_custom_key`.
-It has no part multiplication and no fixed bucket count, but loses sort-order locality for the rest of the key.
-Physical buckets are kept only if they win on the target workloads. The catalog design supports both (a table with
-`bucket_count = 1` is the logical variant).
+The names stay (`bucket_count`, `shared_bucket_map`, `system.bucket_map`), and so do the Keeper records and `M-BUCKET-MAP`: a bucket is still
+what the map gives to a shard, but it is a range of the hash now and not a partition.
 
-**Result of `P4.1` (2026-12-29, [report](bucket-benchmark/README.md)):** 16 physical buckets do not win. By the decision rule the
-default becomes `bucket_count = 1` with logical ranges; the owner's confirmation is open, and the engine default is still 16. Consequences to
-settle in `P4.2` and `P4.4`:
+**The sharding key** is the table setting `sharding_key`, a list of columns:
 
-- The bucket map of section 7.3 assigns whole buckets, so with `bucket_count = 1` it cannot split a table. Logical ranges need a map from ranges of the
-  hash to shards, with the same `epoch` rules.
-- The hash prefix makes a table slower that is not split (ClickBench on one node: 8.1 s against 5.6 s), so it must be the user's choice.
-- `parallel_replicas_custom_key` itself cannot be used: it does not merge partial aggregates between the ranges, and the engine is not
-  accepted by it. Only its range filter can be reused.
+```sql
+CREATE TABLE hits (...) ENGINE = SharedCatalogMergeTree
+PARTITION BY toYYYYMM(EventDate) ORDER BY (sipHash64(UserID), CounterID, EventDate)
+SETTINGS sharding_key = 'UserID'
+```
+
+- **Columns, not expressions.** All nodes must compute the same hash for a row, in every query. An expression would be computed by each read,
+  and its value can depend on a setting (`session_timezone`), a dictionary or a user-defined function. An expression belongs into a
+  `MATERIALIZED` or `DEFAULT` column, which the insert computes once. With several columns the hash is `sipHash64(a, b)`.
+- **Checked at `CREATE`.** Every column exists, is stored (no `ALIAS`, `EPHEMERAL` or virtual column, no subcolumn) and is named once. Its type is an
+  integer, `Decimal`, a date or time, `String`, `FixedString`, `UUID`, `IPv4`, `IPv6`, `Enum`, `Bool`, or `LowCardinality` of one of them. `Nullable`
+  is refused because the hash of `NULL` is `NULL`, which is in no range; floating-point types because `0.0` and `-0.0` are equal and have different
+  hashes; `SimpleAggregateFunction` because merges change its values.
+- **Stored** like every setting, in the definition of the table in `T/metadata` (section 5.12), so there is no new Keeper record. It cannot be
+  changed. A node whose own statement has another key than the catalog does not use the table (`METADATA_MISMATCH`).
+- **Without a sharding key the table is not divided.** This is the default. The table has a map, which nothing uses, and the node that gets a query
+  reads the whole table.
+
+**The hash in the sorting key is the user's choice.** With `sipHash64(<sharding key>)` as its first expression a shard reads only the granules of
+its ranges. Without it a shard reads the key columns of all rows to find its own; the results are the same, but ClickBench on 4 shards took
+1.28 times as long. The prefix makes a table slower that one node reads (8.1 s against 5.6 s, `P4.1`), because the rest of the sorting key
+prunes less behind it, so the engine never adds it.
+
+### 7.2 Exact results
+
+A row has one hash, which is in exactly one bucket, and one query takes the buckets of all shards from one snapshot of the map. So every bucket
+is read by exactly one node. The nodes can read at different catalog positions, each at or after the position of the initiator (section 5.10). A
+row that is in the table at all these positions is returned exactly once **if its bucket is the same at all of them**. Two things would break
+this, so neither may ever be committed:
+
+1. **A stored row gets another hash.** One node reads before the change and another one after it: both return the row, or neither does.
+2. **A merge makes one row of rows from different buckets.** One node returns a source row, another one the result that includes it.
+
+**The values of the key never change.** `D` is the set of the columns of the sharding key and of all columns they are computed from: those in the
+expression of a `MATERIALIZED` column, also through other `MATERIALIZED` and `ALIAS` columns. The server computes a `MATERIALIZED` column again when a
+column of its expression changes, in a mutation, a lightweight update, or a merge that applies a column `TTL`. It never does that with a
+`DEFAULT` column.
+
+| Statement | On a column of `D` |
+|---|---|
+| `ALTER TABLE ... UPDATE`, lightweight `UPDATE` | refused |
+| `MATERIALIZE COLUMN`, `CLEAR COLUMN`, `DROP COLUMN`, `RENAME COLUMN` | refused |
+| `TTL` of a column, also at `CREATE` | refused: a merge resets the values |
+| `MODIFY COLUMN` with another type, for a column of the sharding key | refused, unless the stored values and their hash stay: new values of an `Enum` |
+| `MODIFY COLUMN` with a `MATERIALIZED` or `ALIAS` expression that adds columns to `D` | refused: an update of such a column can be pending |
+| `MODIFY COLUMN` of anything else (default, codec, comment) | allowed |
+| `MODIFY SETTING sharding_key`, `RESET SETTING sharding_key` | refused for every table |
+
+A part that comes from elsewhere (`ATTACH PARTITION`, `ATTACH PART`, `ATTACH PARTITION FROM`, `REPLACE PARTITION FROM`, `MOVE PARTITION TO TABLE`,
+`RESTORE`) must store all columns of the sharding key. A column that a part does not store is computed by every read from its default expression,
+and the next `ALTER` can change that. The error says what to do: `MATERIALIZE COLUMN` in the table that the part comes from.
+
+**Rows that are combined have equal hashes.** Merges, `OPTIMIZE` and `FINAL` combine rows that are equal in a key:
+
+| What combines rows | Requirement |
+|---|---|
+| The engines `Replacing`, `Summing`, `Aggregating`, `Coalescing`, `Collapsing` and `VersionedCollapsing` | the sorting key has every column of the sharding key as a column, or the expression `sipHash64(<sharding key>)` |
+| `SharedCatalogGraphiteMergeTree` | the sharding key is the column of the path |
+| `TTL ... GROUP BY` | as for the engines, for the key of the `GROUP BY`; `SET` assigns no column of `D` |
+
+Then all rows that are combined are in one bucket: `FINAL` on one node sees all of them, and the result stays in the bucket of its sources.
+`SharedCatalogMergeTree` itself combines nothing and has no requirement. `OPTIMIZE ... DEDUPLICATE` deletes rows and does not change those that stay.
+The check is made at `CREATE`, and in every `ALTER` with the metadata that it would leave.
+
+**What can be seen in part (D7).** A change that is committed while a query starts can be visible to some of its nodes. An insert block has rows of
+many buckets, so this can be a part of the block; with physical buckets it was the same, as one block wrote parts in many of them. In a
+`REPLACE PARTITION`, a mutation or a delete some buckets can be read before the change and others after it. Rows that do not change are exact in all these
+cases, and a query that starts after the commit was applied sees all of it (section 5.10).
 
 ### 7.3 Bucket map
 
 `bucket_map` (per table, or shared by tables with the same `bucket_count` so that co-located joins work) contains
-`epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas in a shard serve the same
+`epoch` and an array `bucket → shard`. A shard is a named group of nodes; replicas in a shard read the same
 buckets. Every node knows the whole map.
 
 A table with the setting `shared_bucket_map = '<name>'` uses `R/bucket_maps/<name>`; its `T/bucket_map` only names it.
@@ -1694,33 +1753,80 @@ the first rebalance names the shards. On a node, the tables of one map share one
 on the current snapshot, and the node publishes in `readers/*` the oldest epoch still leased (section 5.9). Formats and
 writes are in the protocol specification (sections 11.4, 11.7, 11.8 and Appendix A).
 
-### 7.4 Distributed queries
+The map is the authority for `bucket_count`: the definition of a table has only the settings that its statement names. So a node compares the
+setting with the map only if the statement names it; a table that was created with an older default keeps its number of buckets.
 
-The initiator reads the map at `epoch`, sends to each shard the explicit list of buckets to read and its catalog
-position, and each shard applies the bucket list as a partition filter and reads at the position defined in
-section 5.10. Because the bucket list comes from one map snapshot, **each bucket is read exactly once, even if the
-map changes during the query**. The map decides only which node does the work and whose cache is warm. The
-initiator can re-route the buckets of an unavailable shard to another one, with cold cache reads.
+`system.bucket_map` shows for every bucket its shard, the sharding key of the table, and the first and the last hash of the bucket (`hash_min`,
+`hash_max`).
+
+### 7.4 Reading a set of buckets, and distributed queries
+
+**On one node** (`P4.2`). The query setting `scmt_read_buckets = {'<table>': '<buckets>'}`, for example `{'db.hits': '0-63,200'}`, restricts the reads of a
+table to a set of its buckets. The table is named as in `additional_table_filters`. A table without a sharding key refuses it.
+
+- The table adds the condition itself, as a filter step of the plan directly above the read of its parts. So no read of the table in the query
+  goes around it: it is below joins, `WHERE` and aggregation with both analyzers, and also if the table is read through a view or a `Merge` table.
+- The condition is `sipHash64(<sharding key>) >= lower AND ... < upper` for each run of neighbouring buckets, joined by `OR`. The primary key prunes by it
+  if the hash is in the sorting key, and it moves to `PREWHERE` like any other filter. The plan optimizer sees it, so whatever ignores filters is not used; the
+  trivial `count`, `min` and `max`, which are answered before there is a plan, are switched off for such a query.
+- The setting tells in which bucket a row is, so the user needs `SELECT` on the columns of the key, as for a condition in `WHERE`. In a view with
+  `SQL SECURITY DEFINER` or `NONE` the table refuses the setting: its user could otherwise get the results of the view for parts of the data.
+- `getCustomKeyFilterForParallelReplica`, which `P4.1` used, does not fit: it makes one of `n > 1` equal parts of the range, and the buckets of a
+  shard can be several intervals of different length. The form of the condition is the same.
+
+**On several nodes** (`P4.4`). The initiator takes a lease on the map and sends to each shard the list of its buckets, the UUID of the table and
+its catalog position. A shard reads its buckets at the position defined in section 5.10. Because the lists come from one map snapshot, **each bucket is
+read exactly once, even if the map changes during the query**. The map decides only which node does the work and whose cache is warm. The
+initiator can re-route the buckets of an unavailable shard to another one, with cold cache reads. A table without a sharding key, or with one shard, is read
+by the initiator alone. A user without a grant on the columns of the sharding key can read a divided table too, so the shards must get the list in
+a way that the user cannot choose it.
+
+- **Pruning of shards.** With `=` or `IN` on all columns of the sharding key, only the shards of the matching buckets are asked. The constants are
+  converted to the types of the columns first: `sipHash64` of `5` is another value for `UInt32` than for `UInt64`.
+- **Co-located joins.** A join on the sharding keys of two tables with one shared map runs on the shards if the key columns have the same types, for the same
+  reason. Otherwise one side is read whole by every shard.
 
 ### 7.5 Rebalancing
 
-`SYSTEM REBALANCE TABLE t` / `SYSTEM REBALANCE CLUSTER c` with a target list of shards:
+`SYSTEM REBALANCE TABLE t` / `SYSTEM REBALANCE CLUSTER c` with a target list of shards (`P4.6`):
 
-1. Compute a new map moving the minimal number of buckets (each shard gets `bucket_count / shards` ± 1).
-2. **Prepare (mandatory):** destination nodes load manifests (the keys needed for part loading, read by key from
-   omap on RADOS), marks, and primary indexes of the moved buckets, and report readiness in Keeper.
-3. **Warm-up (optional, `rebalance_warmup = 1`):** destination nodes load hot columns into the filesystem cache.
-4. Commit the new map with `epoch + 1`.
-5. Old owners drop the in-memory state and caches of buckets they no longer serve once their published bucket-map
-   epoch (section 5.9) passes `epoch + 1`.
+1. Compute a new map that moves the minimal number of buckets (each shard gets `bucket_count / shards`, rounded down or up) and gives each shard few
+   intervals: an interval costs two comparisons per row.
+2. Check that the nodes of the new map are registered as readers of the table. Such a node has the metadata of all parts in memory
+   (section 7.6), so it can read any bucket at once. There is no phase of preparation and no readiness node in Keeper.
+3. **Warm-up (optional, `rebalance_warmup = 1`):** the destination nodes load hot columns of their new buckets into the filesystem cache.
+4. Commit the new map with `epoch + 1`. Every node takes it into use and publishes its epoch (section 5.9).
 
-No data is copied or rewritten. Adding a shard: start the nodes, then rebalance. Removing a shard: rebalance away
+The old owners have nothing to drop: they keep the metadata of all parts, and their caches replace what is not read any more. No data is
+copied or rewritten. Adding a shard: start the nodes, then rebalance. Removing a shard: rebalance away
 from it, wait until the minimum bucket-map epoch over `readers/*` is at least the new epoch, then stop the nodes.
-Inserts are unaffected because any node may insert into any bucket.
+Inserts are unaffected because any node may insert any rows.
 
-Changing `bucket_count` requires rewriting the table. A future option is bucket splitting (`b` of `2^k` becomes
-`b` and `b + 2^k`) by a splitting merge that produces two output parts, which `MergeTask` does not support today;
-out of scope.
+### 7.6 Every node has the metadata of all parts
+
+A part can have rows of every bucket, so a node needs all active parts of a table to read any of its buckets. The lazy state of `P4.5`, a working
+set with the parts of the served buckets only, has no purpose any more and is removed, with everything that made up for what it lacked (parts loaded
+for one query, unknown totals, the column `bucket` of `system.parts`, the setting `scmt_system_parts_all_buckets`). The working set is again exactly the
+active set of the catalog at the applied position, so a node cannot miss a part, and it can read the buckets of any other node at any time.
+
+**The cost is memory.** Measured on 2026-12-30 on one node with a local disk (Release build of `30da52214f71`): `jemalloc.allocated` with the table attached
+minus the same without it, after the caches were dropped, divided by the number of parts. KB is 1000 bytes. The readings differ by up to 4 MB,
+which is 2 KB per part.
+
+| Table | Parts | Catalog index only | All parts loaded | After a query on the key |
+|---|---|---|---|---|
+| 5 columns, compact parts, 1 mark | 2000 | 0.2 KB | 11.9 KB | 13.9 KB |
+| 5 columns, wide parts, 1 mark | 2000 | 0.8 KB | 13.4 KB | 13.9 KB |
+| 5 columns, wide parts, 123 marks | 2000 | below the error | 13.7 KB | 19.3 KB |
+| 100 columns, compact parts, 1 mark | 1000 | 0.4 KB | 68.8 KB | 69.0 KB |
+| 100 columns, wide parts, 1 mark | 1000 | 0.5 KB | 165.7 KB | 164.1 KB |
+
+- The number of columns decides: a compact part takes about 9 KB and 0.6 KB per column, a wide part about 5 KB and 1.6 KB per column.
+- Every node pays this for every part, however many shards there are. At the target of 500 thousand active parts for one Keeper cluster (section 6)
+  that is 6 to 10 GB with 5 columns, 34 GB with 100 columns in compact parts, and 83 GB with 100 columns in wide parts. More shards bring more CPU and
+  cache, but no smaller metadata.
+- With physical buckets a node would keep only the parts of its own buckets. But they multiply the parts by up to 16, so with fewer than 16 shards this
+  saves memory only for tables whose partitions have many parts of the maximum size.
 
 ## 8. G3 — Merge service
 
@@ -1772,7 +1878,7 @@ both are claimed before the next round, `M-MERGE` removes each source part at ve
 
 ### 8.2 Scheduler
 
-One active scheduler (leader election among merge nodes). For every partition (including bucket) it runs the
+One active scheduler (leader election among merge nodes). For every partition it runs the
 existing selectors from `src/Storages/MergeTree/Compaction/` over `PartProperties` built from its applied catalog
 state, with a parts collector and merge predicate for the catalog. The predicate forbids merging parts across a
 pending mutation version, as `ReplicatedMergeTree` does. It writes assignments to `merges/queue/<id>`: type
@@ -1875,8 +1981,7 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
 
 - **Commands.** The group carries the commands with their partitions resolved to IDs, so no node evaluates a partition
   expression again, and the scope of the mutation (`P5.7`, protocol section 5.3): the partitions the commands name, those whose values
-  can match the predicates (`optimize_mutations_with_partition_pruning`), or the whole table (`P4.2` expands it to the bucket partitions
-  of a user partition). `block_numbers` of `system.mutations` shows the resulting partitions, and parts of the others are not touched. Lightweight `DELETE` is the same group with the command that updates
+  can match the predicates (`optimize_mutations_with_partition_pruning`), or the whole table. `block_numbers` of `system.mutations` shows the resulting partitions, and parts of the others are not touched. Lightweight `DELETE` is the same group with the command that updates
   `_row_exists`.
 - **Scheduling.** The scheduler of section 8.2 assigns mutations before merges, one part per assignment, in the order
   of partition and block number, up to `max_replicated_mutations_in_queue` and at most half of the queue. One
@@ -1937,7 +2042,7 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
   part of the planning, so a mutation committed after the basis changes `mutation_fence` and the commit fails.
 - **Planning.** An `ALTER` is validated and planned on the applied state of each basis, also after a conflict. The plan
   fails if a node would build other metadata from its text than was planned (fail closed). Settings that identify the
-  table (`disk`, `storage_policy`, `table_disk`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
+  table (`disk`, `storage_policy`, `table_disk`, `sharding_key`, `bucket_count`, `shared_bucket_map`, `merges_executor`) cannot be changed.
   `session_loss_query_grace` is read at activation, so a change is in effect from the next start of a node.
 - **`table_readonly`** (`P5.7`) is a setting in the catalog, so it makes the table read-only on every node. Every statement that writes is refused with
   `TABLE_IS_PERMANENTLY_READ_ONLY`, except an `ALTER` of nothing but settings. The setting changes the layout version, so an insert, a merge or a
@@ -1948,6 +2053,8 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
 - **Sorting key.** If merges of the table collapse or combine rows (every engine variant except `SharedCatalogMergeTree`
   itself), `MODIFY ORDER BY` cannot remove columns from the sorting key: `FINAL` and merges trust a part with a non-zero
   level to have no rows with equal keys, which is not true for the shorter key (protocol section 5.1).
+- **Sharding key.** An `ALTER` or a mutation that could move a stored row to another bucket, and one after which merges could combine rows of
+  different buckets, is refused (section 7.2). `ALTER` checks it in the planning, so on the applied state of each basis.
 - Layout-changing `ALTER`s bump `layout_version` (versioned `set`, new version recorded in the header) and
   `mutation_fence` (section 9.3) in the same `multi`.
 - **Fail-closed classification.** Only an explicit allow-list of `ALTER` kinds is metadata-only: `COMMENT`,
@@ -2069,7 +2176,7 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
 | P1R (parallel) | `RadosObjectStorage`: first the load-time checks of section 4.2 (`dlopen`, static TLS, tcmalloc, exported symbols, `updatePHDRCache`); then the C API integration, striping, two pools, timeouts, full-pool handling, cephx roles; omap manifest layout and omap journals; verification of the librados items marked "to be verified" | — | load-time checks pass on the minimum Ceph release (otherwise switch to the sidecar); object storage and manifest conformance suites pass on `rados`; `MergeTree` / `ReplicatedMergeTree` (full copies) smoke tests on a `rados` disk; full-pool and OSD-timeout tests; erasure-coded data pool test; throughput vs RGW S3 benchmark |
 | P2 | Merge service: `merge_worker` role, scheduler, assignments, node-heartbeat leases, merge and mutation commits (replacing the P1 interim path); mutations, catalog-authoritative `ALTER` with fail-closed classification, lightweight updates; `system.merge_assignments` | P1 | allow-list contains only P4 and P5 features; kill -9 of workers and scheduler under load: part count stays bounded, no lost/duplicated rows; **continuous inserts into one partition while a merge longer than 10 minutes commits**; `ALTER` (layout-changing and metadata-only) during merges; mutation and lightweight update stateless tests pass |
 | P3 | Catalog on RADOS: run P1/P2 test suites with `rados` (starts after P1 and P1R; the P2 suites run once P2 is done) | P1, P1R, P2 | the same exit criteria as P1/P2 on Ceph |
-| P4 | G2: benchmark logical key ranges vs physical buckets (section 7.2); then implicit `_bucket` partition component, bucket map, distributed reads with bucket lists, `SYSTEM REBALANCE` | P1 | benchmark report and decision; rebalance 2 → 4 → 3 shards under continuous insert+select load with exact results; shard removal waits for old-epoch queries |
+| P4 | G2: benchmark of logical hash ranges against physical buckets (D3: ranges, section 7.1); then the sharding key, the bucket map over ranges of its hash, distributed reads with bucket lists, `SYSTEM REBALANCE` | P1 | benchmark report and decision; rebalance 2 → 4 → 3 shards under continuous insert+select load with exact results; shard removal waits for old-epoch queries |
 | P5 | Remaining features: projections, TTL, `DETACH PART`/`ATTACH PART`, `ATTACH`/`REPLACE PARTITION FROM`, backup/restore, global snapshot reads (section 5.10) | P2; P4 for global snapshot reads (observable only with several shards) | corresponding stateless tests pass; allow-list contains only the non-goals of section 1 |
 | P6 | Operations: complete system tables (minimal versions arrive in P1 and P2), metrics, runbook (including the GC latch and Keeper restore procedure), autoscaling signal | P2, P3, P4, P5 | runbook reviewed |
 
@@ -2078,15 +2185,17 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
-All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1, D3, and D6 are provisional until their gates.
-D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 7, "Decision record".
+All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 and D6 are provisional until their gates. D3 was decided again at its
+gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision record".
 
 - D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
   ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
   the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
 - D2 (**accepted**): a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
-- D3 (**rejected by the rule of `P4.1`, owner's confirmation open**): buckets as an implicit partition-key component, default `bucket_count = 16`.
-  The benchmark against logical key ranges chose logical ranges with `bucket_count = 1` (section 7.2).
+- D3 (**decided by the owner, 2026-12-29: "Ranges, one bucket per table"**): a table is divided between shards by ranges of
+  `sipHash64(<sharding key>)`, and its data has one partition per user partition (section 7.1). The proposal was a bucket as an implicit
+  partition-key component, with `bucket_count = 16`; the benchmark `P4.1` did not support it. The owner was also offered physical buckets as an option
+  of a table, and 16 buckets by default, and chose neither.
 - D4 (**accepted**): merge nodes as a `clickhouse-server` role (section 8.1).
 - D5 (**accepted**): blob sharing tracked by blobset references with rules R1–R3 (section 5.6), instead of forbidding sharing
   (which would make every mutation copy the whole part).
@@ -2102,6 +2211,19 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Logical hash ranges (`P4.2`, 2026-12-30)
+
+- **D3 is decided** by the owner (2026-12-29T23:09:11Z): a table is divided between shards by ranges of the hash of a sharding key, its data is not. Section 7
+  is rewritten for it. The implicit `_bucket` partition component is dropped, with the expansion of partition commands and the deduplication hash per
+  bucket.
+- **A bucket is a range of the hash now** (section 7.1). The bucket map, its epochs and leases, `M-BUCKET-MAP` and the Keeper records are
+  unchanged. The default of `bucket_count` is 256 instead of 16.
+- **New table setting `sharding_key`** (section 7.1), and the statements that it rules out (section 7.2).
+- **New query setting `scmt_read_buckets`** (section 7.4): the filter of a set of buckets on one node. Sending it to the shards is `P4.4`.
+- **The lazy state of `P4.5` is removed** (section 7.6): every node has all parts, as a part can have rows of every bucket.
+- **`P4.4`, `P4.6` and `P4.7` are redefined in the plan**, and nothing is left of `P4.8`. A rebalance needs no phase of preparation (section 7.5).
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
 ### Flushes that meet a layout-changing `ALTER` (follow-up of `P1.10`, 2026-12-30)
 
@@ -2120,7 +2242,7 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
 ### Changes in `P4.1` (benchmark for D3, 2026-12-29)
 
 - **Logical ranges against 16 physical buckets** on ClickBench, TPC-H, loads, merges and inserts, on a `rados` disk ([report](bucket-benchmark/README.md)).
-  By the rule written before the measurement the buckets do not win. Section 7.2 has the result and what follows from it, section 12 the status of D3.
+  By the rule written before the measurement the buckets do not win. Section 7.1 has the result, section 12 the decision of the owner (D3).
 - **No engine change.** The default of `bucket_count` stays 16 until the owner confirms the outcome.
 
 ### The engine on a `rados` disk (`P3.1`, 2026-12-30)

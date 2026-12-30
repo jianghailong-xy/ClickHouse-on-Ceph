@@ -5,8 +5,9 @@ Can a table of `SharedCatalogMergeTree` be split between shards by a range of th
 
 **Result (2026-12-29): the buckets do not win, outcome 3 of the [decision rule](#decision-rule): logical ranges, `bucket_count = 1`.** They are
 faster on ClickBench over 4 shards (0.91 of the time of `logical`, just short of the required 0.90), slower on TPC-H (1.17), and every guard
-on writes fails: loads take 2.1 times as long, merges 1.8 times, and the p99 of small unbatched inserts is 7 to 9 times as high. The owner has
-not confirmed the outcome yet: the rule was fixed before the measurement, but by this work item and not together with the owner.
+on writes fails: loads take 2.1 times as long, merges 1.8 times, and the p99 of small unbatched inserts is 7 to 9 times as high. The rule was
+fixed before the measurement, but by this work item and not together with the owner, so they were asked. They decided on 2026-12-29 for ranges, without
+physical buckets as an option (`P4.2`, design section 7.1).
 
 ## Layouts {#layouts}
 

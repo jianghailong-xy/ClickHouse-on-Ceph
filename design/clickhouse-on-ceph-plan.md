@@ -14,7 +14,8 @@ Deliver, in a private fork, a ClickHouse deployment whose data lives in Ceph and
 - **Catalog** — a new engine family `SharedCatalogMergeTree` whose part set is a shared catalog log in ClickHouse
   Keeper, with exactly one copy of the data in object storage, blobset-based garbage collection, and validated
   snapshots (§5).
-- **G2** — elastic shards: buckets and a bucket → shard map; changing the shard count moves no data (§7).
+- **G2** — elastic shards: ranges of the hash of a sharding key, called buckets, and a bucket → shard map; changing the
+  shard count moves no data (§7).
 - **G3** — merges, mutations, and GC executed by `clickhouse-server` nodes with the role `merge_worker` (§8, §9).
 
 The catalog is built and tested first on `s3` (MinIO) and `local_blob_storage`; RADOS is a parallel track that
@@ -23,10 +24,10 @@ joins in P3 (§2). The protocol is specified and model-checked before the engine
 Upstream base: the project branch contains upstream `master` up to `5c034c374b94174266b0459164a505c97976daca` (2026-12-29); design
 section 13 has an entry for the merge.
 
-Out of scope (§1, §7.5, §8.1): cross-datacenter Ceph; `MergeTreeTransaction`; upstream mergeability; zero-copy
+Out of scope (§1, §7.1, §8.1): cross-datacenter Ceph; `MergeTreeTransaction`; upstream mergeability; zero-copy
 replication compatibility; storage policies with several volumes; `ALTER ... FREEZE`; `MOVE PART TO SHARD`; Apache
 ZooKeeper (D9); `rados_plain` / `rados_plain_rewritable` metadata types (§4.6); MSan, TSan, `USE_MUSL`, macOS, and
-FreeBSD builds of the `rados` disk (§4.2); changing `bucket_count` of an existing table and bucket splitting (§7.5);
+FreeBSD builds of the `rados` disk (§4.2); changing `bucket_count` or the sharding key of an existing table (§7.1);
 a separate lightweight merge binary (§8.1); the out-of-process RADOS sidecar (not pursued: D1, owner decision 2026-12-04).
 
 ## 2. Milestones
@@ -198,12 +199,15 @@ Entry: P1 exit. Independent of P2.
 
 Exit:
 
-- [ ] Benchmark report: logical key ranges against physical buckets on the target workloads; D3 decided.
-      The [report](bucket-benchmark/README.md) is done (2026-12-29); its rule gives logical ranges. Open: the owner's confirmation.
+- [x] Benchmark report: logical key ranges against physical buckets on the target workloads; D3 decided.
+      The [report](bucket-benchmark/README.md) is of 2026-12-29. The owner decided the same day: ranges of the hash, the data is not split (§7.1).
+- [ ] Reads divided by ranges of the hash return every row exactly once, with the hash in the sorting key and without it. A statement
+      after which that would not hold is refused (§7.2).
 - [ ] Rebalance 2 → 4 → 3 shards under continuous insert and select load: every result exact.
 - [ ] Each bucket is read exactly once when the map changes during a query.
 - [ ] Shard removal waits until the minimum bucket-map epoch over `readers/*` reaches the new epoch.
-- [ ] Partition commands (`DROP PARTITION`, `system.parts.partition`) work on user partition values.
+- [ ] An insert writes one part per user partition, and partition commands (`DROP PARTITION`, `system.parts.partition`) work on user
+      partition values.
 
 ### P5 — Remaining features (16 ew)
 
@@ -215,8 +219,8 @@ Exit:
 
 - [ ] Stateless tests for projections, TTL, `DETACH` / `ATTACH`, `ATTACH` / `REPLACE PARTITION FROM`, and
       `BACKUP` / `RESTORE` pass and are removed from the allow-list.
-- [ ] Global snapshot reads (`scmt_snapshot_reads = 1`): a multi-bucket insert block is visible entirely or not at
-      all.
+- [ ] Global snapshot reads (`scmt_snapshot_reads = 1`): an insert block, whose rows are in the buckets of several shards, is
+      visible entirely or not at all.
 - [ ] A multi-step operation survives a Keeper session blip; a zombie owner cannot commit after abandonment.
 
 ### P6 — Operations (9.5 ew)
@@ -342,13 +346,15 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | ID | Title and deliverable | Files / areas | Depends on | Size | Verified by |
 |----|-----------------------|---------------|------------|------|-------------|
 | P4.1 | Benchmark for D3: logical ranges (`parallel_replicas_custom_key`, `range` filter) against physical buckets emulated with an explicit `sipHash64(...) % 16` partition component; no engine change needed | `tests/performance/` or report | P1 exit | M, 2 | bench; gate D3 |
-| P4.2 | Implicit `_bucket` partition component: `bucket_count`, partition IDs through `MergeTreePartition`, expansion of user partition values in partition commands, `max_partitions_per_insert_block` on user partitions | `MergeTreePartition.cpp`, `MergeTreeDataWriter.cpp`, `StorageSharedCatalogMergeTree.cpp` | P4.1 | L, 3 | `sql` |
+| P4.2 | Logical hash ranges (D3): a bucket is a range of the hash of the sharding key, and `bucket_count` (default 256) only the granularity of the map. The setting `sharding_key` with its checks, and the statements that could move a row to another bucket or combine rows of two are refused (§7.1, §7.2); `scmt_read_buckets`, the filter of a set of buckets on one node (§7.4); every node has all parts (§7.6) | new `SharedCatalog/ShardingKey.*`, `BucketMap.*`, `StorageSharedCatalogMergeTree*.cpp` | P4.1, P4.3 | L, 3 | `sql` |
 | P4.3 | Bucket map: `bucket_map` with `epoch`, shard definitions, oldest epoch in `readers/*`, shared map for co-located joins | new `SharedCatalog/BucketMap.*` | P1.12 | M, 2 | `sql`, `system.bucket_map` |
-| P4.4 | Distributed reads: bucket lists and catalog position sent to shards, wait for position, bucket pruning shared with `optimize_skip_unused_shards`, re-routing of an unavailable shard | `src/Interpreters/ClusterProxy/`, `StorageSharedCatalogMergeTree.cpp` | P4.2, P4.3 | L, 4 | `sql` on `test_cluster_*` local clusters; `integration` (`P4.7`) |
-| P4.5 | Lazy state per served bucket: manifests, marks, primary indexes only for served buckets; `system.parts.bucket` | `MergeTreeData.cpp`, `src/Storages/System/StorageSystemParts.cpp` | P4.3 | M, 2 | `sql` |
-| P4.6 | `SYSTEM REBALANCE TABLE` / `CLUSTER`: minimal-move map, mandatory prepare with readiness in Keeper, optional warm-up, commit `epoch + 1`, old owners drop state, shard removal waits for epochs | `src/Parsers/ASTSystemQuery.h`, `src/Interpreters/InterpreterSystemQuery.cpp`, `BucketMap.*` | P4.4, P4.5 | L, 3 | `integration` (`P4.7`) |
-| P4.7 | Rebalance test: 2 → 4 → 3 shards under insert and select load, exact results | `tests/integration/test_shared_catalog_rebalance/` | P4.6 | M, 2 | `integration` |
-| P4.8 | Bucket-aware packed-part memory bound and insert limits per bucket (§4.5, §7.1) | `MergeTreeDataWriter.cpp` | P4.2 | S, 1 | `sql` |
+| P4.4 | Distributed reads (§7.4): the initiator leases the map and sends to each shard its list of buckets (`scmt_read_buckets`), the UUID of the table and the catalog position; the shards wait for the position and return partial aggregation states. Only the shards of the matching buckets are asked for `=` and `IN` on the whole sharding key, shared with `optimize_skip_unused_shards`; joins of tables with one shared map and equal key types run on the shards; re-routing of an unavailable shard. A user needs no grant on the columns of the sharding key. A table without a sharding key, or with one shard, is read by the initiator alone | `src/Interpreters/ClusterProxy/`, `StorageSharedCatalogMergeTree.cpp` | P4.2, P4.3 | L, 4 | `sql` on `test_cluster_*` local clusters; `integration` (`P4.7`) |
+| P4.5 | Superseded by `P4.2`. The lazy state per served bucket was built, and is removed again: a part has rows of every bucket, so every node needs all parts (§7.6) | — | P4.3 | M, 2 | — |
+| P4.6 | `SYSTEM REBALANCE TABLE` / `CLUSTER` (§7.5): a map that moves the fewest buckets and gives each shard few intervals; the check that the nodes of the new map are registered readers of the table; optional warm-up; commit of `epoch + 1`; every node takes the new map into use and publishes its epoch; shard removal waits for the epochs. Nothing is prepared, no readiness is stored in Keeper, and old owners drop nothing | `src/Parsers/ASTSystemQuery.h`, `src/Interpreters/InterpreterSystemQuery.cpp`, `BucketMap.*` | P4.4 | L, 3 | `integration` (`P4.7`) |
+| P4.7 | Rebalance test: 2 → 4 → 3 shards under insert and select load, exact results, also of queries during which the map changes | `tests/integration/test_shared_catalog_rebalance/` | P4.6 | M, 2 | `integration` |
+| P4.8 | Nothing is left: an insert writes one part per user partition, so the memory bound of packed parts and the limits on parts are those of every table (§4.5, §7.1). To be closed by the coordinator | — | P4.2 | S, 1 | — |
+
+The sizes are those from before D3: `P4.6` is smaller now, and `P4.8` needs no work.
 
 ### P5
 
@@ -361,7 +367,7 @@ New source files go under `src/Storages/MergeTree/SharedCatalog/` (proposed; the
 | P5.5 | `BACKUP` / `RESTORE`: copying backup first, then in-place with `backup-<id>` references; database backup carries the full statement. As done: in-place is the `BACKUP` setting `shared_catalog_in_place`, deleted with `SYSTEM DROP SCMT BACKUP`; a restored table always has a new catalog; unapplied patch parts and unfinished conversions of an `ALTER` are refused | `src/Backups/`, `MultiStepOperation.*`, `DatabaseReplicated.cpp` | P1.20, P2.7 | L, 4 | `sql` / `sh` with a `local_blob_storage` backup destination |
 | P5.6 | Global snapshot reads: `added_at` / `removed_at` per part, retention until `gc_horizon`, visibility filter, `scmt_snapshot_reads` | `CatalogState.*`, `StorageSharedCatalogMergeTree.cpp` | P4.4 (for multi-shard), P2 exit | L, 3 | `sql`, `integration` case in `P4.7` module |
 | P5.7 | Engine variants sweep (`Replacing`, `Aggregating`, `Summing`, `Collapsing`, `VersionedCollapsing`) and allow-list close-out, including the gaps of phase `P5.7` found by `P2.11`. As done: the variants match their `MergeTree` counterparts; partitions of a mutation, `table_readonly`, removal of empty parts, `affected_rows`, `finished_mutations_to_keep`, existing rows, parallel upload of an insert, and the serialization hints; the remaining entries need `MOVE PARTITION TO TABLE`, which is a follow-up, or are non-goals (counts in design section 13) | allow-list, `tests/clickhouse-test`, `StorageSharedCatalogMergeTree*.cpp`, `SharedCatalog/CatalogState.cpp` | P5.1–P5.5, P5.8 | S, 1 | suite run |
-| P5.8 | `CHECK TABLE`: the parts of one pinned catalog state against their manifests and checksums, read-only; a damaged or missing blob is a failed part, an error of the access an exception. As done: also `CHECK ALL TABLES` and the parts of buckets the node does not serve; tests `06338`–`06340` | `StorageSharedCatalogMergeTreeCheck.cpp`, `checkDataPart.*` | P2.11 | S, 1 | `sql` / `sh` with damaged blobs, failpoints |
+| P5.8 | `CHECK TABLE`: the parts of one pinned catalog state against their manifests and checksums, read-only; a damaged or missing blob is a failed part, an error of the access an exception. As done: also `CHECK ALL TABLES` and parts whose manifest no node can load; tests `06338`–`06340` | `StorageSharedCatalogMergeTreeCheck.cpp`, `checkDataPart.*` | P2.11 | S, 1 | `sql` / `sh` with damaged blobs, failpoints |
 
 ### P6
 
@@ -437,7 +443,7 @@ catalog chain at `P1.9`, so `P1.5` and `P1.6` must start no later than `P1.3`.
 | `P1.20` | `P5.4`, `P5.5` | the framework is built in P1, its users in P5 |
 | `P1.18` | `P2.2`, `P2.5` | the P1 in-process path is replaced by scheduler + worker in local mode |
 | `P1R.2` | `P3.3`, `P3.4` | Ceph CI environment |
-| `P4.1` | `P4.2` | D3 gate: if logical ranges win, `P4.2`, `P4.5`, `P4.8` shrink to the `bucket_count = 1` path |
+| `P4.1` | `P4.2` | D3 gate, decided on 2026-12-29 for logical ranges: `P4.2` is rewritten, `P4.5` superseded, nothing is left of `P4.8` |
 | `P4.4` | `P5.6` | global snapshot reads are only observable with several shards |
 
 ### Parallel tracks and staffing (4 engineers)
@@ -489,7 +495,7 @@ L = likelihood, I = impact (H / M / L).
 | R3 | Keeper capacity: memory or latency at 500 thousand parts, or `readers/*` and heartbeat write rates | M | H | `P0.9` shows more than 1.5 KB per part or commit latency growing with part count (met for memory: about 2.2 KB per part, `design/keeper-capacity/report.md`); `P1.25` confirmed it (2.1 KB; the median latency does not grow, pauses of Keeper snapshots do), and found the reads of idle tables to be the nearer limit, which was fixed on 2026-12-26 (`design/keeper-capacity/sizing.md`) | Batch position updates (`P0.7`); cap `max_parts_per_commit`; keep per-part nodes minimal | After `P1.25` (Week 26): split the tables between separate installations, each with its own Keeper cluster (§6), and copy data between them; a server serves one Keeper cluster (decision of 2026-12-24, §13) |
 | R4 | `DataPartStorageFromManifest` touches more of `MergeTreeData` than expected (code that assumes a disk path, hardlinks, renames, `checksums.txt` on disk) | H | M | `P1.6` exceeds 5 ew; allow-list above 15% of the suite at Week 20 | Start `P1.6` at Week 8; run the suite from the first working insert | Week 20: narrow P1 to wide + compact parts without projections (already P5) and defer packed parts on the catalog |
 | R5 | Stateless allow-list does not shrink (features in P2 and P5 are used by many tests) | H | M | Weekly allow-list count flat for 3 weeks | Classify failures by missing feature, not by test; P1 exit is judged on the "unexplained" class being empty | P1 exit review at Week 27 |
-| R6 | D3 benchmark is inconclusive or logical ranges win | M | M | `P4.1` differences within noise on the target workloads | Fix the workloads and the decision rule before running | Week 31: default to `bucket_count = 1` (logical ranges), keep physical buckets as a table option only if `P4.2` is cheap; `P4.2`, `P4.5`, `P4.8` shrink. **Happened on 2026-12-29** ([report](bucket-benchmark/README.md)); `P4.4` then needs a map of hash ranges, see design section 7.2 |
+| R6 | D3 benchmark is inconclusive or logical ranges win | M | M | `P4.1` differences within noise on the target workloads | Fix the workloads and the decision rule before running | Week 31: default to `bucket_count = 1` (logical ranges), keep physical buckets as a table option only if `P4.2` is cheap; `P4.2`, `P4.5`, `P4.8` shrink. **Happened on 2026-12-29** ([report](bucket-benchmark/README.md)). The owner decided for logical ranges the same day, without physical buckets as an option; `P4.2` implements them (design section 7) |
 | R7 | GC bug deletes live data | L | H | Any "blob missing on read" retryable exception in tests; orphan candidates above zero in a quiet cluster | Model (P0), fail-closed latch, two-phase deletion, GC disabled by default until `P1.24` passes; run tests with `orphan_grace` shortened and a checker that verifies every catalog part is readable | Any occurrence stops GC rollout until root-caused; pool snapshots or a delayed-delete mode during early deployments |
 | R8 | Omap-heavy meta pool performs poorly or OSD limits are hit (entries per request, RocksDB value sizes) | M | M | `P1R.13` conformance run slow; omap bytes per part above estimate in `P3.5` | Inline limit `manifest_inline_value_max_bytes`; meta pool on NVMe OSDs | After `P3.5`: use the plain-object manifest layout on RADOS too (D6 reversal; journals stay on omap) |
 | R9 | Ceph in CI is flaky or too slow, so RADOS tests do not run per PR | M | M | `P1R.2` takes more than 3 weeks; test cluster start above 2 minutes | Keep RADOS tests few; conformance suite is the main gate; nightly job for the full suite | Week 6: run RADOS jobs nightly only, with the conformance suite per PR |
@@ -505,7 +511,7 @@ L = likelihood, I = impact (H / M / L).
 |----------|-------------|-------------------|-------------|
 | D1 — librados C API through `dlopen` | Week 2 (provisional, after `P1R.1`); final at P1R exit | `P1R.1` results on x86_64 and aarch64, release and ASan; `P1R.12` stability; ASan clean | Sidecar (R1) |
 | D2 — new engine with a shared catalog log | Before Week 1 (entry to P0); confirmed at P0 exit | Design review; model passes (`P0.4`) | Project re-plan |
-| D3 — buckets as an implicit partition component, `bucket_count = 16` | Week 31, after `P4.1` | Benchmark report with a decision rule agreed beforehand | Logical ranges with `bucket_count = 1` (R6) |
+| D3 — buckets as an implicit partition component, `bucket_count = 16` | Week 31, after `P4.1` | Benchmark report with a decision rule agreed beforehand | Logical ranges, one physical bucket per table (R6). **Chosen by the owner on 2026-12-29** |
 | D4 — merge nodes as a `clickhouse-server` role | P0 exit | Review of §8.1; no measurement needed. Revisit at P2 exit with the memory footprint of an idle merge node | Separate binary, later |
 | D5 — blobset references with R1–R3 | P0 exit | Model: "no blob deleted while reachable", "no reference added to a `deleting` or `abandoned` blobset" under all adversaries | Forbid sharing (mutations copy whole parts) |
 | D6 — omap manifests and journals on RADOS | Provisional at P0 exit; final after `P3.5` | `P1R.4` (symbols on Reef), `P1R.13` conformance (omap layout, including a Reef run), omap bytes per part and read latency from `P3.5` | Plain-object manifests on RADOS (R8) |
@@ -518,14 +524,14 @@ L = likelihood, I = impact (H / M / L).
 
 The owner signed off D2 and D4-D10 and the provisional D3 on 2026-12-20; D1 is the owner's decision of 2026-12-04,
 confirmed in the same sign-off. "Accepted, provisional" means: accepted as the working design, with evidence of the
-gate table above still to come at the named gate, which can still change or reject it. No decision is rejected or
-changed.
+gate table above still to come at the named gate, which can still change or reject it. At the sign-off no decision was
+rejected or changed; D3 was changed by the owner at its gate, on 2026-12-29.
 
 | Decision | Status | Evidence at sign-off | Still to come |
 |----------|--------|----------------------|---------------|
 | D1 | Accepted, provisional until the P1R exit | Owner decision of 2026-12-04: in-process C API, `rados` disk only in `-DUSE_MUSL=OFF` glibc builds, no sidecar. `P1R.1` on x86_64 (release and ASan) and the export list of a full binary ([load spike](clickhouse-on-ceph-load-spike.md)); `P1R.12` smoke tests on a release build | aarch64 run; ASan run of the RADOS tests (both open in section 2, P1R exit) |
 | D2 | Accepted | Specification reviewed (`P0.1`); model: all 360 configurations as expected on 2026-12-29, adversary 5 without the runbook rule | Defence of `P1.16` (tombstones, and commit records for blobsets that were `writing` at the restore point: owner's decision of 2026-12-26); the runbook rule in `P6.3` stays as a second protection |
-| D3 | Rejected by the rule of `P4.1`, owner's confirmation open | [`P4.1` report](bucket-benchmark/README.md), 2026-12-29: outcome 3 of the rule, the fallback: logical ranges, `bucket_count = 1`. ClickBench on 4 shards takes 0.91 of the time with buckets (0.90 needed), TPC-H 1.17, bulk loads 2.1, merges 1.8, p99 of unbatched inserts 7-9 | The owner's confirmation: the rule was fixed before the run, but not agreed with the owner. After it `P4.2` changes the engine default, still 16 |
+| D3 | **Decided by the owner on 2026-12-29T23:09:11Z: "Ranges, one bucket per table".** A table is divided between shards by ranges of `sipHash64(<sharding key>)`, and its data is not split (design section 7.1). Replaces the proposal of an implicit partition component with 16 buckets | [`P4.1` report](bucket-benchmark/README.md), 2026-12-29: outcome 3 of its rule. ClickBench on 4 shards takes 0.91 of the time with buckets (0.90 needed), TPC-H 1.17, bulk loads 2.1, merges 1.8, p99 of unbatched inserts 7-9. Also offered, not chosen: physical buckets as an option of a table, 16 buckets by default | - |
 | D4 | Accepted | Review of design section 8.1; `P2.1` implemented the role | Revisit at the P2 exit with the memory footprint of an idle merge node |
 | D5 | Accepted | Model: `InvNoDeleteReachable`, `InvNoDeleteReadable`, `InvBlobsets`, `InvR1R2`, `InvNoCommitAfterAbandon` | - |
 | D6 | Accepted, provisional until `P3.5` | `P1R.4`: the omap symbols work on Reef 18.2.8 ([load spike](clickhouse-on-ceph-load-spike.md), section 8); `P1R.13` conformance suite on the omap layout | omap bytes per part and read latency from `P3.5`; fallback: plain-object manifests (R8) |
@@ -540,8 +546,8 @@ expected result; the long `updates` configuration was not among them.
 **Recorded with the decisions.**
 
 - Performance targets: the table below (`P0.12`).
-- Engine settings whose defaults the design did not fix (`P1.1`): `bucket_count` 16 (D3), `orphan_grace` 24 hours,
-  `blobset_owner_timeout` 10 minutes, `session_loss_query_grace` 30 seconds. `session_loss_query_grace` must stay well
+- Engine settings whose defaults the design did not fix (`P1.1`): `bucket_count` 16 (256 since `P4.2`: a bucket is only a range of
+  the hash now), `orphan_grace` 24 hours, `blobset_owner_timeout` 10 minutes, `session_loss_query_grace` 30 seconds. `session_loss_query_grace` must stay well
   below `old_parts_lifetime` (8 minutes by default; design section 5.9).
 - Risk R3: its early-warning signal fired for memory. `P0.9` measured 2,233 B of Keeper memory per part against the
   trigger of 1.5 KB. `P1.25` confirmed it on dedicated hardware (2.1 KB). The fallback, separate installations with one
