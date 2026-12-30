@@ -92,6 +92,7 @@ QueryPipeline StorageSharedCatalogMergeTree::updateLightweight(const MutationCom
     using namespace SharedCatalog;
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedCatalogMergeTree::updateLightweight");
+    checkAllBucketsAreRead(query_context);
     auto & catalog_tailer = getTailer();
     catalog_node->checkNotZombie();
     stopDelayingMergesAfterStartup();

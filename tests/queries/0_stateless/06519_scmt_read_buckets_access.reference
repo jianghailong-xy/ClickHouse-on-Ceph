@@ -1,0 +1,85 @@
+-- the names of the table, and the objects that read it
+table: the rows of the buckets
+database.table: the rows of the buckets
+table with an alias: the rows of the buckets
+view: the rows of the buckets
+Merge: the rows of the buckets
+Distributed: the rows of the buckets
+remote: the rows of the buckets
+with an entry for another table: the rows of the buckets
+with a table that has no key: the rows of the buckets
+-- a name that is not such a table is an error, not a read of all buckets
+'t': The setting `scmt_read_buckets` names 't'
+'missing': The setting `scmt_read_buckets` names 'missing'
+'plain': The setting `scmt_read_buckets` names 'plain'
+'view_invoker': The setting `scmt_read_buckets` names 'view_invoker'
+'over_merge': The setting `scmt_read_buckets` names 'over_merge'
+'over_distributed': The setting `scmt_read_buckets` names 'over_distributed'
+'db': The setting `scmt_read_buckets` names 'db'
+'db.': The setting `scmt_read_buckets` names 'db.'
+'.scmt_t': The setting `scmt_read_buckets` names '.scmt_t'
+'db.missing': The setting `scmt_read_buckets` names 'db.missing'
+'missing.scmt_t': The setting `scmt_read_buckets` names 'missing.scmt_t'
+'SCMT_T': The setting `scmt_read_buckets` names 'SCMT_T'
+The setting `scmt_read_buckets` names 'scmt_t', which is not a table of the `SharedCatalogMergeTree` family
+-- the same error for a table that the user may not see as for one that does not exist
+The setting `scmt_read_buckets` names 'scmt_hidden', which is not a table of the `SharedCatalogMergeTree` family. Name the table that has the buckets as `<table>` or `<database>.<table>`, not an alias of it and not a view or another table that reads it. (UNKNOWN_TABLE)
+The setting `scmt_read_buckets` names 'missing', which is not a table of the `SharedCatalogMergeTree` family. Name the table that has the buckets as `<table>` or `<database>.<table>`, not an alias of it and not a view or another table that reads it. (UNKNOWN_TABLE)
+-- the lists
+The list of buckets '256' has bucket 256, but the table has 256 buckets, 0 to 255. (BAD_ARGUMENTS)
+The list of buckets '0-256' has bucket 256, but the table has 256 buckets, 0 to 255. (BAD_ARGUMENTS)
+The list of buckets '5-3' has a range that ends before it starts: 5-3. (BAD_ARGUMENTS)
+The list of buckets '-1' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '1-' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets 'a' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '1,,2' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets ',' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '1;2' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '0x1' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '1.5' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '18446744073709551616' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The list of buckets '1 - 2' is malformed: expected numbers and ranges of buckets, separated by commas, such as '0-63,200'. (BAD_ARGUMENTS)
+The setting `scmt_read_buckets` has two entries for table db.scmt_t. (BAD_ARGUMENTS)
+The setting `scmt_read_buckets` cannot be used with table db.scmt_other: it has no sharding key, so its rows are in no bucket. (BAD_ARGUMENTS)
+' 0-127': the rows of the buckets
+'0-63,64-127': the rows of the buckets
+'64 , 0-63,65-127': the rows of the buckets
+'0-100,50-127': the rows of the buckets
+'127,0-126': the rows of the buckets
+-- the user needs the columns of the key, also for all buckets
+1000	499500
+limited_06519_db: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON db.scmt_t. (ACCESS_DENIED)
+limited_06519_db: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON db.scmt_t. (ACCESS_DENIED)
+1000	499500
+-- views that read the table with other privileges
+1000
+The setting `scmt_read_buckets` cannot be used in a query of a view with `SQL SECURITY DEFINER` or `SQL SECURITY NONE` that reads tables of the `SharedCatalogMergeTree` family: it would return results of the view for parts of the rows, which its reader may not see. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used in a query of
+The setting `scmt_read_buckets` cannot be used in a query of
+0
+-- a row policy, on the sharding key and on another column
+0-127 count(): right
+0-127 sum(id): right
+0-127 sum(user): right
+0-127 sum(secret): right
+0-127 max(id): right
+128-255 count(): right
+128-255 sum(id): right
+128-255 sum(user): right
+128-255 sum(secret): right
+128-255 max(id): right
+249	498	498
+244	244	498
+-- the setting is only for reads
+The setting `scmt_read_buckets` names table db.scmt_t, which the statement changes: the setting is only for reads. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query. (SUPPORT_IS_DISABLED)
+1000	499500
+1000
+1000
+deleted the rows of the other buckets
+inserted the rows of the buckets

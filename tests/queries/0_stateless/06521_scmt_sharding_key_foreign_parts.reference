@@ -1,0 +1,25 @@
+-- from a table without the key
+dst ATTACH PARTITION 0 FROM src: (INCOMPATIBLE_COLUMNS) Part does not store column `site`, which is in the sharding key (site) 
+dst REPLACE PARTITION 0 FROM src: (INCOMPATIBLE_COLUMNS) Part does not store column `site`, which is in the sharding key (site) 
+src MOVE PARTITION 0 TO TABLE dst: (INCOMPATIBLE_COLUMNS) Part does not store column `site`, which is in the sharding key (site) 
+0
+0	1000	1000	560	0
+1	1000	1000	560	0
+0	1000	1000	560	0
+1	1000	1000	560	0
+-- from a table with the same sharding key: its parts store the column
+0	1000	1000	560	0
+0
+0	1000	1000	560	0
+-- a type of the column that has other hashes
+(INCOMPATIBLE_COLUMNS)
+-- from a backup
+(INCOMPATIBLE_COLUMNS)
+Part does not store column `site`, which is in the sharding key (site)
+0
+0	1000	1000	560	0
+1	1000	1000	560	0
+-- a backup of a table with the key has the key
+0	1000	1000	560	0
+1	1000	1000	560	0
+site

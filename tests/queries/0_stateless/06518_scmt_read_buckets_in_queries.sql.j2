@@ -1,0 +1,116 @@
+-- Tags: no-ordinary-database, no-fasttest
+-- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+--
+-- P4.2: a query with the setting `scmt_read_buckets` has the result that it would have on a table with only the rows of these buckets, also if
+-- the server could answer it without the rows (totals, minimum and maximum, statistics, projections), stop reading early, or filter inside the
+-- read. `rows_of_buckets` is that other table.
+
+SET max_insert_threads = 1, mutations_sync = 2, enable_lightweight_update = 1, apply_patch_parts = 1, enable_parallel_replicas = 0;
+-- The optimizations that must not go around the setting.
+SET optimize_trivial_count_query = 1, optimize_trivial_min_max_query = 1, optimize_trivial_count_with_sparsity_filter = 1, optimize_use_projections = 1,
+    optimize_use_implicit_projections = 1, optimize_functions_to_subcolumns = 1, use_skip_indexes_for_top_k = 1, use_top_k_dynamic_filtering = 1,
+    query_plan_optimize_lazy_materialization = 1, use_query_condition_cache = 1;
+
+DROP TABLE IF EXISTS scmt_by_id SYNC;
+DROP TABLE IF EXISTS scmt_by_hash SYNC;
+DROP TABLE IF EXISTS rows_of_buckets SYNC;
+
+{% for table, order_by, settings in [('scmt_by_id', 'id', "sharding_key = 'user',"), ('scmt_by_hash', '(sipHash64(user), id)', "sharding_key = 'user',"), ('rows_of_buckets', 'id', '')] -%}
+CREATE TABLE {{ table }}
+(
+    id UInt64, d Date, user UInt32, city LowCardinality(String), v UInt64, z UInt64,
+    INDEX v_minmax v TYPE minmax GRANULARITY 1,
+    PROJECTION by_city (SELECT city, count(), sum(v) GROUP BY city),
+    PROJECTION by_v (SELECT v, id ORDER BY v)
+)
+ENGINE = SharedCatalogMergeTree PARTITION BY toYYYYMM(d) ORDER BY {{ order_by }}
+SETTINGS {{ settings }} disk = 'local_disk_2', index_granularity = 256, index_granularity_bytes = '10Mi', ratio_of_defaults_for_sparse_serialization = 0.5,
+    enable_block_number_column = 1, enable_block_offset_column = 1, lightweight_mutation_projection_mode = 'rebuild';
+{% endfor -%}
+
+INSERT INTO scmt_by_id SELECT number, toDate('2026-11-15') + INTERVAL number % 2 MONTH, number % 1500, concat('city ', number % 13),
+    intHash64(number) % 100000, number % 50 = 0 ? number : 0 FROM numbers(12000);
+INSERT INTO scmt_by_hash SELECT * FROM scmt_by_id ORDER BY id;
+-- Buckets 0 to 15 and 128 to 223 of 256.
+INSERT INTO rows_of_buckets SELECT * FROM scmt_by_id
+WHERE sipHash64(user) < bitShiftLeft(1::UInt64, 60) OR (sipHash64(user) >= bitShiftLeft(1::UInt64, 63) AND sipHash64(user) < 14 * bitShiftLeft(1::UInt64, 60))
+ORDER BY id;
+
+{% set queries = [
+    ('count', 'SELECT count() FROM T'),
+    ('count of a column', 'SELECT count(city) FROM T'),
+    ('min and max of the partition key', 'SELECT min(d), max(d) FROM T'),
+    ('min and max of the sorting key', 'SELECT min(id), max(id) FROM T'),
+    ('count of a partition', "SELECT count() FROM T WHERE d >= '2026-12-01'"),
+    ('count of a range of the primary key', 'SELECT count() FROM T WHERE id < 6000'),
+    ('count of a range of the hash', 'SELECT count() FROM T WHERE sipHash64(user) < 5000000000000000000'),
+    ('count of default values', 'SELECT count() FROM T WHERE z = 0'),
+    ('count without the default values', 'SELECT count() FROM T WHERE z != 0'),
+    ('limit', 'SELECT count() FROM (SELECT id FROM T LIMIT 6000)'),
+    ('no columns', 'SELECT count() FROM (SELECT 1 FROM T)'),
+    ('order by the sorting key', 'SELECT id, city FROM T ORDER BY id LIMIT 20'),
+    ('order by a column with an index', 'SELECT v, id, city, z FROM T ORDER BY v DESC, id LIMIT 20'),
+    ('order by a column with an index, lazy', 'SELECT * FROM T ORDER BY v LIMIT 20'),
+    ('distinct', 'SELECT DISTINCT user FROM T ORDER BY user'),
+    ('group by the sharding key', 'SELECT user, count(), sum(v) FROM T GROUP BY user ORDER BY user'),
+    ('group by with an aggregate projection', 'SELECT city, count(), sum(v) FROM T GROUP BY city ORDER BY city'),
+    ('filter with a normal projection', 'SELECT id, v FROM T WHERE v BETWEEN 1000 AND 3000 ORDER BY id'),
+    ('prewhere without the sharding key', 'SELECT id, city FROM T PREWHERE v % 3 = 0 WHERE id % 2 = 0 ORDER BY id'),
+    ('prewhere on the sharding key', 'SELECT id, city FROM T PREWHERE user < 700 ORDER BY id'),
+    ('the sharding key as prewhere', 'SELECT id, city FROM T PREWHERE user WHERE v % 2 = 0 ORDER BY id'),
+    ('the sharding key as prewhere and result', 'SELECT id, user, user + 1 FROM T PREWHERE user ORDER BY id'),
+    ('the sharding key as where', 'SELECT count(), sum(user) FROM T WHERE user'),
+    ('all columns', 'SELECT * FROM T ORDER BY id'),
+    ('virtual columns', 'SELECT _partition_id, count() FROM T GROUP BY _partition_id ORDER BY _partition_id'),
+    ('join', 'SELECT count(), sum(a.v + b.v) FROM T AS a INNER JOIN T AS b ON a.id = b.id'),
+    ('join on the sharding key', 'SELECT count(), sum(a.v + b.v) FROM T AS a INNER JOIN T AS b ON a.user = b.user'),
+    ('subquery', 'SELECT id FROM T WHERE id IN (SELECT id + 1 FROM T WHERE v > 50000) ORDER BY id'),
+    ('union', 'SELECT sum(n) FROM (SELECT count() AS n FROM T UNION ALL SELECT count() AS n FROM T WHERE v > 50000)'),
+    ('window', 'SELECT id, sum(v) OVER (PARTITION BY user ORDER BY id) FROM T ORDER BY id LIMIT 100')] -%}
+
+{% macro compare(table, analyzer) -%}
+SET enable_analyzer = {{ analyzer }};
+{% for name, query in queries -%}
+SELECT '{{ table }}', {{ analyzer }}, '{{ name }}', length(actual), actual = expected FROM
+(
+    SELECT
+        (SELECT groupArray(toString(tuple(*))) FROM ({{ query | replace(' T', ' ' + table) }}) SETTINGS scmt_read_buckets = {'{{ table }}': '0-15,128-223'}) AS actual,
+        (SELECT groupArray(toString(tuple(*))) FROM ({{ query | replace(' T', ' rows_of_buckets') }})) AS expected
+);
+{% endfor -%}
+{% endmacro -%}
+
+SELECT '-- table, analyzer, query, rows of the result, the result is right';
+{{ compare('scmt_by_id', 0) }}
+{{ compare('scmt_by_id', 1) }}
+{{ compare('scmt_by_hash', 1) }}
+
+SELECT '-- with deleted rows, a patch part and a pending mutation';
+{% for table in ['scmt_by_id', 'scmt_by_hash', 'rows_of_buckets'] -%}
+DELETE FROM {{ table }} WHERE id % 7 = 0;
+UPDATE {{ table }} SET v = v + 1, city = 'patched' WHERE id % 5 = 0;
+SYSTEM STOP MERGES {{ table }};
+ALTER TABLE {{ table }} UPDATE z = 3, city = 'mutated' WHERE id % 11 = 0 SETTINGS mutations_sync = 0, alter_update_mode = 'heavy';
+{% endfor -%}
+SET apply_mutations_on_fly = 1;
+{{ compare('scmt_by_hash', 1) }}
+
+DROP TABLE scmt_by_id SYNC;
+DROP TABLE scmt_by_hash SYNC;
+DROP TABLE rows_of_buckets SYNC;
+
+SELECT '-- `FINAL`';
+SET enable_analyzer = 1;
+CREATE TABLE scmt_replacing (user UInt64, id UInt64, version UInt64, v UInt64) ENGINE = SharedCatalogReplacingMergeTree(version) ORDER BY (id, user)
+SETTINGS sharding_key = 'user', disk = 'local_disk_2', max_bytes_to_merge_at_max_space_in_pool = 1;
+INSERT INTO scmt_replacing SELECT number % 100, number % 3000, 1, number FROM numbers(6000);
+INSERT INTO scmt_replacing SELECT number % 100, number % 3000, 2, number FROM numbers(1500);
+{% for analyzer in [0, 1] -%}
+SET enable_analyzer = {{ analyzer }};
+SELECT count(), uniqExact(id), countIf(version = 2) FROM
+(
+    SELECT id, version FROM scmt_replacing FINAL SETTINGS scmt_read_buckets = {'scmt_replacing': '0-127'}
+    UNION ALL SELECT id, version FROM scmt_replacing FINAL SETTINGS scmt_read_buckets = {'scmt_replacing': '128-255'}
+);
+{% endfor -%}
+DROP TABLE scmt_replacing SYNC;

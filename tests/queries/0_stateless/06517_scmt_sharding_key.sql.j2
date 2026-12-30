@@ -1,0 +1,173 @@
+-- Tags: no-ordinary-database, no-fasttest
+-- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+--
+-- P4.2: the table setting `sharding_key` of `SharedCatalogMergeTree` tables. The shards that read a table together can read it at different
+-- positions of its catalog, so a row must be in the same bucket at all of them: the key has only types with which every row has a hash, no
+-- statement changes its stored values, and the engines that combine rows combine only rows of one bucket. A table without the key is not divided.
+
+SET mutations_sync = 2, enable_lightweight_update = 1, allow_suspicious_low_cardinality_types = 1;
+
+DROP TABLE IF EXISTS scmt_key SYNC;
+DROP TABLE IF EXISTS scmt_types SYNC;
+DROP TABLE IF EXISTS scmt_combined SYNC;
+DROP TABLE IF EXISTS scmt_no_key SYNC;
+
+SELECT '-- the key is a list of columns';
+{% for key in ['a', 'a, b', '(a, b)', '`a`,b'] -%}
+CREATE TABLE scmt_key (a UInt64, b UInt64) ENGINE = SharedCatalogMergeTree ORDER BY a SETTINGS sharding_key = '{{ key }}', disk = 'local_disk_2';
+SELECT DISTINCT sharding_key, bucket_count FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_key';
+DROP TABLE scmt_key SYNC;
+{% endfor -%}
+
+{% for key, error in [
+    ('missing', 'NO_SUCH_COLUMN_IN_TABLE'), ('_part', 'NO_SUCH_COLUMN_IN_TABLE'), ('t.x', 'NO_SUCH_COLUMN_IN_TABLE'),
+    ('a + 1', 'BAD_ARGUMENTS'), ('sipHash64(a)', 'BAD_ARGUMENTS'), ('a AS x', 'BAD_ARGUMENTS'), ('1', 'BAD_ARGUMENTS'), ('*', 'BAD_ARGUMENTS'),
+    ('a, a', 'BAD_ARGUMENTS'), ('()', 'BAD_ARGUMENTS'), ('((a, b), b)', 'BAD_ARGUMENTS'), ('a b', 'SYNTAX_ERROR'), ('a,', 'SYNTAX_ERROR')] -%}
+CREATE TABLE scmt_key (a UInt64, b UInt64, t Tuple(x UInt64)) ENGINE = SharedCatalogMergeTree ORDER BY a
+    SETTINGS sharding_key = '{{ key }}', disk = 'local_disk_2'; -- { serverError {{ error }} }
+{% endfor -%}
+
+SELECT '-- the columns are stored';
+CREATE TABLE scmt_key (a UInt64, x UInt64 ALIAS a) ENGINE = SharedCatalogMergeTree ORDER BY a SETTINGS sharding_key = 'x', disk = 'local_disk_2'; -- { serverError ILLEGAL_COLUMN }
+CREATE TABLE scmt_key (a UInt64, x UInt64 EPHEMERAL) ENGINE = SharedCatalogMergeTree ORDER BY a SETTINGS sharding_key = 'x', disk = 'local_disk_2'; -- { serverError ILLEGAL_COLUMN }
+
+SELECT '-- with these types every row is in one bucket';
+CREATE TABLE scmt_types
+(
+    id UInt64,
+    u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, u128 UInt128, u256 UInt256, i8 Int8, i16 Int16, i32 Int32, i64 Int64, i128 Int128, i256 Int256,
+    d32 Decimal32(2), d64 Decimal64(2), d128 Decimal128(2), d256 Decimal256(2), day Date, day32 Date32, dt DateTime('UTC'), dt64 DateTime64(3, 'UTC'),
+    s String, fs FixedString(4), uuid UUID, ip4 IPv4, ip6 IPv6, e8 Enum8('a' = 1, 'b' = 2), e16 Enum16('a' = 1000, 'b' = 2000), b Bool,
+    lc LowCardinality(String), lf LowCardinality(FixedString(4)), lu LowCardinality(UInt32)
+)
+ENGINE = SharedCatalogMergeTree ORDER BY id SETTINGS disk = 'local_disk_2',
+    sharding_key = 'u8, u16, u32, u64, u128, u256, i8, i16, i32, i64, i128, i256, d32, d64, d128, d256, day, day32, dt, dt64, s, fs, uuid, ip4, ip6, e8, e16, b, lc, lf, lu';
+INSERT INTO scmt_types SELECT number AS n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, toString(n), toUUID(concat('00000000-0000-0000-0000-', leftPad(toString(n), 12, '0'))),
+    toIPv4(n), toIPv6(toIPv4(n)), 1 + n % 2, 1000 * (1 + n % 2), n % 2, n % 5, toString(n % 5), n % 5 FROM numbers(1000);
+SELECT count(), uniqExact(id), sumMap(map(shard, 1)) FROM
+(
+    SELECT 0 AS shard, id FROM scmt_types SETTINGS scmt_read_buckets = {'scmt_types': '0-127'}
+    UNION ALL SELECT 1 AS shard, id FROM scmt_types SETTINGS scmt_read_buckets = {'scmt_types': '128-255'}
+);
+DROP TABLE scmt_types SYNC;
+
+{% for type in ['Nullable(UInt64)', 'LowCardinality(Nullable(String))', 'Float64', 'LowCardinality(Float64)', 'Array(UInt64)', 'Tuple(UInt64, UInt64)', 'Map(String, UInt64)',
+    'Variant(UInt64, String)', 'Dynamic', 'JSON', 'SimpleAggregateFunction(max, UInt64)', 'AggregateFunction(max, UInt64)', 'IntervalDay'] -%}
+CREATE TABLE scmt_key (id UInt64, x {{ type }}) ENGINE = SharedCatalogMergeTree ORDER BY id SETTINGS sharding_key = 'x', disk = 'local_disk_2'; -- { serverError DATA_TYPE_CANNOT_BE_USED_IN_KEY }
+{% endfor -%}
+
+SELECT '-- the values of the key do not change: neither its columns nor the columns that they are computed from';
+CREATE TABLE scmt_key
+(
+    id UInt64, day Date, url String, tag Enum8('a' = 1, 'b' = 2), v UInt64,
+    host String ALIAS lower(url), site String MATERIALIZED concat(host, '/')
+)
+ENGINE = SharedCatalogMergeTree PARTITION BY id % 2 ORDER BY id
+SETTINGS sharding_key = '(site, tag)', disk = 'local_disk_2', enable_block_number_column = 1, enable_block_offset_column = 1;
+INSERT INTO scmt_key (id, day, url, tag, v) SELECT number, '2026-12-30', concat('Host', number % 100), 1 + number % 2, number FROM numbers(1000);
+
+{% for statement, error in [
+    ("ALTER TABLE scmt_key UPDATE tag = 'b' WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("ALTER TABLE scmt_key UPDATE url = 'x' WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("ALTER TABLE scmt_key UPDATE url = 'x' IN PARTITION 0 WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("ALTER TABLE scmt_key DELETE WHERE id = 1, UPDATE v = 1, url = 'x' WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("UPDATE scmt_key SET tag = 'b' WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("UPDATE scmt_key SET v = 1, url = 'x' WHERE id = 0", 'CANNOT_UPDATE_COLUMN'),
+    ("ALTER TABLE scmt_key MATERIALIZE COLUMN site", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MATERIALIZE COLUMN site IN PARTITION 0", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key CLEAR COLUMN url", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key CLEAR COLUMN tag IN PARTITION 0", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key DROP COLUMN url", 'ILLEGAL_COLUMN'),
+    ("ALTER TABLE scmt_key DROP COLUMN tag", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key RENAME COLUMN url TO address", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key RENAME COLUMN tag TO label", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN site LowCardinality(String)", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN tag Int8", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN tag Enum16('a' = 1, 'b' = 2)", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN url String TTL day + INTERVAL 1 DAY", 'BAD_ARGUMENTS'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN site String TTL day + INTERVAL 1 DAY", 'BAD_ARGUMENTS'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN site String MATERIALIZED concat(host, toString(v))", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN host String ALIAS concat(url, toString(v))", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY COLUMN site REMOVE MATERIALIZED", 'ALTER_OF_COLUMN_IS_FORBIDDEN'),
+    ("ALTER TABLE scmt_key MODIFY SETTING sharding_key = 'site'", 'READONLY_SETTING'),
+    ("ALTER TABLE scmt_key MODIFY SETTING sharding_key = ''", 'READONLY_SETTING'),
+    ("ALTER TABLE scmt_key RESET SETTING sharding_key", 'READONLY_SETTING')] -%}
+{{ statement }}; -- { serverError {{ error }} }
+{% endfor -%}
+SELECT count(), countIf(v = id), countIf(site = concat(lower(url), '/')), uniqExact(url), countIf(tag = 'a') FROM scmt_key;
+
+SELECT '-- everything else is allowed, and no row changes its bucket';
+CREATE TABLE scmt_buckets_before (id UInt64, half UInt8) ENGINE = Memory;
+INSERT INTO scmt_buckets_before SELECT id, 0 FROM scmt_key SETTINGS scmt_read_buckets = {'scmt_key': '0-127'};
+INSERT INTO scmt_buckets_before SELECT id, 1 FROM scmt_key SETTINGS scmt_read_buckets = {'scmt_key': '128-255'};
+SELECT count(), uniqExact(id), sumMap(map(half, 1)) FROM scmt_buckets_before;
+
+ALTER TABLE scmt_key UPDATE v = v + 1000 WHERE id < 100;
+UPDATE scmt_key SET v = v + 1000 WHERE id >= 100 AND id < 200;
+ALTER TABLE scmt_key DELETE WHERE id = 1;
+DELETE FROM scmt_key WHERE id = 2;
+ALTER TABLE scmt_key MODIFY COLUMN tag Enum8('a' = 1, 'b' = 2, 'c' = 3);
+ALTER TABLE scmt_key MODIFY COLUMN url LowCardinality(String);
+ALTER TABLE scmt_key MODIFY COLUMN site String MATERIALIZED concat(host, '?');
+ALTER TABLE scmt_key MODIFY COLUMN site CODEC(ZSTD);
+ALTER TABLE scmt_key COMMENT COLUMN tag 'a comment';
+ALTER TABLE scmt_key ADD COLUMN w UInt64 DEFAULT v;
+ALTER TABLE scmt_key DROP COLUMN w;
+ALTER TABLE scmt_key MODIFY SETTING sharding_key = 'site, tag';
+OPTIMIZE TABLE scmt_key FINAL;
+SELECT count(), countIf(half_now = half), countIf(v = id), countIf(v = id + 1000), countIf(site = concat(lower(url), '/')) FROM
+(
+    SELECT id, v, url, site, 0 AS half_now FROM scmt_key SETTINGS scmt_read_buckets = {'scmt_key': '0-127'}
+    UNION ALL SELECT id, v, url, site, 1 AS half_now FROM scmt_key SETTINGS scmt_read_buckets = {'scmt_key': '128-255'}
+) AS t INNER JOIN scmt_buckets_before USING (id);
+DROP TABLE scmt_buckets_before;
+DROP TABLE scmt_key SYNC;
+
+SELECT '-- `CREATE` with a `TTL` of such a column';
+CREATE TABLE scmt_key (id UInt64, day Date, url String TTL day + INTERVAL 1 DAY, site String MATERIALIZED lower(url)) ENGINE = SharedCatalogMergeTree ORDER BY id
+    SETTINGS sharding_key = 'site', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+
+SELECT '-- the engines that combine rows';
+{% for engine in ['Replacing', 'Summing', 'Aggregating', 'Coalescing', 'Collapsing(sign)', 'VersionedCollapsing(sign, version)'] -%}
+{% set name = engine.split('(')[0] -%}
+{% set arguments = engine[(name | length):] -%}
+CREATE TABLE scmt_combined (user UInt64, id UInt64, v UInt64, sign Int8, version UInt64) ENGINE = SharedCatalog{{ name }}MergeTree{{ arguments }}
+    ORDER BY id SETTINGS sharding_key = 'user', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+CREATE TABLE scmt_combined (user UInt64, id UInt64, v UInt64, sign Int8, version UInt64) ENGINE = SharedCatalog{{ name }}MergeTree{{ arguments }}
+    ORDER BY id SETTINGS sharding_key = '(id, user)', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+{% for order_by in ['(id, user)', '(sipHash64(user), id)'] -%}
+CREATE TABLE scmt_combined (user UInt64, id UInt64, v UInt64, sign Int8, version UInt64) ENGINE = SharedCatalog{{ name }}MergeTree{{ arguments }}
+    ORDER BY {{ order_by }} SETTINGS sharding_key = 'user', disk = 'local_disk_2';
+SELECT engine, sorting_key, extract(create_table_query, 'sharding_key = \'[^\']*\'') FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_combined';
+DROP TABLE scmt_combined SYNC;
+{% endfor -%}
+{% endfor -%}
+
+CREATE TABLE scmt_combined (Path String, Time DateTime('UTC'), Value Float64, Version UInt32, host String) ENGINE = SharedCatalogGraphiteMergeTree('graphite_rollup')
+    ORDER BY (Path, Time, host) SETTINGS sharding_key = 'host', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+CREATE TABLE scmt_combined (Path String, Time DateTime('UTC'), Value Float64, Version UInt32, host String) ENGINE = SharedCatalogGraphiteMergeTree('graphite_rollup')
+    ORDER BY (Path, Time) SETTINGS sharding_key = 'Path', disk = 'local_disk_2';
+SELECT engine, sorting_key FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_combined';
+DROP TABLE scmt_combined SYNC;
+
+SELECT '-- `TTL ... GROUP BY` combines rows as well';
+CREATE TABLE scmt_combined (id UInt64, user UInt64, day Date, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY (id, user)
+    TTL day + INTERVAL 1 DAY GROUP BY id SET v = max(v) SETTINGS sharding_key = 'user', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+CREATE TABLE scmt_combined (id UInt64, user UInt64, day Date, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY (id, user)
+    TTL day + INTERVAL 1 DAY GROUP BY id, user SET v = max(v) SETTINGS sharding_key = 'user', disk = 'local_disk_2';
+ALTER TABLE scmt_combined MODIFY TTL day + INTERVAL 1 DAY GROUP BY id SET v = max(v); -- { serverError BAD_ARGUMENTS }
+DROP TABLE scmt_combined SYNC;
+-- `id` is in the sharding key only through `user`.
+CREATE TABLE scmt_combined (id UInt64, user UInt64 MATERIALIZED source, day Date, source UInt64) ENGINE = SharedCatalogMergeTree ORDER BY (id, user)
+    TTL day + INTERVAL 1 DAY GROUP BY id, user SET source = max(source) SETTINGS sharding_key = 'user', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
+
+SELECT '-- a table without the key is not divided, and its columns can change';
+CREATE TABLE scmt_no_key (id UInt64, user UInt64) ENGINE = SharedCatalogMergeTree ORDER BY id SETTINGS disk = 'local_disk_2';
+INSERT INTO scmt_no_key SELECT number, number FROM numbers(10);
+ALTER TABLE scmt_no_key UPDATE user = 7 WHERE id = 3;
+ALTER TABLE scmt_no_key MODIFY SETTING sharding_key = 'user'; -- { serverError READONLY_SETTING }
+ALTER TABLE scmt_no_key RESET SETTING sharding_key;
+SELECT count(), sum(user) FROM scmt_no_key;
+SELECT DISTINCT sharding_key, bucket_count, shard FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_no_key';
+SELECT count() FROM scmt_no_key SETTINGS scmt_read_buckets = {'scmt_no_key': '0-255'}; -- { serverError BAD_ARGUMENTS }
+DROP TABLE scmt_no_key SYNC;

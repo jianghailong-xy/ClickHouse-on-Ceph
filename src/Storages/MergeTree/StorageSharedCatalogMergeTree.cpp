@@ -53,6 +53,7 @@
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/Blobset.h>
+#include <Storages/MergeTree/SharedCatalog/BucketFilter.h>
 #include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
@@ -1457,15 +1458,19 @@ void StorageSharedCatalogMergeTree::read(
     if (!snapshot_data || !snapshot_data->keepalive)
         pinned_snapshot = createPinnedStorageSnapshot(storage_snapshot->metadata, local_context);
 
-    QueryPlanPtr plan = MergeTreeDataSelectExecutor(*this).read(
-        column_names,
-        pinned_snapshot,
-        query_info,
-        local_context,
-        max_block_size,
-        num_streams,
-        /*max_block_numbers_to_read=*/ nullptr,
-        /*enable_parallel_reading=*/ false);
+    QueryPlanPtr plan;
+    if (const auto buckets = getBucketsToRead(local_context); buckets && !buckets->isFull(bucket_map->bucketCount()))
+        plan = readBuckets(*buckets, column_names, pinned_snapshot, query_info, local_context, max_block_size, num_streams);
+    else
+        plan = MergeTreeDataSelectExecutor(*this).read(
+            column_names,
+            pinned_snapshot,
+            query_info,
+            local_context,
+            max_block_size,
+            num_streams,
+            /*max_block_numbers_to_read=*/ nullptr,
+            /*enable_parallel_reading=*/ false);
 
     if (plan)
     {

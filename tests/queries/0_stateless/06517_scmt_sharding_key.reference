@@ -1,0 +1,32 @@
+-- the key is a list of columns
+a	256
+a, b	256
+a, b	256
+a, b	256
+-- the columns are stored
+-- with these types every row is in one bucket
+1000	1000	{0:515,1:485}
+-- the values of the key do not change: neither its columns nor the columns that they are computed from
+1000	1000	1000	100	500
+-- everything else is allowed, and no row changes its bucket
+1000	1000	{0:510,1:490}
+998	998	800	198	998
+-- `CREATE` with a `TTL` of such a column
+-- the engines that combine rows
+SharedCatalogReplacingMergeTree	id, user	sharding_key = \'user\'
+SharedCatalogReplacingMergeTree	sipHash64(user), id	sharding_key = \'user\'
+SharedCatalogSummingMergeTree	id, user	sharding_key = \'user\'
+SharedCatalogSummingMergeTree	sipHash64(user), id	sharding_key = \'user\'
+SharedCatalogAggregatingMergeTree	id, user	sharding_key = \'user\'
+SharedCatalogAggregatingMergeTree	sipHash64(user), id	sharding_key = \'user\'
+SharedCatalogCoalescingMergeTree	id, user	sharding_key = \'user\'
+SharedCatalogCoalescingMergeTree	sipHash64(user), id	sharding_key = \'user\'
+SharedCatalogCollapsingMergeTree	id, user	sharding_key = \'user\'
+SharedCatalogCollapsingMergeTree	sipHash64(user), id	sharding_key = \'user\'
+SharedCatalogVersionedCollapsingMergeTree	id, user, version	sharding_key = \'user\'
+SharedCatalogVersionedCollapsingMergeTree	sipHash64(user), id, version	sharding_key = \'user\'
+SharedCatalogGraphiteMergeTree	Path, Time
+-- `TTL ... GROUP BY` combines rows as well
+-- a table without the key is not divided, and its columns can change
+10	49
+	256	all

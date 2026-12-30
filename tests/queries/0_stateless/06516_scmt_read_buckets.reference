@@ -1,0 +1,55 @@
+-- one part for each user partition
+scmt_hash_first	202610	1	10000
+scmt_hash_first	202611	1	10000
+scmt_hash_first	202612	1	10000
+scmt_no_hash	202610	1	10000
+scmt_no_hash	202611	1	10000
+scmt_no_hash	202612	1	10000
+scmt_two_columns	202610	1	10000
+scmt_two_columns	202611	1	10000
+scmt_two_columns	202612	1	10000
+-- the buckets are neighbouring ranges of the whole hash
+scmt_hash_first	user	256	0	18446744073709551615	0
+scmt_no_hash	user	256	0	18446744073709551615	0
+scmt_two_columns	city, user	256	0	18446744073709551615	0
+-- table, shards, rows, different rows, whether all rows of a key are on one shard, rows of each shard
+scmt_hash_first	1	30000	30000	1	{0:30000}
+scmt_hash_first	2	30000	30000	1	{0:15062,1:14938}
+scmt_hash_first	3	30000	30000	1	{0:10096,1:9815,2:10089}
+scmt_hash_first	4	30000	30000	1	{0:7598,1:7464,2:7264,3:7674}
+scmt_no_hash	1	30000	30000	1	{0:30000}
+scmt_no_hash	2	30000	30000	1	{0:15062,1:14938}
+scmt_no_hash	3	30000	30000	1	{0:10096,1:9815,2:10089}
+scmt_no_hash	4	30000	30000	1	{0:7598,1:7464,2:7264,3:7674}
+scmt_two_columns	1	30000	30000	1	{0:30000}
+scmt_two_columns	2	30000	30000	1	{0:14933,1:15067}
+scmt_two_columns	3	30000	30000	1	{0:9881,1:10047,2:10072}
+scmt_two_columns	4	30000	30000	1	{0:7447,1:7486,2:7594,3:7473}
+-- the buckets of a shard need not be neighbours: every third bucket
+30000	30000	{0:9878,1:9985,2:10137}
+-- the rows of some buckets, by the setting and by the bounds in `system.bucket_map`
+842	12528521
+842	12528521
+842	12528521
+842	12528521
+694	10450508
+694	10450508
+-- no bucket, no row
+0
+-- the primary key prunes if the hash is the first expression of the sorting key: buckets 64 to 127 of 256
+scmt_hash_first	Condition: and((sipHash64(user) in (-Inf, 9223372036854775807]), (sipHash64(user) in [4611686018427387904, +Inf)))	1
+scmt_no_hash	Condition: true	0
+scmt_two_columns	Condition: and((sipHash64(city, user) in (-Inf, 9223372036854775807]), (sipHash64(city, user) in [4611686018427387904, +Inf)))	1
+scmt_hash_first	Condition: and((sipHash64(user) in (-Inf, 9223372036854775807]), (sipHash64(user) in [4611686018427387904, +Inf)))	1
+scmt_no_hash	Condition: true	0
+scmt_two_columns	Condition: and((sipHash64(city, user) in (-Inf, 9223372036854775807]), (sipHash64(city, user) in [4611686018427387904, +Inf)))	1
+-- merges join the parts of a user partition, whatever the buckets are
+202610	1	20000
+202611	1	20000
+202612	1	20000
+60000	60000
+-- `DROP PARTITION` removes the rows of all buckets of one user partition
+202610	1	20000
+202612	1	20000
+202610	20000	20000	{0:10036,1:9964}
+202612	20000	20000	{0:10014,1:9986}

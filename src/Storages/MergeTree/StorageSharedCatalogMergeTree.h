@@ -40,6 +40,7 @@ using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransac
 namespace SharedCatalog
 {
 struct BucketMap;
+class BucketSet;
 class Blobset;
 class BlobsetJournal;
 class BucketMapHolder;
@@ -167,6 +168,11 @@ public:
         QueryProcessingStage::Enum processed_stage,
         size_t max_block_size,
         size_t num_streams) override;
+
+    /// The query setting `scmt_read_buckets` (work item `P4.2`), in `StorageSharedCatalogMergeTreeBuckets.cpp`. `read` applies it, or refuses
+    /// it, so a query with the setting is never answered from the totals or the statistics of the table.
+    bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
+    std::optional<ColumnDefaultnessStats> getColumnDefaultnessStats(const String & column_name, ContextPtr query_context) const override;
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
     void checkInsertIsAllowed(ContextPtr context) const override;
@@ -328,6 +334,21 @@ private:
     /// `M-TABLE-CREATE` (protocol section 11.4): creates the table's subtree with the `CREATE_TABLE` group at sequence
     /// number 0. If another node, or an earlier attempt, created it already, the table attaches to it.
     void createCatalogIfNotExists(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context);
+
+    /// The buckets of this table that the setting `scmt_read_buckets` names; nullopt if the query reads all of them. Throws if the setting
+    /// is invalid or the user may not use it.
+    std::optional<SharedCatalog::BucketSet> getBucketsToRead(const ContextPtr & query_context) const;
+    /// Throws if the setting names this table, which a lightweight update changes. `MutationsInterpreter::validate` refuses it for mutations.
+    void checkAllBucketsAreRead(const ContextPtr & query_context) const;
+    /// The plan of `read` with the condition on the buckets above the read of the parts, and the same columns.
+    QueryPlanPtr readBuckets(
+        const SharedCatalog::BucketSet & buckets,
+        const Names & column_names,
+        const StorageSnapshotPtr & pinned_snapshot,
+        const SelectQueryInfo & query_info,
+        const ContextPtr & query_context,
+        size_t max_block_size,
+        size_t num_streams) const;
 
     /// The catalog log applier of an activated table: a table that is not activated yet is activated by the query
     /// (`activateForQuery`). Every use of the members that activation sets (`catalog_node`, `bucket_map`, `tailer`,
