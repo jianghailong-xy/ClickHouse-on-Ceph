@@ -61,6 +61,9 @@ What a user can see:
 - **`DROP TABLE` cancels the running reads** of the table and **`DROP DATABASE ... SYNC` does not wait** for the
   deletion of the data, because GC deletes objects later. A table that is not loaded is loaded to move it to another
   database, because the owner in its catalog moves too.
+- **Very large JSON values need space in the server's temporary folder.** When a part is written, serialized data that does not fit in memory
+  goes only there, never next to the part, as `MergeTree` can do. If the folder is full, the write or merge fails (section 5.3).
+  Accepted by the owner on 2026-12-29.
 - **`system.parts` shows fewer inactive and empty parts**, and `inactive_parts_to_delay_insert` / `_throw_insert` do
   not fire: one commit removes parts, and a node does not keep them.
 
@@ -1929,7 +1932,9 @@ claim whose owner's heartbeat is older than `shared_catalog.gc.blobset_owner_tim
 last GC round (the `mtime` of `R/gc/clock`), the same verdict and timeout after which GC abandons the claim's blobset.
 Without GC rounds the clock does not move and only the node record decides. A worker checks every few seconds while its
 merge executes that the assignment still names its owner and blobset, and stops the merge early otherwise; this saves
-work and decides nothing about safety.
+work and decides nothing about safety. That check is between two steps of the merge, and one step can take minutes. So a node also
+cancels its running merges and mutations, inside a step, when it applies a change that makes their assignment stale: a source was removed, or the
+layout changed (`cancelStaleMerges`, with the rule by which the scheduler cancels an assignment).
 
 ### 8.4 Failure handling
 
@@ -2083,6 +2088,10 @@ assignments. Parts mutated before stay mutated, as in `MergeTree`.
 - Inserts and merges check `layout_version` (section 5.5): a part written with an older layout cannot be committed
   after a layout-changing `ALTER`, because it would get a higher block number than the conversion mutation and
   would never be converted. A failed check on insert is a retryable exception to the client.
+- **`OPTIMIZE ... DEDUPLICATE`** resolves its columns when it starts. If the columns or the projections of the table change before its merge is
+  assigned, it merges nothing (`CANNOT_ASSIGN_OPTIMIZE` with `optimize_throw_if_noop`): with the old columns it would
+  remove rows that differ in a new one. After the assignment `layout_version` protects it. The comparison is made with the metadata of
+  the state from which the merge is assigned.
 
 ### 9.3 Lightweight updates and patch parts
 
@@ -2231,6 +2240,25 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
   replica had attached the table. The catalog of a `SharedCatalogMergeTree` table keeps its owner, as before (section 5.12).
 - **A lost replica attaches such a table** if the database has it again; its recovery failed forever before.
 
+### `CHECK_STAT` at start, and `OPTIMIZE` that notices changes and cancellation (follow-up of the merge of 5c034c374b94, 2026-12-30)
+
+- **A catalog node refuses to start without the Keeper feature `CHECK_STAT`**, as without `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS`, and the
+  message names all missing features at once (protocol section 2 lists which write needs which). Before, a server started, and then no dropped
+  table was purged, so its data stayed forever, and `REPLACE`, `ATTACH ... FROM` and `MOVE PARTITION` between tables failed. GC of live tables
+  does not need it. ClickHouse Keeper has the three features on by default; a Keeper where `CHECK_STAT` was turned off must turn it on before the upgrade.
+- **`OPTIMIZE ... DEDUPLICATE` could lose rows** (section 9.2). If a column was added while it started or waited for another merge, it compared rows by
+  the old columns and removed rows that differ only in the new one. With a new projection the merge failed with an exception. Now it is
+  refused, as `MergeTree` does since https://github.com/ClickHouse/ClickHouse/commit/576be5e727e6. An `OPTIMIZE` that
+  meets an `ALTER` of another node can be refused too, and can be repeated.
+- **A cancelled `OPTIMIZE ... FINAL`** does not start the merge of the next partition, and does not wait for other merges any longer.
+- **A merge or mutation whose assignment became stale stops inside its step** (section 8.3), for example after `REPLACE PARTITION`, `DROP PARTITION` or `TRUNCATE`.
+- **Accepted limit** (owner, 2026-12-29): `serialization-spill-part-disk` (6 entries of the allow-list) is in the list of section 1.
+- **The allow-list has 1,545 entries, and before this change 1,547.** `05816_optimize_final_cancelled_stops_partition_merges` and
+  `05355_mutation_in_set_build_and_wait_observe_cancellation` pass.
+- **Tests:** `06522_scmt_optimize_deduplicate_concurrent_alter`, `06523_scmt_drop_stops_running_mutation_step`,
+  `06524_scmt_optimize_cancelled_while_waiting`, and `CatalogKeeperFeatures.*`.
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.** No operation list changed, so the model does not change.
+
 ### Logical hash ranges (`P4.2`, 2026-12-30)
 
 - **D3 is decided** by the owner (2026-12-29T23:09:11Z): a table is divided between shards by ranges of the hash of a sharding key, its data is not. Section 7
@@ -2361,14 +2389,15 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
 - **The allow-list has 1,564 entries, and before this change 1,472.** Of the 92 added entries, 80 are for tests that are
   new in upstream, 5 for tests that upstream changed, and 7 for tests that failed only now, some of them only with some of the randomized settings.
   17 of the 92 are scheduled: parallel replicas (`P4`, 15) and `MOVE PARTITION TO TABLE` (2). 67 belong to groups that section 1 names already,
-  or test the internals of the other engines. **The owner has not accepted these three groups yet** (8 entries):
+  or test the internals of the other engines. The owner had not accepted these three groups (8 entries); the follow-up of 2026-12-30 settles them:
   - `serialization-spill-part-disk` (6): the spill uses only the temporary storage of the server, so a part whose serialized data does not
     fit there cannot be written; `MergeTree` can use the disk of the part;
   - `optimize-cancel-between-partitions` (1): `OPTIMIZE ... FINAL` that was cancelled goes on with the next partition;
   - `cancelled-assignment-between-steps` (1): a merge whose assignment `REPLACE PARTITION` cancelled notices it between two steps, not
     inside one. Its commit is refused in any case.
-- **Found, and older than this merge:** GC needs the Keeper feature `CHECK_STAT`, but a server starts without it, and then GC fails in every round.
-  The integration tests switch Keeper features at random and require only the other two, so tests that wait for GC sometimes fail.
+- **Found, and older than this merge:** GC needs the Keeper feature `CHECK_STAT`, but a server starts without it, and then GC never purges a dropped
+  table. The integration tests switch Keeper features at random and require only the other two, so tests that wait for that sometimes fail.
+  (Fixed in the follow-up of 2026-12-30.)
 - **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
 ### Async insert deduplication (`P1.10`, 2026-12-29)

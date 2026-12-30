@@ -38,7 +38,7 @@ def add_node(name, extra_configs):
         macros={"replica": name},
         with_zookeeper=True,
         # A catalog node refuses to start without these features, which the harness turns on and off at random.
-        keeper_required_feature_flags=["create_if_not_exists", "check_not_exists"],
+        keeper_required_feature_flags=["create_if_not_exists", "check_not_exists", "check_stat"],
         with_minio=True,
         stay_alive=True,
     )

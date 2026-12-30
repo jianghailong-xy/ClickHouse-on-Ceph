@@ -42,7 +42,7 @@ from helpers.test_tools import assert_eq_with_retry
 cluster = ClickHouseCluster(__file__)
 # The catalog requires these Keeper features, and a catalog node refuses to start without them. The harness turns Keeper
 # feature flags on and off at random.
-KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists"]
+KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists", "check_stat"]
 
 node1 = cluster.add_instance(
     "node1",

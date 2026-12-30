@@ -63,15 +63,22 @@ the freshness of reads without `sync`, and that Keeper rejects late requests of 
 and no TTL nodes are used: Keeper removes an empty container by itself, which would remove a `refs` container outside
 rule R1.
 
-The feature flags `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS` are required. The engine refuses to start a table if
-Keeper does not advertise them, and never uses the fallback of `zkutil::addCheckNotExistsRequest` (a `create` +
-`remove` pair, which moves the parent's sequence counter). The check is at the start of the catalog node
+Three feature flags are required (`REQUIRED_KEEPER_FEATURES`), because the writes that need them have no other correct path:
+
+| Feature flag | Needed by |
+| --- | --- |
+| `CREATE_IF_NOT_EXISTS` | `M-BOOTSTRAP`; `M-INSERT` with deduplication hashes (section 7.1); a re-issued `M-OP-REF` |
+| `CHECK_NOT_EXISTS` | `check-absent`: `GC-FENCE`, `FENCE-CHECK`, `M-GC-ORPHAN-RECHECK`, the attachments |
+| `CHECK_STAT` | `PURGE-CHECK`: every write of the purge of a dropped table after step 1 (section 11.4); `SOURCE-CHECK` (section 9.2) |
+
+The engine refuses to start a table if Keeper does not advertise all of them, and names the missing ones. It never uses the fallback of
+`zkutil::addCheckNotExistsRequest` (a `create` + `remove` pair, which moves the parent's sequence counter). A plain version check
+does not replace `CHECK_STAT`: after a restore of Keeper another node can have the same version. The check is at the start of the catalog node
 (`M-BOOTSTRAP`), which every table and `SYSTEM SCMT GC` need. Since the session can later move to a Keeper with other
 flags, every `multi` is checked again before it is sent: a request that needs a missing feature fails with
 `SUPPORT_IS_DISABLED`, which names the feature. Sent, it would make Keeper drop the session, an unknown outcome that no
-retry resolves. `SOURCE-CHECK` (section 9.2) needs `CHECK_STAT`; a write that uses it fails with `SUPPORT_IS_DISABLED`
-if the connected Keeper does not advertise it. `TRY_REMOVE` and `REMOVE_RECURSIVE` are used where available
-to make cleanup cheaper; nothing depends on them. Because of K8, `TRY_REMOVE` is allowed only for removing a leaf
+retry resolves. Nothing depends on other features: without `MULTI_READ` the client sends single reads, and the engine does not send
+`TRY_REMOVE` or `REMOVE_RECURSIVE`, which could make cleanup cheaper. Because of K8, `TRY_REMOVE` is allowed only for removing a leaf
 with any version where "already gone" is the wanted outcome (a reference `refs/<id>`, a log entry, a deduplication
 hash). It is never used for a `remove` with an expected version, nor for a `refs` container: there it would let a
 transition to `deleting` apply while references remain, and GC would delete referenced data.
@@ -2740,7 +2747,7 @@ corrections weakens a check. The configurations named here keep the earlier rule
 
 For `P0.6` (Keeper semantics tests):
 
-- Confirm the feature flags `CHECK_NOT_EXISTS`, `CREATE_IF_NOT_EXISTS` (required) and `TRY_REMOVE`,
+- Confirm the feature flags `CHECK_NOT_EXISTS`, `CREATE_IF_NOT_EXISTS`, `CHECK_STAT` (required) and `TRY_REMOVE`,
   `REMOVE_RECURSIVE` (optional), and the `TRY_REMOVE` behaviour of K8.
 - `cversion` is `int32` and is incremented by every child `create` and `remove`, and in ClickHouse Keeper also by every
   `set` of a child (`preprocess` for `ZooKeeperSetRequest`). `T/log` reaches 2^31 after about 10^9 entries, and

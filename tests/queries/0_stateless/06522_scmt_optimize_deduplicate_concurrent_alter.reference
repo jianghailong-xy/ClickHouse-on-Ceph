@@ -1,0 +1,29 @@
+-- a column is added after the resolution of the columns, enable_shared_storage_snapshot_in_query = 0
+The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
+1	a	0
+1	a	42
+-- a column is added after the resolution of the columns, enable_shared_storage_snapshot_in_query = 1
+The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
+1	a	0
+1	a	42
+-- a column is added after the table read its metadata
+The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
+1	a	0
+1	a	42
+0
+-- a column is added while the query waits for another merge
+The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
+1	a	0
+1	a	42
+2	b	0
+-- a projection is added: the table and the projection have the same rows
+The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running. (CANNOT_ASSIGN_OPTIMIZE)
+1	2
+1	2
+-- the mode of the projections becomes one that does not allow it
+SUPPORT_IS_DISABLED
+1	2
+1	2
+-- nothing changes, or only a comment
+OPTIMIZE merged
+1	a
