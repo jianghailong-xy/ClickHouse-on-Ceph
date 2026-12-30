@@ -734,9 +734,9 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
         rethrow_with_refusal();
     }
 
+    storage->sharding_key.checkPart(*part);
+
     CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, journal.blobset(), *metadata_snapshot, basis.layout_version);
-    if (source.source)
-        record.bucket = source.source->bucket;
     if (reset_level)
         record.level = 0;
 
@@ -903,9 +903,6 @@ void StorageSharedCatalogMergeTree::restoreDataFromBackup(
         {
             if (partition_ids && !partition_ids->contains(record.partition_id))
                 continue;
-            if (record.bucket >= bucket_map->bucketCount())
-                throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "Part {} of the in-place backup {} is in bucket {}, but table {} has {} buckets",
-                    record.part_uuid, manifest.id, record.bucket, getStorageID().getNameForLogs(), bucket_map->bucketCount());
             const auto info = catalogPartInfoFromRecord(record);
             parts.push_back({info.getPartNameV1(), info, std::move(record)});
         }

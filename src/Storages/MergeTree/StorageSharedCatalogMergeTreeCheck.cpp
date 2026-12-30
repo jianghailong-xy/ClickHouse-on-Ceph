@@ -300,7 +300,7 @@ std::optional<CheckResult> StorageSharedCatalogMergeTree::checkDataNext(DataVali
         if (!part)
         {
             auto new_part = loadPartFromCatalog(task->record);
-            /// As in `loadActivePartsOutsideBuckets`: the part is never in the working set.
+            /// The part is never in the working set: not `Temporary` (nothing to roll back) and not `Outdated` (no removal pending).
             new_part->setState(DataPartState::Active);
             part = std::move(new_part);
         }

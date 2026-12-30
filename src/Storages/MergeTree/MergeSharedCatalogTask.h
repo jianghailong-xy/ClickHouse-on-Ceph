@@ -47,7 +47,6 @@ struct SharedCatalogMergeEntry
     /// The patch parts that a merge applies (work item `P2.8`): the commit checks that they are still active.
     VectorWithMemoryTracking<UUID> applied_patches;
     String base_partition_id;
-    UInt32 bucket = 0;
     /// The local executor's leader candidate (`SCHED-FENCE` on the commit); empty for a worker of the merge service.
     String scheduler_candidate_path;
     /// Keeps the node's published reader pin at or below selection time while source manifests and blobs are read.

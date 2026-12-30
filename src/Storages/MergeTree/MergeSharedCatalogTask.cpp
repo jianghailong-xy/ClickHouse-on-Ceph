@@ -494,7 +494,6 @@ void MergeSharedCatalogTask::finish()
     CatalogPartRecord record;
     record.part_uuid = result_part_uuid;
     record.partition_id = new_part->info.getPartitionId();
-    record.bucket = merge_entry->bucket;
     record.kind = new_part->info.isPatch() ? CatalogPartKind::Patch : CatalogPartKind::Regular;
     record.has_explicit_range = true;
     record.min_block = static_cast<UInt64>(new_part->info.min_block);

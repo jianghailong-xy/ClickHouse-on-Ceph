@@ -202,8 +202,6 @@ void SharedCatalogMergeTreeSinkPatch::writeAndCommit()
             CatalogPartRecord record;
             record.part_uuid = part_uuid;
             record.partition_id = part->info.getPartitionId();
-            /// Every user partition is one part while there is one bucket (`P4.2` adds the bucket to the partition).
-            record.bucket = 0;
             record.kind = CatalogPartKind::Patch;
             record.has_explicit_range = true;
             record.min_block = version;

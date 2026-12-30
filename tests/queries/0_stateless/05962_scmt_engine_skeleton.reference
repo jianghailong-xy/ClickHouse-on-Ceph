@@ -14,6 +14,6 @@ scmt_replacing	SharedCatalogReplacingMergeTree
 scmt_summing	SharedCatalogSummingMergeTree
 scmt_versioned_collapsing	SharedCatalogVersionedCollapsingMergeTree
 blobset_owner_timeout	600
-bucket_count	16
+bucket_count	256
 orphan_grace	86400
 session_loss_query_grace	30

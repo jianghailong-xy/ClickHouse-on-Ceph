@@ -194,7 +194,7 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
 
     auto block = getHeader().cloneWithColumns(chunk.getColumns());
 
-    /// Every user partition is one part while there is one bucket (`P4.2` adds the bucket to the partition).
+    /// Every user partition is one part: buckets are ranges of a hash and not partitions (design section 7.1).
     IColumn::Selector partition_selector;
     auto part_blocks = MergeTreeDataWriter::splitBlockIntoParts(std::move(block), max_parts_per_block, metadata_snapshot, context, &partition_selector);
 
@@ -219,8 +219,8 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
         pending.push_back({std::move(current_block), std::move(current_deduplication_info)});
     }
 
-    /// The parts of the block are committed atomically up to `max_parts_per_commit` parts (design section 5.5). With
-    /// one bucket every part is a user partition, so the split is always between user partitions.
+    /// The parts of the block are committed atomically up to `max_parts_per_commit` parts (design section 5.5). Every part
+    /// is a user partition, so the split is always between user partitions.
     const size_t max_parts_per_commit = (*storage.getSettings())[MergeTreeSetting::max_parts_per_commit];
     for (size_t begin = 0; begin < pending.size(); begin += max_parts_per_commit)
     {
@@ -338,7 +338,6 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
                 auto & record = entry.commit_part.record;
                 record.part_uuid = part_uuid;
                 record.partition_id = part->info.getPartitionId();
-                record.bucket = 0;
                 record.kind = CatalogPartKind::Regular;
                 record.has_explicit_range = false;
                 record.level = part->info.level;

@@ -67,14 +67,17 @@ function gc()
     echo "No GC round"
 }
 
+# Runs GC rounds until the result is `$2`. The first round on a server also deletes what the tests before this one left, which can take
+# minutes on a busy disk, so the time limit counts only after 10 rounds.
 function wait_for()
 {
-    local result="" deadline=$((SECONDS + 60))
+    local result="" deadline=$((SECONDS + 60)) rounds=0
     while true; do
         result=$(eval "$1")
         [ "$result" == "$2" ] && break
-        [ $SECONDS -ge $deadline ] && break
+        [ $rounds -ge 10 ] && [ $SECONDS -ge $deadline ] && break
         gc
+        rounds=$((rounds + 1))
         sleep 0.1
     done
     echo "$result"

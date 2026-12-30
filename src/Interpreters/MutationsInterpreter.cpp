@@ -99,6 +99,7 @@ namespace Setting
     extern const SettingsBool prefer_column_name_to_alias;
     extern const SettingsUInt64 interactive_delay;
     extern const SettingsNonZeroUInt64 max_block_size;
+    extern const SettingsMap scmt_read_buckets;
     extern const SettingsBool use_concurrency_control;
     extern const SettingsSetOperationMode union_default_mode;
     extern const SettingsSetOperationMode intersect_default_mode;
@@ -126,6 +127,7 @@ namespace ErrorCodes
     extern const int ILLEGAL_STATISTICS;
     extern const int INCORRECT_QUERY;
     extern const int UNKNOWN_TABLE;
+    extern const int SUPPORT_IS_DISABLED;
 }
 
 void checkNoRowPolicyForSetOperands(
@@ -3421,6 +3423,11 @@ void MutationsInterpreter::validateNonDeterministicMutationsForStorage(
 
 void MutationsInterpreter::validate()
 {
+    /// A mutation is executed without the settings of the query: its subqueries would read all buckets, so it would change other rows.
+    if (!context->getSettingsRef()[Setting::scmt_read_buckets].value.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The setting `scmt_read_buckets` cannot be used with a mutation, which is executed in the background without the settings of the query");
+
     validateNonDeterministicMutationsForStorage(source.getStorage(), commands, context);
 
     prepareQueryAffectedQueryTree(commands, source.getStorage(), context);

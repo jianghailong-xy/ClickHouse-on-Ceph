@@ -1,0 +1,32 @@
+-- the key is a list of columns
+a	256
+a, b	256
+a, b	256
+a, b	256
+-- the columns are stored
+-- with these types every row is in one bucket
+1000	1000	{0:515,1:485}
+-- the values of the key do not change: neither its columns nor the columns that they are computed from
+1000	1000	1000	100	500
+-- everything else is allowed, and no row changes its bucket
+1000	1000	{0:510,1:490}
+998	998	800	198	998
+-- `CREATE` with a `TTL` of such a column
+-- the engines that combine rows, which keep the key: some rows are combined, rows, rows with another key, all rows of an `id` are in one half
+Replacing	(id, user)	1	1000	0	1
+Replacing	(sipHash64(user), id)	1	1000	0	1
+Summing	(id, user)	1	1000	0	1
+Summing	(sipHash64(user), id)	1	1000	0	1
+Aggregating	(id, user)	1	1000	0	1
+Aggregating	(sipHash64(user), id)	1	1000	0	1
+Coalescing	(id, user)	1	1000	0	1
+Coalescing	(sipHash64(user), id)	1	1000	0	1
+Collapsing	(id, user)	1	1000	0	1
+Collapsing	(sipHash64(user), id)	1	1000	0	1
+VersionedCollapsing	(id, user)	1	1000	0	1
+VersionedCollapsing	(sipHash64(user), id)	1	1000	0	1
+SharedCatalogGraphiteMergeTree	Path, Time
+-- `TTL ... GROUP BY` combines rows as well
+-- a table without the key is not divided, and its columns can change
+10	49
+	256	all

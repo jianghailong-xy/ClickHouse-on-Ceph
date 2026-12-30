@@ -10513,15 +10513,21 @@ Possible values:
 How long a query on a `SharedCatalogMergeTree` table waits until the node has applied `scmt_min_catalog_version`, in milliseconds. When it expires, the query fails with the retryable `TIMEOUT_EXCEEDED` error.
 )", 0, \
         {"26.12", 60000, 60000, "New setting for read-your-writes on `SharedCatalogMergeTree` tables."}) \
-    DECLARE(Bool, scmt_system_parts_all_buckets, false, R"(
-Whether `system.parts` shows the parts of all buckets of a `SharedCatalogMergeTree` table. A node keeps in memory only the parts of the buckets it serves (the bucket map); with this setting, the active parts of the other buckets are loaded from the catalog for the query, which reads their manifests.
+    DECLARE(Map, scmt_read_buckets, "", R"(
+Restricts the reads of tables of the `SharedCatalogMergeTree` family to some of their buckets: the rows whose `sipHash64(<sharding key>)` is between `hash_min` and `hash_max` of one of these buckets in `system.bucket_map`. A read of all buckets in disjoint sets returns every row exactly once.
 
-Possible values:
+A key of the map is a table, `table` of the current database or `database.table`, and its value is a list of buckets and ranges of buckets, such as `0-63,200`. An empty list reads no rows.
 
-- 0 — Only the parts of the buckets the node serves.
-- 1 — The parts of all buckets.
-)", 0, \
-        {"26.12", false, false, "New setting to show the parts of all buckets of `SharedCatalogMergeTree` tables in `system.parts`."}) \
+```sql
+SELECT count() FROM hits SETTINGS scmt_read_buckets = {'hits': '0-63,200'}
+```
+
+- The table must have a sharding key (the table setting `sharding_key`), and the user needs the `SELECT` privilege on its columns.
+- The key must name the table itself, not an alias of it and not a view or another table that reads it. The setting applies to every `SELECT` from the table in the query, also through such a view or table. It has no effect on table functions that show the internals of a table, such as `mergeTreeProjection`.
+- A query that reads such tables through a view with `SQL SECURITY DEFINER` or `SQL SECURITY NONE` is refused.
+- The setting is only for reads. A mutation with it is refused, because it is executed in the background without the settings of the query, and so is an `UPDATE` of the named table.
+)", IMPORTANT, \
+        {"27.1", "", "", "New setting to read some of the buckets of `SharedCatalogMergeTree` tables."}) \
     DECLARE(Bool, scmt_forbid_non_replaced_merge_tree, false, R"(
 Refuse creating non-`SharedCatalog*` `MergeTree` tables outside the `system` database. Used by `clickhouse-test --replace-merge-tree-engine=SharedCatalogMergeTree` to catch tests whose engine clause was not rewritten.
 )", 0, \

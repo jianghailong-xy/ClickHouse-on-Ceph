@@ -62,8 +62,8 @@ struct DropCommitRequest
     /// The same for every attempt of this commit, including those on a new basis (protocol section 3.6).
     UUID commit_id;
 
-    /// `Range`: the base partitions (a user partition expands to its bucket partitions, design section 7.1), or the
-    /// whole table. Partitions are deduplicated and sorted, so every node writes the same header for the same drop.
+    /// `Range`: the base partitions, or the whole table. Partitions are deduplicated and sorted, so every node writes the
+    /// same header for the same drop.
     bool table_wide = false;
     VectorWithMemoryTracking<String> partitions;
 

@@ -34,6 +34,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/AlterCommit.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
@@ -95,10 +96,10 @@ constexpr UInt64 READERS_WAIT_RECHECK_MS = 1'000;
 constexpr UInt64 PERSIST_DDL_GUARD_TIMEOUT_MS = 1'000;
 constexpr UInt64 METADATA_TASK_RETRY_MS = 1'000;
 
-/// Settings that are part of the identity of the table: the place of its data, its buckets, and who merges it are read when
-/// the table is created or loaded, and the catalog and the parts depend on them.
+/// Settings that are part of the identity of the table: the place of its data and who merges it are read when the table is
+/// created or loaded, and the catalog and the parts depend on them. So do the settings of its bucket map (`checkAlterIsPossible`).
 constexpr std::string_view IMMUTABLE_SETTINGS[] = {
-    "bucket_count", "disk", "merges_executor", "shared_bucket_map", "storage_policy", "table_disk",
+    "disk", "merges_executor", "storage_policy", "table_disk",
 };
 
 /// The settings marked safe (design section 9.2): they decide when something happens (merges, throttling, retries, expiry) or, for
@@ -180,8 +181,20 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
     std::unique_ptr<MergeTreeSettings> defaults;
     const auto check = [&](const String & name, const Field & new_value)
     {
-        if (std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name))
+        bool is_changed = std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name);
+        if (name == "bucket_count" || name == "shared_bucket_map")
+        {
+            /// The map of the table has the values that it was created with. If its statement does not name a setting, `settings` has
+            /// the default of this server, which can be another one: a statement with that value would not match the map.
+            getTailer();
+            is_changed = name == "bucket_count" ? SettingFieldUInt64{new_value}.value != bucket_map->bucketCount()
+                                                : SettingFieldString{new_value}.value != bucket_map->sharedName();
+        }
+        if (is_changed)
             throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", name, getName());
+        if (name == "sharding_key" && SharedCatalog::ShardingKey(SettingFieldString{new_value}.value) != sharding_key)
+            throw Exception(ErrorCodes::READONLY_SETTING,
+                "Setting '{}' is readonly for storage '{}': the sharding key of a table is set when it is created", name, getName());
         if (name == "serialization_spill_to_part_disk_only" && SettingFieldBool{new_value}.value)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Setting '{}' is not supported for storage '{}'", name, getName());
         if (name == "max_parts_per_commit" && SettingFieldUInt64{new_value}.value == 0)
@@ -206,10 +219,13 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
                     continue;
                 if (!defaults)
                     defaults = getDefaultSettings();
-                check(name, defaults->get(name));
+                /// Without the setting in its statement a table has no sharding key, whatever the default of the server is.
+                check(name, name == "sharding_key" ? Field(String()) : defaults->get(name));
             }
         }
     }
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
+    sharding_key.checkAlter(commands, *metadata_snapshot, query_context);
     MergeTreeData::checkAlterIsPossible(commands, query_context);
 }
 
@@ -369,6 +385,8 @@ SharedCatalog::AlterPlan StorageSharedCatalogMergeTree::planAlterOfMetadata(
     addImplicitStatistics(new_metadata.columns, getNewImplicitStatisticsTypes(new_metadata, *old_settings).first);
 
     checkSortingKeyColumnsAreKept(*metadata_snapshot, new_metadata);
+    sharding_key.checkDependenciesAreKept(*metadata_snapshot, new_metadata, query_context);
+    sharding_key.check(new_metadata, merging_params, query_context);
     if (!query_settings[Setting::allow_suspicious_primary_key] && sortingKeyChanged(metadata_snapshot->sorting_key, new_metadata.sorting_key))
         verifySortingKey(new_metadata.sorting_key);
     if (const auto settings_changes = new_metadata.getSettingsChanges())
@@ -660,6 +678,7 @@ void StorageSharedCatalogMergeTree::installCatalogMetadata(const SharedCatalog::
         auto new_metadata = buildMetadataFromCatalog(text, metadata_version, *old_metadata);
         /// Validated by the node that committed it: here nothing that a setting or a newer server refuses may stop the table.
         checkTTLExpressions(new_metadata, *old_metadata);
+        checkShardingKeyOfCatalog(text.definition);
         {
             AlterLockHolder no_lock;
             changeSettings(new_metadata.getSettingsChanges(), no_lock, /*run_sanity_checks=*/ false);

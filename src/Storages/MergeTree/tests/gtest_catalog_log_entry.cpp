@@ -295,7 +295,6 @@ TEST(CatalogPartRecord, RoundTrip)
     CatalogPartRecord record;
     record.part_uuid = makeUUID("part");
     record.partition_id = "2026-12";
-    record.bucket = 3;
     record.kind = CatalogPartKind::Regular;
     record.metadata_version = 2;
     record.layout_version = 1;
@@ -340,12 +339,29 @@ TEST(CatalogPartRecord, RoundTrip)
     EXPECT_EQ(CatalogPartRecord::parse(record.serialize()), record);
 }
 
+/// The number after the partition ID was the bucket of the part, before a bucket became a range of a hash (`P4.2`). A record
+/// with another value than 0 was written by a server that knows more than this one: it is refused.
+TEST(CatalogPartRecord, ReservedNumberIsZero)
+{
+    CatalogPartRecord record;
+    record.part_uuid = makeUUID("part");
+    record.partition_id = "2026-12";
+    record.manifest_blobset = makeUUID("manifest-blobset");
+    record.blobsets = {makeUUID("blobset-1")};
+
+    String data = record.serialize();
+    const size_t position = data.find(record.partition_id) + record.partition_id.size();
+    ASSERT_EQ(data.at(position), 0);
+    EXPECT_EQ(CatalogPartRecord::parse(data), record);
+    data[position] = 1;
+    EXPECT_THROW(CatalogPartRecord::parse(data), Exception);
+}
+
 TEST(CatalogPartRecord, NonExplicitRangeNonZeroLevelRoundTrip)
 {
     CatalogPartRecord record;
     record.part_uuid = makeUUID("part-level");
     record.partition_id = "2026-12";
-    record.bucket = 1;
     record.kind = CatalogPartKind::Regular;
     record.has_explicit_range = false;
     record.level = 3;
