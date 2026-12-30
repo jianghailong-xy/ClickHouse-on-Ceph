@@ -9,12 +9,16 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # A server with the `filesystem_isolation` of the default configuration (`best_effort`, programs/server/config.xml) and
 # a `rados` disk, without any `filesystem_isolation_paths`: the isolation keeps visible what the disk needs after it
-# (librados and its plugins, loaded with `dlopen`; the Ceph configuration and the keyring), so the disk works.
+# (librados and its plugins, loaded with `dlopen`; the Ceph configuration and the keyrings), so the disk works.
 
 CEPH_CONF_DIR="${CEPH_EXPORT_DIR:-/etc/ceph}"
 work="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_rados_isolation"
-rm -rf "$work"
-mkdir -p "$work"
+# In a directory that nothing else of the configuration names.
+gc_dir="${work}_gc"
+rm -rf "$work" "$gc_dir"
+mkdir -p "$work" "$gc_dir"
+cp "$CEPH_CONF_DIR/ceph.client.clickhouse-gc.keyring" "$gc_dir/gc.keyring"
+touch "$gc_dir/other"
 
 pid=""
 function cleanup()
@@ -23,7 +27,7 @@ function cleanup()
         kill "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
     fi
-    rm -rf "$work"
+    rm -rf "$work" "$gc_dir"
 }
 trap cleanup EXIT
 
@@ -50,6 +54,8 @@ cat > "$work/config.xml" <<EOF
                 <ceph_conf>$CEPH_CONF_DIR/ceph.conf</ceph_conf>
                 <client_name>client.clickhouse-query</client_name>
                 <keyring>$CEPH_CONF_DIR/ceph.client.clickhouse-query.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>$(realpath "$gc_dir")/gc.keyring</gc_keyring>
                 <data_pool>clickhouse-data</data_pool>
                 <namespace_prefix>stateless</namespace_prefix>
             </rados>
@@ -106,3 +112,6 @@ client=($CLICKHOUSE_CLIENT_BINARY --host 127.0.0.1 --port "$port")
 "${client[@]}" -q "INSERT INTO t SELECT number FROM numbers(1000)"
 "${client[@]}" -q "SELECT count(), sum(n) FROM t"
 "${client[@]}" -q "DROP TABLE t SYNC"
+# The root directory of the server: `P3.2` reads the keyring of the garbage collection when the first catalog table is used.
+server_gc_dir="/proc/$pid/root$(realpath "$gc_dir")"
+echo "keyring of the garbage collection: $(test -r "$server_gc_dir/gc.keyring"; echo $?), its neighbour: $(test -e "$server_gc_dir/other"; echo $?)"

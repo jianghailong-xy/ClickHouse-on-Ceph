@@ -1,3 +1,4 @@
 isolated: 1
 rados	ObjectStorage	Rados
 1000	499500
+keyring of the garbage collection: 0, its neighbour: 1
