@@ -102,18 +102,20 @@ INSERT INTO scmt_buckets_before SELECT id, 0 FROM scmt_key SETTINGS scmt_read_bu
 INSERT INTO scmt_buckets_before SELECT id, 1 FROM scmt_key SETTINGS scmt_read_buckets = {'scmt_key': '128-255'};
 SELECT count(), uniqExact(id), sumMap(map(half, 1)) FROM scmt_buckets_before;
 
+-- First the new expression: a statement that computed the stored values again would change them.
+ALTER TABLE scmt_key MODIFY COLUMN site String MATERIALIZED concat(host, '?');
 ALTER TABLE scmt_key UPDATE v = v + 1000 WHERE id < 100;
 UPDATE scmt_key SET v = v + 1000 WHERE id >= 100 AND id < 200;
 ALTER TABLE scmt_key DELETE WHERE id = 1;
 DELETE FROM scmt_key WHERE id = 2;
 ALTER TABLE scmt_key MODIFY COLUMN tag Enum8('a' = 1, 'b' = 2, 'c' = 3);
 ALTER TABLE scmt_key MODIFY COLUMN url LowCardinality(String);
-ALTER TABLE scmt_key MODIFY COLUMN site String MATERIALIZED concat(host, '?');
 ALTER TABLE scmt_key MODIFY COLUMN site CODEC(ZSTD);
 ALTER TABLE scmt_key COMMENT COLUMN tag 'a comment';
 ALTER TABLE scmt_key ADD COLUMN w UInt64 DEFAULT v;
 ALTER TABLE scmt_key DROP COLUMN w;
 ALTER TABLE scmt_key MODIFY SETTING sharding_key = 'site, tag';
+ALTER TABLE scmt_key REWRITE PARTS;
 OPTIMIZE TABLE scmt_key FINAL;
 SELECT count(), countIf(half_now = half), countIf(v = id), countIf(v = id + 1000), countIf(site = concat(lower(url), '/')) FROM
 (
@@ -127,7 +129,7 @@ SELECT '-- `CREATE` with a `TTL` of such a column';
 CREATE TABLE scmt_key (id UInt64, day Date, url String TTL day + INTERVAL 1 DAY, site String MATERIALIZED lower(url)) ENGINE = SharedCatalogMergeTree ORDER BY id
     SETTINGS sharding_key = 'site', disk = 'local_disk_2'; -- { serverError BAD_ARGUMENTS }
 
-SELECT '-- the engines that combine rows';
+SELECT '-- the engines that combine rows, which keep the key: some rows are combined, rows, rows with another key, all rows of an `id` are in one half';
 {% for engine in ['Replacing', 'Summing', 'Aggregating', 'Coalescing', 'Collapsing(sign)', 'VersionedCollapsing(sign, version)'] -%}
 {% set name = engine.split('(')[0] -%}
 {% set arguments = engine[(name | length):] -%}
@@ -138,7 +140,14 @@ CREATE TABLE scmt_combined (user UInt64, id UInt64, v UInt64, sign Int8, version
 {% for order_by in ['(id, user)', '(sipHash64(user), id)'] -%}
 CREATE TABLE scmt_combined (user UInt64, id UInt64, v UInt64, sign Int8, version UInt64) ENGINE = SharedCatalog{{ name }}MergeTree{{ arguments }}
     ORDER BY {{ order_by }} SETTINGS sharding_key = 'user', disk = 'local_disk_2';
-SELECT engine, sorting_key, extract(create_table_query, 'sharding_key = \'[^\']*\'') FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_combined';
+INSERT INTO scmt_combined SELECT number % 100, number % 1000, number, 1, 1 FROM numbers(2000);
+INSERT INTO scmt_combined SELECT number % 100, number % 1000, number, number < 1000 ? -1 : 1, 1 FROM numbers(2000);
+OPTIMIZE TABLE scmt_combined FINAL;
+SELECT '{{ name }}', '{{ order_by }}', count() < 4000, uniqExact(id), countIf(user != id % 100), uniqExact((id, half)) = uniqExact(id) FROM
+(
+    SELECT user, id, 0 AS half FROM scmt_combined FINAL SETTINGS scmt_read_buckets = {'scmt_combined': '0-127'}
+    UNION ALL SELECT user, id, 1 AS half FROM scmt_combined FINAL SETTINGS scmt_read_buckets = {'scmt_combined': '128-255'}
+);
 DROP TABLE scmt_combined SYNC;
 {% endfor -%}
 {% endfor -%}
