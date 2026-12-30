@@ -56,9 +56,9 @@ echo "-- healthy"
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- Ceph refuses the reads of the blobs"
-ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "allow r pool=clickhouse-data object_prefix .ch, allow rwx pool=clickhouse-meta" 2> /dev/null
+ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "allow r pool=clickhouse-data object_prefix .ch, allow rwx pool=clickhouse-meta" > /dev/null 2>&1
 check_fails 'Operation not permitted' ""
-ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "${all_blobs}, allow rwx pool=clickhouse-meta" 2> /dev/null
+ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "${all_blobs}, allow rwx pool=clickhouse-meta" > /dev/null 2>&1
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- Ceph puts the client on its blocklist"
