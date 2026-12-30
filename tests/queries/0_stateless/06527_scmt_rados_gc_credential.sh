@@ -34,7 +34,7 @@ gc_keyring="$node_dir/missing.keyring"
 rados_config ""
 node "CREATE DATABASE d ENGINE = Atomic;
     CREATE TABLE d.t (k UInt64, p UInt8) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS ${disk_definition}" 2>&1 \
-    | grep -oE 'INVALID_CONFIG_PARAMETER|does not have the cephx user of the garbage collection for the rados disk `scmt_rados`' | sort -u
+    | grep -oE 'INVALID_CONFIG_PARAMETER|does not have the cephx user of the garbage collection for the rados disk `scmt_rados`' | LC_ALL=C sort -u
 
 echo "-- a node without it inserts, merges, mutates and drops, and deletes nothing"
 sed -i 's|<gc_leader_eligible>true|<gc_leader_eligible>false|' "$node_dir/config.xml"
