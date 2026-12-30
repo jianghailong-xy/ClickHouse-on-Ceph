@@ -131,8 +131,24 @@ for variant in release ASan; do
     run "$variant: control: without updatePHDRCache the same throw terminates" 134 "$p.plain_norefresh.log" "$B" exceptions "$OUT/libfixture.so" plain --no-refresh
     has "$variant: control: library-internal exceptions work without updatePHDRCache" 'thrown and caught inside the libstdc++ fixture: 1' "$p.plain_norefresh.log"
     # Mixing unwinders: the `libstdc++` personality routine reads a `libunwind` context with `libgcc_s` accessors.
-    if [ $variant = release ]; then expected=139; else expected=134; fi
-    run "$variant: throw across a libstdc++ frame with a cleanup kills the process" $expected "$p.cleanup.log" "$B" exceptions "$OUT/libfixture.so" cleanup
+    # - x86_64: release dereferences an unmapped slot (`SIGSEGV`, 139); ASan aborts (`SIGABRT`, 134).
+    # - aarch64: depending on ASLR and `libstdc++` version, `__gxx_personality_v0` either faults reading a misaligned
+    #   `unw_cursor_t` slot (`SIGSEGV`: 139 in release, or 1 with `AddressSanitizer: SEGV` under ASan's `DEADLYSIGNAL`
+    #   handler) or reaches `std::terminate` (`SIGABRT`, 134 in release or ASan).
+    if [ "$(uname -m)" = aarch64 ]; then
+        timeout 120 "$B" exceptions "$OUT/libfixture.so" cleanup > "$p.cleanup.log" 2>&1
+        rc=$?
+        if [ $variant = release ] && { [ "$rc" = 134 ] || [ "$rc" = 139 ]; }; then
+            pass "$variant: throw across a libstdc++ frame with a cleanup kills the process (exit $rc)"
+        elif [ $variant = ASan ] && { [ "$rc" = 134 ] || { [ "$rc" = 1 ] && grep -q 'AddressSanitizer: SEGV' "$p.cleanup.log"; }; }; then
+            pass "$variant: throw across a libstdc++ frame with a cleanup kills the process (exit $rc)"
+        else
+            fail "$variant: throw across a libstdc++ frame with a cleanup kills the process: exit $rc, see $p.cleanup.log"
+        fi
+    else
+        if [ $variant = release ]; then expected=139; else expected=134; fi
+        run "$variant: throw across a libstdc++ frame with a cleanup kills the process" $expected "$p.cleanup.log" "$B" exceptions "$OUT/libfixture.so" cleanup
+    fi
     hasnt "$variant: it is never caught" 'RESULT caught across' "$p.cleanup.log"
 done
 
