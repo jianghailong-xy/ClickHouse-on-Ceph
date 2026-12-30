@@ -387,6 +387,13 @@ private:
     bool bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map);
     void removeOutdatedPartsAfterSync();
 
+    /// Sets `MergeListElement::is_cancelled`, which a running step looks at, for the merges and mutations of this node whose assignment is
+    /// stale in `state` (`MergeScheduler::staleReason`): their commit would be refused, and the scheduler cancels the assignment.
+    /// It only saves work: the checks of the commit decide.
+    void cancelStaleMerges(const SharedCatalog::CatalogState & state);
+    /// Lets `cancelStaleMerges` cancel the merge until the result is destroyed.
+    scope_guard registerRunningMerge(const SharedCatalog::MergeAssignment & assignment, MergeListElement & element);
+
     struct CheckTasks;
     /// Throws an error that says nothing about the data of the part, so that `CHECK TABLE` does not report it as a failed part.
     [[noreturn]] void rethrowErrorOfAccess(std::exception_ptr error, const String & part_name) const;
@@ -688,12 +695,18 @@ private:
         const String & partition_id,
         bool with_mutations);
 
+    /// `OPTIMIZE ... DEDUPLICATE` is refused if the table has projections that the merge would not keep in step with the rows.
+    void checkProjectionsAllowDeduplicate(const StorageInMemoryMetadata & metadata) const;
+
+    /// The merge of `OPTIMIZE` in one partition. `deduplicate_by_columns` and the check of the projections are from
+    /// `deduplicate_metadata_snapshot`: with other columns or projections nothing is assigned.
     bool merge(
         bool aggressive,
         const String & partition_id,
         bool final,
         bool deduplicate,
         const Names & deduplicate_by_columns,
+        const StorageMetadataPtr & deduplicate_metadata_snapshot,
         bool cleanup,
         const ContextPtr & local_context,
         TableLockHolder & table_lock_holder,
@@ -867,6 +880,10 @@ private:
     mutable std::mutex currently_merging_mutex;
     mutable std::condition_variable currently_merging_condition;
     SetWithMemoryTracking<UUID> currently_merging_parts;
+
+    /// The merges and mutations that this node executes and has not started to commit, with their assignments.
+    std::mutex running_merges_mutex;
+    MapWithMemoryTracking<MergeListElement *, SharedCatalog::MergeAssignment> running_merges;
 
     /// Keeps the lightweight updates of this node from computing in vain (`updateLightweight`); never needed for correctness.
     std::shared_timed_mutex lightweight_updates_mutex;

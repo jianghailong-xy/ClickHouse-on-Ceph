@@ -179,6 +179,7 @@ namespace DB
     REGULAR(scmt_merge_execute_fail) \
     REGULAR(scmt_node_heartbeat_skip) \
     PAUSEABLE_ONCE(scmt_merge_after_claim) \
+    PAUSEABLE(scmt_optimize_pause_before_state) \
     ONCE(scmt_patch_after_blob_write) \
     ONCE(scmt_patch_after_manifest_write) \
     REGULAR(scmt_attach_from_another_cluster) \
