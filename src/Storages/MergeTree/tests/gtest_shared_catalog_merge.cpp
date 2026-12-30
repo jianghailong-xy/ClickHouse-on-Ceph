@@ -160,7 +160,6 @@ struct MergeCommitEnv
         CatalogPartRecord res;
         res.part_uuid = result_uuid;
         res.partition_id = partition_id;
-        res.bucket = 0;
         res.kind = CatalogPartKind::Regular;
         res.has_explicit_range = true;
         res.min_block = min_block;
@@ -261,10 +260,9 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     p5_diff_proj.creation_time_sec = 180;
     p5_diff_proj.projections = {"pr1", "pr2"};
 
-    auto p6_diff_bucket = scmt_test::makePart("p6", "1", 0, 600);
-    p6_diff_bucket.bucket = 1;
-    p6_diff_bucket.creation_time_sec = 190;
-    p6_diff_bucket.projections = {"pr1"};
+    auto p6 = scmt_test::makePart("p6", "1", 0, 600);
+    p6.creation_time_sec = 190;
+    p6.projections = {"pr1"};
 
     auto p7_blocked = scmt_test::makePart("p7", "2", 0, 700);
     p7_blocked.creation_time_sec = 200;
@@ -274,7 +272,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     p_part3.creation_time_sec = 205;
 
     /// Seq 1 = header, seq 2..9 = parts (`p_part3` at seq 9 -> block/data_version 18).
-    VectorWithMemoryTracking<CatalogPartRecord> group1_parts{p1, p2, p3_merging, p4, p5_diff_proj, p6_diff_bucket, p7_blocked, p_part3};
+    VectorWithMemoryTracking<CatalogPartRecord> group1_parts{p1, p2, p3_merging, p4, p5_diff_proj, p6, p7_blocked, p_part3};
     add.part_count = group1_parts.size();
     state.applyGroup(1, add, group1_parts);
 
@@ -333,16 +331,14 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     ASSERT_TRUE(collected.partitions_stats.contains("3"));
     EXPECT_EQ(collected.partitions_stats.at("3").part_count, 1u);
 
-    /// Splitting on `p3_merging` and `(partition_id, bucket)` boundaries produces 4 ranges:
-    ///   - partition "1", bucket 0, before `p3_merging`: [p1, p2]
-    ///   - partition "1", bucket 0, after `p3_merging`: [p4, p5_diff_proj, p8_after_mut_p3, p9_after_all]
-    ///   - partition "1", bucket 1: [p6_diff_bucket]
-    ///   - partition "3", bucket 0: [p_part3]
-    ASSERT_EQ(collected.ranges.size(), 4u);
+    /// Splitting on `p3_merging` and on the boundaries of partitions produces 3 ranges:
+    ///   - partition "1", before `p3_merging`: [p1, p2]
+    ///   - partition "1", after `p3_merging`: [p4, p5_diff_proj, p6, p8_after_mut_p3, p9_after_all]
+    ///   - partition "3": [p_part3]
+    ASSERT_EQ(collected.ranges.size(), 3u);
     ASSERT_EQ(collected.ranges[0].size(), 2u);
-    ASSERT_EQ(collected.ranges[1].size(), 4u);
+    ASSERT_EQ(collected.ranges[1].size(), 5u);
     ASSERT_EQ(collected.ranges[2].size(), 1u);
-    ASSERT_EQ(collected.ranges[3].size(), 1u);
 
     const auto & prop_p1 = collected.ranges[0][0];
     const auto & prop_p2 = collected.ranges[0][1];
@@ -357,7 +353,7 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     EXPECT_EQ(prop_p2.general_ttl_info->row_delete_min_ttl, 500);
     EXPECT_EQ(prop_p2.general_ttl_info->part_max_ttl, 900);
 
-    /// Same partition, same bucket, same projections, same pending mutations: mergeable.
+    /// Same partition, same projections, same pending mutations: mergeable.
     EXPECT_TRUE(pred->canMergeParts(prop_p1, prop_p2).has_value());
     EXPECT_TRUE(pred->getPatchesToApplyOnMerge(collected.ranges[0]).empty());
 
@@ -367,23 +363,19 @@ TEST(SharedCatalogMerge, PredicateAndCollectorOverCatalogState)
     EXPECT_FALSE(pred->canMergeParts(prop_p4, prop_p5).has_value());
 
     /// Partition-3 pending mutation (version 20) does NOT block merging `p4` (version 10) with `p8` (version 24) in partition "1".
-    const auto & prop_p8 = collected.ranges[1][2];
+    const auto & prop_p8 = collected.ranges[1][3];
     EXPECT_TRUE(pred->canMergeParts(prop_p4, prop_p8).has_value());
 
     /// Table-wide pending mutation (version 26) DOES block merging `p8` (version 24) with `p9` (version 30).
-    const auto & prop_p9 = collected.ranges[1][3];
+    const auto & prop_p9 = collected.ranges[1][4];
     EXPECT_FALSE(pred->canMergeParts(prop_p8, prop_p9).has_value());
-
-    /// Different bucket in same partition: rejected.
-    const auto & prop_p6 = collected.ranges[2][0];
-    EXPECT_FALSE(pred->canMergeParts(prop_p4, prop_p6).has_value());
 
     /// `findRecord` maps PartProperties back to exact CatalogPartRecord UUIDs.
     const auto * found_p1 = collector.findRecord(prop_p1.info);
     ASSERT_NE(found_p1, nullptr);
     EXPECT_EQ(found_p1->part_uuid, p1.part_uuid);
 
-    /// `grabAllPartsInsidePartition` fails for blocked partition and for partition containing `currently_merging_parts` or multi-bucket parts.
+    /// `grabAllPartsInsidePartition` fails for a blocked partition and for a partition containing `currently_merging_parts`.
     EXPECT_FALSE(collector.grabAllPartsInsidePartition(metadata, nullptr, 1000, "2").has_value());
     EXPECT_FALSE(collector.grabAllPartsInsidePartition(metadata, nullptr, 1000, "1").has_value());
 

@@ -414,10 +414,11 @@ that creates their parent (`M-BOOTSTRAP`, `M-NODE-START`, `M-TABLE-CREATE`, `M-O
 5. Versions with a meaning (section 4.2) are Keeper data versions (`int32`, K5). The fastest-growing are
    `R/nodes/<n>` (one per heartbeat), `R/gc/clock` (one per `M-GC-CLOCK`), and `T/gc_horizon` and `T/snapshot` (one
    per registration, horizon advance, publication, truncation). At one write per second they last 68 years.
-6. `R/bucket_maps/` (bucket maps shared by tables, design §7.3) is defined by `P4.3` (section 11.8, Appendix A).
-   Reserved for `P4.6`, which defines its format: `T/rebalance/` (readiness of rebalance preparation, design §7.5).
-7. Partition IDs in paths are the IDs computed by `MergeTreePartition`, including the bucket (design §7.1). They
-   consist of digits, letters, and `-`, so they are valid node names.
+6. `R/bucket_maps/` (bucket maps shared by tables, design §7.3) is defined by `P4.3` (section 11.8, Appendix A). A rebalance has no
+   nodes of its own: nothing is prepared before the map changes (design §7.5).
+7. Partition IDs in paths are the IDs computed by `MergeTreePartition` for the user's partition key. A bucket is a range of
+   the hash of the sharding key and not a part of the partition (design §7.1). The IDs consist of digits, letters, and `-`, so they are
+   valid node names.
 
 ### 4.4 Changes from design §5.2 (revision 6)
 
@@ -483,7 +484,8 @@ keys.
 
 ### 5.2 Part node
 
-The catalog record of a part (design §5.3), about 400–500 bytes: part UUID, partition ID, bucket, kind (regular or
+The catalog record of a part (design §5.3), about 400–500 bytes: part UUID, partition ID, a reserved number (always 0; it was the bucket, before D3 decided
+that a part has rows of every bucket; a node refuses another value), kind (regular or
 patch), block range (for `REPLACE_PARTS` results and patch parts; for the others the range follows from the node's
 sequence number), level (stored on every part node, including sequence-derived `ADD_PARTS` with `optimize_on_insert = 1`,
 `ATTACH`, and `DROP_RANGE` new parts), data version (when the block range is explicit), metadata version, layout version
@@ -676,8 +678,7 @@ hashes and drops the duplicates as for operation 2, and then checks the rest. A 
 `multi` was sent, so there is no unknown outcome. The check is not a part of the `multi` and guards no invariant.
 
 Splitting. Each commit uses its own blobset, so a blobset is committed at most once (I-BS1). An insert block with more
-than `max_parts_per_commit` parts is committed in several `M-INSERT`s, each with its own blobset; the split is made
-between user partitions where possible (all bucket parts of one user partition in the same commit). A block is
+than `max_parts_per_commit` parts, one per user partition, is committed in several `M-INSERT`s, each with its own blobset. A block is
 therefore atomic up to `max_parts_per_commit` parts; `ReplicatedMergeTree` commits one part at a time today.
 
 ### 7.2 `M-MERGE`: merge, mutation, or TTL-merge result (`REPLACE_PARTS`)
@@ -877,8 +878,7 @@ commit, so a part that cannot be read stays detached.
 
 ### 7.7 `M-DROP-RANGE`: `DROP PARTITION`, `TRUNCATE`, `DROP PARTITION ALL` (`DROP_RANGE`)
 
-Inputs: target partitions `Q` (a user partition value expands to all its bucket partitions, design §7.1), or the whole
-table.
+Inputs: target partitions `Q` (user partitions: buckets are not partitions, design §7.1), or the whole table.
 
 Operations:
 
@@ -2428,9 +2428,9 @@ symmetric window.
    `bucket_count`. `change_id` is a new random UUID per issue: it identifies the write, so that an unknown outcome is
    decided by the map it writes (section 3.7), even when a concurrent rebalance wrote the same assignment.
 
-Issued by the coordinator of `SYSTEM REBALANCE` after the mandatory preparation. `ZBADVERSION`: a concurrent
-rebalance; fail. Readiness nodes (`T/rebalance/`) are defined by `P4.6`. Implemented by `commitBucketMap`
-(`src/Storages/MergeTree/SharedCatalog/BucketMap.cpp`).
+Issued by the coordinator of `SYSTEM REBALANCE` (`P4.6`). `ZBADVERSION`: a concurrent rebalance; fail. No preparation is needed before it: a bucket is
+a range of the hash of the sharding key, a part can have rows of every bucket, and every registered reader has the metadata of all active parts, so
+any reader can read any bucket (design §7.6). Implemented by `commitBucketMap` (`src/Storages/MergeTree/SharedCatalog/BucketMap.cpp`).
 
 A node publishes in `T/readers/<r>` (`bucket_map_epoch`, section 10.4) the oldest epoch any of its running queries
 on the table still uses, or the current epoch if none. It only grows: queries take the current map, and a node never
@@ -2526,7 +2526,7 @@ For `P0.9`. `k`: parts; `|R|`: reused blobsets; `|Q|`: partitions.
 | `M-CLAIM` | 4 | 4 |
 | `M-MERGE` | `10 + k + m + |R|`, `m`: applied patch parts (one more in the P1 interim path) | merge of 5 parts: 15 (19 with its claim) |
 | `M-PART-DROP` | `|Q| + k + 3` with an assignment, `|Q| + k + 2` without | one part: 4 or 5 |
-| `M-DROP-RANGE` | `|Q| + 1` to `2|Q| + 1` | user partition with 16 buckets: 17, or 33 the first time |
+| `M-DROP-RANGE` | `|Q| + 1` to `2|Q| + 1` | one partition: 2, or 3 the first time |
 | `M-MUTATION` | 3 | 3 |
 | `M-ALTER` | 2 or 4 | |
 | `M-PATCH`, one partition | 11 or 12 | 11 |
@@ -2581,8 +2581,7 @@ a commit check, a fence, rule R1, or the GC horizon protocol of revision 6; item
 12. **Re-registration after a session loss is the same `multi` as the start**, including the `snapshot` pointer, and
     reader IDs are unique per registration.
 13. **Insert blocks larger than `max_parts_per_commit` are split** into commits with one blobset each; design §5.5
-    capped the commit without saying what happens to a larger block, and the defaults (100 user partitions × 16
-    buckets) exceed the cap.
+    capped the commit without saying what happens to a larger block. `max_partitions_per_insert_block` can be raised above the cap.
 14. **Deduplication nodes**: their partition node is created with `CREATE_IF_NOT_EXISTS` in the insert's `multi`;
     their data names the blobset and part.
 15. **`DROP TABLE` and `UNDROP TABLE` write the state of `dropped`, tagged with their database log entry**, so that a
@@ -2910,8 +2909,9 @@ Keeper memory per part low (design section 6).
   `T/bucket_map`, a reference): the shared map name (string) and the table's `bucket_count`. A parser rejects: epoch 0;
   a `bucket_count` that is not a power of two up to 65536; no shards; empty, duplicate or non-node-name shard names
   (1 to 128 of `[A-Za-z0-9_-]`); a node that is a replica of two shards; a shard index out of range; a count larger
-  than the remaining bytes (before it allocates). Sizes (`system.scmt_catalog_format_check`): the initial map of 16
-  buckets is 42 bytes, 4 shards of 2 replicas over 16 buckets 85 bytes, a reference 20 bytes.
+  than the remaining bytes (before it allocates). Bucket `b` of `N` is the range `[b · 2^64 / N, (b + 1) · 2^64 / N)` of `sipHash64(<sharding key>)`
+  (`P4.2`); the bytes do not say so. Sizes (`system.scmt_catalog_format_check`): the initial map of 256
+  buckets is 283 bytes, 4 shards of 2 replicas over 256 buckets 326 bytes, a reference 21 bytes.
 - **Snapshot objects** in the meta store (`P1.17`), implemented by `CatalogSnapshot.*`:
   `snapshots/<table_uuid>/<position>-<gc_generation>/<name>`, where `<name>` is the partition ID as `escapeForFileName` writes it, or
   `root.bin` (an escaped partition ID has no dot). Both kinds start with the format version, the kind byte and the table UUID. A

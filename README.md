@@ -114,9 +114,11 @@ GC keeps running after the last table is dropped and after a restart without tab
 schedule nor execute merges. With `merges_executor = 'local'` (the default), the same scheduler and worker code runs
 in-process on the elected query node (`shared_catalog.scheduler_eligible`). See [Deploying merge workers](#deploying-merge-workers).
 
-**Elastic shards.** The bucket map is stored in the catalog and shown in `system.bucket_map`. Distributing rows over
-buckets, distributed reads by bucket, and rebalancing are planned, so the diagram shows no shards: every node serves
-every bucket.
+**Elastic shards.** A table with a sharding key (`SETTINGS sharding_key = 'user_id'`) is divided by the hash of this key
+into 256 ranges, called buckets. The data itself is not divided: a part has rows of all buckets, and a bucket is only a
+condition on the rows that a node reads. The bucket map in the catalog says which shard reads which buckets
+(`system.bucket_map`). A query can already read some of the buckets (`scmt_read_buckets`). Dividing a query between the
+shards of the map, and rebalancing, are planned, so the diagram shows no shards: every node reads whole tables.
 
 The steps of an insert, a select, and a garbage collection round. Shared storage is the Ceph pools in the delivered
 system; today, these steps work on an `s3` or `local_blob_storage` disk:
@@ -158,7 +160,7 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 | `rados` disk | `SharedCatalogMergeTree` tables (one shared copy); `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | A separate cephx user for garbage collection, the search for orphaned objects in the data pool |
 | `SharedCatalogMergeTree` on `rados`, `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, `BACKUP` and `RESTORE`, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION` |
 | Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
-| Elastic shards | The bucket map, shown in `system.bucket_map` | Distributing rows over buckets, distributed reads, rebalancing |
+| Elastic shards | The sharding key of a table (`sharding_key`), the bucket map (`system.bucket_map`), reads of some of the buckets (`scmt_read_buckets`) | Dividing a query between the shards, rebalancing |
 
 ## Building with the `rados` disk
 
@@ -432,8 +434,8 @@ Inspect and maintain `SharedCatalogMergeTree` tables:
 -- Check the catalog of a table: one row per violation, no rows if it finds none.
 SYSTEM CHECK SCMT CATALOG demo.events;
 
--- The bucket map: one row per bucket, with the shard that serves it.
-SELECT table, epoch, bucket_count, bucket, shard FROM system.bucket_map WHERE database = 'demo';
+-- The bucket map: one row per bucket, with its range of `sipHash64(<sharding key>)` and the shard that serves it.
+SELECT table, sharding_key, epoch, bucket, hash_min, hash_max, shard FROM system.bucket_map WHERE database = 'demo';
 
 -- Run one garbage collection round now. Only on the current GC leader: elsewhere it fails with NOT_A_LEADER,
 -- or with SUPPORT_IS_DISABLED on a server that cannot become the GC leader.
@@ -527,6 +529,8 @@ SELECT count(), sum(cityHash64(*)), groupBitXor(cityHash64(*)) FROM demo.events;
 * After a server was killed or lost its connection to Keeper, a few objects that belong to no table can stay in the storage. Garbage collection finds them within `shared_catalog.gc.orphan_scan_interval_ms` and deletes them after `orphan_grace_ms` (24 hours each by default), but only on a disk that some `SharedCatalogMergeTree` table uses. If you delete the catalog in Keeper by hand, its objects stay, and you have to remove them yourself.
 * An in-place backup is not a copy: it is lost with the storage or with Keeper, and it can be restored only to the same disk.
 * A server serves the `SharedCatalogMergeTree` tables of one Keeper cluster, its main one (`<zookeeper>`), and only servers on that cluster can share a table. The engine takes no Keeper path: `'<name>:<path>'` of an auxiliary ZooKeeper in its arguments is refused. To grow beyond one Keeper cluster, run a separate installation, and [copy the data](#copying-data-to-another-installation).
+* The sharding key of a `SharedCatalogMergeTree` table is set in `CREATE TABLE` (`SETTINGS sharding_key = 'user_id'`) and cannot be added or changed later. If a table may have to be divided between shards one day, set it now: it does not change how the data is stored. The values of its columns cannot be updated, and an engine that combines rows, such as `SharedCatalogReplacingMergeTree`, needs these columns in its sorting key.
+* A server keeps the metadata of all parts of a `SharedCatalogMergeTree` table in memory, and more shards will not change that: about 12 KB for a part with 5 columns, and up to 170 KB for one with 100 columns ([measurement](design/clickhouse-on-ceph.md#76-every-node-has-the-metadata-of-all-parts)).
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
 * `SharedCatalogMergeTree` on a `rados` disk: garbage collection does not search the data pool for objects that belong to no table yet (plan item `P3.2`). Such objects can stay after a server was killed or lost its connection to Keeper; they take space and do no other harm.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
@@ -557,8 +561,8 @@ The `SharedCatalogMergeTree` tests also run without Ceph, on the default build a
 
 All results come from the project's fixed benchmark machine: a GCP `n2-standard-16` VM (16 vCPU, 64 GiB) with local
 NVMe and a single-host Ceph cluster on loopback. Absolute numbers are comparable only with runs on the same machine
-type. `SharedCatalogMergeTree` itself has not been benchmarked yet; that comes with `P4.1` (logical ranges against
-buckets) and `P6.6` (every `P0.12` target, measured on the final fork commit).
+type. `SharedCatalogMergeTree` itself has been measured only to choose how a table is divided between shards (`P4.1`,
+[report](design/bucket-benchmark/README.md)). `P6.6` measures every `P0.12` target on the final fork commit.
 
 **`rados` disk against RGW S3 (`P1R.15`).** Plain `MergeTree` on a `rados` disk against an `s3` disk on the RADOS
 Gateway of the same Ceph cluster, so the comparison isolates the access path. Medians; below 1 in the last column

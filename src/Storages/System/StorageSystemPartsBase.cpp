@@ -567,7 +567,7 @@ bool SystemPartsSource::nextStorage()
             }
             case StorageSystemPartsBase::RowSource::DataParts:
             {
-                parts = storage->getDataParts(context, info, parts_states, has_state_column, query_status);
+                parts = info.getParts(parts_states, has_state_column, query_status);
                 break;
             }
         }
@@ -735,16 +735,6 @@ StorageSystemPartsBase::StorageSystemPartsBase(const StorageID & table_id_, Colu
     storage_metadata.setColumns(columns);
     storage_metadata.setVirtuals(createVirtuals(with_state_column));
     setInMemoryMetadata(storage_metadata);
-}
-
-MergeTreeData::DataPartsVector StorageSystemPartsBase::getDataParts(
-    ContextPtr /*context*/,
-    const StoragesInfo & info,
-    MergeTreeData::DataPartStateVector & state,
-    bool has_state_column,
-    const std::shared_ptr<QueryStatus> & query_status) const
-{
-    return info.getParts(state, has_state_column, query_status);
 }
 
 void StorageSystemPartsBase::processPart(

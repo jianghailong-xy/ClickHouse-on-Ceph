@@ -16,6 +16,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 namespace DB
@@ -259,26 +260,6 @@ std::optional<size_t> BucketMap::findShard(const String & shard_name) const
     return std::nullopt;
 }
 
-bool BucketMap::isServedBy(UInt64 bucket, const String & node_id) const
-{
-    const auto & replicas = shardOfBucket(bucket).replicas;
-    return replicas.empty() || std::find(replicas.begin(), replicas.end(), node_id) != replicas.end();
-}
-
-VectorWithMemoryTracking<UInt8> BucketMap::servedBuckets(const String & node_id) const
-{
-    VectorWithMemoryTracking<UInt8> served_by_shard(shards.size());
-    for (size_t i = 0; i < shards.size(); ++i)
-    {
-        const auto & replicas = shards[i].replicas;
-        served_by_shard[i] = replicas.empty() || std::find(replicas.begin(), replicas.end(), node_id) != replicas.end();
-    }
-    VectorWithMemoryTracking<UInt8> result(assignment.size());
-    for (UInt64 bucket = 0; bucket < assignment.size(); ++bucket)
-        result[bucket] = served_by_shard[assignment[bucket]];
-    return result;
-}
-
 VectorWithMemoryTracking<UInt64> BucketMap::bucketsOfShard(const String & shard_name) const
 {
     VectorWithMemoryTracking<UInt64> result;
@@ -343,6 +324,17 @@ BucketMap BucketMap::parse(std::string_view data)
     BucketMap map = parseMapBody(reader);
     reader.checkEnd();
     return map;
+}
+
+HashRange hashRangeOfBuckets(UInt64 first, UInt64 last, UInt64 bucket_count)
+{
+    if (!isPowerOfTwo(bucket_count) || first > last || last >= bucket_count)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "There are no buckets {} to {} of {}", first, last, bucket_count);
+    /// One bucket is the whole range of the hash: its size is not a `UInt64`.
+    if (bucket_count == 1)
+        return {.min = 0, .max = std::numeric_limits<UInt64>::max()};
+    const int shift = 64 - std::countr_zero(bucket_count);
+    return {.min = first << shift, .max = (last << shift) + ((UInt64{1} << shift) - 1)};
 }
 
 BucketMap makeInitialBucketMap(UInt64 bucket_count, VectorWithMemoryTracking<BucketMapShard> shards)

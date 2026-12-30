@@ -1,0 +1,48 @@
+-- the server has buckets 0 and 2
+2	0	shard1	1	0
+2	1	shard2	0	1
+2	2	shard1	1	0
+2	3	shard2	0	1
+4	20000	2
+20000
+20000
+20000	20000	199990000	2026-11-15	2026-12-15
+buckets of the server	10325	103292123
+buckets of the second node	9675	96697877
+-- the second node has buckets 1 and 3
+4	20000	2
+20000
+20000
+20000	20000	199990000	2026-11-15	2026-12-15
+buckets of the server	10325	103292123
+buckets of the second node	9675	96697877
+-- what one node writes and merges, the other one reads
+3	21000	2
+21000
+21000
+21000	21000	220489500	2026-11-15	2026-12-15
+buckets of the server	10830	113646930
+buckets of the second node	10170	106842570
+1	11000	1
+11000
+11000
+11000	11000	120489500	2026-11-15	2026-11-15
+buckets of the server	5539	60736411
+buckets of the second node	5461	59753089
+-- a node whose statement has another sharding key, or none, neither reads nor commits
+METADATA_MISMATCH
+METADATA_MISMATCH
+METADATA_MISMATCH
+METADATA_MISMATCH
+11000
+-- a table without the key is not divided on a node whose configuration has a default for it
+10	45
+	256
+it has no sharding key
+-- the map is the authority for what the statement does not name: a table of a server with another default of bucket_count
+16
+10	45
+MODIFY SETTING bucket_count = 256: READONLY_SETTING
+RESET SETTING bucket_count: READONLY_SETTING
+MODIFY SETTING shared_bucket_map = 'other': READONLY_SETTING
+10	45

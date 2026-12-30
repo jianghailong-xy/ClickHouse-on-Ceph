@@ -264,6 +264,14 @@ SharedCatalog::CatalogMutationScope StorageSharedCatalogMergeTree::getMutationSc
     return scope;
 }
 
+void StorageSharedCatalogMergeTree::checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const
+{
+    /// The columns that concern the key are the same with every metadata version (`ShardingKey::checkDependenciesAreKept`).
+    const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    sharding_key.checkMutation(commands, *metadata_snapshot, getContext());
+    MergeTreeData::checkMutationIsPossible(commands, settings);
+}
+
 void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
     using namespace SharedCatalog;
@@ -753,7 +761,7 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     for (const auto & [_, part] : state.activeParts())
     {
         if (is_selectable(part)
-            && (!source || std::tie(part.partition_id, part.bucket, part.min_block) < std::tie(source->partition_id, source->bucket, source->min_block)))
+            && (!source || std::tie(part.partition_id, part.min_block) < std::tie(source->partition_id, source->min_block)))
             source = &part;
     }
     if (!source)
@@ -816,7 +824,6 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     assignment.type = MergeAssignmentType::Mutate;
     assignment.partition_id = source->partition_id;
     assignment.base_partition_id = basePartitionIdOf(*source);
-    assignment.bucket = source->bucket;
     assignment.source_parts.push_back(source->part_uuid);
     assignment.mutation_version = mutation_version;
     assignment.result_data_version = mutation_version;

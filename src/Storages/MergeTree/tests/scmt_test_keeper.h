@@ -710,7 +710,6 @@ inline CatalogPartRecord makePart(const String & seed, const String & partition_
     CatalogPartRecord p;
     p.part_uuid = makeUUID(seed);
     p.partition_id = partition_id;
-    p.bucket = 0;
     p.kind = CatalogPartKind::Regular;
     p.metadata_version = 0;
     p.layout_version = layout_version;

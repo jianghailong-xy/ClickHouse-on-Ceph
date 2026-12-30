@@ -19,7 +19,7 @@ CREATE TABLE scmt_own (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETT
 SELECT table, map_path = concat('tables/', toString(uuid), '/bucket_map'), shared_map, epoch, oldest_epoch_in_use, bucket_count, bucket, shard, shard_replicas
 FROM system.bucket_map WHERE database = currentDatabase() AND table = 'scmt_own' ORDER BY bucket;
 
--- The default `bucket_count` is 16; `bucket_count = 1` is the logical-ranges variant with one bucket.
+-- `bucket_count = 1`: the only bucket has every hash.
 CREATE TABLE scmt_one_bucket (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'local_disk_2', bucket_count = 1;
 SELECT table, count(), min(bucket), max(bucket), any(epoch), uniqExact(map_path)
 FROM system.bucket_map WHERE database = currentDatabase() AND table IN ('scmt_own', 'scmt_one_bucket')

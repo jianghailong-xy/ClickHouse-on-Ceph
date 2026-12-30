@@ -162,7 +162,8 @@ void hashPartRecord(SipHash & hash, const CatalogPartRecord & part)
 {
     hashUUID(hash, part.part_uuid);
     hashString(hash, part.partition_id);
-    hash.update(part.bucket);
+    /// The reserved number of the record (protocol section 5.2). It was hashed as the bucket, so the digests stay the same.
+    hash.update(UInt32(0));
     hash.update(static_cast<UInt8>(part.kind));
     hash.update(static_cast<UInt8>(part.has_explicit_range ? 1 : 0));
     hash.update(part.min_block);
@@ -599,7 +600,7 @@ std::optional<String> CatalogState::checkDefenseInDepth(
                     return fmt::format("REPLACE_PARTS of kind mutate has {} source parts, expected 1", header.source_parts.size());
                 const auto & source = active_parts.at(header.source_parts.front());
                 const auto & result = part_nodes[0];
-                if (result.partition_id != source.partition_id || result.bucket != source.bucket || result.kind != source.kind
+                if (result.partition_id != source.partition_id || result.kind != source.kind
                     || result.min_block != source.min_block || result.max_block != source.max_block || result.level != source.level)
                     return fmt::format(
                         "mutation result {} does not have the partition, block range and level of its source {}",

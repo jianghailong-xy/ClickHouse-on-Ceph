@@ -1,0 +1,118 @@
+-- Tags: no-ordinary-database, no-fasttest
+-- no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
+--
+-- P4.2: a `SharedCatalogMergeTree` table with a sharding key is divided between shards by ranges of `sipHash64(<sharding key>)`, the buckets.
+-- Its data is not divided: an insert writes one part for each user partition. The reads of disjoint sets of buckets (`scmt_read_buckets`)
+-- that have all buckets together return every row exactly once, whether the hash is in the sorting key or not. If it is the first expression of
+-- the sorting key, the primary key prunes the rows of the other buckets.
+
+-- One block for each insert, so one part for each partition that the block has.
+SET max_insert_threads = 1, max_block_size = 65409;
+
+DROP TABLE IF EXISTS scmt_hash_first SYNC;
+DROP TABLE IF EXISTS scmt_no_hash SYNC;
+DROP TABLE IF EXISTS scmt_two_columns SYNC;
+
+CREATE TABLE scmt_hash_first (user UInt64, city LowCardinality(String), d Date, id UInt64) ENGINE = SharedCatalogMergeTree
+    PARTITION BY toYYYYMM(d) ORDER BY (sipHash64(user), d)
+    SETTINGS sharding_key = 'user', disk = 'local_disk_2', index_granularity = 100, index_granularity_bytes = '10Mi';
+CREATE TABLE scmt_no_hash (user UInt64, city LowCardinality(String), d Date, id UInt64) ENGINE = SharedCatalogMergeTree
+    PARTITION BY toYYYYMM(d) ORDER BY (d, id)
+    SETTINGS sharding_key = 'user', disk = 'local_disk_2', index_granularity = 100, index_granularity_bytes = '10Mi';
+CREATE TABLE scmt_two_columns (user UInt64, city LowCardinality(String), d Date, id UInt64) ENGINE = SharedCatalogMergeTree
+    PARTITION BY toYYYYMM(d) ORDER BY (sipHash64(city, user), d)
+    SETTINGS sharding_key = '(city, user)', disk = 'local_disk_2', index_granularity = 100, index_granularity_bytes = '10Mi';
+
+INSERT INTO scmt_hash_first
+    SELECT number % 7000, concat('city ', number % 11), toDate('2026-10-15') + INTERVAL number % 3 MONTH, number FROM numbers(30000);
+INSERT INTO scmt_no_hash SELECT * FROM scmt_hash_first ORDER BY id;
+INSERT INTO scmt_two_columns SELECT * FROM scmt_hash_first ORDER BY id;
+
+SELECT '-- one part for each user partition';
+SELECT table, partition, count(), sum(rows) FROM system.parts
+WHERE database = currentDatabase() AND active GROUP BY ALL ORDER BY ALL;
+
+SELECT '-- the buckets are neighbouring ranges of the whole hash';
+SELECT table, sharding_key, count(), min(hash_min), max(hash_max), countIf(hash_min != previous_hash_max + 1)
+FROM
+(
+    SELECT table, sharding_key, hash_min, hash_max,
+        lagInFrame(hash_max, 1, 18446744073709551615) OVER (PARTITION BY table ORDER BY bucket ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS previous_hash_max
+    FROM system.bucket_map WHERE database = currentDatabase()
+)
+GROUP BY ALL ORDER BY table;
+
+SELECT '-- table, shards, rows, different rows, whether all rows of a key are on one shard, rows of each shard';
+{% for table, key in [('scmt_hash_first', 'user'), ('scmt_no_hash', 'user'), ('scmt_two_columns', '(city, user)')] -%}
+{% for shards in [1, 2, 3, 4] -%}
+SELECT '{{ table }}', {{ shards }}, count(), uniqExact(id), uniqExact({{ key }}) = uniqExact(({{ key }}, shard)), sumMap(map(shard, 1)) FROM
+(
+{%- for shard in range(shards) %}
+    {% if shard > 0 %}UNION ALL {% endif -%}
+    SELECT {{ shard }} AS shard, * FROM {{ table }}
+    SETTINGS scmt_read_buckets = {'{{ table }}': '{{ 256 * shard // shards }}-{{ 256 * (shard + 1) // shards - 1 }}'}
+{%- endfor %}
+);
+{% endfor -%}
+{% endfor -%}
+
+SELECT '-- the buckets of a shard need not be neighbours: every third bucket';
+SELECT count(), uniqExact(id), sumMap(map(shard, 1)) FROM
+(
+{%- for shard in range(3) %}
+    {% if shard > 0 %}UNION ALL {% endif -%}
+    SELECT {{ shard }} AS shard, id FROM scmt_hash_first
+    SETTINGS scmt_read_buckets = {'scmt_hash_first': '{{ range(shard, 256, 3) | join(',') }}'}
+{%- endfor %}
+);
+
+SELECT '-- the rows of some buckets, by the setting and by the bounds in `system.bucket_map`';
+{% for table, key in [('scmt_hash_first', 'user'), ('scmt_no_hash', 'user'), ('scmt_two_columns', 'city, user')] -%}
+SELECT count(), sum(id) FROM {{ table }} SETTINGS scmt_read_buckets = {'{{ table }}': '0, 7-9, 100, 255'};
+SELECT count(), sum(id) FROM {{ table }} AS t CROSS JOIN
+    (SELECT hash_min, hash_max FROM system.bucket_map WHERE database = currentDatabase() AND table = '{{ table }}' AND bucket IN (0, 7, 8, 9, 100, 255)) AS b
+WHERE sipHash64({{ key }}) >= hash_min AND sipHash64({{ key }}) <= hash_max;
+{% endfor -%}
+
+SELECT '-- no bucket, no row';
+SELECT count() FROM scmt_hash_first SETTINGS scmt_read_buckets = {'scmt_hash_first': ''};
+
+SELECT '-- the primary key prunes if the hash is the first expression of the sorting key: buckets 64 to 127 of 256';
+{% for analyzer in [0, 1] -%}
+SET enable_analyzer = {{ analyzer }};
+{% for table in ['scmt_hash_first', 'scmt_no_hash', 'scmt_two_columns'] -%}
+SELECT '{{ table }}', argMaxIf(trimLeft(explain), line, explain LIKE '% Condition: %') AS condition_of_primary_key,
+    argMaxIf(toUInt64OrZero(extract(explain, 'Granules: (\\d+)/')) * 3 < toUInt64OrZero(extract(explain, 'Granules: \\d+/(\\d+)')), line, explain LIKE '% Granules: %/%') AS prunes
+FROM
+(
+    SELECT explain, rowNumberInAllBlocks() AS line
+    FROM (EXPLAIN indexes = 1 SELECT sum(id) FROM {{ table }} SETTINGS scmt_read_buckets = {'{{ table }}': '64-127'})
+);
+{% endfor -%}
+{% endfor -%}
+
+SELECT '-- merges join the parts of a user partition, whatever the buckets are';
+INSERT INTO scmt_hash_first SELECT user, city, d, id + 30000 FROM scmt_hash_first;
+OPTIMIZE TABLE scmt_hash_first FINAL;
+SELECT partition, count(), sum(rows) FROM system.parts
+WHERE database = currentDatabase() AND table = 'scmt_hash_first' AND active GROUP BY ALL ORDER BY ALL;
+SELECT count(), uniqExact(id) FROM
+(
+    SELECT id FROM scmt_hash_first SETTINGS scmt_read_buckets = {'scmt_hash_first': '0-99'}
+    UNION ALL SELECT id FROM scmt_hash_first SETTINGS scmt_read_buckets = {'scmt_hash_first': '100-255'}
+);
+
+SELECT '-- `DROP PARTITION` removes the rows of all buckets of one user partition';
+ALTER TABLE scmt_hash_first DROP PARTITION 202611;
+SELECT partition, count(), sum(rows) FROM system.parts
+WHERE database = currentDatabase() AND table = 'scmt_hash_first' AND active GROUP BY ALL ORDER BY ALL;
+SELECT toYYYYMM(d) AS month, count(), uniqExact(id), sumMap(map(shard, 1)) FROM
+(
+    SELECT 0 AS shard, d, id FROM scmt_hash_first SETTINGS scmt_read_buckets = {'scmt_hash_first': '0-127'}
+    UNION ALL SELECT 1 AS shard, d, id FROM scmt_hash_first SETTINGS scmt_read_buckets = {'scmt_hash_first': '128-255'}
+)
+GROUP BY month ORDER BY month;
+
+DROP TABLE scmt_hash_first SYNC;
+DROP TABLE scmt_no_hash SYNC;
+DROP TABLE scmt_two_columns SYNC;

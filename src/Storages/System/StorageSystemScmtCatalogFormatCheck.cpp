@@ -139,7 +139,6 @@ CatalogPartRecord samplePartRecord()
     CatalogPartRecord record;
     record.part_uuid = sampleUUID("part");
     record.partition_id = "2026-12";
-    record.bucket = 3;
     record.metadata_version = 2;
     record.layout_version = 1;
     record.rows = 123456;
@@ -214,23 +213,23 @@ void StorageSystemScmtCatalogFormatCheck::fillData(MutableColumns & res_columns,
     /// rebalance, and the reference of a table that uses a shared map.
     {
         TableBucketMapRecord initial;
-        initial.own = makeInitialBucketMap(16);
+        initial.own = makeInitialBucketMap(256);
         String serialized = initial.serialize();
         bool round_trip_ok = TableBucketMapRecord::parse(serialized) == initial && BucketMap::parse(serialized) == *initial.own;
-        insert_row("bucket_map", "initial_16", serialized.size(), round_trip_ok, "epoch 1, shard all");
+        insert_row("bucket_map", "initial_256", serialized.size(), round_trip_ok, "epoch 1, shard all");
 
         VectorWithMemoryTracking<BucketMapShard> shards;
         for (size_t i = 0; i < 4; ++i)
             shards.push_back(BucketMapShard{.name = fmt::format("s{}", i), .replicas = {fmt::format("n{}a", i), fmt::format("n{}b", i)}});
-        BucketMap rebalanced = makeInitialBucketMap(16, std::move(shards));
+        BucketMap rebalanced = makeInitialBucketMap(256, std::move(shards));
         rebalanced.epoch = 7;
         serialized = rebalanced.serialize();
         round_trip_ok = BucketMap::parse(serialized) == rebalanced;
-        insert_row("bucket_map", "four_shards_16", serialized.size(), round_trip_ok, "epoch 7, 4 shards of 2 replicas");
+        insert_row("bucket_map", "four_shards_256", serialized.size(), round_trip_ok, "epoch 7, 4 shards of 2 replicas");
 
         TableBucketMapRecord reference;
         reference.shared_name = "orders_customers";
-        reference.shared_bucket_count = 16;
+        reference.shared_bucket_count = 256;
         serialized = reference.serialize();
         round_trip_ok = TableBucketMapRecord::parse(serialized) == reference;
         insert_row("bucket_map", "shared_reference", serialized.size(), round_trip_ok, sharedBucketMapRelativePath(reference.shared_name));

@@ -214,8 +214,6 @@ struct CatalogPartRecord
 {
     UUID part_uuid;
     String partition_id;
-    /// The bucket of the partition (design section 7.1): 0 while there is one bucket.
-    UInt32 bucket = 0;
     CatalogPartKind kind = CatalogPartKind::Regular;
 
     /// The block range, level and data version, present only when they do not follow from the node's sequence

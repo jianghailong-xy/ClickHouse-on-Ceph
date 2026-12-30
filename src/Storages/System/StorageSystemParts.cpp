@@ -12,11 +12,9 @@
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
-#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
-#include <Core/Settings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/ProcessList.h>
@@ -67,11 +65,6 @@ std::string_view getRemovalStateDescription(DB::DataPartRemovalState state)
 
 namespace DB
 {
-
-namespace Setting
-{
-    extern const SettingsBool scmt_system_parts_all_buckets;
-}
 
 StorageSystemParts::StorageSystemParts(const StorageID & table_id_)
     : StorageSystemPartsBase(table_id_,
@@ -169,35 +162,9 @@ Name of the data part. The part naming structure can be used to determine many a
 
         {"last_removal_attempt_time",                   make_intrusive<DataTypeDateTime>(), "The last time the server tried to delete this part."},
         {"removal_state",                               make_intrusive<DataTypeString>(), "The current state of part removal process."},
-        {"bucket",                                      make_intrusive<DataTypeNullable>(make_intrusive<DataTypeUInt64>()),
-            "The bucket of the part of a `SharedCatalogMergeTree` table (the implicit `_bucket` partition component), `NULL` for other engines. "
-            "A `SharedCatalogMergeTree` table shows the parts of the buckets this node serves; the setting `scmt_system_parts_all_buckets` shows the parts of all buckets."},
     }
     )
 {
-}
-
-MergeTreeData::DataPartsVector StorageSystemParts::getDataParts(
-    ContextPtr context,
-    const StoragesInfo & info,
-    MergeTreeData::DataPartStateVector & state,
-    bool has_state_column,
-    const std::shared_ptr<QueryStatus> & query_status) const
-{
-    auto all_parts = info.getParts(state, has_state_column, query_status);
-
-    /// A `SharedCatalogMergeTree` node keeps only the parts of the buckets it serves (design section 5.13); on request,
-    /// the active parts of the other buckets are loaded from the catalog for this query.
-    if (context->getSettingsRef()[Setting::scmt_system_parts_all_buckets])
-    {
-        for (auto & part : info.data->loadActivePartsOfUnservedBuckets(context))
-        {
-            all_parts.push_back(std::move(part));
-            state.push_back(MergeTreeDataPartState::Active);
-        }
-    }
-
-    return all_parts;
 }
 
 struct StorageSystemParts::PartsProcessingState : StorageProcessingState
@@ -692,12 +659,6 @@ void StorageSystemParts::processPart(
     if (columns_mask[src_index])
     {
         columns[res_index]->insert(getRemovalStateDescription(part->removal_state.load(std::memory_order_relaxed)));
-        ++res_index;
-    }
-    ++src_index;
-    if (columns_mask[src_index])
-    {
-        columns[res_index]->insert(part->bucket ? Field(*part->bucket) : Field());
         ++res_index;
     }
     ++src_index;

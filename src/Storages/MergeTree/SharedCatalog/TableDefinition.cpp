@@ -20,6 +20,7 @@
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/StorageID.h>
 #include <Parsers/parseQuery.h>
@@ -167,20 +168,36 @@ ASTPtr TableDefinition::compose(const ASTCreateQuery & stub, const String & defi
 namespace
 {
 
-MergeTreeSettings loadSettings(const String & definition_text, const ContextPtr & context)
+ASTPtr parseTableDefinition(const String & definition_text)
 {
     ParserCreateQuery parser;
-    const ASTPtr definition_ast = parseQuery(
+    ASTPtr definition_ast = parseQuery(
         parser, definition_text, /*max_query_size=*/ 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
-    auto * definition = definition_ast->as<ASTCreateQuery>();
+    const auto * definition = definition_ast->as<ASTCreateQuery>();
     if (!definition || !TableDefinition::isSharedCatalogTable(*definition))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The definition of a table in its catalog is not of a `SharedCatalog*MergeTree` table");
+    return definition_ast;
+}
 
+MergeTreeSettings loadSettings(const String & definition_text, const ContextPtr & context)
+{
+    const ASTPtr definition_ast = parseTableDefinition(definition_text);
     MergeTreeSettings settings = context->getMergeTreeSettings();
-    settings.loadFromQuery(*definition->storage, context, /*is_loading_from_existing_metadata=*/ true);
+    settings.loadFromQuery(*definition_ast->as<ASTCreateQuery &>().storage, context, /*is_loading_from_existing_metadata=*/ true);
     return settings;
 }
 
+}
+
+std::optional<Field> TableDefinition::settingOf(const String & definition_text, std::string_view name)
+{
+    const ASTPtr definition_ast = parseTableDefinition(definition_text);
+    const auto * settings = definition_ast->as<ASTCreateQuery &>().storage->settings;
+    if (!settings)
+        return std::nullopt;
+    if (const Field * value = settings->changes.tryGet(name))
+        return *value;
+    return std::nullopt;
 }
 
 DiskPtr TableDefinition::disk(const String & definition_text, const ContextPtr & context)

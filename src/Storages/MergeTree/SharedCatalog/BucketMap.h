@@ -16,13 +16,14 @@
 namespace DB::SharedCatalog
 {
 
-/// The bucket map (work item `P4.3`; design sections 7.3–7.5; protocol specification sections 4.1, 11.7, 11.8 and
+/// The bucket map (work items `P4.2`, `P4.3`; design sections 7.1, 7.3–7.5; protocol specification sections 4.1, 11.7, 11.8 and
 /// Appendix A).
 ///
-/// A table's `bucket_count` buckets are served by shards. A shard is a named group of nodes; its replicas serve the
-/// same buckets. The map has an `epoch`, which `M-BUCKET-MAP` raises by one with every change, and every node knows the
-/// whole map. A map is either the table's own (`T/bucket_map` holds it) or shared by several tables with the same
-/// `bucket_count` (`T/bucket_map` names `R/bucket_maps/<name>`), so that co-located joins see one map at one epoch.
+/// The buckets of a table are `bucket_count` equal ranges of the hash of its sharding key (`ShardingKey`). They have no parts
+/// and no files: a bucket is a condition on the rows that a node reads (`BucketFilter`). The map gives every bucket to a shard, a
+/// named group of nodes whose replicas read the same buckets. The map has an `epoch`, which `M-BUCKET-MAP` raises by one with every
+/// change, and every node knows the whole map. A map is either the table's own (`T/bucket_map` holds it) or shared by several tables
+/// with the same `bucket_count` (`T/bucket_map` names `R/bucket_maps/<name>`), so that co-located joins see one map at one epoch.
 ///
 /// Writes implemented here, by their identifiers in the protocol specification:
 ///  - `M-BUCKET-MAP-SHARED-CREATE` (11.8): `ensureSharedBucketMap`;
@@ -30,6 +31,19 @@ namespace DB::SharedCatalog
 ///  - `M-BUCKET-MAP` (11.7): `commitBucketMap`, which the coordinator of `SYSTEM REBALANCE` (`P4.6`) calls.
 /// The oldest bucket-map epoch a node uses is published in `T/readers/<r>` by `M-READER-UPDATE` (`P1.12`) through the
 /// getter `BucketMapHolder::oldestEpochInUse`; `listReaderBucketMapEpochs` reads it back for the shard-removal wait.
+
+/// The hashes of a run of neighbouring buckets, `min` and `max` included.
+struct HashRange
+{
+    UInt64 min = 0;
+    UInt64 max = 0;
+
+    bool operator==(const HashRange &) const = default;
+};
+
+/// The hashes of the buckets `first` to `last` (included) of `bucket_count` buckets: bucket `b` is
+/// `[b · 2^64 / bucket_count, (b + 1) · 2^64 / bucket_count)`.
+HashRange hashRangeOfBuckets(UInt64 first, UInt64 last, UInt64 bucket_count);
 
 /// One shard: its name and the node IDs of its replicas. An empty replica list is the shard of the initial map, served
 /// by every query node of the table until the first rebalance names the shards (design section 7.5).
@@ -59,11 +73,6 @@ struct BucketMap
     VectorWithMemoryTracking<UInt64> bucketsOfShard(const String & shard_name) const;
     /// The index of the shard in `shards`, or nullopt.
     std::optional<size_t> findShard(const String & shard_name) const;
-    /// Whether the node serves the bucket (work item `P4.5`, design section 5.10): the bucket's shard names the node as
-    /// a replica, or has no replica list (the shard of the initial map, served by every query node).
-    bool isServedBy(UInt64 bucket, const String & node_id) const;
-    /// `isServedBy` for every bucket: element `b` is 1 if the node serves bucket `b`.
-    VectorWithMemoryTracking<UInt8> servedBuckets(const String & node_id) const;
 
     /// Throws `CORRUPTED_DATA` unless: `epoch ≥ 1`; `bucket_count` is a power of two; at least one shard; shard names
     /// are non-empty, unique, valid node names; every bucket names an existing shard; no node is a replica of two

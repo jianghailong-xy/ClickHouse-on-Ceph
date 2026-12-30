@@ -3383,11 +3383,33 @@ use an explicit [MATERIALIZE PROJECTION](/reference/statements/alter/projection#
 are also created during INSERTs with [materialize_projections_on_insert](/reference/settings/merge-tree-settings/materialize-projections#materialize_projections_on_insert).
 )", 0, \
         {"26.6", false, false, "New setting"}) \
-    DECLARE(UInt64, bucket_count, 16, R"(
-Only for the `SharedCatalogMergeTree` family. The number of buckets of the table: the implicit last component of the partition key,
-`_bucket = sipHash64(<sharding key>) % bucket_count`. It is set at `CREATE TABLE`, must be a power of two, and never changes for the table.
+    DECLARE(UInt64, bucket_count, 256, R"(
+Only for the `SharedCatalogMergeTree` family. The number of buckets into which the hash of the `sharding_key` is divided: bucket `b` has the rows with
+`sipHash64(<sharding key>)` from `b * 2^64 / bucket_count` to `(b + 1) * 2^64 / bucket_count`. Every bucket is read by one shard, so this is the number of
+pieces in which the table can be moved between shards. A bucket has no parts and no files of its own: more buckets do not make inserts and merges more
+expensive. It is set at `CREATE TABLE`, must be a power of two up to 65536, and never changes for the table. See `system.bucket_map`.
 )", 0, \
+        {"27.1", 16, 256, "A bucket is a range of the hash of the sharding key and has no parts of its own, so more buckets only make the shares of the shards more even"}, \
         {"26.12", 16, 16, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(String, sharding_key, "", R"(
+Only for the `SharedCatalogMergeTree` family. The columns that decide which shard reads a row, for example `'user_id'` or `'tenant_id, user_id'`: the row
+is in the bucket of `sipHash64(<sharding key>)`, see `bucket_count`. The data is not split into parts by it. Empty means that the table is not divided between
+shards.
+
+- The columns must be stored columns of the table, so not `ALIAS`, `EPHEMERAL` or virtual columns and not parts of a column. To divide a table by an expression,
+name a `MATERIALIZED` column with this expression.
+- Their types can be integers, `Decimal`, dates and times, `String`, `FixedString`, `UUID`, `IPv4`, `IPv6`, `Enum`, `Bool`, and `LowCardinality` of one of them.
+- The values of these columns, and of the columns from which they are computed, cannot be changed: a statement that updates, materializes, clears, drops or
+renames one of them is refused.
+- In an engine that combines rows, such as `SharedCatalogReplacingMergeTree`, the sorting key must have every column of the sharding key, or the expression
+`sipHash64(<sharding key>)`.
+
+A shard reads only its own granules if the sorting key starts with the hash, for example `ORDER BY (sipHash64(user_id), user_id, event_time)`. Otherwise it
+reads the columns of the sharding key of all rows to find its own. The hash is not added automatically, because it makes the rest of the sorting key less selective.
+
+The setting is set at `CREATE TABLE` and never changes for the table. It is read from the statement of the table only, not from the server configuration.
+)", 0, \
+        {"27.1", "", "", "New setting, only for the `SharedCatalogMergeTree` engines"}) \
     DECLARE(String, shared_bucket_map, "", R"(
 Only for the `SharedCatalogMergeTree` family. The name of a bucket map shared with other tables. Tables that share a bucket map must have the same
 `bucket_count`; each bucket is then served by the same shard for all of them, which is what a co-located join needs. Empty means that the table has its

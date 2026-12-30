@@ -20,9 +20,9 @@ namespace DB
 MergeTreePartInfo catalogPartInfoFromRecord(const SharedCatalog::CatalogPartRecord & record);
 
 /// Merge predicate evaluated over an applied `SharedCatalog::CatalogState` snapshot (work items `P1.18`, `P2.2`,
-/// design section 8.2). Enforces partition/bucket locality, projection uniformity, pending mutation
-/// boundaries, blocked partitions, and exclusion of parts already assigned to a merge (an assignment in
-/// `T/merges/queue` or a merge executing on this node).
+/// design section 8.2). Enforces partition locality, projection uniformity, pending mutation boundaries,
+/// blocked partitions, and exclusion of parts already assigned to a merge (an assignment in `T/merges/queue`
+/// or a merge executing on this node).
 ///
 /// Pending mutation versions (as `ReplicatedMergeTree` does): two parts can be merged only if the same pending
 /// mutations apply to both, that is, the highest pending mutation version at or below their data versions is the
@@ -77,7 +77,6 @@ private:
         VectorWithMemoryTracking<Int64> unapplicable_versions;
     };
 
-    MapWithMemoryTracking<String, UInt32> part_buckets;
     DataVersionsByPartition data_versions_by_partition;
     MapWithMemoryTracking<String, Patches> patches_by_partition;
 };

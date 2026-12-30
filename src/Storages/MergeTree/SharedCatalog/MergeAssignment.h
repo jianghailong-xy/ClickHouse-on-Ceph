@@ -58,7 +58,6 @@ struct MergeAssignment
     String partition_id;
     /// The base partition `q` whose range fence the commit checks (`FENCE-CHECK({q})`).
     String base_partition_id;
-    UInt32 bucket = 0;
     /// The name of the planned result part; informational (the worker derives the name from the sources again).
     String result_part_name;
     VectorWithMemoryTracking<UUID> source_parts;

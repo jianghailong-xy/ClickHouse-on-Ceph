@@ -229,8 +229,7 @@ CollectedPartsRanges SharedCatalogPartsCollector::grabAllPossibleRanges(
 
     std::sort(entries.begin(), entries.end(), [](const CatalogPartEntry & lhs, const CatalogPartEntry & rhs)
     {
-        return std::tie(lhs.record->partition_id, lhs.record->bucket, lhs.info)
-            < std::tie(rhs.record->partition_id, rhs.record->bucket, rhs.info);
+        return std::tie(lhs.record->partition_id, lhs.info) < std::tie(rhs.record->partition_id, rhs.info);
     });
 
     /// Compute partition statistics across all eligible active parts BEFORE splitting on
@@ -254,19 +253,15 @@ CollectedPartsRanges SharedCatalogPartsCollector::grabAllPossibleRanges(
         }
     }
 
-    /// Group contiguous entries by `(partition_id, bucket)` so ranges never span partitions or buckets,
-    /// then split each group on `canUsePartInMerges`.
+    /// Group contiguous entries by `partition_id` so ranges never span partitions, then split each group on
+    /// `canUsePartInMerges`.
     PartsRanges result_ranges;
     size_t idx = 0;
     while (idx < entries.size())
     {
         size_t end = idx + 1;
-        while (end < entries.size()
-            && entries[end].record->partition_id == entries[idx].record->partition_id
-            && entries[end].record->bucket == entries[idx].record->bucket)
-        {
+        while (end < entries.size() && entries[end].record->partition_id == entries[idx].record->partition_id)
             ++end;
-        }
 
         std::vector<const SharedCatalog::CatalogPartRecord *> group;
         group.reserve(end - idx);
@@ -314,25 +309,16 @@ std::expected<PartsRange, PreformattedMessage> SharedCatalogPartsCollector::grab
 
     std::sort(entries.begin(), entries.end(), [](const CatalogPartEntry & lhs, const CatalogPartEntry & rhs)
     {
-        return std::tie(lhs.record->bucket, lhs.info) < std::tie(rhs.record->bucket, rhs.info);
+        return lhs.info < rhs.info;
     });
 
     if (entries.empty())
         return PartsRange{};
 
-    const UInt32 expected_bucket = entries.front().record->bucket;
     std::vector<const SharedCatalog::CatalogPartRecord *> records;
     records.reserve(entries.size());
     for (const auto & entry : entries)
-    {
-        if (entry.record->bucket != expected_bucket)
-        {
-            return std::unexpected(PreformattedMessage::create(
-                "Parts in partition {} span multiple buckets ({} and {})",
-                partition_id, expected_bucket, entry.record->bucket));
-        }
         records.push_back(entry.record);
-    }
 
     if (auto check = checkAllPartsSatisfyPredicate(
             records,
