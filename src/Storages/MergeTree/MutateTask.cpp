@@ -1588,16 +1588,25 @@ static void splitAndModifyMutationCommands(
                 removed_part_columns.insert(command.column_name);
 
         /// A part committed after `DROP COLUMN a` has a higher data version, so the command is not in `commands`,
-        /// and the schemas do not show it if `a` was added again. A rewritten column already has the values of the new one.
+        /// and the schemas do not show it if `a` was added again. A rewritten column already has the values of the new one,
+        /// and a rename in `commands` is of the new one.
         for (const auto & command : for_interpreter)
             if (command.type == MutationCommand::Type::READ_COLUMN)
                 mutated_columns.insert(command.column_name);
 
         const bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets];
         for (const auto & column : part->getColumns())
-            if (alter_conversions->isColumnDropped(column.name, share_nested)
-                && !mutated_columns.contains(column.name) && removed_part_columns.insert(column.name).second)
-                for_file_renames.push_back({.type = MutationCommand::Type::DROP_COLUMN, .column_name = column.name});
+        {
+            if (!alter_conversions->isColumnDropped(column.name, share_nested)
+                || mutated_columns.contains(column.name) || !removed_part_columns.insert(column.name).second)
+                continue;
+
+            num_for_file_renames_from_commands -= std::erase_if(for_file_renames, [&](const auto & command)
+            {
+                return command.type == MutationCommand::Type::RENAME_COLUMN && command.column_name == column.name;
+            });
+            for_file_renames.push_back({.type = MutationCommand::Type::DROP_COLUMN, .column_name = column.name});
+        }
 
         for (const auto & [rename_to, rename_from] : alter_conversions->getRenameMap())
         {

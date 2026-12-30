@@ -16,6 +16,15 @@ drop and add, mutated	2	1	7
 drop and add, attached and merged	1	1	7
 drop and add, attached and merged	1	1	7
 drop and add, attached and merged	2	1	7
+drop, add and rename	1	0	7
+drop, add and rename	1	0	7
+drop, add and rename	2	0	7
+drop, add and rename, mutated	1	1	7
+drop, add and rename, mutated	1	1	7
+drop, add and rename, mutated	2	1	7
+drop, add and rename, attached and merged	1	1	7
+drop, add and rename, attached and merged	1	1	7
+drop, add and rename, attached and merged	2	1	7
 chain	1	10	0	2
 chain	1	11	0	2
 chain	2	12	0	2
@@ -52,6 +61,15 @@ drop and add, mutated	2	1	7
 drop and add, attached and merged	1	1	7
 drop and add, attached and merged	1	1	7
 drop and add, attached and merged	2	1	7
+drop, add and rename	1	0	7
+drop, add and rename	1	0	7
+drop, add and rename	2	0	7
+drop, add and rename, mutated	1	1	7
+drop, add and rename, mutated	1	1	7
+drop, add and rename, mutated	2	1	7
+drop, add and rename, attached and merged	1	1	7
+drop, add and rename, attached and merged	1	1	7
+drop, add and rename, attached and merged	2	1	7
 chain	1	10	0	2
 chain	1	11	0	2
 chain	2	12	0	2

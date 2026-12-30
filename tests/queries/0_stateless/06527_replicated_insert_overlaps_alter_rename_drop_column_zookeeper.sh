@@ -58,6 +58,12 @@ do
     overlap "1\t10\t0" "ALTER TABLE t DROP COLUMN a; ALTER TABLE t ADD COLUMN a UInt64 DEFAULT 7" "1\t11\t0\n2\t12\t0"
     check "drop and add"
 
+    # The rename is a mutation of the parts that still have the dropped column.
+    $CLICKHOUSE_CLIENT -q "CREATE TABLE t (p UInt8, a UInt64, v UInt64) ENGINE = $ENGINE $SETTINGS"
+    overlap "1\t10\t0" "ALTER TABLE t DROP COLUMN a; ALTER TABLE t ADD COLUMN a UInt64 DEFAULT 7" "1\t11\t0\n2\t12\t0"
+    $CLICKHOUSE_CLIENT --alter_sync 2 --mutations_sync 2 -q "ALTER TABLE t RENAME COLUMN a TO e"
+    check "drop, add and rename"
+
     $CLICKHOUSE_CLIENT -q "CREATE TABLE t (p UInt8, a String, v UInt64) ENGINE = $ENGINE $SETTINGS"
     overlap "1\t10\t0" "
         ALTER TABLE t RENAME COLUMN a TO b;
