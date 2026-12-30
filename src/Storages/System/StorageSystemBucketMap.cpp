@@ -33,6 +33,8 @@ ColumnsDescription StorageSystemBucketMap::getColumnsDescription()
         {"epoch", make_intrusive<DataTypeUInt64>(), "Epoch of the map the node uses now. Every change of the map raises it by one."},
         {"oldest_epoch_in_use", make_intrusive<DataTypeUInt64>(),
             "The oldest epoch that a running query on this node still uses, or `epoch` if none: the value the node publishes in `readers/*`."},
+        {"sharding_key", make_intrusive<DataTypeString>(),
+            "The columns of the sharding key (the `sharding_key` setting). Empty if the table is not divided between shards."},
         {"bucket_count", make_intrusive<DataTypeUInt64>(), "Number of buckets of the table."},
         {"bucket", make_intrusive<DataTypeUInt64>(), "The bucket: a range of the hash of the sharding key."},
         {"hash_min", make_intrusive<DataTypeUInt64>(), "The first value of `sipHash64(<sharding key>)` in the bucket."},
@@ -82,6 +84,7 @@ void StorageSystemBucketMap::fillData(MutableColumns & res_columns, ContextPtr c
                 res_columns[i++]->insert(holder->sharedName());
                 res_columns[i++]->insert(map.epoch);
                 res_columns[i++]->insert(oldest);
+                res_columns[i++]->insert(table->shardingKey().toString());
                 res_columns[i++]->insert(map.bucketCount());
                 res_columns[i++]->insert(bucket);
                 res_columns[i++]->insert(hash_range.min);

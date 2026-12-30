@@ -291,6 +291,11 @@ StorageSharedCatalogMergeTree::StorageSharedCatalogMergeTree(
             "The `serialization_spill_to_part_disk_only` setting is not supported by {}: its parts are objects of the shared catalog, "
             "and temporary files next to them would not be removed after a crash. Writes spill to the temporary storage of the server", getName());
 
+    sharding_key = SharedCatalog::shardingKeyOfDefinition(catalog_definition);
+    /// The definition of a table that exists was checked when it was created, and every `ALTER` checks the metadata that it leaves.
+    if (!expectsExistingState(mode))
+        sharding_key.check(metadata_, merging_params, context_ ? ContextPtr(context_) : getContext());
+
     if ((*getSettings())[MergeTreeSetting::max_parts_per_commit] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The `max_parts_per_commit` setting must be positive");
     checkManifestInlineValueMaxBytes((*getSettings())[MergeTreeSetting::manifest_inline_value_max_bytes]);
@@ -940,8 +945,8 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
     /// of the table, so a node whose sorting key, granularity, indices or columns differ from the catalog's would commit
     /// parts that the other nodes read wrong: it must not use the table. No `ALTER` was committed, so the local definition must
     /// equal the catalog's. Once one is, the table takes its metadata from the catalog (`installCatalogMetadata`).
-    /// The definition of the table that follows (work item `P1.19`) is not compared: it is the statement the table
-    /// metadata and the columns were computed from.
+    /// Of the definition of the table that follows (work item `P1.19`), only the sharding key is compared: it is the statement
+    /// the table metadata and the columns were computed from, and the sharding key is in neither.
     SharedCatalog::CatalogTableMetadataText text;
     try
     {
@@ -977,6 +982,18 @@ void StorageSharedCatalogMergeTree::checkCatalogTableMetadata(const SharedCatalo
             throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "The columns of table {} differ from its catalog: {} in the catalog, {} in the table",
                 getStorageID().getNameForLogs(), catalog_columns.toString(true), metadata_snapshot->getColumns().toString(true));
     }
+
+    checkShardingKeyOfCatalog(text.definition);
+}
+
+void StorageSharedCatalogMergeTree::checkShardingKeyOfCatalog(const String & definition) const
+{
+    /// A catalog without a definition is older than work item `P1.19`, so its table has no sharding key.
+    const auto catalog_key = definition.empty() ? SharedCatalog::ShardingKey() : SharedCatalog::shardingKeyOfDefinition(definition);
+    if (catalog_key != sharding_key)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The setting `sharding_key` of table {} differs from its catalog: '{}' in the catalog, '{}' in the table",
+            getStorageID().getNameForLogs(), catalog_key.toString(), sharding_key.toString());
 }
 
 void StorageSharedCatalogMergeTree::checkManifestInlineValueMaxBytes(UInt64 value)

@@ -264,6 +264,14 @@ SharedCatalog::CatalogMutationScope StorageSharedCatalogMergeTree::getMutationSc
     return scope;
 }
 
+void StorageSharedCatalogMergeTree::checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const
+{
+    /// The columns that concern the key are the same with every metadata version (`ShardingKey::checkDependenciesAreKept`).
+    const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    sharding_key.checkMutation(commands, *metadata_snapshot, getContext());
+    MergeTreeData::checkMutationIsPossible(commands, settings);
+}
+
 void StorageSharedCatalogMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
     using namespace SharedCatalog;

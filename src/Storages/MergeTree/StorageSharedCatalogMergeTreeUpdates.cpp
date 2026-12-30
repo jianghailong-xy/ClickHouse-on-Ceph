@@ -167,6 +167,7 @@ String StorageSharedCatalogMergeTree::tryUpdateLightweight(const MutationCommand
     if (auto metadata_cache = context_copy->getQueryMetadataCache())
         metadata_cache->clear();
     const auto metadata_snapshot = getInMemoryMetadataPtr(context_copy, /*bypass_metadata_cache=*/ false);
+    sharding_key.checkMutation(commands, *metadata_snapshot, context_copy);
     std::optional<CatalogState> state;
     auto snapshot = createPinnedStorageSnapshot(metadata_snapshot, context_copy, &state);
 

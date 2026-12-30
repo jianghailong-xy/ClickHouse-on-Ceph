@@ -258,6 +258,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedCatalogMergeTree::writeAdoptedPar
     const auto read_settings = query_context->getReadSettings();
     const auto write_settings = query_context->getWriteSettings();
     const auto & source_storage = assert_cast<const DataPartStorageFromManifest &>(source_part->getDataPartStorage());
+    sharding_key.checkPart(*source_part);
 
     const String part_dir = fmt::format("tmp_attach_{}", part_uuid);
     DataPartStorageFromManifest part_storage(

@@ -734,6 +734,8 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::RestoreSession::
         rethrow_with_refusal();
     }
 
+    storage->sharding_key.checkPart(*part);
+
     CatalogPartRecord record = storage->makeRecordOfWrittenPart(*part, part_storage, journal.blobset(), *metadata_snapshot, basis.layout_version);
     if (reset_level)
         record.level = 0;

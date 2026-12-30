@@ -192,6 +192,9 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
         }
         if (is_changed)
             throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", name, getName());
+        if (name == "sharding_key" && SharedCatalog::ShardingKey(SettingFieldString{new_value}.value) != sharding_key)
+            throw Exception(ErrorCodes::READONLY_SETTING,
+                "Setting '{}' is readonly for storage '{}': the sharding key of a table is set when it is created", name, getName());
         if (name == "serialization_spill_to_part_disk_only" && SettingFieldBool{new_value}.value)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Setting '{}' is not supported for storage '{}'", name, getName());
         if (name == "max_parts_per_commit" && SettingFieldUInt64{new_value}.value == 0)
@@ -216,10 +219,13 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
                     continue;
                 if (!defaults)
                     defaults = getDefaultSettings();
-                check(name, defaults->get(name));
+                /// Without the setting in its statement a table has no sharding key, whatever the default of the server is.
+                check(name, name == "sharding_key" ? Field(String()) : defaults->get(name));
             }
         }
     }
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
+    sharding_key.checkAlter(commands, *metadata_snapshot, query_context);
     MergeTreeData::checkAlterIsPossible(commands, query_context);
 }
 
@@ -379,6 +385,8 @@ SharedCatalog::AlterPlan StorageSharedCatalogMergeTree::planAlterOfMetadata(
     addImplicitStatistics(new_metadata.columns, getNewImplicitStatisticsTypes(new_metadata, *old_settings).first);
 
     checkSortingKeyColumnsAreKept(*metadata_snapshot, new_metadata);
+    sharding_key.checkDependenciesAreKept(*metadata_snapshot, new_metadata, query_context);
+    sharding_key.check(new_metadata, merging_params, query_context);
     if (!query_settings[Setting::allow_suspicious_primary_key] && sortingKeyChanged(metadata_snapshot->sorting_key, new_metadata.sorting_key))
         verifySortingKey(new_metadata.sorting_key);
     if (const auto settings_changes = new_metadata.getSettingsChanges())
@@ -670,6 +678,7 @@ void StorageSharedCatalogMergeTree::installCatalogMetadata(const SharedCatalog::
         auto new_metadata = buildMetadataFromCatalog(text, metadata_version, *old_metadata);
         /// Validated by the node that committed it: here nothing that a setting or a newer server refuses may stop the table.
         checkTTLExpressions(new_metadata, *old_metadata);
+        checkShardingKeyOfCatalog(text.definition);
         {
             AlterLockHolder no_lock;
             changeSettings(new_metadata.getSettingsChanges(), no_lock, /*run_sanity_checks=*/ false);

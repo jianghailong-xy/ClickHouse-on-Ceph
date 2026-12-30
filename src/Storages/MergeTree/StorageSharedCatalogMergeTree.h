@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/SharedCatalog/IPartManifestStore.h>
 #include <Storages/MergeTree/SharedCatalog/MergeScheduler.h>
 #include <Storages/MergeTree/SharedCatalog/MergeWorker.h>
+#include <Storages/MergeTree/SharedCatalog/ShardingKey.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -260,6 +261,8 @@ public:
     /// position of the group, and its identifier is `mutation_<version>.txt`. The scheduler assigns the parts with a lower
     /// data version to the workers, and the mutation is done when none is left.
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
+    /// Also refuses a mutation that changes values of the sharding key (work item `P4.2`).
+    void checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const override;
     /// Commits a `KILL_MUTATION` group (`M-KILL-MUTATION`): parts that are mutated already stay so, as in `MergeTree`.
     CancellationCode killMutation(const String & mutation_id) override;
     void waitForMutation(const String & mutation_id, bool wait_for_another_mutation) override;
@@ -301,6 +304,9 @@ public:
     /// table on the node that uses the same `shared_bucket_map`. It is read from the catalog when the table is created
     /// or activated; `SYSTEM REBALANCE` (`P4.6`) installs new epochs. Empty while the table is not activated.
     std::shared_ptr<SharedCatalog::BucketMapHolder> getBucketMap() const;
+
+    /// Empty if the table is not divided between shards.
+    const SharedCatalog::ShardingKey & shardingKey() const { return sharding_key; }
 
     /// The definition of the table in its catalog (work item `P1.19`), from which the full statement of a stub is
     /// composed (`SHOW CREATE TABLE`, the statement a columnless `CREATE` stores in a database without stubs).
@@ -423,6 +429,9 @@ private:
     /// Checks the table metadata of the catalog against the table, at the first build of the working set of a table whose
     /// metadata was never altered: the data format version, kept there instead of in `format_version.txt` (design section 5.3).
     void checkCatalogTableMetadata(const SharedCatalog::CatalogState & state) const;
+    /// Checks the sharding key of `definition`, the definition of the table in its catalog, against that of the table: with another key
+    /// the node would read other rows for a bucket than the other nodes.
+    void checkShardingKeyOfCatalog(const String & definition) const;
 
     /// The newest pending mutation that an `ALTER` has to wait for, by the rules of `StorageMergeTree::alter`. A `RENAME COLUMN`
     /// waits for any mutation, which would write a part with the new metadata and lose the column that has the old name there.
@@ -779,6 +788,8 @@ private:
     mutable std::mutex catalog_metadata_mutex;
     /// The definition of the table in its catalog (`SharedCatalog::TableDefinition::fromCreateQuery`).
     String catalog_definition;
+    /// Read by the constructor from the statement of the table: `getSettings` would also have a default of this server. Never changes.
+    SharedCatalog::ShardingKey sharding_key;
     /// The metadata of `catalog_definition`; empty until metadata is taken from the catalog.
     StorageMetadataPtr catalog_metadata;
     /// The layout version of every metadata version the table used since it was loaded.
