@@ -131,7 +131,18 @@ for variant in release ASan; do
     run "$variant: control: without updatePHDRCache the same throw terminates" 134 "$p.plain_norefresh.log" "$B" exceptions "$OUT/libfixture.so" plain --no-refresh
     has "$variant: control: library-internal exceptions work without updatePHDRCache" 'thrown and caught inside the libstdc++ fixture: 1' "$p.plain_norefresh.log"
     # Mixing unwinders: the `libstdc++` personality routine reads a `libunwind` context with `libgcc_s` accessors.
-    if [ $variant = release ]; then expected=139; else expected=134; fi
+    # Which fatal path runs depends on the layout of LLVM `libunwind`'s `unw_cursor_t` against `libgcc_s`'s
+    # `_Unwind_Context`:
+    # - x86_64: release dereferences an unmapped slot (`SIGSEGV`, 139); ASan aborts (`SIGABRT`, 134).
+    # - aarch64: `unw_cursor_t` differs from `libgcc_s`'s context layout; release aborts (`SIGABRT`, 134; Ubuntu 24.04
+    #   prints `terminate called without an active exception`, CentOS Stream 9 also dumps core with 134), whereas under
+    #   ASan `_Unwind_GetDataRelBase` reads a zeroed slot at offset `0x330` (`SIGSEGV`), which ASan's `DEADLYSIGNAL`
+    #   handler reports and exits with ASan's default `exitcode` (1).
+    if [ "$(uname -m)" = aarch64 ]; then
+        if [ $variant = release ]; then expected=134; else expected=1; fi
+    else
+        if [ $variant = release ]; then expected=139; else expected=134; fi
+    fi
     run "$variant: throw across a libstdc++ frame with a cleanup kills the process" $expected "$p.cleanup.log" "$B" exceptions "$OUT/libfixture.so" cleanup
     hasnt "$variant: it is never caught" 'RESULT caught across' "$p.cleanup.log"
 done
