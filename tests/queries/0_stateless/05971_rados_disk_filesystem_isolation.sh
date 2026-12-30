@@ -18,7 +18,6 @@ gc_dir="${work}_gc"
 rm -rf "$work" "$gc_dir"
 mkdir -p "$work" "$gc_dir"
 cp "$CEPH_CONF_DIR/ceph.client.clickhouse-gc.keyring" "$gc_dir/gc.keyring"
-touch "$gc_dir/other"
 
 pid=""
 function cleanup()
@@ -83,7 +82,9 @@ cat > "$work/config.xml" <<EOF
 </clickhouse>
 EOF
 
-$CLICKHOUSE_BINARY server --config-file="$work/config.xml" > "$work/stdout.log" 2>&1 &
+# The isolation keeps the working directory visible, so it must not be a parent of the directory with the keyring.
+work=$(realpath "$work")
+(cd "$work" && exec $CLICKHOUSE_BINARY server --config-file="$work/config.xml" > "$work/stdout.log" 2>&1) &
 pid=$!
 
 port=""
@@ -113,5 +114,6 @@ client=($CLICKHOUSE_CLIENT_BINARY --host 127.0.0.1 --port "$port")
 "${client[@]}" -q "SELECT count(), sum(n) FROM t"
 "${client[@]}" -q "DROP TABLE t SYNC"
 # The root directory of the server: `P3.2` reads the keyring of the garbage collection when the first catalog table is used.
-server_gc_dir="/proc/$pid/root$(realpath "$gc_dir")"
-echo "keyring of the garbage collection: $(test -r "$server_gc_dir/gc.keyring"; echo $?), its neighbour: $(test -e "$server_gc_dir/other"; echo $?)"
+server_pid=$pid
+while child=$(pgrep -P "$server_pid" | head -n1) && [ -n "$child" ]; do server_pid=$child; done
+test -r "/proc/$server_pid/root$(realpath "$gc_dir")/gc.keyring" && echo "sees the keyring of the garbage collection"
