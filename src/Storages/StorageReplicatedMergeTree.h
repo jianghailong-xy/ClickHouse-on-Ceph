@@ -358,6 +358,7 @@ public:
 
     // Return table id, common for different replicas
     String getTableSharedID() const override;
+    UUID getMetadataVersionTableID() const override;
 
     std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override;
 
@@ -553,7 +554,7 @@ private:
 
     /// Global ID, synced via ZooKeeper between replicas
     mutable std::mutex table_shared_id_mutex;
-    mutable UUID table_shared_id;
+    mutable UUID table_shared_id{};
 
     std::mutex last_broken_disks_mutex;
     std::set<String> last_broken_disks;

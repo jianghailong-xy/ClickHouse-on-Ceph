@@ -604,7 +604,7 @@ MergedBlockOutputStream::WrittenFiles MergedBlockOutputStream::finalizePartOnDis
     {
         write_plain_file(IMergeTreeDataPart::METADATA_VERSION_FILE_NAME, [&](auto & buffer)
         {
-            writeIntText(new_part->getMetadataVersion(), buffer);
+            new_part->setAndWriteMetadataVersion(new_part->getMetadataVersion(), buffer);
         });
     }
 

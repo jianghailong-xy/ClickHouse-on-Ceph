@@ -531,12 +531,16 @@ public:
         using MetadataMutations = std::map<Int64, ReplicatedMergeTreeMutationEntryPtr>;
         MetadataMutations metadata_mutations;
 
+        /// See `MergeTreeData::getMetadataVersionTableID`.
+        UUID table_id{};
+
         MutationsSnapshot() = default;
         MutationsSnapshot(
             Params params_,
             MutationCounters counters_,
             MutationsByPartititon mutations_by_partition_,
             MetadataMutations metadata_mutations_,
+            UUID table_id_,
             DataPartsVector patches_);
 
         [[nodiscard]] MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override;
@@ -547,6 +551,10 @@ public:
         /// A mutation has no block number for a partition created after it. A part of such a partition can still be older than
         /// the ALTER: it was inserted by a query that had started before.
         MutationCommands getMetadataCommandsOlderThanPartition(const MergeTreeData::DataPartPtr & part) const;
+
+        /// Whether the metadata version of the part counts the ALTERs of this table. If not, the part was attached and may come from
+        /// another table, so the version does not tell which renames and drops are already applied to it.
+        bool isMetadataVersionOfThisTable(const MergeTreeData::DataPartPtr & part) const;
     };
 
     /// Return mutation commands for part which could be not applied to

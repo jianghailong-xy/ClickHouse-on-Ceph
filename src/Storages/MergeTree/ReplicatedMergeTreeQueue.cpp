@@ -2594,17 +2594,49 @@ ReplicatedMergeTreeQueue::MutationsSnapshot::MutationsSnapshot(
     MutationCounters counters_,
     MutationsByPartititon mutations_by_partition_,
     MetadataMutations metadata_mutations_,
+    UUID table_id_,
     DataPartsVector patches_)
     : MergeTreeData::MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_))
     , mutations_by_partition(std::move(mutations_by_partition_))
     , metadata_mutations(std::move(metadata_mutations_))
+    , table_id(table_id_)
 {
+}
+
+bool ReplicatedMergeTreeQueue::MutationsSnapshot::isMetadataVersionOfThisTable(const MergeTreeData::DataPartPtr & part) const
+{
+    return table_id != UUIDHelpers::Nil && part->getMetadataVersionTableID() == table_id;
+}
+
+/// Removes the renames that were made before the part was attached if the part already has the new name: a table does not rename
+/// a column to an existing one, so the part did not have these names in the history of this table.
+static void removeRenamesToColumnsOfAttachedPart(MutationCommands & commands, const MergeTreeData::DataPartPtr & part)
+{
+    NameSet names = part->getColumns().getNameSet();
+    const auto part_data_version = static_cast<UInt64>(part->info.getDataVersion());
+    std::erase_if(commands, [&](const MutationCommand & command)
+    {
+        if (command.type == MutationCommand::DROP_COLUMN && !command.clear)
+            names.erase(command.column_name);
+
+        if (command.type != MutationCommand::RENAME_COLUMN)
+            return false;
+        if (names.contains(command.rename_to) && command.mutation_version && *command.mutation_version <= part_data_version)
+            return true;
+        if (names.erase(command.column_name))
+            names.insert(command.rename_to);
+        return false;
+    });
 }
 
 MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getMetadataCommandsOlderThanPartition(const MergeTreeData::DataPartPtr & part) const
 {
     /// A patch at metadata version 0 may have been written after the ALTER.
     if (part->info.isPatch() && part->getMetadataVersion() == 0)
+        return {};
+
+    /// An attached part of another table. This table had no such partition at the time of the ALTER.
+    if (!isMetadataVersionOfThisTable(part))
         return {};
 
     auto partition_id = part->info.getOriginalPartitionId();
@@ -2632,6 +2664,9 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
 
     Int64 part_data_version = part->info.getDataVersion();
     Int64 part_metadata_version = part->getMetadataVersion();
+    const bool version_of_this_table = isMetadataVersionOfThisTable(part);
+    const bool version_of_other_table
+        = !version_of_this_table && table_id != UUIDHelpers::Nil && part->getMetadataVersionTableID() != UUIDHelpers::Nil;
 
     MutationCommands result;
 
@@ -2660,7 +2695,14 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
             /// We take commands with bigger metadata version
             if (alter_version > part_metadata_version)
             {
-                if (alter_version > params.min_part_metadata_version)
+                if (version_of_other_table && mutation_version <= part_data_version)
+                {
+                    /// The part was attached after the ALTER, which dropped a column of this table and not of the part.
+                    auto commands = entry->commands;
+                    std::erase_if(commands, [](const auto & command) { return command.type == MutationCommand::DROP_COLUMN; });
+                    addSupportedCommands(commands, mutation_version, result);
+                }
+                else if (alter_version > params.min_part_metadata_version)
                     addSupportedCommands(entry->commands, mutation_version, result);
                 /// A patch at metadata version 0 may have been written after the ALTER, so for it the data version decides.
                 else if (part->info.isPatch()
@@ -2687,6 +2729,8 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
     filterCommandsOutsidePartition(result, partition_id);
 
     std::reverse(result.begin(), result.end());
+    if (!version_of_this_table && !part->info.isPatch())
+        removeRenamesToColumnsOfAttachedPart(result, part);
     result.insert(result.begin(), older_commands.begin(), older_commands.end());
     return result;
 }
@@ -2756,6 +2800,7 @@ MergeTreeData::MutationsSnapshotPtr ReplicatedMergeTreeQueue::getMutationsSnapsh
     MutationCounters mutations_snapshot_counters;
     MutationsSnapshot::MutationsByPartititon mutations_snapshot;
     MutationsSnapshot::MetadataMutations metadata_mutations;
+    const UUID table_id = storage.getMetadataVersionTableID();
 
     if (params.need_patch_parts)
         patch_parts = storage.getPatchPartsVectorForInternalUsage();
@@ -2771,7 +2816,7 @@ MergeTreeData::MutationsSnapshotPtr ReplicatedMergeTreeQueue::getMutationsSnapsh
         && num_metadata_mutations_in_map.load(std::memory_order_acquire) > 0;
 
     if (!params.need_data_mutations && !params.need_alter_mutations && !need_metadata_mutations)
-        return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(metadata_mutations), std::move(patch_parts));
+        return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(metadata_mutations), table_id, std::move(patch_parts));
 
     std::shared_lock lock(state_mutex);
 
@@ -2863,7 +2908,7 @@ MergeTreeData::MutationsSnapshotPtr ReplicatedMergeTreeQueue::getMutationsSnapsh
         }
     }
 
-    return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(metadata_mutations), std::move(patch_parts));
+    return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(metadata_mutations), table_id, std::move(patch_parts));
 }
 
 MutationCounters ReplicatedMergeTreeQueue::getMutationCounters() const

@@ -1594,10 +1594,13 @@ static void splitAndModifyMutationCommands(
             if (command.type == MutationCommand::Type::READ_COLUMN)
                 mutated_columns.insert(command.column_name);
 
+        /// If the table of the metadata version is not known, the part may come from another table where the column was not dropped,
+        /// so its values are not removed for good.
+        const bool dropped_columns_are_known = part->getMetadataVersionTableID() != UUIDHelpers::Nil;
         const bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets];
         for (const auto & column : part->getColumns())
         {
-            if (!alter_conversions->isColumnDropped(column.name, share_nested)
+            if (!dropped_columns_are_known || !alter_conversions->isColumnDropped(column.name, share_nested)
                 || mutated_columns.contains(column.name) || !removed_part_columns.insert(column.name).second)
                 continue;
 
@@ -3197,7 +3200,7 @@ static void finalizeMutatedPart(
     if (!new_data_part->storage.storesMetadataVersionInPartAttributes())
     {
         auto out_metadata = new_data_part->getDataPartStorage().writeFile(IMergeTreeDataPart::METADATA_VERSION_FILE_NAME, 4096, context->getWriteSettings());
-        DB::writeText(new_data_part->getMetadataVersion(), *out_metadata);
+        new_data_part->setAndWriteMetadataVersion(new_data_part->getMetadataVersion(), *out_metadata);
         written_files.push_back(std::move(out_metadata));
     }
 

@@ -11876,6 +11876,12 @@ String StorageReplicatedMergeTree::getTableSharedID() const
     return toString(table_shared_id);
 }
 
+UUID StorageReplicatedMergeTree::getMetadataVersionTableID() const
+{
+    std::lock_guard lock(table_shared_id_mutex);
+    return table_shared_id;
+}
+
 std::map<std::string, MutationCommands> StorageReplicatedMergeTree::getUnfinishedMutationCommands() const
 {
     return queue.getUnfinishedMutations();

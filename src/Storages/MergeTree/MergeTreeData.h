@@ -1960,6 +1960,13 @@ public:
 
     virtual String getTableSharedID() const { return ""; }
 
+    /// Identifies the table (the same on all replicas) whose ALTERs are counted by the metadata versions of the parts written here.
+    /// Nil if the engine does not have it or it is not known yet.
+    virtual UUID getMetadataVersionTableID() const { return UUIDHelpers::Nil; }
+
+    /// Content of `metadata_version.txt` of a part with a metadata version of this table.
+    void writeMetadataVersionText(int32_t metadata_version, WriteBuffer & out) const;
+
     /// Store metadata for replicated tables
     /// Do nothing for non-replicated tables
     virtual void createAndStoreFreezeMetadata(DiskPtr disk, DataPartPtr part, String backup_part_path) const;
