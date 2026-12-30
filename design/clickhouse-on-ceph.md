@@ -2103,6 +2103,33 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
 
 ## 13. Changes
 
+### Parallel uploads of one `INSERT` on a `rados` disk (follow-up of `P5.7`, 2026-12-30)
+
+- **`RadosObjectStorage::supportParallelWrite` returns true.** `WriteBufferFromRados` already wrote in the background: the stripes as they
+  fill up, and after `preFinalize` the rest and the head, on the writer pool. So one `INSERT` uploads several parts at the same
+  time, up to `max_insert_delayed_streams_for_parallel_write` (default 100) open streams. The same answer applies to `MergeTree` and
+  `ReplicatedMergeTree` on such a disk, and to vertical merges (`max_merge_delayed_streams_for_parallel_write`).
+- **Memory.** `preFinalize` now releases the buffer of the file (up to 1 MiB), as `WriteBufferFromS3` does. What a delayed file still holds is its head
+  and at most `max_inflight_ops` stripes in flight, and each is released when its write completes. With the default settings that is up to 260 MiB
+  for one large file, about as much as an S3 upload may hold, so a vertical merge that is faster than Ceph can hold that for every delayed column.
+- **Measured:** one block of 1,000,000 rows and 10 columns into 100 partitions, one OSD on an NVMe disk shared with other work, 10 rounds with the
+  old and the new binary in turn. Medians; single runs were up to ten times slower when the disk was busy:
+
+  | Parts | Time before | Time after | Peak memory before | Peak memory after |
+  | --- | --- | --- | --- | --- |
+  | Compact | 2.10 s | 1.30 s | 530 MB | 526 MB |
+  | Wide | 2.21 s | 1.79 s | 595 MB | 658 MB |
+
+  Without the release of the buffers the parallel uploads need 738 MB and 764 MB.
+- **What is still sequential.** With the OSD in memory and 2 or 5 ms added to each of its answers, the time does not change measurably: 100,000 rows take 3.2 s
+  before and 3.1 s after at 5 ms. A profile of that insert (3.05 s) has 2.3 s in `syncWorkingSet`, which loads the 100 committed parts one after
+  another, and 0.6 s in the manifests, which are sealed one after another. The wait for the uploads was already hidden behind the
+  manifest of the part before. So the change helps where uploads take longer than a manifest, and those two steps are the next to improve.
+- **Test:** `06514_scmt_rados_parallel_insert` stops an insert at its first manifest: the files of all 8 parts are uploaded by then, and of 2 with
+  `max_insert_delayed_streams_for_parallel_write = 0`.
+- **No check was weakened.** The manifest of a part is still sealed after all its files are written, and the commit follows all manifests. The commit checks,
+  fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
+
 ### Flushes that meet a layout-changing `ALTER` (follow-up of `P1.10`, 2026-12-30)
 
 - **The queue of asynchronous inserts repeats such a flush** from its buffer, at most 5 attempts in all (sections 5.5, 5.11; protocol section 7.1).
@@ -2311,8 +2338,8 @@ D3 has its evidence since 2026-12-29. Status and evidence of each: plan section 
   deployment at the step that records the generation of the round, so nothing was collected anywhere. `CREATE TABLE` on a read-only disk
   is refused now, and a meta store that cannot be written is skipped with its tables and blobsets, as one that cannot be read.
 - **The number of existing rows** of a part with a lightweight delete is in its catalog record, for `exclude_deleted_rows_for_part_size_in_merge`.
-- **Inserts** upload up to `max_insert_delayed_streams_for_parallel_write` parts at the same time. `RadosObjectStorage` does not
-  support parallel writes, so its parts are still finished one after another.
+- **Inserts** upload up to `max_insert_delayed_streams_for_parallel_write` parts at the same time. On a `rados` disk
+  too since the follow-up of 2026-12-30.
 - **Fixed: the serialization hints of a table** were never set, so sparse columns were not used in `Tuple` and other
   subcolumns from the first insert on, and `system.columns` did not show the hints. **Fixed: the counter of snapshots** of a table without parts.
 - **Fixed: a vertical merge of a table with `Nested`** whose result has no rows, or whose granularity is not adaptive, created the file with the

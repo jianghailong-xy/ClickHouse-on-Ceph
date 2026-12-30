@@ -338,6 +338,11 @@ public:
 
     bool isReadOnly() const override { return settings.read_only; }
 
+    /// Stripes are written in the background as they fill up, and once a file is pre-finalized the rest of its write is too
+    /// (`WriteBufferFromRados`), so a delayed stream makes progress while others are written. Its memory is bounded by the
+    /// window of `max_inflight_ops` stripes and the head, and is released as the writes complete.
+    bool supportParallelWrite() const override { return true; }
+
     const RadosSettings & getSettings() const { return settings; }
 
     /// The I/O context of the meta pool in the namespace of the disk, for the meta store (section 5.15).

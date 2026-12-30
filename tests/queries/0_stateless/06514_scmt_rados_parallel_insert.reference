@@ -1,0 +1,8 @@
+-- the default
+Injected failure after manifest write
+parts uploaded: 8
+-- one part after another
+Injected failure after manifest write
+parts uploaded: 2
+-- without the failure
+81000	3200459500	0	9
