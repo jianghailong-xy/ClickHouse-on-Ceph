@@ -29,13 +29,26 @@ ceph auth get-or-create client.clickhouse-gc mon 'allow r' \
 - Use the tenant writer key on nodes that insert or merge for that tenant.
   Ceph's `w` permission includes deletion. Ceph prevents the writer from
   deleting objects in other namespaces, but does not prevent a direct RADOS
-  client with that key from deleting within its own namespace. The catalog
-  engine must keep physical deletion on the GC path. This is not a protection
+  client with that key from deleting within its own namespace. Inside a tenant
+  the separation is therefore enforced by the engine, not by Ceph: the catalog
+  engine deletes only on the GC path, with the GC key. This is not a protection
   against a compromised writer in its own tenant.
 - Keep the GC key separate from the writer key and off query nodes. Its pool-wide
   caps are for the orphan scanner, which lists across tenant namespaces. Give
-  the key only to nodes eligible to run GC, and use it only on the GC path.
-  Wiring this credential into catalog GC is plan item `P3.2`.
+  the key only to nodes eligible to run GC. ClickHouse uses it only on the GC path.
+
+Name the GC user in the disk, next to the ordinary one:
+
+```xml
+<client_name>client.clickhouse-alice-writer</client_name>
+<keyring>/etc/ceph/ceph.client.clickhouse-alice-writer.keyring</keyring>
+<gc_client_name>client.clickhouse-gc</gc_client_name>
+<gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
+```
+
+Both settings or none must be set, and `gc_keyring` is an absolute path. All servers can have the same configuration: only a server that can
+read the `gc_keyring` file of all its `rados` disks with a `meta_pool` is a candidate for the GC leader. Without such
+a server nothing is deleted. `SELECT eligible FROM system.scmt_gc` shows whether a server is one.
 
 Do not give ordinary clients the Ceph admin key. For a plain `MergeTree` disk
 using `metadata_type = local`, omit the metadata pool grant if it is unused.

@@ -348,7 +348,10 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
 - `supportsPrefixListing` and `supportsDelimitedListing` keep their default `false`. `listObjects` / `iterate` are
   only used by the pool-wide orphan scan (section 5.6) and `clickhouse disks`.
 - The orphan scan is one pool-wide scan for all tables (`LIBRADOS_ALL_NSPACES`), parallelized over PG slices with
-  `rados_object_list_slice`, not a scan per table. (Verified in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES`.)
+  `rados_object_list_slice`, not a scan per table. (Verified in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES`.) As done (`P3.2`): a
+  walk is divided into slices of about `shared_catalog.gc.orphan_scan_objects_per_slice` objects (default 10,000), whatever is left of the
+  budget of the round, and `orphan_scan_threads` slices (default 4) are listed at once. A scan walks the data pool once, and the meta pool
+  twice: for the orphans of all its directories, and, after they were recorded, for the tombstones that expired.
 - Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`. Supported:
   `local` (for plain `MergeTree` / `ReplicatedMergeTree` on RADOS) and the shared catalog.
 - Implemented in `P1R.7`. `RadosObjectLister` lists every RADOS object of one of `M` PG slices (`rados_object_list_slice`,
@@ -455,9 +458,15 @@ cephx users per role, with capabilities restricted to the ClickHouse pools:
 | GC leader (on merge nodes) | read, write, delete | read, write, delete | separate pool-scoped key for the orphan scanner |
 
 RADOS caps cannot separate writing from deleting an object (`w` covers both). A tenant writer key cannot
-delete in another tenant's namespace, but can delete in its own if used outside ClickHouse. In the catalog
-engine only GC performs physical deletion. Any merge node can become GC leader, so the GC keyring is present
-on eligible merge nodes but is used only by the GC path (`P3.2`). Query nodes do not have the GC keyring.
+delete in another tenant's namespace, but can delete in its own if used outside ClickHouse. So within a tenant the
+separation is enforced by the engine, not by Ceph: only GC performs physical deletion.
+
+The disk settings `gc_client_name` and `gc_keyring` name the user of GC (`P3.2`). GC works on a `rados` disk through a connection of its own
+with this user, for everything: reads, its state, the orphan scan of all tenants, and every deletion. It uses the
+same pools and the same namespace as the disk. The meta store of all other code of a server refuses to remove an object (`ACCESS_DENIED`); only
+`clickhouse disks`, a tool of the operator, removes with the ordinary user of the disk. Without the credential GC
+does not fall back to the ordinary user: it deletes nothing on that disk. A server that has the keyring can become the GC leader, one
+without it cannot (section 5.16), so the keyring belongs on the merge nodes that are to collect garbage, and not on query nodes.
 See the [cephx deployment notes](clickhouse-on-ceph-cephx.md) for exact caps and disk settings.
 
 Namespaces are per **tenant** (`<namespace_prefix>/<tenant>`; one tenant by default),
@@ -967,6 +976,13 @@ collector thread or changing a rule.
      by a process that was killed. It is recorded, counted for the latch and deleted after `orphan_grace` as every candidate is.
    - **Linearizable checks.** The scanner calls `sync` on its Keeper session after listing each batch and before
      the existence checks, so a blobset created just before the blob was listed is visible.
+   - **One scan for all tenants on RADOS** (section 4.6). It covers the namespaces of the disks that the leader knows, and those in
+     which `gc_state/<root>/cluster_id` is the `cluster_id` of this catalog, so also a tenant whose last table is gone. The objects of
+     every other namespace belong to another catalog and are left alone: Keeper knows none of its blobsets. Candidates are recorded in the
+     meta store of their tenant, and the fraction below is checked for each tenant.
+   - **Stripes on RADOS.** The scan lists RADOS objects, not blobs: a writer that was killed before it wrote the head of a blob leaves
+     stripes that no listing of blobs shows. Each of them names its blobset, and is deleted by its own name. The stripes of a
+     blob count once for the fraction.
    - **Two-phase deletion.** Candidates are recorded (`orphans/<root>/<scan_id>` in the meta store), re-checked
      after `orphan_grace` (default 24 hours), and only then deleted.
    - **Fail-closed latch.** If candidates exceed `orphan_max_fraction` of the scanned objects (default 1%, applied above
@@ -1574,10 +1590,14 @@ second-phase re-check is a fenced Keeper `multi` per batch, and `gc_generation` 
 The protocol model includes a zombie leader as an adversary. (The existing `src/Storages/MergeTree/LeaderElection.h`
 only cleans up legacy election nodes of `ReplicatedMergeTree`, so it is not reused.)
 
-Eligibility: server settings `scmt_gc_leader_eligible` and `scmt_scheduler_eligible`. Defaults: true on merge nodes;
-on query nodes, true only if the cluster has no merge nodes (P1, and deployments with `merges_executor = 'local'`).
-In that case query nodes also need the GC keyring (section 4.10), weakening the credential separation; production
-deployments should run at least one merge node.
+Eligibility: server settings `shared_catalog.gc_leader_eligible` and `shared_catalog.scheduler_eligible`, by default true on a server.
+For the GC leader the default also follows the credential, not the role (`P3.2`): a server is a candidate only if it can read the
+`gc_keyring` of every `rados` disk of its configuration that has a `meta_pool`. So all servers can have the same configuration, and the
+keyring file decides which of them collect garbage. A server without the file is not a candidate, says so in its log and in
+`eligible` of `system.scmt_gc`, and refuses `SYSTEM SCMT GC`. If `gc_leader_eligible` is set to true and the credential is missing, the server
+reports `INVALID_CONFIG_PARAMETER`. A deployment without merge nodes (`merges_executor = 'local'`) needs the GC keyring on at least one
+query node, which weakens the separation; production deployments should run at least one merge node. On other storages than RADOS there is
+no second credential, and only the setting decides.
 
 ## 6. Keeper sizing
 
@@ -2231,6 +2251,25 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 
 ## 13. Changes
 
+### GC on RADOS (`P3.2`, 2026-12-31)
+
+- **GC has its own cephx user**: the disk settings `gc_client_name` and `gc_keyring` (section 4.10). Every deletion of the catalog engine on a `rados`
+  disk goes through its connection, and the meta store of the other code refuses to remove anything.
+- **Which server can lead GC follows the keyring file** (section 5.16), not the role. An installation on a `rados` disk with a `meta_pool`
+  that is upgraded needs both settings and the file on at least one server; until then nothing is deleted.
+- **The orphan scan covers the data pool**, with one walk for the tables of all tenants (sections 4.6 and 5.6). It finds blobs without a journal and
+  stripes without a head, which `P3.1` left in the pool.
+- **The number of slices no longer depends on the rest of the budget.** A walk that began at the end of a round was divided by what was left of
+  the budget, in the worst case into one slice per object of the pool, each a request, and an empty slice did not count for the round. The size of a slice
+  is a setting now, and an empty slice counts as one object. All directories of the meta pool are classified in one walk instead of five.
+- **An error is not an absence.** Only `ENOENT` says that an object is gone. After `EIO`, or any other error of a listing, of a tombstone or of a
+  removal, the round counts an error and tries again later.
+- **Limit:** a tenant that this catalog used before and that no disk of the leader names is found when a leader starts, not later.
+- **Tests:** `CatalogOrphanScanPools.*`, `06526_scmt_rados_orphan_scan`, `06527_scmt_rados_gc_credential`,
+  `test_shared_catalog_rados`.
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged. The Keeper operations of
+  `M-GC-ORPHAN-RECHECK` are the same, so the model has no new configuration.
+
 ### `P1R` exit: aarch64 load-time checks, ASan run of the RADOS tests, and D1 confirmation (2026-12-30)
 
 - **D1 is confirmed** (no longer provisional; section 12, plan section 7): `utils/librados-spike/run.sh` passes all 61
@@ -2362,7 +2401,7 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
   taken for a damaged part.
 - **`CHECK TABLE` on a server whose disk is another pool or namespace** fails with `INVALID_CONFIG_PARAMETER`; it does not call healthy parts
   damaged.
-- **The orphan scan does not list the blobs of a `rados` disk until `P3.2`**, which scans the pool for all tables with the GC user. It would
+- **The orphan scan does not list the blobs of a `rados` disk until `P3.2`** (done, see above), which scans the pool for all tables with the GC user. It would
   list the RADOS objects of all tenants for every table. It lists the meta pool as before. Until then, blobs whose journal is
   gone stay in the data pool, and so do the stripes `<key>.<n>` of a write that was killed before it wrote the head `<key>`. Nothing is
   deleted by mistake.

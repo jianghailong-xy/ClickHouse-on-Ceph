@@ -38,7 +38,7 @@ flowchart LR
     subgraph workers["Merge workers"]
         direction TB
         mw["Merge workers<br/>role merge_worker,<br/>no client ports;<br/>read, write"]
-        gcl["GC leader<br/>(elected among merge workers);<br/>the only role that deletes"]
+        gcl["GC leader<br/>(elected among the servers<br/>with the GC keyring);<br/>the only role that deletes"]
     end
 
     subgraph ceph["Ceph cluster: librados, no S3"]
@@ -61,17 +61,17 @@ flowchart LR
 
     clients --> qn
     qn --> ceph
-    gcl -.-> ceph
+    gcl --> ceph
     mw --> ceph
     qn --> cat
-    gcl -.-> cat
+    gcl --> cat
     mw --> cat
     mw --> mq
     %% Invisible link: places the GC leader beside the merge workers, so that no arrow crosses a box.
     mw ~~~ gcl
 
     classDef planned stroke-dasharray: 6 4
-    class gcl,later planned
+    class later planned
 ```
 
 **Nodes and data.** Clients connect to the query and insert nodes. Every node of a table reads and writes the same
@@ -89,8 +89,7 @@ read; insert nodes and merge workers read and write new objects; only the GC lea
 [section 4.10](design/clickhouse-on-ceph.md#410-security).
 
 **What runs today.** `SharedCatalogMergeTree` runs on a `rados` disk: part data is in the data pool, and manifests, journals,
-and snapshots are in the meta pool, without any S3 service. Two things are still missing there: a cephx user of its own for
-the GC leader, and the search for orphaned objects in the data pool (plan item `P3.2`). The engine also runs on `s3` disks (the
+and snapshots are in the meta pool, without any S3 service. The GC leader has a cephx user of its own. The engine also runs on `s3` disks (the
 RADOS Gateway in front of Ceph, MinIO, or another S3-compatible store) and on `local_blob_storage` disks, on which the
 catalog was built and tested first; they stay available as an option and for tests. A `rados` disk needs the
 [glibc build](#building-with-the-rados-disk): the default musl build cannot load `librados`, so the delivered system runs on
@@ -101,9 +100,9 @@ Keeper transaction; until the commit, no reader sees them. A select reads the pa
 catalog, which follows the catalog log, and then reads the part data from shared storage.
 
 **Garbage collection.** One node, elected as the GC leader, finds blobsets that no part references any more and
-blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand. In the
-delivered system the GC leader is elected among the merge workers, which are the only servers with the GC keyring;
-that box is dashed because today the leader is elected among all servers that serve the catalog, query nodes
+blobsets of writes that were abandoned, and deletes their objects. `SYSTEM SCMT GC` runs one round on demand. On a
+`rados` disk the GC leader is elected among the servers that have the [GC keyring](#garbage-collection-user), so put that file only on
+merge workers. On other disks it is elected among all servers that serve the catalog, query nodes
 included, unless a server sets `shared_catalog.gc_leader_eligible` to `0`. A GC-leader-eligible server holds its
 catalog node until shutdown once started, and starts it at startup when the catalog root already exists in Keeper, so
 GC keeps running after the last table is dropped and after a restart without tables.
@@ -153,11 +152,11 @@ log, blobsets and garbage collection), 7 (buckets and shards) and 8 (merge servi
 
 ## Status
 
-**The project is in development and is not ready for production.** Status as of 2026-12-30:
+**The project is in development and is not ready for production.** Status as of 2026-12-31:
 
 | Area | Works now | Planned |
 |------|-----------|---------|
-| `rados` disk | `SharedCatalogMergeTree` tables (one shared copy); `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy) | A separate cephx user for garbage collection, the search for orphaned objects in the data pool |
+| `rados` disk | `SharedCatalogMergeTree` tables (one shared copy); `MergeTree` and `ReplicatedMergeTree` tables (each replica keeps a full copy); a separate cephx user for garbage collection | — |
 | `SharedCatalogMergeTree` on `rados`, `s3` and `local_blob_storage` disks | `CREATE`, `INSERT`, `SELECT`, in-process and worker merges (`merges_executor = 'local'` / `'service'`) and `OPTIMIZE`, `SYSTEM STOP/START [TTL] MERGES`, catalog-index `parts_to_delay_insert` / `parts_to_throw_insert`, `TRUNCATE`, `DROP PARTITION`, `DROP PART`, `DROP` and `UNDROP TABLE`, `Replicated` databases, TTL, mutations (`ALTER ... UPDATE / DELETE / MATERIALIZE`, lightweight `DELETE`, `KILL MUTATION`), lightweight `UPDATE`, `ALTER` of columns, indexes, settings and comments, `BACKUP` and `RESTORE`, garbage collection | catalog snapshots, `ATTACH` and `DETACH PARTITION` |
 | Merge workers | `merge_worker` server role, merge queue, scheduler, and heartbeat leases (`merges_executor = 'service'`) | — |
 | Elastic shards | The sharding key of a table (`sharding_key`), the bucket map (`system.bucket_map`), reads of some of the buckets (`scmt_read_buckets`) | Dividing a query between the shards, rebalancing |
@@ -194,10 +193,14 @@ umask 077
 ceph auth get-or-create client.clickhouse mon 'allow r' \
   osd 'allow rw pool=clickhouse-data namespace="default", allow rw pool=clickhouse-meta namespace="default"' \
   -o /etc/ceph/ceph.client.clickhouse.keyring
+ceph auth get-or-create client.clickhouse-gc mon 'allow r' \
+  osd 'allow rw pool=clickhouse-data, allow rw pool=clickhouse-meta' \
+  -o /etc/ceph/ceph.client.clickhouse-gc.keyring
 ```
 
-The namespace `default` is what a disk without `namespace_prefix` and `tenant` uses. Copy `ceph.conf` and the keyring
-to every ClickHouse server. The [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md) describe
+The namespace `default` is what a disk without `namespace_prefix` and `tenant` uses. Copy `ceph.conf` and the keyring of
+`client.clickhouse` to every ClickHouse server, and the keyring of `client.clickhouse-gc` only to the servers that shall
+[collect garbage](#garbage-collection-user). The [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md) describe
 separate read-only, writer, and garbage collection users per tenant.
 
 ## Configuring a `rados` disk
@@ -213,6 +216,8 @@ separate read-only, writer, and garbage collection users per tenant.
                 <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
                 <client_name>client.clickhouse</client_name>
                 <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
                 <data_pool>clickhouse-data</data_pool>
                 <meta_pool>clickhouse-meta</meta_pool>
             </ceph>
@@ -234,6 +239,20 @@ options, only `data_pool` is required. `SharedCatalogMergeTree` also needs `meta
 snapshots; `MergeTree` and `ReplicatedMergeTree` do not use it. Both pools use the same RADOS namespace. `mon_host` can replace `ceph_conf`. `namespace_prefix`
 and `tenant` select the RADOS namespace, which is `default` unless you set them. The other options are `stripe_size`,
 `max_inflight_ops`, `op_timeout_ms`, `max_pool_used_ratio`, and `readonly`. See also the [notes on Ceph users and capabilities](design/clickhouse-on-ceph-cephx.md).
+
+### Garbage collection user
+
+Garbage collection of `SharedCatalogMergeTree` tables reads and deletes with the cephx user of `gc_client_name` and `gc_keyring`, in the
+namespaces of all tenants. All other work uses `client_name`, and never deletes an object of these tables. Every server can have the same
+configuration. A server is a candidate for the GC leader only if the file `gc_keyring` is there and it can read it, for each of its `rados` disks
+with a `meta_pool`:
+
+```sql
+SELECT eligible, is_leader FROM system.scmt_gc;
+```
+
+A server looks for the file when it first uses the catalog, so restart it after you add the file. If no server has it, nothing is deleted,
+and the pools grow. `MergeTree` and `ReplicatedMergeTree` tables do not need this user.
 
 ## Using `SharedCatalogMergeTree`
 
@@ -324,6 +343,8 @@ Keeper cluster (`<zookeeper>`), the same shared storage disk, and its own `shard
                 <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
                 <client_name>client.clickhouse</client_name>
                 <keyring>/etc/ceph/ceph.client.clickhouse.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
                 <data_pool>clickhouse-data</data_pool>
                 <meta_pool>clickhouse-meta</meta_pool>
             </ceph>
@@ -532,7 +553,8 @@ SELECT count(), sum(cityHash64(*)), groupBitXor(cityHash64(*)) FROM demo.events;
 * The sharding key of a `SharedCatalogMergeTree` table is set in `CREATE TABLE` (`SETTINGS sharding_key = 'user_id'`) and cannot be added or changed later. If a table may have to be divided between shards one day, set it now: it does not change how the data is stored. The values of its columns cannot be updated, and an engine that combines rows, such as `SharedCatalogReplacingMergeTree`, needs these columns in its sorting key.
 * A server keeps the metadata of all parts of a `SharedCatalogMergeTree` table in memory, and more shards will not change that: about 12 KB for a part with 5 columns, and up to 170 KB for one with 100 columns ([measurement](design/clickhouse-on-ceph.md#76-every-node-has-the-metadata-of-all-parts)).
 * With `metadata_type = local`, a write to a `rados` disk that fails before it is committed can leave RADOS objects (stripes) behind. Nothing removes them automatically.
-* `SharedCatalogMergeTree` on a `rados` disk: garbage collection does not search the data pool for objects that belong to no table yet (plan item `P3.2`). Such objects can stay after a server was killed or lost its connection to Keeper; they take space and do no other harm.
+* `SharedCatalogMergeTree` on a `rados` disk: nothing is deleted as long as no running server has the [GC keyring](#garbage-collection-user).
+* The capability `w` of Ceph includes the right to delete. That only garbage collection deletes the objects of `SharedCatalogMergeTree` tables is a rule of ClickHouse; Ceph itself keeps a user only out of the namespaces of other tenants.
 * The first `rados` disk that uses a RADOS namespace fixes its `stripe_size`. A disk with a different value does not start.
 
 ## Testing

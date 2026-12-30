@@ -1301,8 +1301,8 @@ On failure: 2, `ZBADVERSION`: the owner committed or abandoned meanwhile; re-rea
 
 ### 8.9 `M-GC-ORPHAN-RECHECK`: step 4, orphan scan
 
-The orphan scan lists objects (design §4.6; on a `rados` disk only those of the meta pool until `P3.2`, so orphaned blobs stay
-there), calls `sync` after listing each batch, and reads which of their blobsets
+The orphan scan lists objects (design §4.6; on a `rados` disk the RADOS objects of both pools, so also stripes without a head, and only in
+the namespaces that this catalog uses), calls `sync` after listing each batch, and reads which of their blobsets
 have no node; then it looks for the tombstones of those (section 8.7). The absence of a node alone proves nothing,
 because a restored Keeper has forgotten blobsets that are committed, and no comparison of Keeper with the meta store
 shows it once the restore point lies after the meta store's last write (section 14). So an object is deleted only if GC
