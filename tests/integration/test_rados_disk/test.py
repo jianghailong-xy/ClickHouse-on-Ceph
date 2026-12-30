@@ -556,19 +556,18 @@ def wait_shared_disks_accept_inserts():
     """Waits until the configured disks on `clickhouse-data` refresh their 5 s pool-usage sample after a quota reset."""
     for policy in ("rados_replica1", "rados_replica2"):
         node.query("DROP TABLE IF EXISTS quota_reset_probe SYNC")
-        node.query(
-            f"CREATE TABLE quota_reset_probe (n UInt64) ENGINE = MergeTree ORDER BY n "
-            f"SETTINGS storage_policy = '{policy}'"
-        )
         try:
-            wait_condition(
-                lambda: node.query_and_get_answer_with_error(
-                    "INSERT INTO quota_reset_probe VALUES (1)", settings=SYNC_INSERT, timeout=8
-                )[1],
-                lambda err: not err,
-                max_attempts=30,
-                delay=0.5,
-            )
+            # `CREATE TABLE` writes to the pool too, and the OSD can still refuse it after the monitor has cleared the flag `full`.
+            for query in (
+                f"CREATE TABLE quota_reset_probe (n UInt64) ENGINE = MergeTree ORDER BY n SETTINGS storage_policy = '{policy}'",
+                "INSERT INTO quota_reset_probe VALUES (1)",
+            ):
+                wait_condition(
+                    lambda: node.query_and_get_answer_with_error(query, settings=SYNC_INSERT, timeout=8)[1],
+                    lambda err: not err,
+                    max_attempts=30,
+                    delay=0.5,
+                )
         finally:
             node.query("DROP TABLE IF EXISTS quota_reset_probe SYNC")
 
