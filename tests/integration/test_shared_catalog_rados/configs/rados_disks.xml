@@ -1,0 +1,38 @@
+<clickhouse>
+    <!-- The same file on every node. Each disk is a tenant with a cephx user of its own, which reaches only the namespace of the tenant.
+         `gc_keyring` is where only the node that shall collect garbage has a file. -->
+    <storage_configuration>
+        <disks>
+            <alice>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.p32-alice</client_name>
+                <keyring>/etc/ceph/ceph.client.p32-alice.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/clickhouse-server/gc.keyring</gc_keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p32</namespace_prefix>
+                <tenant>alice</tenant>
+                <stripe_size>4096</stripe_size>
+            </alice>
+            <bob>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.p32-bob</client_name>
+                <keyring>/etc/ceph/ceph.client.p32-bob.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/clickhouse-server/gc.keyring</gc_keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>p32</namespace_prefix>
+                <tenant>bob</tenant>
+                <stripe_size>4096</stripe_size>
+            </bob>
+        </disks>
+    </storage_configuration>
+</clickhouse>

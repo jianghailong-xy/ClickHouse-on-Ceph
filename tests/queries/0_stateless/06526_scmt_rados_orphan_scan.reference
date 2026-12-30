@@ -1,0 +1,14 @@
+-- everything is in use
+latched=0	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+latched=0	scans=1	candidates=0	deleted=0	unattributed=0	errors=0
+dropped partition: 0 RADOS objects of blobs, 0 of the meta pool
+-- a zombie writes a complete blob, two stripes of another one without its head, and a manifest
+latched=0	scans=1	candidates=5	deleted=0	unattributed=1	errors=0
+deleted blobset: 4 RADOS objects of blobs, 1 of the meta pool
+-- after the grace
+latched=0	scans=1	candidates=0	deleted=5	unattributed=1	errors=0
+deleted blobset: 0 RADOS objects of blobs, 0 of the meta pool
+unknown blobset: 1 RADOS objects of blobs, 0 of the meta pool
+stripes of the blobset in use: 1
+1	10000	49995000
+1

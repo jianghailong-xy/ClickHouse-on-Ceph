@@ -1,0 +1,12 @@
+<clickhouse>
+    <shared_catalog>
+        <gc>
+            <interval_ms>500</interval_ms>
+            <old_parts_lifetime_ms>0</old_parts_lifetime_ms>
+            <drop_delay_sec>0</drop_delay_sec>
+            <orphan_scan_interval_ms>1000</orphan_scan_interval_ms>
+            <orphan_grace_ms>1000</orphan_grace_ms>
+            <orphan_max_fraction>1</orphan_max_fraction>
+        </gc>
+    </shared_catalog>
+</clickhouse>

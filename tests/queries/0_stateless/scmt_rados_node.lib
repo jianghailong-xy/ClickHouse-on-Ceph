@@ -7,6 +7,7 @@ tenant="${CLICKHOUSE_TEST_UNIQUE_NAME}"
 data_pool=clickhouse-data
 cephx_user=clickhouse-query
 keyring="${ceph_conf_dir}/ceph.client.${cephx_user}.keyring"
+gc_keyring="${ceph_conf_dir}/ceph.client.clickhouse-gc.keyring"
 disk_definition="storage_policy = 'scmt_rados'"
 
 # `$1`: settings of `shared_catalog.gc`. Uses the variables above, so a test can change them and call it again.
@@ -25,6 +26,8 @@ function rados_config()
                 <ceph_conf>${ceph_conf_dir}/ceph.conf</ceph_conf>
                 <client_name>client.${cephx_user}</client_name>
                 <keyring>${keyring}</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>${gc_keyring}</gc_keyring>
                 <data_pool>${data_pool}</data_pool>
                 <meta_pool>clickhouse-meta</meta_pool>
                 <namespace_prefix>stateless</namespace_prefix>

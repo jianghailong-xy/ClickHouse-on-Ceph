@@ -23,6 +23,9 @@
                 <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
                 <client_name>client.clickhouse-query</client_name>
                 <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <!-- Garbage collection of `SharedCatalogMergeTree` deletes with this user (P3.2). -->
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
                 <data_pool>clickhouse-data</data_pool>
                 <meta_pool>clickhouse-meta</meta_pool>
                 <namespace_prefix>stateless</namespace_prefix>
