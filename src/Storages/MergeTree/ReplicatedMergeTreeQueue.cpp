@@ -2611,69 +2611,95 @@ bool ReplicatedMergeTreeQueue::MutationsSnapshot::isMetadataVersionOfThisTable(c
 }
 
 /// Removes the commands that were made before the part was attached and are not about the columns of the part, which did not have its
-/// names in the history of this table:
-/// - a rename if the part already has the new name: a table does not rename a column to an existing one;
-/// - a drop, if the part is known to be of another table, because it dropped a column of this table.
-/// In both cases a column of the part keeps the name that it has in the part, so the earlier renames of it are removed too.
+/// names in the history of this table. It follows each column of the table through its renames, and removes them
+/// - if the part does not have the column;
+/// - if the part has another column with the last name: a table does not rename a column to an existing one;
+/// - if the column was dropped at the end and the part is known to be of another table. Then the drop is removed too.
+/// So these columns of the part keep the names that they have in the part.
 static void removeCommandsNotForAttachedPart(MutationCommands & commands, const MergeTreeData::DataPartPtr & part, bool is_of_other_table)
 {
-    NameSet names = part->getColumns().getNameSet();
-    /// The current name of a renamed column -> the positions of its renames.
-    UnorderedMapWithMemoryTracking<String, VectorWithMemoryTracking<size_t>> renames;
+    struct RenamedColumn
+    {
+        String name_in_part;
+        VectorWithMemoryTracking<size_t> positions;
+    };
+
+    NameSet names_in_part = part->getColumns().getNameSet();
+    /// By the current name.
+    UnorderedMapWithMemoryTracking<String, RenamedColumn> renamed_columns;
+    VectorWithMemoryTracking<bool> is_removed(commands.size(), false);
     const auto part_data_version = static_cast<UInt64>(part->info.getDataVersion());
 
-    size_t i = 0;
-    while (i < commands.size())
+    auto is_renamed = [&](const String & name_in_part)
+    {
+        return std::ranges::any_of(renamed_columns, [&](const auto & elem)
+        {
+            return elem.second.name_in_part == name_in_part && elem.first != name_in_part;
+        });
+    };
+    auto is_other_column_of_part = [&](const String & name) { return names_in_part.contains(name) && !is_renamed(name); };
+    auto remove = [&](const RenamedColumn & column)
+    {
+        for (size_t position : column.positions)
+            is_removed[position] = true;
+    };
+
+    for (size_t i = 0; i < commands.size(); ++i)
     {
         const auto & command = commands[i];
         const bool is_drop = command.type == MutationCommand::DROP_COLUMN;
         if (!is_drop && command.type != MutationCommand::RENAME_COLUMN)
-        {
-            ++i;
             continue;
-        }
+        if (!command.mutation_version || *command.mutation_version > part_data_version)
+            continue;
 
-        const bool is_before_attach = command.mutation_version && *command.mutation_version <= part_data_version;
-        const bool is_ignored = is_before_attach && (is_drop ? is_of_other_table : names.contains(command.rename_to));
-
-        /// `CLEAR COLUMN` leaves the column in the table, so the renames of it stay.
+        /// `CLEAR COLUMN` leaves the column in the table.
         if (is_drop && command.clear)
         {
-            if (is_ignored)
-                commands.erase(commands.begin() + i);
-            else
-                ++i;
+            is_removed[i] = is_of_other_table;
             continue;
         }
 
-        VectorWithMemoryTracking<size_t> positions;
-        if (auto it = renames.find(command.column_name); it != renames.end())
+        std::optional<RenamedColumn> column;
+        if (auto it = renamed_columns.find(command.column_name); it != renamed_columns.end())
         {
-            positions = std::move(it->second);
-            renames.erase(it);
+            column = std::move(it->second);
+            renamed_columns.erase(it);
         }
 
-        if (is_ignored)
+        if (!is_drop)
         {
-            commands.erase(commands.begin() + i);
-            if (positions.empty())
-                continue;
-
-            for (size_t position : positions | std::views::reverse)
-                commands.erase(commands.begin() + position);
-            /// The column has its first name again, so the commands after its first rename have to be checked again.
-            removeCommandsNotForAttachedPart(commands, part, is_of_other_table);
-            return;
+            /// If the column of the part has another name now, the renamed column was added later.
+            if (!column)
+                column.emplace(is_renamed(command.column_name) ? String{} : command.column_name, VectorWithMemoryTracking<size_t>{});
+            column->positions.push_back(i);
+            renamed_columns[command.rename_to] = std::move(*column);
         }
-
-        if (names.erase(command.column_name) && !is_drop)
+        else if (is_of_other_table || (column && is_other_column_of_part(command.column_name)))
         {
-            names.insert(command.rename_to);
-            positions.push_back(i);
-            renames[command.rename_to] = std::move(positions);
+            is_removed[i] = true;
+            if (column)
+                remove(*column);
         }
-        ++i;
+        else if (column)
+            names_in_part.erase(column->name_in_part);
+        else if (!is_renamed(command.column_name))
+            names_in_part.erase(command.column_name);
     }
+
+    /// If the renames of a column are removed, its name is not free for another one.
+    while (std::erase_if(renamed_columns, [&](const auto & elem)
+    {
+        const auto & [name, column] = elem;
+        if (names_in_part.contains(column.name_in_part) && (name == column.name_in_part || !is_other_column_of_part(name)))
+            return false;
+        remove(column);
+        return true;
+    }));
+
+    for (size_t i = commands.size(); i > 0; --i)
+        if (is_removed[i - 1])
+            commands.erase(commands.begin() + (i - 1));
 }
 
 MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getMetadataCommandsOlderThanPartition(const MergeTreeData::DataPartPtr & part) const

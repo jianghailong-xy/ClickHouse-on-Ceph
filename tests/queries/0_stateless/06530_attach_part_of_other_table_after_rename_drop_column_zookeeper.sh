@@ -103,6 +103,14 @@ do
             ALTER TABLE dst RENAME COLUMN a TO c; ALTER TABLE dst ADD COLUMN a UInt16 DEFAULT 7; ALTER TABLE dst DROP COLUMN c"
         attach
         check "renamed, added and dropped in dst" a
+
+        # A column that the part does not have was renamed to the name of the column of the part and back.
+        create src "c UInt16"
+        create dst "a UInt16"
+        query "INSERT INTO src VALUES (1, 1, 0, 1001); INSERT INTO dst VALUES (1, 9, 0, 1009);
+            ALTER TABLE dst RENAME COLUMN a TO c; ALTER TABLE dst RENAME COLUMN c TO a; ALTER TABLE dst ADD COLUMN c UInt16 DEFAULT 7"
+        attach
+        check "renamed there and back in dst" "a, c"
     done
 
     # A part of the same table.
