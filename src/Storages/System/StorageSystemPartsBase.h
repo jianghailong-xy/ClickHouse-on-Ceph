@@ -154,14 +154,6 @@ protected:
 
     virtual RowSource getRowSource() const { return RowSource::DataParts; }
 
-    /// Returns the data parts of `info` to emit for `RowSource::DataParts`.
-    virtual MergeTreeData::DataPartsVector getDataParts(
-        ContextPtr context,
-        const StoragesInfo & info,
-        MergeTreeData::DataPartStateVector & state,
-        bool has_state_column,
-        const std::shared_ptr<QueryStatus> & query_status) const;
-
     /// Called once per storage before its rows. Returns nullptr to skip the storage
     /// if the query ran into its time limit in the 'break' mode.
     virtual StorageProcessingStatePtr prepareStorage(ContextPtr /*context*/, const StoragesInfo & /*info*/, const std::vector<UInt8> & /*columns_mask*/)

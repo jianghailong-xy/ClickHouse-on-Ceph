@@ -753,7 +753,7 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     for (const auto & [_, part] : state.activeParts())
     {
         if (is_selectable(part)
-            && (!source || std::tie(part.partition_id, part.bucket, part.min_block) < std::tie(source->partition_id, source->bucket, source->min_block)))
+            && (!source || std::tie(part.partition_id, part.min_block) < std::tie(source->partition_id, source->min_block)))
             source = &part;
     }
     if (!source)
@@ -816,7 +816,6 @@ std::optional<SharedCatalog::MergeAssignment> StorageSharedCatalogMergeTree::sel
     assignment.type = MergeAssignmentType::Mutate;
     assignment.partition_id = source->partition_id;
     assignment.base_partition_id = basePartitionIdOf(*source);
-    assignment.bucket = source->bucket;
     assignment.source_parts.push_back(source->part_uuid);
     assignment.mutation_version = mutation_version;
     assignment.result_data_version = mutation_version;

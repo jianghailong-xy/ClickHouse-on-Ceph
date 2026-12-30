@@ -161,7 +161,8 @@ String MergeAssignment::serialize() const
     writeField(out, "merge type", static_cast<UInt64>(merge_type));
     writeField(out, "partition", partition_id);
     writeField(out, "base partition", base_partition_id);
-    writeField(out, "bucket", bucket);
+    /// Reserved, always 0. It was the bucket of the parts while a bucket was to be a partition (design section 7.1).
+    writeField(out, "bucket", 0);
     writeField(out, "result", result_part_name);
     writeField(out, "sources", source_parts.size());
     for (const auto & source : source_parts)
@@ -216,10 +217,8 @@ MergeAssignment MergeAssignment::parse(std::string_view data)
         result.merge_type = parseMergeType(readUInt(in, "merge type"));
         result.partition_id = readField(in, "partition");
         result.base_partition_id = readField(in, "base partition");
-        const UInt64 bucket = readUInt(in, "bucket");
-        if (bucket > std::numeric_limits<UInt32>::max())
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Bucket {} of a merge assignment is out of range", bucket);
-        result.bucket = static_cast<UInt32>(bucket);
+        if (const UInt64 reserved = readUInt(in, "bucket"))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The reserved field `bucket` of a merge assignment is {}, not 0", reserved);
         result.result_part_name = readField(in, "result");
         const UInt64 sources = readUInt(in, "sources");
         if (sources == 0 || sources > data.size())

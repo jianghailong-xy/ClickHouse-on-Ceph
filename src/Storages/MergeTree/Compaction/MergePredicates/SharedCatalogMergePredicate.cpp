@@ -39,7 +39,6 @@ SharedCatalogMergePredicate::SharedCatalogMergePredicate(
     for (const auto & [_, record] : state.activeParts())
     {
         auto info = catalogPartInfoFromRecord(record);
-        part_buckets.emplace(info.getPartNameV1(), record.bucket);
         if (record.kind == SharedCatalog::CatalogPartKind::Patch)
         {
             const String base_partition_id = SharedCatalog::basePartitionIdOf(record);
@@ -178,14 +177,6 @@ std::expected<void, PreformattedMessage> SharedCatalogMergePredicate::canMergePa
     {
         return std::unexpected(PreformattedMessage::create(
             "One of parts ({}, {}) lies on volume where merges should be avoided", left.name, right.name));
-    }
-
-    if (auto left_bucket = part_buckets.find(left.name), right_bucket = part_buckets.find(right.name);
-        left_bucket != part_buckets.end() && right_bucket != part_buckets.end() && left_bucket->second != right_bucket->second)
-    {
-        return std::unexpected(PreformattedMessage::create(
-            "Parts {} (bucket {}) and {} (bucket {}) belong to different buckets",
-            left.name, left_bucket->second, right.name, right_bucket->second));
     }
 
     if (left.projection_names != right.projection_names)

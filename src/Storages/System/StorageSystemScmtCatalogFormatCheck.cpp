@@ -139,7 +139,6 @@ CatalogPartRecord samplePartRecord()
     CatalogPartRecord record;
     record.part_uuid = sampleUUID("part");
     record.partition_id = "2026-12";
-    record.bucket = 3;
     record.metadata_version = 2;
     record.layout_version = 1;
     record.rows = 123456;

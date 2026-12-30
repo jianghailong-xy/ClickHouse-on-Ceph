@@ -1,0 +1,7 @@
+202612	5
+RemovePart	202611	1	10	1	0	1	1	from the part
+RemovePart	202611	1	20	1	0	1	1	from the catalog record
+RemovePart	patch-202611	1	2	1	0	1	1	from the catalog record
+202611	2	2	2
+202612	1	1	0
+patch-202611	1	1	1

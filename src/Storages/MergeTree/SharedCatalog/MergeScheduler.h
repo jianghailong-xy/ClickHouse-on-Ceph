@@ -83,7 +83,7 @@ class MergeScheduler
 {
 public:
     /// Chooses one merge among the active parts of `state` that does not conflict with `usage`, or nullopt. The returned
-    /// assignment has its type, partitions, bucket, sources and estimates; the scheduler sets the basis.
+    /// assignment has its type, partitions, sources and estimates; the scheduler sets the basis.
     using Selector = std::function<std::optional<MergeAssignment>(const CatalogState & state, const MergeQueueUsage & usage)>;
     /// Returns the applied state at the tip of the log, after `sync`.
     using StateAtTip = std::function<CatalogState()>;

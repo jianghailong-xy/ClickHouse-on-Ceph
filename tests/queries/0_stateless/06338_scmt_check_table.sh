@@ -4,7 +4,7 @@
 # no-fasttest: needs Keeper and the `local_disk_2` object storage disk of the full test configuration.
 #
 # P5.8: `CHECK TABLE` of `SharedCatalogMergeTree` on healthy data: the whole table, a partition, a part, and
-# `CHECK ALL TABLES`; wide and compact parts, projections, patch parts, and the parts of a bucket the node does not serve.
+# `CHECK ALL TABLES`; wide and compact parts, projections, and patch parts.
 
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -39,7 +39,7 @@ q "
     DROP TABLE IF EXISTS scmt_check SYNC;
     CREATE TABLE scmt_check (p UInt8, k UInt64, s String, j JSON, PROJECTION agg (SELECT k % 10, count() GROUP BY k % 10), PROJECTION norm (SELECT k, s ORDER BY s))
     ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k
-    SETTINGS disk = 'local_disk_2', bucket_count = 2, min_rows_for_wide_part = 1000, min_bytes_for_wide_part = 0, max_bytes_to_merge_at_max_space_in_pool = 1,
+    SETTINGS disk = 'local_disk_2', min_rows_for_wide_part = 1000, min_bytes_for_wide_part = 0, max_bytes_to_merge_at_max_space_in_pool = 1,
         enable_block_number_column = 1, enable_block_offset_column = 1;
 "
 
@@ -83,18 +83,5 @@ q "DROP USER IF EXISTS ${user}; CREATE USER ${user}; GRANT SHOW DATABASES ON *.*
 $CLICKHOUSE_CLIENT --user "$user" -q "CHECK ALL TABLES SETTINGS check_query_single_value_result = 0" \
     | awk -F'\t' '{print $2, $4, $5}' | sort -u
 q "DROP USER ${user}"
-
-echo "-- a bucket of another node: its parts are not in the working set, and are checked"
-all_parts=$(active_parts 1)
-# The map of `05995_scmt_lazy_state_per_served_bucket`: bucket 0, which has all parts, is on a shard of another node.
-q "INSERT INTO system.zookeeper (name, path, value)
-    SELECT 'bucket_map', concat('/clickhouse/scmt/tables/', toString(uuid)),
-        concat(char(1), 'M', char(2), repeat(char(0), 16), char(2), char(3), 'all', char(0), char(6), 'remote', char(1), char(10), 'p45-remote',
-            char(2), char(1), char(0))
-    FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_check'"
-q "DETACH TABLE scmt_check SYNC"
-q "ATTACH TABLE scmt_check"
-active_parts 1 | wc -l
-same "$(checked "CHECK TABLE scmt_check")" "$all_parts" | sed 's/^[0-9]* /N /'
 
 q "DROP TABLE scmt_check SYNC"

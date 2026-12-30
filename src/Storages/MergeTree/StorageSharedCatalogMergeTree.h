@@ -87,7 +87,7 @@ struct InPlaceBackupManifest;
   * leave memory once no query uses them; nothing is removed from storage, there are no temporary directories, and
   * the format version is in the catalog's table metadata, not in `format_version.txt`.
   *
-  * Work item `P1.13` is the read path with the per-bucket snapshot of design section 5.10 for `bucket_count = 1`. The
+  * Work item `P1.13` is the read path with the per-bucket snapshot of design section 5.10, on one node. The
   * node registers as a reader of the table (`ReaderRegistration` of `P1.12`, in the node's `ReaderRegistry`) at
   * startup. Every query pins the catalog position the node has applied (`getStorageSnapshot`): it waits until the node
   * has applied `scmt_min_catalog_version`, takes the pin (refused with the retryable `SCMT_TABLE_NOT_SERVED` while the
@@ -98,15 +98,9 @@ struct InPlaceBackupManifest;
   * `session_loss_query_grace` is cancelled. A blob missing on read fails the query with the retryable
   * `SCMT_BLOB_MISSING` and never marks the part broken.
   *
-  * Work item `P4.5` keeps state only for the buckets the node serves (design section 5.10): the catalog index (the
-  * part records of the applied state) covers every bucket, but the working set, and with it the manifests, marks and
-  * primary indexes of loaded parts, holds only the parts of the buckets the bucket map assigns to the node's shard. A new
-  * epoch of the map brings the working set to it: parts of buckets no longer served become `Outdated` (a query that
-  * still reads them keeps them until it ends), and parts of newly served buckets are loaded. A query that reads a bucket
-  * the node does not serve (until the initiator sends bucket lists, `P4.4`, every query reads all buckets) loads that
-  * bucket's active parts from their manifests for the query alone, cold, at a position at least its pin. `system.parts`
-  * shows the working set with the column `bucket`; `scmt_system_parts_all_buckets` adds the parts of the other buckets.
-  * Marks and primary indexes of a loaded part are read on first use, as for any `MergeTree` part.
+  * Work item `P4.2` divides a table between shards by ranges of the hash of its sharding key, called buckets (design section
+  * 7.1). The data is not divided: a part has rows of every bucket. So the working set of every node has all active parts of the
+  * catalog, whatever the bucket map says, and a node can read any bucket (design section 7.6).
   *
   * Work item `P1.19` integrates the engine with `Replicated` databases (design section 5.12). The catalog keeps the
   * definition of the table (`SharedCatalog::TableDefinition`), and a `Replicated` database stores a stub of it; a table
@@ -202,11 +196,6 @@ public:
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
     std::optional<UInt64> totalBytesUncompressed(const Settings & settings) const override;
 
-    /// The active parts of the buckets this node does not serve, loaded from their manifests at the applied catalog
-    /// position for one query (`system.parts` with `scmt_system_parts_all_buckets`), outside the working set. The
-    /// manifests are read under a query pin, so garbage collection keeps them (design section 5.9).
-    DataPartsVector loadActivePartsOfUnservedBuckets(const ContextPtr & query_context) const override;
-
     /// Everything is in the shared catalog: there is no local state to flush or to stop. The node's local metadata cache
     /// of the table is removed (work item `P1.19`).
     void drop() override;
@@ -254,8 +243,8 @@ public:
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
 
-    /// Evaluated on the catalog index (`CatalogState::activeParts()`), never the local working set
-    /// (`P1.18`, design section 8.5), so nodes serving a subset of buckets also enforce backpressure.
+    /// Evaluated on the catalog index (`CatalogState::activeParts()`), never the local working set (`P1.18`, design
+    /// section 8.5), which can be behind it.
     size_t getActivePartsCount() const override;
     std::pair<size_t, size_t> getMaxPartsCountAndSizeForPartition() const override;
     size_t getMaxOutdatedPartsCountForPartition() const override;
@@ -290,8 +279,8 @@ public:
     CursorPromotersMap buildPromoters() override;
 
     /// `CHECK TABLE` (work item `P5.8`, design section 5.13), in `StorageSharedCatalogMergeTreeCheck.cpp`. It checks the active
-    /// parts of the catalog state at the tip of the log, of every bucket, under a query pin that lasts as long as the tasks, and
-    /// only reads. Damaged or missing data is a failed part, any other error an exception.
+    /// parts of the catalog state at the tip of the log, under a query pin that lasts as long as the tasks, and only reads.
+    /// Damaged or missing data is a failed part, any other error an exception.
     DataValidationTasksPtr getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context) override;
     std::optional<CheckResult> checkDataNext(DataValidationTasksPtr & check_task_list) override;
 
@@ -373,18 +362,16 @@ private:
     /// it again. Throws `UNKNOWN_TABLE` if it is gone.
     void ensureAttachmentInCatalog(const std::shared_ptr<SharedCatalog::CatalogNode> & node);
 
-    /// Makes the working set of parts equal to the active parts of the applied catalog state in the buckets this node
-    /// serves (work items `P1.8`, `P4.5`): loads the parts that are active in the state, in a served bucket, and not in
-    /// the working set, and moves the parts that are no longer active or whose bucket is no longer served to
-    /// `Outdated`, in one change under the parts lock. A no-op when the working set is at the applied position and the
-    /// current bucket map already. Throws if a part cannot be loaded; the working set then stays at its previous
-    /// position and map.
+    /// Makes the working set of parts equal to the active parts of the applied catalog state (work item `P1.8`): loads the
+    /// parts that are active in the state and not in the working set, and moves the parts that are no longer active to
+    /// `Outdated`, in one change under the parts lock. A no-op when the working set is at the applied position already.
+    /// Throws if a part cannot be loaded; the working set then stays at its previous position.
     void syncWorkingSet();
 
-    /// The change that `syncWorkingSet` makes: brings the working set to `state`, at or after its position, and to `map`.
-    /// Returns whether parts were removed; the caller then calls `removeOutdatedPartsAfterSync` without the lock. Called
-    /// under `working_set_mutex`.
-    bool bringWorkingSetTo(const SharedCatalog::CatalogState & state, const SharedCatalog::BucketMap & map);
+    /// The change that `syncWorkingSet` makes: brings the working set to `state`, at or after its position. Returns whether
+    /// parts were removed; the caller then calls `removeOutdatedPartsAfterSync` without the lock. Called under
+    /// `working_set_mutex`.
+    bool bringWorkingSetTo(const SharedCatalog::CatalogState & state);
     void removeOutdatedPartsAfterSync();
 
     struct CheckTasks;
@@ -420,8 +407,7 @@ private:
     /// parts no query uses any more.
     void runWorkingSetTask();
 
-    /// Loads one part from its manifest (design section 5.3) with the name, block range, level and bucket of its catalog
-    /// record.
+    /// Loads one part from its manifest (design section 5.3) with the name, block range and level of its catalog record.
     MutableDataPartPtr loadPartFromCatalog(const SharedCatalog::CatalogPartRecord & record) const;
 
     /// Throws if `value` is not valid for the setting `manifest_inline_value_max_bytes`.
@@ -431,15 +417,8 @@ private:
     /// The layout of the manifests on the disk of the table, for the catalog records of new parts.
     SharedCatalog::CatalogPartStorageType storageTypeOfParts() const;
 
-    /// Loads the active parts of `state` whose bucket is not marked in `skip_buckets` (one element per bucket),
-    /// outside the working set (work item `P4.5`).
-    DataPartsVector loadActivePartsOutsideBuckets(const SharedCatalog::CatalogState & state, const VectorWithMemoryTracking<UInt8> & skip_buckets) const;
-
-    /// Whether the working set is built and holds the parts of every bucket; called under `working_set_mutex`.
-    bool workingSetHoldsAllBuckets() const;
-
-    /// The bucket of a catalog record; a bucket outside the table's `bucket_count` is corruption (fail closed).
-    UInt64 checkedBucket(const SharedCatalog::CatalogPartRecord & record) const;
+    /// Whether the working set is built and no change of it is incomplete; called under `working_set_mutex`.
+    bool workingSetIsComplete() const;
 
     /// Checks the table metadata of the catalog against the table, at the first build of the working set of a table whose
     /// metadata was never altered: the data format version, kept there instead of in `format_version.txt` (design section 5.3).
@@ -529,7 +508,7 @@ private:
         const ContextPtr & query_context,
         SharedCatalog::CatalogPartRecord & record) const;
     /// For a part whose files a multi-step operation wrote for this table (`P5.4`, `P5.5`): `M-INTENT` of its blobset; the part
-    /// loaded from the sealed manifest, as every node will load it; and the catalog record that the commit adds, in bucket 0.
+    /// loaded from the sealed manifest, as every node will load it; and the catalog record that the commit adds.
     SharedCatalog::Blobset createBlobsetOfOperation(const char * kind, const ContextPtr & query_context, size_t max_retries) const;
     MutableDataPartPtr loadWrittenPart(
         const MergeTreePartInfo & info,
@@ -738,7 +717,7 @@ private:
     void commitDrop(SharedCatalog::DropCommitRequest request, const ContextPtr & query_context);
 
     /// Writes the `NewPart` event of the part `part` that a sink wrote and committed under the name `committed_name`. The
-    /// part of the working set describes it best, but it is not there if its bucket is not served here or if it is merged already.
+    /// part of the working set describes it best, but it is not there if it is merged already.
     void writeNewPartLog(
         const MutableDataPartPtr & part,
         const String & committed_name,
@@ -759,8 +738,8 @@ private:
         SharedCatalog::DetachCommitRequest request, const ContextPtr & query_context);
 
     /// Writes the `RemovePart` events of `system.part_log` for the parts `removed` that a drop of this node removed from the
-    /// catalog (work item `P6.1`). `parts_before` is the working set before the drop. A part that is not in it (its bucket is
-    /// not served here, or another node committed it meanwhile) is described from its catalog record. Never throws.
+    /// catalog (work item `P6.1`). `parts_before` is the working set before the drop. A part that is not in it (another node
+    /// committed it meanwhile) is described from its catalog record. Never throws.
     void writeDroppedPartsLog(
         const VectorWithMemoryTracking<SharedCatalog::CatalogPartRecord> & removed, const DataPartsVector & parts_before) const;
 
@@ -831,10 +810,6 @@ private:
     mutable std::mutex working_set_mutex;
     /// The applied position the working set was built at; empty before the first build.
     std::optional<UInt64> working_set_position;
-    /// The epoch of the bucket map the working set was built for, and the buckets it holds (one element per bucket,
-    /// 1 for a served bucket): the working set has the active parts of these buckets only (work item `P4.5`).
-    UInt64 working_set_epoch = 0;
-    VectorWithMemoryTracking<UInt8> working_set_buckets;
     /// The layout version of the last `ALTER` with a conversion of the parts at the position of the working set.
     UInt64 working_set_conversion_layout = 0;
     /// False while a change of the working set is incomplete (after a failed load), until a sync completes.

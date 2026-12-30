@@ -22,6 +22,3 @@ N parts, all passed
 1
 -- CHECK ALL TABLES
 scmt_check 1 
--- a bucket of another node: its parts are not in the working set, and are checked
-0
-N parts, all passed

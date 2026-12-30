@@ -36,7 +36,6 @@ ColumnsDescription StorageSystemMergeAssignments::getColumnsDescription()
         {"assignment", make_intrusive<DataTypeString>(), "Name of the assignment in `T/merges/queue` (`assignment-<seq>`)."},
         {"type", make_intrusive<DataTypeString>(), "Assignment type: `MERGE`, `MUTATE`, `TTL`, or `DROP_PATCHES`."},
         {"partition_id", make_intrusive<DataTypeString>(), "Partition of the source parts."},
-        {"bucket", make_intrusive<DataTypeUInt32>(), "Bucket of the source parts."},
         {"result_part_name", make_intrusive<DataTypeString>(), "Planned name of the result part."},
         {"source_parts", make_intrusive<DataTypeArray>(make_intrusive<DataTypeUUID>()), "UUIDs of the source parts."},
         {"applied_patches", make_intrusive<DataTypeArray>(make_intrusive<DataTypeUUID>()), "UUIDs of the patch parts of lightweight updates that the merge applies to its source parts."},
@@ -100,7 +99,6 @@ void StorageSystemMergeAssignments::fillData(MutableColumns & res_columns, Conte
                 res_columns[i++]->insert(queued.name);
                 res_columns[i++]->insert(String(SharedCatalog::toString(assignment.type)));
                 res_columns[i++]->insert(assignment.partition_id);
-                res_columns[i++]->insert(assignment.bucket);
                 res_columns[i++]->insert(assignment.result_part_name);
                 Array sources;
                 sources.reserve(assignment.source_parts.size());

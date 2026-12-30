@@ -22,6 +22,10 @@ namespace
 
 constexpr UInt8 FORMAT_VERSION_U8 = static_cast<UInt8>(CATALOG_FORMAT_VERSION);
 
+/// The number after the partition ID of a part node. It was the bucket of the part, while a bucket was to be a partition; a part has
+/// rows of every bucket now (design section 7.1), so nothing may be written there without a new format version.
+constexpr UInt64 RESERVED_PART_NUMBER = 0;
+
 /// The flags of a part node: which optional fields it has.
 constexpr UInt8 PART_TTL_BOUNDS = 1;
 constexpr UInt8 PART_TTL_INFOS = 2;
@@ -484,7 +488,7 @@ String CatalogPartRecord::serialize() const
 
     putUUID(out, part_uuid);
     putString(out, partition_id);
-    putVarUint(out, bucket);
+    putVarUint(out, RESERVED_PART_NUMBER);
     out.push_back(static_cast<char>(kind));
     out.push_back(static_cast<char>(has_explicit_range ? 1 : 0));
     if (has_explicit_range)
@@ -540,7 +544,8 @@ CatalogPartRecord CatalogPartRecord::parse(std::string_view data)
     CatalogPartRecord record;
     record.part_uuid = reader.uuid();
     record.partition_id = reader.string();
-    record.bucket = reader.varU32();
+    if (const UInt64 reserved = reader.varUint(); reserved != RESERVED_PART_NUMBER)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: the reserved number is {}, not {}", reserved, RESERVED_PART_NUMBER);
     UInt8 raw_kind = reader.u8();
     if (raw_kind > static_cast<UInt8>(CatalogPartKind::Patch))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Catalog part node: unknown part kind {}", static_cast<Int32>(raw_kind));

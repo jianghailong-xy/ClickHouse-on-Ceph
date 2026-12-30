@@ -4,8 +4,8 @@
 --
 -- P1.18: In-process merges of `SharedCatalogMergeTree`: `OPTIMIZE` variants, engine merging modes, wide parts with
 -- vertical merges, projections and projection rebuild on `OPTIMIZE DEDUPLICATE`, `SYSTEM STOP/START MERGES`, `DETACH`/
--- `ATTACH`, `parts_to_delay_insert` / `parts_to_throw_insert` evaluated on the catalog index (including unserved
--- buckets), unmutated merged part names without `_<mutation>` suffix, and `SYSTEM CHECK SCMT CATALOG`.
+-- `ATTACH`, `parts_to_delay_insert` / `parts_to_throw_insert` evaluated on the catalog index, unmutated merged part
+-- names without `_<mutation>` suffix, and `SYSTEM CHECK SCMT CATALOG`.
 
 -- Pin `max_insert_threads = 1` and `optimize_on_insert = 0` so each INSERT creates one unmerged part for deterministic merge assertions.
 -- Pin `async_insert = 0`: every insert is one part.
@@ -28,7 +28,6 @@ DROP TABLE IF EXISTS scmt_col SYNC;
 DROP TABLE IF EXISTS scmt_wide SYNC;
 DROP TABLE IF EXISTS scmt_proj SYNC;
 DROP TABLE IF EXISTS scmt_bp SYNC;
-DROP TABLE IF EXISTS scmt_unserved_bp SYNC;
 
 SELECT '-- OPTIMIZE variants and unmutated merged part naming';
 CREATE TABLE scmt_opt (k UInt64, p UInt8, v String)
@@ -191,31 +190,6 @@ SELECT ProfileEvents['DelayedInserts'] > 0 FROM system.query_log
 WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND query_kind = 'Insert' AND query LIKE '%scmt_bp_delay%'
 ORDER BY event_time_microseconds DESC LIMIT 1;
 
-SELECT '-- parts_to_throw_insert enforced from catalog index even for unserved buckets, and OPTIMIZE merges cold';
-CREATE TABLE scmt_unserved_bp (k UInt64)
-ENGINE = SharedCatalogMergeTree ORDER BY k
-SETTINGS disk = 'local_disk_2', bucket_count = 2, parts_to_delay_insert = 2, parts_to_throw_insert = 2, max_delay_to_insert = 1, min_delay_to_insert_ms = 50;
-SYSTEM STOP MERGES scmt_unserved_bp;
-INSERT INTO scmt_unserved_bp VALUES (1);
-INSERT INTO scmt_unserved_bp VALUES (2);
-INSERT INTO system.zookeeper (name, path, value)
-SELECT 'bucket_map', concat('/clickhouse/scmt/tables/', toString(uuid)),
-    concat(char(1), 'M', char(2), repeat(char(0), 16), char(2), char(3), 'all', char(0), char(6), 'remote', char(1), char(10), 'p45-remote',
-        char(2), char(1), char(0))
-FROM system.tables WHERE database = currentDatabase() AND name = 'scmt_unserved_bp';
-DETACH TABLE scmt_unserved_bp SYNC;
-ATTACH TABLE scmt_unserved_bp;
-SYSTEM STOP MERGES scmt_unserved_bp;
-SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_unserved_bp' AND active;
-SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_unserved_bp' AND active SETTINGS scmt_system_parts_all_buckets = 1;
-INSERT INTO scmt_unserved_bp VALUES (3); -- { serverError TOO_MANY_PARTS }
-SYSTEM START MERGES scmt_unserved_bp;
-OPTIMIZE TABLE scmt_unserved_bp FINAL;
-SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_unserved_bp' AND active;
-SELECT count(), max(level) > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'scmt_unserved_bp' AND active SETTINGS scmt_system_parts_all_buckets = 1;
-INSERT INTO scmt_unserved_bp VALUES (3);
-SELECT count(), sum(k) FROM scmt_unserved_bp;
-
 SELECT '-- catalog invariant check';
 SYSTEM CHECK SCMT CATALOG scmt_opt;
 SYSTEM CHECK SCMT CATALOG scmt_repl;
@@ -225,7 +199,6 @@ SYSTEM CHECK SCMT CATALOG scmt_col;
 SYSTEM CHECK SCMT CATALOG scmt_wide;
 SYSTEM CHECK SCMT CATALOG scmt_proj;
 SYSTEM CHECK SCMT CATALOG scmt_bp;
-SYSTEM CHECK SCMT CATALOG scmt_unserved_bp;
 
 DROP TABLE scmt_opt SYNC;
 DROP TABLE scmt_repl SYNC;
@@ -236,4 +209,3 @@ DROP TABLE scmt_col SYNC;
 DROP TABLE scmt_wide SYNC;
 DROP TABLE scmt_proj SYNC;
 DROP TABLE scmt_bp SYNC;
-DROP TABLE scmt_unserved_bp SYNC;

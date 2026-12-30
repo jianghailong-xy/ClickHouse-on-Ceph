@@ -221,7 +221,6 @@ SharedCatalog::CatalogPartRecord StorageSharedCatalogMergeTree::makeRecordOfWrit
     CatalogPartRecord record;
     record.part_uuid = part.uuid;
     record.partition_id = part.info.getPartitionId();
-    record.bucket = 0;
     record.kind = CatalogPartKind::Regular;
     record.has_explicit_range = false;
     record.level = part.info.level;
@@ -494,11 +493,6 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
             InsertCommit::abandonOwn(get_zookeeper, catalog_node->root(), blobset, "the statement failed", max_retries, log.load());
     });
 
-    const bool same_buckets = bucket_map->bucketCount() == source->bucket_map->bucketCount();
-    MapWithMemoryTracking<UUID, UInt32> source_buckets;
-    for (const auto & record : source_parts.records)
-        source_buckets.emplace(record.part_uuid, record.bucket);
-
     const BlobsetJournal journal(blobset, meta_store);
     /// All of them are known now, so the first write to the journal records the keys of all manifests.
     VectorWithMemoryTracking<UUID> part_uuids;
@@ -518,8 +512,6 @@ void StorageSharedCatalogMergeTree::replacePartitionFrom(
         CatalogPartRecord record;
         new_parts.push_back(writeAdoptedPart(
             part, adopted_partition, share_objects, journal, part_uuids[records.size()], metadata_snapshot, basis->layout_version, query_context, record));
-        if (same_buckets)
-            record.bucket = source_buckets.at(part->uuid);
         records.push_back(std::move(record));
     }
 
@@ -743,7 +735,6 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest
 
     const bool share_objects = disk_name == target->disk_name
         && object_storage->getObjectsNamespace() == target->object_storage->getObjectsNamespace();
-    const bool same_buckets = bucket_map->bucketCount() == target->bucket_map->bucketCount();
     const UUID commit_id = UUIDHelpers::generateV4();
 
     std::optional<Blobset> blobset;
@@ -812,7 +803,6 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest
             .parts = {},
             .target_table = target->getStorageID().uuid,
         };
-        MapWithMemoryTracking<UUID, UInt32> source_buckets;
         {
             MapWithMemoryTracking<UUID, DataPartPtr> loaded;
             for (const auto & part : getDataPartsVectorForInternalUsage())
@@ -822,7 +812,6 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest
                 const auto it = loaded.find(record.part_uuid);
                 DataPartPtr part = it != loaded.end() ? it->second : loadPartFromCatalog(record);
                 move_source.parts.push_back(record.part_uuid);
-                source_buckets.emplace(record.part_uuid, record.bucket);
                 /// It has no rows to add to the target, and no min-max index to find the partition with.
                 if (different_partition_key && part->isEmpty())
                     continue;
@@ -870,8 +859,6 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest
                 new_part.part = target->writeAdoptedPart(
                     parts[i], adopted_partition ? &*adopted_partition : nullptr, share_objects, *journal, part_uuids[i], target_metadata,
                     target_basis->layout_version, query_context, new_part.record);
-                if (same_buckets)
-                    new_part.record.bucket = source_buckets.at(parts[i]->uuid);
                 it = written.emplace(parts[i]->uuid, std::move(new_part)).first;
             }
             new_parts.push_back(it->second.part);

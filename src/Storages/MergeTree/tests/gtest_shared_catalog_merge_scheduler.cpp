@@ -672,7 +672,6 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     a.merge_type = MergeType::TTLDelete;
     a.partition_id = "202401";
     a.base_partition_id = "202401";
-    a.bucket = 3;
     a.result_part_name = "202401_1_5_1";
     a.source_parts = {scmt_test::makeUUID("s1"), scmt_test::makeUUID("s2")};
     a.applied_patches = {scmt_test::makeUUID("x1"), scmt_test::makeUUID("x2")};
@@ -734,6 +733,10 @@ TEST(SharedCatalogMergeScheduler, AssignmentRecord)
     other_version.replace(0, String("format version: 3").size(), "format version: 2");
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(other_version); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data + "x"); }), ErrorCodes::CORRUPTED_DATA);
+    /// Reserved since a bucket is not a partition (`P4.2`).
+    String with_bucket = data;
+    with_bucket.replace(with_bucket.find("\nbucket: 0\n"), String("\nbucket: 0\n").size(), "\nbucket: 1\n");
+    EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(with_bucket); }), ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(errorCodeOf([&] { MergeAssignment::parse(data.substr(0, data.size() / 2)); }), ErrorCodes::CORRUPTED_DATA);
     String owner_without_blobset = data;
     const auto pos = owner_without_blobset.find("blobset: ");
