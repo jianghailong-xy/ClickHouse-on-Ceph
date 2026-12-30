@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Core/Field.h>
 #include <Core/Types.h>
 #include <Core/UUID.h>
 #include <Interpreters/Context_fwd.h>
@@ -61,6 +62,11 @@ namespace TableDefinition
 
     /// The full statement of `stub`: a copy of it, expanded with `definition` (`expandStub`).
     ASTPtr compose(const ASTCreateQuery & stub, const String & definition);
+
+    /// The value of a table setting that the statement of `definition` names; nullopt if it does not. The settings of a loaded table
+    /// (`MergeTreeData::getSettings`) have a value for every setting: for one that the statement does not name it is the default of this
+    /// server, which can be another one than that of the server on which the table was created.
+    std::optional<Field> settingOf(const String & definition, std::string_view name);
 
     /// The disk of the table with `definition`, chosen as the table chooses it (its `disk` or `storage_policy`, or the default of
     /// the `merge_tree` section of the server). GC finds the snapshots of a table with it, on a node that may not have the

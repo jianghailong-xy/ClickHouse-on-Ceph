@@ -34,6 +34,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/SharedCatalog/AlterCommit.h>
+#include <Storages/MergeTree/SharedCatalog/BucketMap.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogKeeper.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogLogTailer.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
@@ -95,10 +96,10 @@ constexpr UInt64 READERS_WAIT_RECHECK_MS = 1'000;
 constexpr UInt64 PERSIST_DDL_GUARD_TIMEOUT_MS = 1'000;
 constexpr UInt64 METADATA_TASK_RETRY_MS = 1'000;
 
-/// Settings that are part of the identity of the table: the place of its data, its buckets, and who merges it are read when
-/// the table is created or loaded, and the catalog and the parts depend on them.
+/// Settings that are part of the identity of the table: the place of its data and who merges it are read when the table is
+/// created or loaded, and the catalog and the parts depend on them. So do the settings of its bucket map (`checkAlterIsPossible`).
 constexpr std::string_view IMMUTABLE_SETTINGS[] = {
-    "bucket_count", "disk", "merges_executor", "shared_bucket_map", "storage_policy", "table_disk",
+    "disk", "merges_executor", "storage_policy", "table_disk",
 };
 
 /// The settings marked safe (design section 9.2): they decide when something happens (merges, throttling, retries, expiry) or, for
@@ -180,7 +181,16 @@ void StorageSharedCatalogMergeTree::checkAlterIsPossible(const AlterCommands & c
     std::unique_ptr<MergeTreeSettings> defaults;
     const auto check = [&](const String & name, const Field & new_value)
     {
-        if (std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name))
+        bool is_changed = std::ranges::contains(IMMUTABLE_SETTINGS, std::string_view(name)) && new_value != settings->get(name);
+        if (name == "bucket_count" || name == "shared_bucket_map")
+        {
+            /// The map of the table has the values that it was created with. If its statement does not name a setting, `settings` has
+            /// the default of this server, which can be another one: a statement with that value would not match the map.
+            getTailer();
+            is_changed = name == "bucket_count" ? SettingFieldUInt64{new_value}.value != bucket_map->bucketCount()
+                                                : SettingFieldString{new_value}.value != bucket_map->sharedName();
+        }
+        if (is_changed)
             throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", name, getName());
         if (name == "serialization_spill_to_part_disk_only" && SettingFieldBool{new_value}.value)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Setting '{}' is not supported for storage '{}'", name, getName());

@@ -4242,10 +4242,11 @@ SELECT * FROM system.fail_points WHERE enabled = 1
     attach<StorageSystemBucketMap>(context, system_database, "bucket_map", R"DOCS_MD(
 .description
 The bucket maps of `SharedCatalogMergeTree` tables as this node knows them: one row per bucket of every table, with
-the epoch of the map, the shard that serves the bucket and its replicas. Tables that share a bucket map (the
-`shared_bucket_map` setting) show the same `map_path` and `epoch`, so each bucket is served by the same shard for all
-of them. `oldest_epoch_in_use` is the oldest epoch that a running query on this node still uses, the value the node
-publishes in the catalog for rebalancing.
+the epoch of the map, the shard that serves the bucket and its replicas. A bucket is a range of the hash of the
+sharding key of the table: it has the rows with `sipHash64(<sharding key>)` from `hash_min` to `hash_max`, both
+included. Tables that share a bucket map (the `shared_bucket_map` setting) show the same `map_path` and `epoch`, so
+each bucket is served by the same shard for all of them. `oldest_epoch_in_use` is the oldest epoch that a running
+query on this node still uses, the value the node publishes in the catalog for rebalancing.
 )DOCS_MD");
 
     attach<StorageSystemScmtCatalogFormatCheck>(context, system_database, "scmt_catalog_format_check", R"DOCS_MD(

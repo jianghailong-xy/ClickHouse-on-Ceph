@@ -518,18 +518,22 @@ void StorageSharedCatalogMergeTree::createCatalogIfNotExists(const StorageInMemo
 void StorageSharedCatalogMergeTree::loadBucketMap(const ContextPtr & query_context)
 {
     using namespace SharedCatalog;
-    const UInt64 bucket_count = (*getSettings())[MergeTreeSetting::bucket_count];
-    const String shared_name = (*getSettings())[MergeTreeSetting::shared_bucket_map];
     const auto effective_context = query_context ? query_context : getContext();
     auto zookeeper = catalog_node->getZooKeeperWithFaultInjection(
         effective_context, "StorageSharedCatalogMergeTree::loadBucketMap", log.load(), /*is_insert=*/ false);
     LoadedBucketMap loaded = SharedCatalog::loadBucketMap(*zookeeper, catalog_node->root(), *catalog_paths);
-    /// The catalog and the table's settings come from the same `CREATE`; a difference is corruption (fail closed).
-    if (loaded.shared_name != shared_name || loaded.map->bucketCount() != bucket_count)
+    const UInt64 bucket_count = loaded.map->bucketCount();
+    const String & shared_name = loaded.shared_name;
+    /// The catalog and the statement of the table come from the same `CREATE`; a difference is corruption (fail closed). What the
+    /// statement does not name was a default of the server that created the table, and only the map has it.
+    const String definition = getCatalogDefinition();
+    const auto named_bucket_count = TableDefinition::settingOf(definition, "bucket_count");
+    const auto named_shared_map = TableDefinition::settingOf(definition, "shared_bucket_map");
+    if ((named_bucket_count && SettingFieldUInt64(*named_bucket_count).value != bucket_count)
+        || (named_shared_map && SettingFieldString(*named_shared_map).value != shared_name))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "The bucket map of table {} in the catalog ({}, bucket_count {}) does not match its settings "
-            "(shared_bucket_map '{}', bucket_count {})",
-            getStorageID().getNameForLogs(), loaded.path, loaded.map->bucketCount(), shared_name, bucket_count);
+            "The bucket map of table {} in the catalog ({}, bucket_count {}) does not match its statement: {}",
+            getStorageID().getNameForLogs(), loaded.path, bucket_count, definition);
 
     if (shared_name.empty())
     {

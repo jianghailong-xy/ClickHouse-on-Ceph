@@ -34,7 +34,9 @@ ColumnsDescription StorageSystemBucketMap::getColumnsDescription()
         {"oldest_epoch_in_use", make_intrusive<DataTypeUInt64>(),
             "The oldest epoch that a running query on this node still uses, or `epoch` if none: the value the node publishes in `readers/*`."},
         {"bucket_count", make_intrusive<DataTypeUInt64>(), "Number of buckets of the table."},
-        {"bucket", make_intrusive<DataTypeUInt64>(), "The bucket."},
+        {"bucket", make_intrusive<DataTypeUInt64>(), "The bucket: a range of the hash of the sharding key."},
+        {"hash_min", make_intrusive<DataTypeUInt64>(), "The first value of `sipHash64(<sharding key>)` in the bucket."},
+        {"hash_max", make_intrusive<DataTypeUInt64>(), "The last value of `sipHash64(<sharding key>)` in the bucket."},
         {"shard", make_intrusive<DataTypeString>(), "Name of the shard that serves the bucket."},
         {"shard_replicas", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
             "Node IDs of the replicas of the shard. Empty for the shard `all` of the initial map, which every query node serves."},
@@ -71,6 +73,7 @@ void StorageSystemBucketMap::fillData(MutableColumns & res_columns, ContextPtr c
             for (UInt64 bucket = 0; bucket < map.bucketCount(); ++bucket)
             {
                 const auto & shard = map.shardOfBucket(bucket);
+                const auto hash_range = SharedCatalog::hashRangeOfBuckets(bucket, bucket, map.bucketCount());
                 size_t i = 0;
                 res_columns[i++]->insert(database_name);
                 res_columns[i++]->insert(iterator->name());
@@ -81,6 +84,8 @@ void StorageSystemBucketMap::fillData(MutableColumns & res_columns, ContextPtr c
                 res_columns[i++]->insert(oldest);
                 res_columns[i++]->insert(map.bucketCount());
                 res_columns[i++]->insert(bucket);
+                res_columns[i++]->insert(hash_range.min);
+                res_columns[i++]->insert(hash_range.max);
                 res_columns[i++]->insert(shard.name);
                 Array replicas;
                 replicas.reserve(shard.replicas.size());

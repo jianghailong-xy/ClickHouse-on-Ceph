@@ -3383,10 +3383,13 @@ use an explicit [MATERIALIZE PROJECTION](/reference/statements/alter/projection#
 are also created during INSERTs with [materialize_projections_on_insert](/reference/settings/merge-tree-settings/materialize-projections#materialize_projections_on_insert).
 )", 0, \
         {"26.6", false, false, "New setting"}) \
-    DECLARE(UInt64, bucket_count, 16, R"(
-Only for the `SharedCatalogMergeTree` family. The number of buckets of the table: the implicit last component of the partition key,
-`_bucket = sipHash64(<sharding key>) % bucket_count`. It is set at `CREATE TABLE`, must be a power of two, and never changes for the table.
+    DECLARE(UInt64, bucket_count, 256, R"(
+Only for the `SharedCatalogMergeTree` family. The number of buckets into which the hash of the `sharding_key` is divided: bucket `b` has the rows with
+`sipHash64(<sharding key>)` from `b * 2^64 / bucket_count` to `(b + 1) * 2^64 / bucket_count`. Every bucket is read by one shard, so this is the number of
+pieces in which the table can be moved between shards. A bucket has no parts and no files of its own: more buckets do not make inserts and merges more
+expensive. It is set at `CREATE TABLE`, must be a power of two up to 65536, and never changes for the table. See `system.bucket_map`.
 )", 0, \
+        {"27.1", 16, 256, "A bucket is a range of the hash of the sharding key and has no parts of its own, so more buckets only make the shares of the shards more even"}, \
         {"26.12", 16, 16, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
     DECLARE(String, shared_bucket_map, "", R"(
 Only for the `SharedCatalogMergeTree` family. The name of a bucket map shared with other tables. Tables that share a bucket map must have the same

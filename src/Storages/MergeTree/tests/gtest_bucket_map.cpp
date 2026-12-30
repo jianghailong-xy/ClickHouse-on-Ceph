@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 /// Tests of work item `P4.3`: the bucket map (design sections 7.3–7.5; protocol specification sections 4.1, 11.4,
 /// 11.7, 11.8 and Appendix A) against `Coordination::TestKeeper`. The engine does not read the map from Keeper before
 /// the catalog is wired into the storage (`P1.8`, `P1.19`); the SQL side (`system.bucket_map`, shared maps, the
@@ -130,6 +132,27 @@ TEST(BucketMap, FormatRoundTripAndFailClosed)
 }
 
 /// `M-TABLE-CREATE` step 7 for a table with its own map, and `M-BUCKET-MAP` with its version check.
+/// The buckets are equal ranges of the hash that follow each other, from the first hash to the last: every row is in exactly one bucket.
+TEST(BucketMap, HashRanges)
+{
+    constexpr UInt64 max_hash = std::numeric_limits<UInt64>::max();
+    for (const UInt64 bucket_count : {1, 2, 4, 256, 65536})
+    {
+        UInt64 next = 0;
+        for (UInt64 bucket = 0; bucket < bucket_count; ++bucket)
+        {
+            const HashRange range = hashRangeOfBuckets(bucket, bucket, bucket_count);
+            ASSERT_EQ(range.min, next) << "bucket " << bucket << " of " << bucket_count;
+            ASSERT_EQ(range.max - range.min, max_hash / bucket_count) << "bucket " << bucket << " of " << bucket_count;
+            next = range.max + 1;
+        }
+        EXPECT_EQ(next, 0u) << "the last bucket of " << bucket_count << " ends at the last hash";
+        EXPECT_EQ(hashRangeOfBuckets(0, bucket_count - 1, bucket_count), (HashRange{0, max_hash}));
+    }
+    /// A run is one range from the first hash of its first bucket to the last hash of its last one.
+    EXPECT_EQ(hashRangeOfBuckets(3, 5, 8), (HashRange{hashRangeOfBuckets(3, 3, 8).min, hashRangeOfBuckets(5, 5, 8).max}));
+}
+
 TEST(BucketMap, OwnMapCreateLoadAndCommit)
 {
     SharedKeeperHarness harness;
