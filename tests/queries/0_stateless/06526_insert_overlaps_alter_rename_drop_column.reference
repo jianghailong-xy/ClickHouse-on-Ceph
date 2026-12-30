@@ -1,0 +1,85 @@
+rename	1	10	0
+rename	1	11	0
+rename	2	12	0
+rename, mutated	1	10	1
+rename, mutated	1	11	1
+rename, mutated	2	12	1
+rename, attached and merged	1	10	1
+rename, attached and merged	1	11	1
+rename, attached and merged	2	12	1
+drop and add	1	0	7
+drop and add	1	0	7
+drop and add	2	0	7
+drop and add, mutated	1	1	7
+drop and add, mutated	1	1	7
+drop and add, mutated	2	1	7
+drop and add, attached and merged	1	1	7
+drop and add, attached and merged	1	1	7
+drop and add, attached and merged	2	1	7
+chain	1	10	0	2
+chain	1	11	0	2
+chain	2	12	0	2
+chain, mutated	1	10	1	2
+chain, mutated	1	11	1	2
+chain, mutated	2	12	1	2
+chain, attached and merged	1	10	1	2
+chain, attached and merged	1	11	1	2
+chain, attached and merged	2	12	1	2
+nested	1	[1]	0	['']
+nested	1	[2]	0	['']
+nested	2	[3,4]	0	['','']
+nested, mutated	1	[1]	1	['']
+nested, mutated	1	[2]	1	['']
+nested, mutated	2	[3,4]	1	['','']
+nested, attached and merged	1	[1]	1	['']
+nested, attached and merged	1	[2]	1	['']
+nested, attached and merged	2	[3,4]	1	['','']
+rename	1	10	0
+rename	1	11	0
+rename	2	12	0
+rename, mutated	1	10	1
+rename, mutated	1	11	1
+rename, mutated	2	12	1
+rename, attached and merged	1	10	1
+rename, attached and merged	1	11	1
+rename, attached and merged	2	12	1
+drop and add	1	0	7
+drop and add	1	0	7
+drop and add	2	0	7
+drop and add, mutated	1	1	7
+drop and add, mutated	1	1	7
+drop and add, mutated	2	1	7
+drop and add, attached and merged	1	1	7
+drop and add, attached and merged	1	1	7
+drop and add, attached and merged	2	1	7
+chain	1	10	0	2
+chain	1	11	0	2
+chain	2	12	0	2
+chain, mutated	1	10	1	2
+chain, mutated	1	11	1	2
+chain, mutated	2	12	1	2
+chain, attached and merged	1	10	1	2
+chain, attached and merged	1	11	1	2
+chain, attached and merged	2	12	1	2
+nested	1	[1]	0	['']
+nested	1	[2]	0	['']
+nested	2	[3,4]	0	['','']
+nested, mutated	1	[1]	1	['']
+nested, mutated	1	[2]	1	['']
+nested, mutated	2	[3,4]	1	['','']
+nested, attached and merged	1	[1]	1	['']
+nested, attached and merged	1	[2]	1	['']
+nested, attached and merged	2	[3,4]	1	['','']
+deduplication	1	10	0
+deduplication	1	11	0
+deduplication	1	12	0
+deduplication, mutated	1	10	1
+deduplication, mutated	1	11	1
+deduplication, mutated	1	12	1
+deduplication, attached and merged	1	10	1
+deduplication, attached and merged	1	11	1
+deduplication, attached and merged	1	12	1
+unique key	1	11	0
+unique key	2	12	0
+unique key, merged	1	11	0
+unique key, merged	2	12	0
