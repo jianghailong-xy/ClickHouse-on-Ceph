@@ -1598,9 +1598,29 @@ static void splitAndModifyMutationCommands(
         /// so its values are not removed for good.
         const bool dropped_columns_are_known = part->getMetadataVersionTableID() != UUIDHelpers::Nil;
         const bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets];
+
+        /// A column can only be renamed to a name that the table does not have. If the part, e.g. of another table, stores the renamed
+        /// column and also a column of the new name, the latter is not a column of the table and gives way.
+        NameSet names_to_free;
+        NameSet renamed_part_columns;
+        auto free_name_for = [&](const String & rename_from, const String & rename_to)
+        {
+            renamed_part_columns.insert(rename_from);
+            names_to_free.insert(rename_to);
+        };
+        /// The part stores the sources of these commands.
+        for (const auto & command : for_file_renames)
+            if (command.type == MutationCommand::Type::RENAME_COLUMN)
+                free_name_for(command.column_name, command.rename_to);
+        for (const auto & [rename_to, rename_from] : alter_conversions->getRenameMap())
+            if (part->getColumns().contains(rename_from))
+                free_name_for(rename_from, rename_to);
+
         for (const auto & column : part->getColumns())
         {
-            if (!dropped_columns_are_known || !alter_conversions->isColumnDropped(column.name, share_nested)
+            const bool is_dropped = dropped_columns_are_known && alter_conversions->isColumnDropped(column.name, share_nested);
+            const bool gives_way = names_to_free.contains(column.name) && !renamed_part_columns.contains(column.name);
+            if ((!is_dropped && !gives_way)
                 || mutated_columns.contains(column.name) || !removed_part_columns.insert(column.name).second)
                 continue;
 

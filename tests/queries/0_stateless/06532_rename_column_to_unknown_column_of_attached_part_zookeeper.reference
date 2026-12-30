@@ -1,0 +1,40 @@
+MergeTree, wide part from 0 bytes, never_had: on the fly	1	1000
+MergeTree, wide part from 0 bytes, never_had: mutated	1	1000
+1
+['c','k']
+MergeTree, wide part from 0 bytes, never_had: merged	1	1000
+MergeTree, wide part from 0 bytes, dropped: on the fly	1	1000
+MergeTree, wide part from 0 bytes, dropped: mutated	1	1000
+1
+['c','k']
+MergeTree, wide part from 0 bytes, dropped: merged	1	1000
+MergeTree, wide part from 1000000000 bytes, never_had: on the fly	1	1000
+MergeTree, wide part from 1000000000 bytes, never_had: mutated	1	1000
+1
+['c','k']
+MergeTree, wide part from 1000000000 bytes, never_had: merged	1	1000
+MergeTree, wide part from 1000000000 bytes, dropped: on the fly	1	1000
+MergeTree, wide part from 1000000000 bytes, dropped: mutated	1	1000
+1
+['c','k']
+MergeTree, wide part from 1000000000 bytes, dropped: merged	1	1000
+ReplicatedMergeTree, wide part from 0 bytes, never_had: on the fly	1	1000
+ReplicatedMergeTree, wide part from 0 bytes, never_had: mutated	1	1000
+1
+['c','k']
+ReplicatedMergeTree, wide part from 0 bytes, never_had: merged	1	1000
+ReplicatedMergeTree, wide part from 0 bytes, dropped: on the fly	1	1000
+ReplicatedMergeTree, wide part from 0 bytes, dropped: mutated	1	1000
+1
+['c','k']
+ReplicatedMergeTree, wide part from 0 bytes, dropped: merged	1	1000
+ReplicatedMergeTree, wide part from 1000000000 bytes, never_had: on the fly	1	1000
+ReplicatedMergeTree, wide part from 1000000000 bytes, never_had: mutated	1	1000
+1
+['c','k']
+ReplicatedMergeTree, wide part from 1000000000 bytes, never_had: merged	1	1000
+ReplicatedMergeTree, wide part from 1000000000 bytes, dropped: on the fly	1	1000
+ReplicatedMergeTree, wide part from 1000000000 bytes, dropped: mutated	1	1000
+1
+['c','k']
+ReplicatedMergeTree, wide part from 1000000000 bytes, dropped: merged	1	1000
