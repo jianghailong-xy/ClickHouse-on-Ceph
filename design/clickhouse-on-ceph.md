@@ -2224,6 +2224,13 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
 
 ## 13. Changes
 
+### Tables detached `PERMANENTLY` in a `Replicated` database (2026-12-30)
+
+- **`DROP DATABASE` of a `Replicated` database drops its detached tables too**, for every engine: it releases the UUID, removes the replica of a
+  `Replicated*MergeTree` table from Keeper, and moves a local data directory to `trash/`. Before, the server could not join the database again if another
+  replica had attached the table. The catalog of a `SharedCatalogMergeTree` table keeps its owner, as before (section 5.12).
+- **A lost replica attaches such a table** if the database has it again; its recovery failed forever before.
+
 ### Logical hash ranges (`P4.2`, 2026-12-30)
 
 - **D3 is decided** by the owner (2026-12-29T23:09:11Z): a table is divided between shards by ranges of the hash of a sharding key, its data is not. Section 7
