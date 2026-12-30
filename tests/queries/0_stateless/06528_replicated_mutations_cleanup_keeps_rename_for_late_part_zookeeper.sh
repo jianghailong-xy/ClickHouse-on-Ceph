@@ -46,8 +46,10 @@ function wait_for_cleanup()
     done
 }
 
-$CLICKHOUSE_CLIENT -q "$CREATE"
+# The cleanup starts after the `INSERT`, otherwise it can remove the first entry while there is no part that needs it.
+$CLICKHOUSE_CLIENT -q "${CREATE/_to_keep = 0/_to_keep = 100}"
 overlap "1\t10\t0" "ALTER TABLE t RENAME COLUMN a TO b; ALTER TABLE t RENAME COLUMN b TO c" "1\t11\t0\n2\t12\t0"
+$CLICKHOUSE_CLIENT -q "ALTER TABLE t MODIFY SETTING finished_mutations_to_keep = 0"
 # It changes no rows, so the parts keep their columns.
 $CLICKHOUSE_CLIENT --mutations_sync 2 -q "ALTER TABLE t DELETE WHERE v = 100"
 wait_for_cleanup '%RENAME COLUMN%'
