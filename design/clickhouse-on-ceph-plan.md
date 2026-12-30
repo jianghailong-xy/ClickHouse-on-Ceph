@@ -115,7 +115,7 @@ Entry: none. A Ceph test cluster of the minimum release (Reef, 18.2) is availabl
 
 Exit:
 
-- [ ] Load-time checks pass on the minimum Ceph release on x86_64 and aarch64 (`dlopen`, static TLS, no tcmalloc,
+- [x] Load-time checks pass on the minimum Ceph release on x86_64 and aarch64 (`dlopen`, static TLS, no tcmalloc,
       exceptions and stack traces through librados frames after `updatePHDRCache`), in `-DUSE_MUSL=OFF` builds.
       Decision D1 (owner, 2026-12-04): in-process C API; the `rados` disk is shipped only in a separate glibc
       build; the default musl binary uses Ceph through RGW S3; no sidecar. CI needs a glibc release and a glibc ASan
@@ -127,14 +127,11 @@ Exit:
   - [x] x86_64, full `clickhouse` binary of a `-DUSE_MUSL=OFF` build: export list compared with the harness
         (`design/clickhouse-on-ceph-load-spike.md` section 6). Finding: the real binary overrides `dlopen` with a
         stub returning null (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`), so `P1R.3` must lift it in
-        builds with the `rados` disk.
-  - [ ] **aarch64: open.** No aarch64 Linux machine was available to the project on 2026-12-04. On an aarch64 Linux
-        host with `librados2` 18.2 or newer, build the three harness configurations (`cmake -G Ninja
-        -DENABLE_LIBRADOS_SPIKE=1 -DENABLE_THINLTO=0 -DENABLE_RUST=OFF` with, respectively, `-DUSE_MUSL=OFF
-        -DCMAKE_BUILD_TYPE=Release`; `-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address`; the
-        default `-DCMAKE_BUILD_TYPE=Release`; then `ninja librados_spike` in each) and run
-        `utils/librados-spike/run.sh <glibc release build dir> <glibc ASan build dir> <musl build dir>`. It must
-        report 0 failed checks; record the output in section 7 of the result document and tick this box.
+        builds with the `rados` disk (keeping `dlclose` a no-op, section 6.1).
+  - [x] aarch64 (`P1R` exit, 2026-12-30): `utils/librados-spike/run.sh` passes 61 of 61 checks (0 failed) in the
+        three configurations on Reef 18.2.8 (`librados2-18.2.8-0.el9.aarch64`) and Squid 19.2.3 (`librados2`
+        19.2.3, Ubuntu 24.04), and the full `aarch64` `clickhouse` binary exports and `PT_TLS` segment were
+        checked (`design/clickhouse-on-ceph-load-spike.md` section 7).
 - [x] Every "to be verified" librados item of §4 has a written result (`P1R.4`: section 8 of
       `design/clickhouse-on-ceph-load-spike.md`, 113 checks passed on Reef 18.2.8).
 - [x] Object storage conformance suite passes on `s3`, `local_blob_storage`, and `rados` (`P1R.9`:
@@ -152,7 +149,10 @@ Exit:
       `P1R.8`: Ceph pool-quota and stopped-OSD integration tests).
 - [x] Throughput benchmark against RGW S3 published (`P1R.15`: [`rados-vs-rgw/README.md`](rados-vs-rgw/README.md),
       fixed benchmark machine, 2026-12-07; reads and merges faster on `rados`, bulk load and removal findings recorded).
-- [ ] ASan run of the RADOS tests is clean.
+- [x] ASan run of the RADOS tests is clean (`P1R` exit, 2026-12-30, `aarch64` `glibc` ASan + LeakSanitizer:
+      `tests/integration/test_rados_disk` 11/11, object storage conformance `05977`–`05979` x3, `P1R`/`P3.1`
+      `rados` stateless tests x3, and `SIGTERM` LeakSanitizer shutdown clean after fixing `SymbolIndex::reload`
+      and keeping `dlclose` a no-op in `USE_RADOS` builds; `design/clickhouse-on-ceph-load-spike.md` section 9).
 
 ### P2 — Merge service, mutations, `ALTER`, lightweight updates (27 ew)
 
@@ -530,7 +530,7 @@ rejected or changed; D3 was changed by the owner at its gate, on 2026-12-29.
 
 | Decision | Status | Evidence at sign-off | Still to come |
 |----------|--------|----------------------|---------------|
-| D1 | Accepted, provisional until the P1R exit | Owner decision of 2026-12-04: in-process C API, `rados` disk only in `-DUSE_MUSL=OFF` glibc builds, no sidecar. `P1R.1` on x86_64 (release and ASan) and the export list of a full binary ([load spike](clickhouse-on-ceph-load-spike.md)); `P1R.12` smoke tests on a release build | aarch64 run; ASan run of the RADOS tests (both open in section 2, P1R exit) |
+| D1 | Accepted (confirmed at the P1R exit, 2026-12-30) | Owner decision of 2026-12-04: in-process C API, `rados` disk only in `-DUSE_MUSL=OFF` glibc builds, no sidecar. `P1R.1` on x86_64 and aarch64 (release and ASan, Reef 18.2.7/18.2.8 and Squid 19.2.3) and the export lists of full binaries ([load spike](clickhouse-on-ceph-load-spike.md), sections 1–7); `P1R.12` smoke tests on a release build; clean `glibc` ASan + LeakSanitizer run of `test_rados_disk`, `05977`–`05979`, and the `rados` stateless tests ([load spike](clickhouse-on-ceph-load-spike.md), section 9) | - |
 | D2 | Accepted | Specification reviewed (`P0.1`); model: all 360 configurations as expected on 2026-12-29, adversary 5 without the runbook rule | Defence of `P1.16` (tombstones, and commit records for blobsets that were `writing` at the restore point: owner's decision of 2026-12-26); the runbook rule in `P6.3` stays as a second protection |
 | D3 | **Decided by the owner on 2026-12-29T23:09:11Z: "Ranges, one bucket per table".** A table is divided between shards by ranges of `sipHash64(<sharding key>)`, and its data is not split (design section 7.1). Replaces the proposal of an implicit partition component with 16 buckets | [`P4.1` report](bucket-benchmark/README.md), 2026-12-29: outcome 3 of its rule. ClickBench on 4 shards takes 0.91 of the time with buckets (0.90 needed), TPC-H 1.17, bulk loads 2.1, merges 1.8, p99 of unbatched inserts 7-9. Also offered, not chosen: physical buckets as an option of a table, 16 buckets by default | - |
 | D4 | Accepted | Review of design section 8.1; `P2.1` implemented the role | Revisit at the P2 exit with the memory footprint of an idle merge node |
@@ -649,7 +649,7 @@ Items marked "to be verified" or "unverified" elsewhere in the design, also assi
 
 | Item | Section | Work item |
 |------|---------|-----------|
-| Load-time behaviour of `librados.so.2` | §4.2 | `P1R.1` (x86_64 done) |
+| Load-time behaviour of `librados.so.2` | §4.2 | `P1R.1` (x86_64 and aarch64 done) |
 | `rados_object_list_slice` with `LIBRADOS_ALL_NSPACES` | §4.6 | `P1R.4` |
 | `LIBRADOS_OPERATION_FULL_TRY` on writes and removals | §4.7 | `P1R.4`, `P1R.8` |
 | Exact omap C API symbols on the minimum release | §5.3 | `P1R.4` |
