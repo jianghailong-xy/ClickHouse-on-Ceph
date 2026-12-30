@@ -11,12 +11,17 @@
 #include <Storages/MergeTree/SharedCatalog/GarbageCollector.h>
 #include <Storages/MergeTree/SharedCatalog/InsertCommit.h>
 #include <Storages/MergeTree/SharedCatalog/NodeRegistry.h>
+#include <Storages/MergeTree/SharedCatalog/TableLifecycle.h>
 #include <Storages/MergeTree/tests/scmt_test_keeper.h>
 #include <Storages/MergeTree/tests/scmt_test_operations.h>
 
 #include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <base/EnumReflection.h>
+
+#include <fmt/format.h>
+
+#include <set>
 
 using namespace DB;
 using namespace DB::SharedCatalog;
@@ -30,21 +35,27 @@ namespace DB::ErrorCodes
 namespace
 {
 
-/// `fn` fails with `SUPPORT_IS_DISABLED` and names `feature`.
+/// `fn` fails with `SUPPORT_IS_DISABLED` and names exactly the features of `missing`.
 template <typename Fn>
-void expectMissingFeature(KeeperFeatureFlag feature, Fn && fn)
+void expectMissingFeatures(const std::set<KeeperFeatureFlag> & missing, Fn && fn)
 {
-    const String name(magic_enum::enum_name(feature));
     try
     {
         fn();
-        ADD_FAILURE() << "No exception without the Keeper feature " << name;
+        ADD_FAILURE() << "No exception without " << missing.size() << " Keeper features";
     }
     catch (const Exception & e)
     {
         EXPECT_EQ(e.code(), ErrorCodes::SUPPORT_IS_DISABLED) << e.message();
-        EXPECT_NE(e.message().find("`" + name + "`"), String::npos) << e.message();
+        for (const auto feature : magic_enum::enum_values<KeeperFeatureFlag>())
+            EXPECT_EQ(e.message().contains(fmt::format("`{}`", magic_enum::enum_name(feature))), missing.contains(feature)) << e.message();
     }
+}
+
+template <typename Fn>
+void expectMissingFeature(KeeperFeatureFlag feature, Fn && fn)
+{
+    expectMissingFeatures({feature}, std::forward<Fn>(fn));
 }
 
 struct FeaturesEnv
@@ -109,10 +120,14 @@ struct FeaturesEnv
 
 }
 
-/// A catalog node does not start: nothing is written under the catalog root.
+/// A catalog node does not start: nothing is written under the catalog root. The features are those of protocol section 2.
 TEST(CatalogKeeperFeatures, BootstrapRefusesKeeperWithoutRequiredFeatures)
 {
-    for (const auto feature : {KeeperFeatureFlag::CHECK_NOT_EXISTS, KeeperFeatureFlag::CREATE_IF_NOT_EXISTS})
+    const std::set<KeeperFeatureFlag> required{
+        KeeperFeatureFlag::CHECK_NOT_EXISTS, KeeperFeatureFlag::CREATE_IF_NOT_EXISTS, KeeperFeatureFlag::CHECK_STAT};
+    EXPECT_EQ(std::set<KeeperFeatureFlag>(REQUIRED_KEEPER_FEATURES.begin(), REQUIRED_KEEPER_FEATURES.end()), required);
+
+    for (const auto feature : required)
     {
         SharedKeeperHarness harness;
         const auto getter = [&] { return std::make_shared<ZooKeeperWithFaultInjection>(harness.newSession().first); };
@@ -129,6 +144,26 @@ TEST(CatalogKeeperFeatures, BootstrapRefusesKeeperWithoutRequiredFeatures)
         expectMissingFeature(feature, [&] { CatalogNode::bootstrap(getter, harness.catalog_root); });
         EXPECT_EQ(harness.features->unsupportedRequests(), 0u);
     }
+}
+
+/// The message names every missing feature at once, and none that the engine works without.
+TEST(CatalogKeeperFeatures, BootstrapNamesAllMissingFeatures)
+{
+    SharedKeeperHarness harness;
+    const auto getter = [&] { return std::make_shared<ZooKeeperWithFaultInjection>(harness.newSession().first); };
+    const std::set<KeeperFeatureFlag> required(REQUIRED_KEEPER_FEATURES.begin(), REQUIRED_KEEPER_FEATURES.end());
+
+    for (const auto feature : magic_enum::enum_values<KeeperFeatureFlag>())
+        harness.features->disable(feature);
+    expectMissingFeatures(required, [&] { CatalogNode::bootstrap(getter, harness.catalog_root); });
+
+    harness.features->enableAll();
+    for (const auto feature : magic_enum::enum_values<KeeperFeatureFlag>())
+        if (!required.contains(feature))
+            harness.features->disable(feature);
+    CatalogNode::bootstrap(getter, harness.catalog_root);
+    EXPECT_TRUE(harness.writer_zk->exists(CatalogPaths::clusterIdPath(harness.catalog_root)));
+    EXPECT_EQ(harness.features->unsupportedRequests(), 0u);
 }
 
 /// The session moves to a Keeper without the feature after the node started.
@@ -215,6 +250,43 @@ TEST(CatalogKeeperFeatures, GarbageCollectorRound)
     EXPECT_TRUE(after.leader);
     EXPECT_EQ(after.errors, 0u);
     EXPECT_EQ(after.generation, before.generation + 1);
+}
+
+/// Without `CHECK_STAT` the purge of a dropped table does not get further than its first write (`PURGE-CHECK`, protocol section
+/// 11.4), so its data would never be deleted. The pass over a live table does not send such a check.
+TEST(CatalogKeeperFeatures, PurgeOfDroppedTable)
+{
+    FeaturesEnv env;
+    TempDirGuard dir("scmt_features");
+    const auto object_storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test_disk", dir.path.string(), false));
+    const BlobsetStorage storage{object_storage, createPlainCatalogMetaStore(object_storage, "scmt/")};
+    GarbageCollectorSettings settings;
+    settings.interval_ms = 0;
+    settings.drop_delay_ms = 0;
+    auto session = std::make_shared<ZooKeeperWithFaultInjection>(env.harness.newSession().first);
+    const auto log = getLogger("CatalogKeeperFeatures");
+    GarbageCollector gc(env.root, env.registry.owner(), [session] { return session; },
+        [&](const String &, const String &) { return storage; }, [&](const String &) { return storage; }, settings, log, testDeduplicationWindow);
+
+    env.harness.features->disable(KeeperFeatureFlag::CHECK_STAT);
+    const auto live = gc.runRound();
+    ASSERT_TRUE(live.leader);
+    EXPECT_EQ(live.errors, 0u);
+    EXPECT_EQ(live.tables, 1u);
+
+    TableLifecycle::markDropped(env.getter(), env.paths, "query-0000000001", /*max_retries=*/ 3, log);
+    const auto refused = gc.runRound();
+    EXPECT_EQ(refused.errors, 1u);
+    EXPECT_EQ(refused.tables_purged, 0u);
+    EXPECT_TRUE(env.harness.writer_zk->exists(env.paths.log()));
+    EXPECT_EQ(env.harness.features->unsupportedRequests(), 0u);
+    EXPECT_FALSE(session->expired());
+
+    env.harness.features->enableAll();
+    const auto purged = gc.runRound();
+    EXPECT_EQ(purged.errors, 0u);
+    EXPECT_EQ(purged.tables_purged, 1u);
+    EXPECT_FALSE(env.harness.writer_zk->exists(env.paths.root));
 }
 
 /// Every catalog `multi` goes through `catalogTryMulti` or `catalogMulti`, which check each kind of request that needs an

@@ -12,6 +12,7 @@
         <feature_flags>
             <create_if_not_exists>1</create_if_not_exists>
             <check_not_exists>1</check_not_exists>
+            <check_stat>1</check_stat>
         </feature_flags>
         <raft_configuration>
             <server>
