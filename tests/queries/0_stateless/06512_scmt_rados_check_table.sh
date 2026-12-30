@@ -56,9 +56,9 @@ echo "-- healthy"
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- Ceph refuses the reads of the blobs"
-ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "allow r pool=clickhouse-data object_prefix .ch, allow rwx pool=clickhouse-meta" 2> /dev/null
+ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "allow r pool=clickhouse-data object_prefix .ch, allow rwx pool=clickhouse-meta" > /dev/null 2>&1
 check_fails 'Operation not permitted' ""
-ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "${all_blobs}, allow rwx pool=clickhouse-meta" 2> /dev/null
+ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "${all_blobs}, allow rwx pool=clickhouse-meta" > /dev/null 2>&1
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- Ceph puts the client on its blocklist"
@@ -78,12 +78,12 @@ done | grep -oE '^blocklisting' | sort -u
 # The OSD refuses the client from the epoch of the OSD map on that has the entry.
 epoch=\$(ceph_cli osd dump --format json 2> /dev/null < /dev/null | grep -oE '"epoch":[0-9]+' | head -n 1 | grep -oE '[0-9]+')
 for _ in {1..300}; do
-    [ "\$(ceph_cli tell osd.0 status 2> /dev/null < /dev/null | grep -oE '"newest_map": *[0-9]+' | grep -oE '[0-9]+')" -ge "\$epoch" ] && break
+    [ "\$(ceph_cli tell osd.0 status 2> /dev/null < /dev/null | grep -oE '"newest_map": *"?[0-9]+' | grep -oE '[0-9]+')" -ge "\$epoch" ] && break
     sleep 0.1
 done
 SCRIPT
 chmod +x "$node_dir/data/user_scripts/blocklist.sh"
-check_fails 'RADOS [a-z ]+ of' "SELECT count() FROM d.t; SELECT * FROM executable('blocklist.sh', 'TabSeparated', 'result String');"
+check_fails 'RADOS [a-z ]+ of' "SELECT count() FROM d.t; SELECT * FROM executable('blocklist.sh', 'TabSeparated', 'result String', SETTINGS max_command_execution_time = 60, command_read_timeout = 60000);"
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- the disk has another data pool than the one the parts were written to"

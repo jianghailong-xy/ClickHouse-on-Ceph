@@ -1481,7 +1481,17 @@ String SymbolIndex::getSelfBuildIDHex()
 
 namespace
 {
+    struct RetiredSymbolIndex
+    {
+        const SymbolIndex * index;
+        const RetiredSymbolIndex * next;
+    };
+
     std::atomic<const SymbolIndex *> initialized_instance{nullptr};
+    /// Keeps superseded indices reachable from static storage so LeakSanitizer does not report
+    /// an earlier `reload` allocation after a later `reload` overwrites `initialized_instance`.
+    /// Trivially destructible, so `exit` never clears it before LeakSanitizer runs.
+    const RetiredSymbolIndex * retired_instances = nullptr;
     /// Serializes the first build with `reload`, so that a reload never misses a build that started before the
     /// objects it was called for were loaded.
     std::mutex build_mutex;
@@ -1534,8 +1544,11 @@ void SymbolIndex::reload()
         return;
     [[maybe_unused]] MemoryTrackerUntrackedAllocationsBlockerInThread blocker;
     ServerOwnedMemoryScope not_charged_to_the_query;
-    /// The previous index is leaked on purpose, see the declaration.
-    initialized_instance.store(new SymbolIndex, std::memory_order_release);
+    /// The previous index is leaked on purpose, see the declaration, and kept rooted in
+    /// `retired_instances` for LeakSanitizer once a later reload replaces `initialized_instance`.
+    const SymbolIndex * index = new SymbolIndex;
+    retired_instances = new RetiredSymbolIndex{current, retired_instances};
+    initialized_instance.store(index, std::memory_order_release);
 #endif
 }
 

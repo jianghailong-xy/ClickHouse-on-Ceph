@@ -240,7 +240,7 @@ Rules that follow from loading a foreign shared library into the process:
 - **Symbol index.** `SymbolIndex` is built once. It must learn the libraries loaded later (a reload, or loading
   librados before its first use), otherwise librados frames are not symbolized. Implemented as
   `SymbolIndex::reload`: a new index is built when the set of loaded objects changed and published atomically; the
-  previous one is leaked, because callers hold references to it (`P1R.5`). The index reads the dynamic symbols of a
+  previous one is leaked and kept rooted in static storage for LeakSanitizer, because callers hold references to it (`P1R.5`, `P1R` exit). The index reads the dynamic symbols of a
   library from its `DT_GNU_HASH`; before `P1R.5` it lost the last `symoffset` of them, `rados_read` among them.
 - **Filesystem isolation.** With `filesystem_isolation` (`best_effort` in the default configuration) the server
   sees only the paths it needs once it has started, and the disks are created after that. For a `rados` disk of the
@@ -255,14 +255,13 @@ Rules that follow from loading a foreign shared library into the process:
   (`P1R.5`, `P1R.12`)
 - **`dlopen` stub.** A non-musl `clickhouse` binary defines `dlopen`, `dlmopen`, `dlclose` and `dlerror` itself
   (`programs/main.cpp`, `programs/keeper/keeper_main.cpp`); `dlopen` returns null, so neither `librados` nor the
-  plugins of `libceph-common` can load. Builds with the `rados` disk disable the stub (as `USE_OPENSSL_FIPS` and
-  `USE_GPU` do). `checkHarmfulEnvironment` clears `LD_LIBRARY_PATH`, so `librados.so.2` is found through the default
+  plugins of `libceph-common` can load. Builds with the `rados` disk lift `dlopen`, `dlmopen` and `dlerror` while keeping `dlclose` a no-op (`return 0`) and refreshing `updatePHDRCache` on exit, so optional `dlopen` calls in bundled libraries (such as `aws-c-common` loading `libnuma.so.1`) never unmap program headers cached in `phdr_cache`. `checkHarmfulEnvironment` clears `LD_LIBRARY_PATH`, so `librados.so.2` is found through the default
   loader path or an absolute path (load-spike result, section 6.1).
 - **Comments to update.** "The main clickhouse binary does not use dlopen" in `CMakeLists.txt` and "dlopen is
   forbidden in our code" in `base/base/phdr_cache.h` are amended to name this single exception, and the remark about
   thread-local objects from other libraries in `contrib/llvm-project/libcxxabi/src/cxa_thread_atexit.cpp`, whose
   `__cxa_thread_atexit_impl` the loaded `libstdc++` uses.
-- **Load-time checks** (`P1R.1`, 2026-12-04, x86_64, `librados2` 18.2.7; full result in
+- **Load-time checks** (`P1R.1`, 2026-12-04, x86_64, `librados2` 18.2.7; `P1R` exit, 2026-12-30, aarch64, `librados2` 18.2.8 and 19.2.3; full results in
   `design/clickhouse-on-ceph-load-spike.md`): in glibc release and ASan builds `librados.so.2` loads, needs no static
   TLS and no tcmalloc, and signal-handler unwinding passes through its frames after `updatePHDRCache`. The expected
   "no exported `malloc`" does not hold (see Allocators); no problem was observed from sharing the allocator. In the
@@ -2206,12 +2205,11 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
-All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 and D6 are provisional until their gates. D3 was decided again at its
-gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision record".
+All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confirmed at the `P1R` exit on 2026-12-30, D3 was decided again at its gate on 2026-12-29, and D6 remains provisional until `P3.5`. Status and evidence of each: plan section 7, "Decision record".
 
 - D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
   ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
-  the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued.
+  the `rados` disk and keeps using Ceph through RGW S3. The out-of-process sidecar is not pursued. Confirmed at the `P1R` exit (2026-12-30) by the aarch64 load-time checks and the clean `glibc` ASan + LeakSanitizer run of the RADOS tests (`design/clickhouse-on-ceph-load-spike.md` sections 7 and 9).
 - D2 (**accepted**): a new engine with a shared catalog log (section 5) instead of extending `ReplicatedMergeTree` + zero-copy.
 - D3 (**decided by the owner, 2026-12-29: "Ranges, one bucket per table"**): a table is divided between shards by ranges of
   `sipHash64(<sharding key>)`, and its data has one partition per user partition (section 7.1). The proposal was a bucket as an implicit
@@ -2232,6 +2230,28 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### `P1R` exit: aarch64 load-time checks, ASan run of the RADOS tests, and D1 confirmation (2026-12-30)
+
+- **D1 is confirmed** (no longer provisional; section 12, plan section 7): `utils/librados-spike/run.sh` passes all 61
+  load-time checks (0 failed) natively on `aarch64` against both Reef `18.2.8` (`librados2-18.2.8-0.el9.aarch64`) and
+  Squid `19.2.3` (`librados2` `19.2.3-0ubuntu0.24.04.3`), and all `P1R` exit criteria in plan section 2 are checked
+  off (`design/clickhouse-on-ceph-load-spike.md` sections 7 and 9).
+- **Fixed: `SymbolIndex::reload` leaked superseded indices under LeakSanitizer** (section 4.2). A second reload (when
+  `rados_connect` loads Ceph plugins after `dlopen("librados.so.2")`) overwrote `initialized_instance` and left the
+  intermediate `SymbolIndex` unreachable; superseded pointers are now kept rooted in a static linked list. Test:
+  `SymbolIndexDeathTest.ReloadTwiceKeepsSupersededIndexReachable`.
+- **Fixed: `dlclose` in `USE_RADOS` builds unmapped objects cached in `phdr_cache`** (section 4.2). Lifting the
+  `dlopen` stub in `programs/main.cpp` and `programs/keeper/keeper_main.cpp` also enabled real `dlclose`, allowing
+  `aws-c-common` (`S3::ClientFactory`) to `dlclose("libnuma.so.1")` at shutdown and fault LeakSanitizer or the
+  unwinder on dangling `dlpi_phdr` entries. `USE_RADOS` builds now keep `dlclose` a no-op and refresh
+  `updatePHDRCache` on exit (`SCOPE_EXIT` in `main` and before `__lsan_do_leak_check` in `safeExit`). Test:
+  `06525_rados_s3_dlclose_phdr_cache`.
+- **ASan verification:** `tests/integration/test_rados_disk` (11/11), object storage conformance `05977`–`05979` (x3,
+  randomized settings), all 21 `P1R` and `P3.1` `rados` stateless tests (x3, randomized settings, with Ceph Squid CLI
+  adjustments in `06512_scmt_rados_check_table`), `SymbolIndex` stateless tests, `src/Common` gtests (1,064 passed),
+  and `SIGTERM` server shutdown under LeakSanitizer all pass cleanly.
+- **No commit check, fence, `refs` rule (R1), or GC horizon rule was changed.**
 
 ### Tables detached `PERMANENTLY` in a `Replicated` database (2026-12-30)
 

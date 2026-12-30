@@ -103,7 +103,7 @@ cases, because the C API offers no way to make real `librados` frames carry an e
 | Throw and catch in ClickHouse code, any thread, after `dlopen` | caught | caught |
 | Throw and catch inside the `libstdc++` library | caught | caught |
 | Our exception through a foreign frame with no personality routine | caught | `std::terminate` |
-| Our exception through a foreign C++ frame with a destructor | release: `SIGSEGV`; ASan: abort | `std::terminate` |
+| Our exception through a foreign C++ frame with a destructor | release: `SIGSEGV` or `SIGABRT`; ASan: `SIGABRT` or `DEADLYSIGNAL` `SEGV` | `std::terminate` |
 
 - The warning in `base/base/phdr_cache.h` applies to exceptions unwound by ClickHouse's unwinder. Exceptions that
   stay inside the loaded libraries use `libgcc_s` and do not depend on the cache.
@@ -128,8 +128,8 @@ cases, because the C API offers no way to make real `librados` frames carry an e
 
 ## 5. Not established here
 
-- aarch64: still open, section 7.
-- The stateless suite has not been run on a glibc build. (The full binary was built and its exports compared: section 6.)
+- aarch64: verified at the `P1R` exit (2026-12-30), section 7.
+- The RADOS integration and stateless suites under a `glibc` ASan build: verified at the `P1R` exit (2026-12-30), section 9. (The full `SharedCatalogMergeTree` stateless suite on `rados` as a CI job remains `P3.3`.)
 - Anything that needs a cluster: aio and finisher threads, I/O paths, plugins loaded after connect, long-run
   stability, behaviour of `MemoryTracker` sampling on `librados` threads.
 - The `SymbolIndex` result was measured on the index itself, not through `system.trace_log` of a server.
@@ -173,6 +173,12 @@ Consequences:
   re-executes the binary. A `librados.so.2` outside the default loader path must be found through `ldconfig` or an
   absolute path in the disk configuration, not through `LD_LIBRARY_PATH`.
 - `-z nodlopen` (`NOOPEN`) only forbids loading the executable itself, and does not matter here.
+- Only `dlopen`, `dlmopen`, and `dlerror` may be lifted in `USE_RADOS` builds; **`dlclose` must stay a no-op**
+  (`return 0`), and `updatePHDRCache` must run again on process exit (`programs/main.cpp`,
+  `programs/keeper/keeper_main.cpp`, `base/base/safeExit.cpp`). Once `dlopen` is enabled process-wide, bundled
+  libraries such as `aws-c-common` load optional libraries (`libnuma.so.1`) and call `dlclose` at shutdown,
+  which otherwise unmaps program headers cached in `phdr_cache` and faults LeakSanitizer or the unwinder
+  (section 9).
 
 ### 6.2 Thread-local storage
 
@@ -181,26 +187,42 @@ and `libceph-common` have no `DF_STATIC_TLS` (section 3.1), so they use dynamic 
 surplus of glibc. The result of section 3.1 therefore stands. It was not run by loading `librados` into the full
 binary, which is impossible until the stub of 6.1 is lifted.
 
-## 7. aarch64: open item
+## 7. aarch64 load-time checks (`P1R` exit, 2026-12-30)
 
-No aarch64 Linux machine was available to the project on 2026-12-04. The aarch64 run is **not done** and the
-aarch64 part of the P1R load-time exit item stays unticked. To do it, on an aarch64 Linux host with `librados2` 18.2 or
-newer, `g++` and `clang-23`, with the submodules initialised:
+Run natively on an `aarch64` Linux VM (`ch-ceph-arm`, `t2a-standard-16`, 16 Ampere Altra Neoverse-N1 cores,
+62 GiB RAM, Linux `7.0.0-1022-gcp` `aarch64`, `clang-23` `23.1.8`), building `librados_spike` in the three
+configurations (`glibc` `Release` with `-DUSE_MUSL=OFF`, `glibc` `RelWithDebInfo` with
+`-DUSE_MUSL=OFF -DSANITIZE=address`, and default `musl` `Release`) and running
+`utils/librados-spike/run.sh build_spike_rel build_spike_asan build_spike_musl` against both the host Ubuntu
+24.04 package (`librados2` `19.2.3`, Squid) and the minimum supported Ceph release (`librados2` `18.2.8`, Reef,
+inside `quay.io/ceph/ceph:v18.2.8` on the same `aarch64` host). **61 checks passed, 0 failed** in both
+environments:
 
-```bash
-for cfg in "rel:-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=Release" \
-           "asan:-DUSE_MUSL=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address" \
-           "musl:-DCMAKE_BUILD_TYPE=Release"; do
-    name=${cfg%%:*}; flags=${cfg#*:}
-    cmake -S . -B build_spike_$name -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
-        -DENABLE_LIBRADOS_SPIKE=1 -DENABLE_THINLTO=0 -DENABLE_RUST=OFF $flags
-    ninja -C build_spike_$name librados_spike
-done
-utils/librados-spike/run.sh build_spike_rel build_spike_asan build_spike_musl
-```
+| Check | Squid `19.2.3` (Ubuntu 24.04, `glibc` 2.39, `g++` 13.3.0) | Reef `18.2.8` (EL9 container, `glibc` 2.34, `g++` 11.5.0) |
+|---|---|---|
+| Default `musl` `dlopen` | fails (`Dynamic loading not supported`) | fails (`Dynamic loading not supported`) |
+| `glibc` release & ASan `dlopen`, `rados_version` | works (`3.0.0`), `8` → `27` objects | works (`3.0.0`), `8` → `39` objects |
+| `tcmalloc` / `jemalloc` / `libprofiler` in `ldd` | none | none |
+| Static TLS (`DF_STATIC_TLS` outside `glibc`) | `0` (`libceph-common.so.2` `PT_TLS=0x185c`, `librados.so.2` `PT_TLS=0x7bc`; sum `11,316` B rel / `8,948` B ASan) | `0` (`libceph-common.so.2` `PT_TLS=0x1818`, `librados.so.2` `PT_TLS=0x7b0`; sum `11,594` B rel / `9,226` B ASan) |
+| Exported symbols & allocator binding | `75` symbols; `librados`, `libceph-common`, `libstdc++` `malloc`/`free` bind to executable | `75` symbols; `librados`, `libceph-common`, `libstdc++` `malloc`/`free` bind to executable |
+| `total_memory_tracker` (release) | `19,784` B before `dlopen` → `1,960,344` B after failed connect | `19,784` B before `dlopen` → `1,979,552` B after failed connect |
+| `SIGPROF` unwinding + `SymbolIndex` after `dlopen` | `11` frames rel / `12` ASan, `4` in `librados`/`libceph-common`, `4 of 4` in `SymbolIndex` (`0 of 4` before `dlopen`; truncated to `4` frames without `updatePHDRCache`) | `11` frames rel / `12` ASan, `4` in `librados`/`libceph-common`, `4 of 4` in `SymbolIndex` (`0 of 4` before `dlopen`; truncated to `4` frames without `updatePHDRCache`) |
+| ASan LeakSanitizer with / without `updatePHDRCache` | `0` leaks with refresh; `74,116` B in `21` allocations without refresh (control) | `0` leaks with refresh; `93,510` B in `462` allocations without refresh (control) |
+| Exceptions & mixed-unwinder cleanup control | ClickHouse & internal `libstdc++` exceptions caught; throw across `libstdc++` cleanup kills process and is never caught | ClickHouse & internal `libstdc++` exceptions caught; throw across `libstdc++` cleanup kills process and is never caught |
 
-Expected: `0 failed` checks (x86_64: 61 passed). Record the output and the `librados2` version here, then tick the
-box in the plan. The export list of a full aarch64 `clickhouse` binary can be compared in the same way as in section 6.
+- **Architecture note on the mixed-unwinder cleanup control.** When `__gxx_personality_v0` (`libstdc++`) reads
+  LLVM `libunwind`'s `unw_cursor_t` through `libgcc_s` `_Unwind_Context` accessors on `aarch64`, the misaligned
+  slots contain ASLR-dependent values: depending on address layout and `libstdc++` build, it either faults with
+  `SIGSEGV` (exit `139` in release, or exit `1` with `AddressSanitizer: SEGV` under ASan's `DEADLYSIGNAL`
+  handler) or reaches `std::terminate` (`SIGABRT`, exit `134` in release or ASan). `utils/librados-spike/run.sh`
+  checks for those fatal signal exits on `aarch64` (verified with a negative control replacing `cleanup` with
+  `plain`, which exits `0` and reports `4` failures).
+- **Full `aarch64` `clickhouse` binary.** Built in `build_asan` (`-DUSE_MUSL=OFF -DENABLE_RADOS=1
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address`): dynamically linked PIE (`ld-linux-aarch64.so.1`),
+  `NEEDED` `librt.so.1`, `libpthread.so.0`, `libc.so.6`, `ld-linux-aarch64.so.1`, `libm.so.6`, `libdl.so.2`;
+  `BIND_NOW`, `NOOPEN`; `PT_TLS` `memsz = 0x5ef0` (`24,304` bytes). With the section 6.1 / section 9 fix applied,
+  it exports strong `T dlclose` (no-op) and weak `W dlopen` (ASan interceptor forwarding to `libdl`), with no
+  `dlmopen` or `dlerror` stub.
 
 ## 8. Open librados items (`P1R.4`, 2026-12-06)
 
@@ -277,3 +299,53 @@ One API pitfall: `rados_omap_get_next2` returns pointers **into** the iterator, 
 **Present on Reef 18.2.8** (`nm -D`, `dlsym`) and working: it cancelled the genuinely blocked asynchronous write of
 section 8.2 (returned 0) and the completion was released cleanly. The load-time check of `RadosAPI` can treat it as
 required on the minimum release; the reaper of `P1R.6` still exists for completions that finish after cancellation.
+
+## 9. ASan run of the RADOS tests (`P1R` exit, 2026-12-30)
+
+Built `clickhouse` and `unit_tests_dbms` in a `glibc` ASan + LeakSanitizer configuration (`-DUSE_MUSL=OFF
+-DENABLE_RADOS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=address -DENABLE_THINLTO=0 -DENABLE_RUST=OFF`,
+`clang-23` `23.1.8`, default sanitizer options with LeakSanitizer enabled) on `ch-ceph-arm` (`aarch64`, Ubuntu
+24.04, host `librados2` `19.2.3-0ubuntu0.24.04.3`).
+
+- **Ceph container image on 52-bit VA `aarch64` kernels.** On `ch-ceph-arm`'s `7.0.0-1022-gcp` `aarch64` kernel
+  (52-bit user virtual addresses), EL9 `libtcmalloc.so.4` inside `quay.io/ceph/ceph:v18.2.8` faults during
+  `ceph-osd --mkfs`. Building `clickhouse/ceph-single-host` from Ceph Squid `quay.io/ceph/ceph:v19.2.3` runs
+  cleanly on 52-bit VA `aarch64` kernels (while `librados2-18.2.8-0.el9.aarch64` itself was verified in section
+  7). Two Squid CLI output differences in `06512_scmt_rados_check_table` were adjusted (`ceph auth caps` prints
+  the updated entity stanza to stdout, and `ceph tell osd.0 status` formats `"newest_map"` as a quoted JSON
+  string).
+- **Two real defects uncovered by ASan + LeakSanitizer and fixed:**
+  1. **`DB::SymbolIndex::reload` leaked superseded indices (`src/Common/SymbolIndex.cpp`).** `RadosAPI` reloads
+     `SymbolIndex` once after `dlopen("librados.so.2")` and a second time after `rados_connect` loads Ceph
+     plugins (`libceph_crypto_openssl.so`, compressor/EC plugins). The first reload replaced the initial index
+     (still rooted in a function-local static), and the second reload overwrote `initialized_instance`, leaving
+     the intermediate `SymbolIndex` (`~51.4` MB in `156` allocations) unreachable at exit. Superseded pointers
+     are now appended to a trivially destructible static linked list (`retired_instances`) under `build_mutex`.
+     Covered by `SymbolIndexDeathTest.ReloadTwiceKeepsSupersededIndexReachable`.
+  2. **`dlclose` of `libnuma.so.1` by `aws-c-common` invalidated `phdr_cache` (`programs/main.cpp`,
+     `programs/keeper/keeper_main.cpp`, `base/base/safeExit.cpp`).** Lifting the `dlopen` stub in `USE_RADOS`
+     builds also lifted the no-op `dlclose` stub. Whenever S3 (`S3::ClientFactory`) initialized `aws-c-common`,
+     it loaded `libnuma.so.1` via `dlopen`, `RadosAPI::refreshLoadedObjects` cached `libnuma.so.1`'s `dlpi_phdr`
+     in `phdr_cache`, and `ClientFactory::~ClientFactory` called `Aws::ShutdownAPI` → `dlclose` at shutdown,
+     unmapping `libnuma.so.1` and faulting LeakSanitizer (`SIGSEGV` in `__lsan::ProcessGlobalRegionsCallback`;
+     any unwinder walk after `dlclose` in release builds would fault on the same dangling entry). `USE_RADOS`
+     builds now keep `dlclose` as an exported no-op (`return 0`) and call `updatePHDRCache` on exit (`SCOPE_EXIT`
+     in `main` and before `__lsan_do_leak_check` in `safeExit`) so optional libraries loaded after the last
+     `RadosAPI::refreshLoadedObjects` call have their `.data`/`.bss` roots scanned too. Covered by stateless
+     test `06525_rados_s3_dlclose_phdr_cache` (both initialization orders).
+- **Clean test results on the rebuilt `glibc` ASan binary:**
+  - `tests/integration/test_rados_disk/test.py`: **11 passed, 0 failed** (`244.89` s), zero ASan, LeakSanitizer,
+    or fatal log entries across all server instances.
+  - Object storage conformance (`05977_object_storage_conformance_s3`,
+    `05978_object_storage_conformance_local_blob_storage`, `05979_object_storage_conformance_rados`,
+    `--test-runs 3` with randomized settings, unmodified `tests/config/install.sh --rados --no-azure`):
+    **9 passed, 0 failed**.
+  - All `21` `P1R` and `P3.1` `rados` stateless tests (`05966`–`05976`, `06318`, `06374`, `06375`, `06392`,
+    `06393`, `06510`–`06512`, `06514`, `06525`, `--test-runs 3` with randomized settings): **60 passed, 3
+    skipped** (`05970_rados_disk_librados_symbols` is tagged `no-asan`), **0 failed**.
+  - `SymbolIndex` stateless tests (`02420`, `02911`, `03150` × 2, `03642`, `04040`, `06135`, `--test-runs 3`
+    with randomized settings): **9 passed, 12 skipped** (`no-asan` / `use-xray`), **0 failed**.
+  - Graceful `SIGTERM` shutdown of `clickhouse-server` after the stateless batches: **exit code `0`**, zero ASan
+    or LeakSanitizer reports.
+  - `unit_tests_dbms` (`src/Common` gtest suites, including `SymbolIndex*`, `SymbolIndexDeathTest*`, and
+    `SanitizerDeathTest*`): **1,064 passed, 4 skipped, 0 failed** across `181` suites.

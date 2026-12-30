@@ -50,10 +50,11 @@ public:
     /// Makes `instance` see the shared objects loaded after the index was built (`dlopen` of `librados` and the
     /// plugins it loads itself, design/clickhouse-on-ceph.md section 4.2). If the index is built and the number of
     /// loaded objects changed, builds a new index and publishes it to the following calls of `instance` and
-    /// `instanceIfInitialized`. The previous index is intentionally leaked: callers keep references to it for as long
-    /// as they like, and the fatal signal handler may be reading it. Does nothing if the index is not built yet,
-    /// because the first build sees every object loaded by then. Call it after `updatePHDRCache`, which the iteration
-    /// over the loaded objects goes through. Rare by design: a process loads a few libraries after the start.
+    /// `instanceIfInitialized`. The previous index is intentionally leaked (and kept rooted in static storage for
+    /// LeakSanitizer): callers keep references to it for as long as they like, and the fatal signal handler may be
+    /// reading it. Does nothing if the index is not built yet, because the first build sees every object loaded by then.
+    /// Call it after `updatePHDRCache`, which the iteration over the loaded objects goes through. Rare by design: a
+    /// process loads a few libraries after the start.
     static void reload();
 
     struct Symbol
