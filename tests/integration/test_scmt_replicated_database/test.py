@@ -12,6 +12,8 @@
 # - `SYSTEM RESTORE DATABASE REPLICA` of a removed database with two replicas, which attaches the catalog again;
 # - a lost replica that recovers: it matches the table by UUID, and its drop of a table that left the database is local
 #   to it and never marks the shared catalog dropped (the hazard of a live table purged by GC);
+# - a server that joins a database again after it dropped the database with a table detached `PERMANENTLY`, which another
+#   replica attached since then; the same for `MergeTree` and `ReplicatedMergeTree` tables;
 # - a server that starts while Keeper is unreachable: the table loads from the stub and the node's metadata cache
 #   without a Keeper call, its columns and definition are shown, and reads fail retryably until Keeper is back;
 # - the same when the metadata cache has no definition of the table: the server starts, and the table is loaded with the
@@ -520,6 +522,52 @@ def test_lost_replica_recovery(started_cluster):
     node2.query("DROP DATABASE recovery SYNC")
     node1.query("DROP TABLE recovery.renamed_2 SYNC")
     node1.query("DROP DATABASE recovery SYNC")
+
+
+def test_join_again_after_drop_with_detached_table(started_cluster):
+    database = "rejoin"
+    engines = {
+        "mt": "MergeTree ORDER BY k",
+        "mt_s3": "MergeTree ORDER BY k SETTINGS disk = 's3'",
+        "rmt": "ReplicatedMergeTree ORDER BY k",
+        "scmt": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'",
+    }
+    sum_query = f"SELECT count(), sum(k) FROM {database}."
+    create_database(node1, database, "r1")
+    create_database(node2, database, "r2")
+    for table, engine in engines.items():
+        node1.query(f"CREATE TABLE {database}.{table} (k UInt64) ENGINE = {engine}")
+        node1.query(f"INSERT INTO {database}.{table} SELECT number FROM numbers(10)")
+    uuids = {table: table_uuid(node1, database, table) for table in engines}
+    node2.query(f"SYSTEM SYNC REPLICA {database}.rmt")
+    for table in engines:
+        node1.query(f"DETACH TABLE {database}.{table} PERMANENTLY")
+
+    node1.query(f"DROP DATABASE {database} SYNC")
+    for table in engines:
+        node2.query(f"ATTACH TABLE {database}.{table}")
+    create_database(node1, database, "r1")
+    node1.query(f"SYSTEM SYNC DATABASE REPLICA {database}", timeout=60)
+
+    assert {table: table_uuid(node1, database, table) for table in engines} == uuids
+    # The new replica of a `MergeTree` table is empty, as for a table that was not detached. The others get the data back.
+    node1.query(f"SYSTEM SYNC REPLICA {database}.rmt")
+    for table in ["mt", "mt_s3"]:
+        assert node1.query(sum_query + table) == "0\t0\n"
+        node1.query(f"INSERT INTO {database}.{table} VALUES (1)")
+        assert node1.query(sum_query + table) == "1\t1\n"
+    for table in ["rmt", "scmt"]:
+        assert node1.query(sum_query + table) == "10\t45\n"
+
+    # The old data of the replica is not deleted.
+    for disk_path, table in [("", "mt"), ("disks/s3/", "mt_s3"), ("", "rmt")]:
+        trash = f"/var/lib/clickhouse/{disk_path}trash/store/{uuids[table][:3]}/{uuids[table]}"
+        assert "all_" in node1.exec_in_container(["bash", "-c", f"ls {trash}/*"])
+
+    node1.query(f"DROP DATABASE {database} SYNC")
+    for table in engines:
+        node2.query(f"DROP TABLE {database}.{table} SYNC", settings=NO_WAIT)
+    node2.query(f"DROP DATABASE {database} SYNC")
 
 
 def test_start_without_keeper(started_cluster):

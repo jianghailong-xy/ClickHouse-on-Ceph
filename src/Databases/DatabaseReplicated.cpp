@@ -14,6 +14,7 @@
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestorerFromBackup.h>
 #include <Core/ServerSettings.h>
+#include <Core/ServerUUID.h>
 #include <Core/Settings.h>
 #include <Databases/DDLDependencyVisitor.h>
 #include <Databases/DatabaseFactory.h>
@@ -53,6 +54,7 @@
 #include <Parsers/parseQuery.h>
 #include <Processors/Sinks/EmptySink.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogAttachments.h>
 #include <Storages/MergeTree/SharedCatalog/CatalogNode.h>
 #include <Storages/MergeTree/SharedCatalog/StorageSharedCatalogTableStub.h>
@@ -61,6 +63,7 @@
 #include <Storages/PartitionCommands.h>
 #include <Storages/StorageKeeperMap.h>
 #include <Storages/StorageProxy.h>
+#include <Storages/StorageReplicatedMergeTree.h>
 #include <base/chrono_io.h>
 #include <base/defines.h>
 #include <base/getFQDNOrHostName.h>
@@ -3282,11 +3285,111 @@ void DatabaseReplicated::restoreDatabaseInKeeper(ContextPtr)
     reinitializeDDLWorker();
 }
 
+void DatabaseReplicated::waitDetachedTablesNotInUse(const std::function<void()> & throw_if_cancelled)
+{
+    for (auto it = getDetachedTablesIterator(getContext(), {}, /*skip_not_loaded=*/false); it->isValid(); it->next())
+        if (it->uuid() != UUIDHelpers::Nil)
+            waitDetachedTableNotInUse(it->uuid(), throw_if_cancelled);
+}
+
+void DatabaseReplicated::prepareDropOfDetachedTables(ContextPtr query_context)
+{
+    detached_tables_to_drop.clear();
+
+    const auto db_disk = getDisk();
+    /// The drop leaves the metadata on such a disk, and the database can be attached again.
+    if (db_disk->isReadOnly())
+        return;
+
+    /// The tables were created by DDL queries of this database, so the macros `{shard}` and `{replica}` are those of the database.
+    auto ddl_context = Context::createCopy(query_context);
+    ddl_context->setDDLOrOnClusterInternal(true);
+
+    for (auto it = getDetachedTablesIterator(getContext(), {}, /*skip_not_loaded=*/false); it->isValid(); it->next())
+    {
+        /// A detached entry can outlive its metadata file (a table that the recovery moved to another database): skip it.
+        const String metadata_file_path = getObjectMetadataPath(it->table());
+        if (it->uuid() == UUIDHelpers::Nil || !db_disk->existsFile(metadata_file_path))
+            continue;
+
+        const auto query = DatabaseOnDisk::parseQueryFromMetadata(log, query_context, db_disk, metadata_file_path);
+        const auto & create = query->as<const ASTCreateQuery &>();
+        if (create.uuid != it->uuid())
+            continue;
+
+        detached_tables_to_drop.push_back(
+            {.name = it->table(),
+             .uuid = create.uuid,
+             .znode_info = extractZnodeInfoFromReplicatedTableDef(
+                 create, StorageID{getDatabaseName(), it->table(), create.uuid}, LoadingStrictnessLevel::ATTACH, ddl_context)});
+    }
+}
+
+/// Removes from Keeper the replica of a detached `Replicated*MergeTree` table, like `StorageReplicatedMergeTree::drop`.
+static void dropReplicaOfDetachedTable(const TableZnodeInfo & znode_info, const UUID & table_uuid, const ContextPtr & context, const LoggerPtr & log)
+{
+    const auto zookeeper = context->getDefaultOrAuxiliaryZooKeeper(znode_info.zookeeper_name);
+    const String replica_path = fs::path(znode_info.path) / "replicas" / znode_info.replica_name;
+
+    /// The table is not loaded here, so an active replica that this server has not created is the replica of another table.
+    String creator_info;
+    zookeeper->tryGet(replica_path + "/creator_info", creator_info);
+    if (creator_info != toString(table_uuid) + "|" + toString(ServerUUID::get()) && zookeeper->exists(replica_path + "/is_active"))
+    {
+        LOG_WARNING(log, "Not removing replica {} of the detached table {}: it is active, so it belongs to another table", replica_path, table_uuid);
+        return;
+    }
+    StorageReplicatedMergeTree::dropReplica(zookeeper, znode_info, log);
+}
+
+void DatabaseReplicated::dropDetachedTables()
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::dropDetachedTables");
+    const auto db_disk = getDisk();
+    const auto trash_name = getHexUIntLowercase(thread_local_rng());
+
+    /// If this throws, the database stays, and the next `DROP DATABASE` does the rest: a table is finished once its metadata is removed.
+    for (const auto & table : std::exchange(detached_tables_to_drop, {}))
+    {
+        if (table.znode_info)
+            dropReplicaOfDetachedTable(*table.znode_info, table.uuid, getContext(), log);
+
+        const auto data_path = DatabaseCatalog::getStoreDirPath(table.uuid);
+        for (const auto & [disk_name, disk] : getContext()->getDisksMap())
+        {
+            /// If the metadata of the disk is not local, the directory can be shared with other servers that still have the table.
+            const auto description = disk->getDataSourceDescription();
+            if (description.type != DataSourceType::Local && description.metadata_type != MetadataStorageType::Local)
+                continue;
+            if (disk->isBroken() || disk->isReadOnly() || !disk->existsDirectory(pathToGenericString(data_path)))
+                continue;
+
+            const auto trash_path = fs::path("trash") / data_path / trash_name;
+            LOG_WARNING(log, "Table {}.{} ({}) is detached and the database is being dropped. Moving its data from {} to {} on disk {}. "
+                "ClickHouse does not delete it: remove the directory if the data is not needed",
+                backQuoteIfNeed(getDatabaseName()), backQuoteIfNeed(table.name), table.uuid,
+                pathToGenericString(data_path), pathToGenericString(trash_path), disk_name);
+            disk->createDirectories(pathToGenericString(trash_path.parent_path()));
+            disk->moveDirectory(pathToGenericString(data_path), pathToGenericString(trash_path));
+        }
+
+        const String metadata_file_path = getObjectMetadataPath(table.name);
+        db_disk->removeFileIfExists(metadata_file_path);
+        db_disk->removeFileIfExists(metadata_file_path + detached_suffix);
+        {
+            std::lock_guard lock(mutex);
+            snapshot_detached_tables.erase(table.name);
+        }
+        DatabaseCatalog::instance().removeUUIDMappingFinally(table.uuid);
+    }
+}
+
 void DatabaseReplicated::drop(ContextPtr context_)
 {
     if (is_probably_dropped)
     {
         /// Don't need to drop anything from ZooKeeper
+        dropDetachedTables();
         DatabaseAtomic::drop(context_);
         return;
     }
@@ -3311,6 +3414,7 @@ void DatabaseReplicated::drop(ContextPtr context_)
         {
             LOG_WARNING(log, "Replica {} of database {} does not exist in Keeper or belongs to another database, dropping the database only locally",
                 replica_path, getDatabaseName());
+            dropDetachedTables();
             DatabaseAtomic::drop(context_);
             /// An earlier attempt can have failed after it had removed the last replica. This finishes nothing but the cleanup
             /// of a database that is already dropped, so it does not matter whose database it was.
@@ -3333,6 +3437,7 @@ void DatabaseReplicated::drop(ContextPtr context_)
     }
     createEmptyLogEntry(current_zookeeper);
 
+    dropDetachedTables();
     DatabaseAtomic::drop(context_);
 
     fiu_do_on(FailPoints::database_replicated_drop_before_removing_keeper_failed,
