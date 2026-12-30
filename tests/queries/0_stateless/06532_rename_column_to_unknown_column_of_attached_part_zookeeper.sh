@@ -25,15 +25,18 @@ for engine_name in MergeTree ReplicatedMergeTree
 do
     for min_bytes_for_wide_part in 0 1000000000
     do
-        for case in never_had dropped
+        for case in never_had dropped renamed_and_dropped
         do
-            create src "k UInt8, a UInt16, c UInt16"
-            if [[ $case == dropped ]]
+            other=c
+            [[ $case == renamed_and_dropped ]] && other=b
+            create src "k UInt8, a UInt16, $other UInt16"
+            if [[ $case == never_had ]]
             then
-                create dst "k UInt8, a UInt16, c UInt16"
-                $CLICKHOUSE_CLIENT --alter_sync 2 --mutations_sync 2 -q "ALTER TABLE dst DROP COLUMN c"
-            else
                 create dst "k UInt8, a UInt16"
+            else
+                create dst "k UInt8, a UInt16, $other UInt16"
+                [[ $case == renamed_and_dropped ]] && $CLICKHOUSE_CLIENT --alter_sync 2 --mutations_sync 2 -q "ALTER TABLE dst RENAME COLUMN b TO c"
+                $CLICKHOUSE_CLIENT --alter_sync 2 --mutations_sync 2 -q "ALTER TABLE dst DROP COLUMN c"
             fi
 
             $CLICKHOUSE_CLIENT -q "INSERT INTO src VALUES (1, 1000, 3000); ALTER TABLE src DETACH PARTITION ID 'all'"
@@ -54,7 +57,7 @@ do
                 ALTER TABLE dst DELETE WHERE k = 0;
                 SELECT '$name: mutated', * FROM dst;
                 SELECT DISTINCT is_done FROM system.mutations WHERE database = currentDatabase() AND table = 'dst';
-                SELECT groupArray(column) FROM (SELECT column FROM system.parts_columns WHERE database = currentDatabase() AND table = 'dst' AND active ORDER BY column);
+                SELECT groupArray(column) FROM (SELECT column FROM system.parts_columns WHERE database = currentDatabase() AND table = 'dst' AND active AND NOT startsWith(column, '_') ORDER BY column);
                 OPTIMIZE TABLE dst FINAL;
                 SELECT '$name: merged', * FROM dst;
                 DROP TABLE src SYNC;

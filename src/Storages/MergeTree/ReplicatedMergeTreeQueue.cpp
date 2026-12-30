@@ -2608,23 +2608,40 @@ bool ReplicatedMergeTreeQueue::MutationsSnapshot::isMetadataVersionOfThisTable(c
     return table_id != UUIDHelpers::Nil && part->getMetadataVersionTableID() == table_id;
 }
 
-/// Removes the renames that were made before the part was attached if the part already has the new name: a table does not rename
-/// a column to an existing one, so the part did not have these names in the history of this table.
-static void removeRenamesToColumnsOfAttachedPart(MutationCommands & commands, const MergeTreeData::DataPartPtr & part)
+/// Removes the commands that were made before the part was attached and are not about the columns of the part, which did not have its
+/// names in the history of this table:
+/// - a rename if the part already has the new name: a table does not rename a column to an existing one;
+/// - a drop, if the part is known to be of another table. It dropped a column of this table, unless the part got the name by a rename.
+static void removeCommandsNotForAttachedPart(MutationCommands & commands, const MergeTreeData::DataPartPtr & part, bool is_of_other_table)
 {
     NameSet names = part->getColumns().getNameSet();
+    NameSet renamed;
     const auto part_data_version = static_cast<UInt64>(part->info.getDataVersion());
     std::erase_if(commands, [&](const MutationCommand & command)
     {
-        if (command.type == MutationCommand::DROP_COLUMN && !command.clear)
-            names.erase(command.column_name);
+        const bool is_before_attach = command.mutation_version && *command.mutation_version <= part_data_version;
 
-        if (command.type != MutationCommand::RENAME_COLUMN)
-            return false;
-        if (names.contains(command.rename_to) && command.mutation_version && *command.mutation_version <= part_data_version)
-            return true;
-        if (names.erase(command.column_name))
-            names.insert(command.rename_to);
+        if (command.type == MutationCommand::DROP_COLUMN)
+        {
+            if (is_of_other_table && is_before_attach && !renamed.contains(command.column_name))
+                return true;
+            if (!command.clear)
+            {
+                names.erase(command.column_name);
+                renamed.erase(command.column_name);
+            }
+        }
+        else if (command.type == MutationCommand::RENAME_COLUMN)
+        {
+            if (is_before_attach && names.contains(command.rename_to))
+                return true;
+            if (names.erase(command.column_name))
+            {
+                names.insert(command.rename_to);
+                renamed.erase(command.column_name);
+                renamed.insert(command.rename_to);
+            }
+        }
         return false;
     });
 }
@@ -2695,14 +2712,7 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
             /// We take commands with bigger metadata version
             if (alter_version > part_metadata_version)
             {
-                if (version_of_other_table && mutation_version <= part_data_version)
-                {
-                    /// The part was attached after the ALTER, which dropped a column of this table and not of the part.
-                    auto commands = entry->commands;
-                    std::erase_if(commands, [](const auto & command) { return command.type == MutationCommand::DROP_COLUMN; });
-                    addSupportedCommands(commands, mutation_version, result);
-                }
-                else if (alter_version > params.min_part_metadata_version)
+                if (alter_version > params.min_part_metadata_version)
                     addSupportedCommands(entry->commands, mutation_version, result);
                 /// A patch at metadata version 0 may have been written after the ALTER, so for it the data version decides.
                 else if (part->info.isPatch()
@@ -2730,7 +2740,7 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
 
     std::reverse(result.begin(), result.end());
     if (!version_of_this_table && !part->info.isPatch())
-        removeRenamesToColumnsOfAttachedPart(result, part);
+        removeCommandsNotForAttachedPart(result, part, version_of_other_table);
     result.insert(result.begin(), older_commands.begin(), older_commands.end());
     return result;
 }
