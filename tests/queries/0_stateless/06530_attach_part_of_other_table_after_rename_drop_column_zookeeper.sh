@@ -78,6 +78,15 @@ do
             # at first, but a mutation of a wide part must not remove them.
             check "dropped and added in dst, partition $partition" a
         done
+
+        # The version is higher than the version of `dst`.
+        create src "a UInt16"
+        create dst "a UInt16"
+        query "ALTER TABLE src ADD COLUMN x UInt8; ALTER TABLE src DROP COLUMN x; ALTER TABLE src ADD COLUMN x UInt8; ALTER TABLE src DROP COLUMN x;
+            INSERT INTO src VALUES (1, 1, 0, 1001)"
+        attach
+        query "ALTER TABLE dst RENAME COLUMN a TO e"
+        check "altered in src, then renamed in dst" e
     done
 
     # A part of the same table.

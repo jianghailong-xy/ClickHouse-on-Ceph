@@ -360,6 +360,10 @@ public:
     String getTableSharedID() const override;
     UUID getMetadataVersionTableID() const override;
 
+    /// Sets the current metadata version for an attached part with a version that this table does not have yet: the part comes from
+    /// another table. Otherwise it would wait for the table to reach that version, and the next ALTERs would not apply to it.
+    void fixMetadataVersionOfAttachedPart(MutableDataPartPtr & part) const;
+
     std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override;
 
     /// Check if there are new broken disks and enqueue part recovery tasks.
