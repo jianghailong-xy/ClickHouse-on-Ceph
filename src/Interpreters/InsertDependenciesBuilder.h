@@ -259,7 +259,8 @@ protected:
         size_t max_insert_threads,
         ContextPtr context,
         bool preserve_input_order = true,
-        QuerySnapshotStorePtr query_snapshot_store_ = nullptr);
+        QuerySnapshotStorePtr query_snapshot_store_ = nullptr,
+        StorageMetadataPtr init_metadata_ = nullptr);
 
 private:
     bool isView(const StorageIDMaybeEmpty & id) const;
@@ -289,6 +290,8 @@ private:
     StoragePtr init_storage;
     ASTPtr init_query;
     SharedHeader init_header;
+    /// The metadata of the table that `init_header` was made with, if the caller has it.
+    StorageMetadataPtr init_metadata;
     ContextPtr init_context;
 
     bool async_insert = false;
