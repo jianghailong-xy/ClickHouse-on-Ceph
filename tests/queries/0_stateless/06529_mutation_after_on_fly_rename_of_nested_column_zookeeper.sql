@@ -4,7 +4,7 @@
 
 CREATE TABLE t (k UInt8, n Nested(a UInt8), v UInt8)
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
-SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
 
 INSERT INTO t VALUES (1, [1, 2], 0);
 

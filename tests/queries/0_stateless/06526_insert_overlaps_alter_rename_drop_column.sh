@@ -49,7 +49,7 @@ ENGINE="MergeTree"
 # The second partition is created after the `ALTER`.
 for min_bytes_for_wide_part in 0 1000000000
 do
-    SETTINGS="PARTITION BY p ORDER BY tuple() SETTINGS min_bytes_for_wide_part = $min_bytes_for_wide_part, min_rows_for_wide_part = 0"
+    SETTINGS="PARTITION BY p ORDER BY tuple() SETTINGS min_bytes_for_wide_part = $min_bytes_for_wide_part, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 
     $CLICKHOUSE_CLIENT -q "CREATE TABLE t (p UInt8, a UInt64, v UInt64) ENGINE = $ENGINE $SETTINGS"
     overlap "1\t10\t0" "ALTER TABLE t RENAME COLUMN a TO e" "1\t11\t0\n2\t12\t0"
