@@ -1819,22 +1819,24 @@ set with the parts of the served buckets only, has no purpose any more and is re
 for one query, unknown totals, the column `bucket` of `system.parts`, the setting `scmt_system_parts_all_buckets`). The working set is again exactly the
 active set of the catalog at the applied position, so a node cannot miss a part, and it can read the buckets of any other node at any time.
 
-**The cost is memory.** Measured on 2026-12-30 on one node with a local disk (Release build of `30da52214f71`): `jemalloc.allocated` with the table attached
-minus the same without it, after the caches were dropped, divided by the number of parts. KB is 1000 bytes. The readings differ by up to 4 MB,
-which is 2 KB per part.
+**The cost is memory.** Measured on 2026-12-30 on one node with a local disk (Release build of `a25cde7a34b1`), to which the map gives one of the two buckets
+of the table. The node loaded all parts, and its queries over the whole table were exact. The numbers are `jemalloc.allocated` with the table attached minus the
+same without it, after the caches were dropped, divided by the number of parts. KB is 1000 bytes. Two runs differed by at most 1 KB per part with
+5 columns, and by up to 9 KB with 100 columns.
 
-| Table | Parts | Catalog index only | All parts loaded | After a query on the key |
-|---|---|---|---|---|
-| 5 columns, compact parts, 1 mark | 2000 | 0.2 KB | 11.9 KB | 13.9 KB |
-| 5 columns, wide parts, 1 mark | 2000 | 0.8 KB | 13.4 KB | 13.9 KB |
-| 5 columns, wide parts, 123 marks | 2000 | below the error | 13.7 KB | 19.3 KB |
-| 100 columns, compact parts, 1 mark | 1000 | 0.4 KB | 68.8 KB | 69.0 KB |
-| 100 columns, wide parts, 1 mark | 1000 | 0.5 KB | 165.7 KB | 164.1 KB |
+| Table | Parts | All parts loaded | After a query on the key |
+|---|---|---|---|
+| 5 columns, compact parts, 1 mark | 2000 | 10.7 KB | 12.0 KB |
+| 5 columns, wide parts, 1 mark | 2000 | 12.9 KB | 13.8 KB |
+| 5 columns, wide parts, 123 marks | 2000 | 13.0 KB | 18.8 KB |
+| 100 columns, compact parts, 1 mark | 1000 | 75.4 KB | 74.6 KB |
+| 100 columns, wide parts, 1 mark | 1000 | 159.8 KB | 166.6 KB |
 
-- The number of columns decides: a compact part takes about 9 KB and 0.6 KB per column, a wide part about 5 KB and 1.6 KB per column.
+- The number of columns decides: a compact part takes about 7 KB and 0.7 KB per column, a wide part about 5 KB and 1.6 KB per column.
 - Every node pays this for every part, however many shards there are. At the target of 500 thousand active parts for one Keeper cluster (section 6)
-  that is 6 to 10 GB with 5 columns, 34 GB with 100 columns in compact parts, and 83 GB with 100 columns in wide parts. More shards bring more CPU and
+  that is 5 to 9 GB with 5 columns, 38 GB with 100 columns in compact parts, and 83 GB with 100 columns in wide parts. More shards bring more CPU and
   cache, but no smaller metadata.
+- With the lazy state a part of a bucket that the node did not serve took less than 1 KB (`30da52214f71`). That saving is lost.
 - With physical buckets a node would keep only the parts of its own buckets. But they multiply the parts by up to 16, so with fewer than 16 shards this
   saves memory only for tables whose partitions have many parts of the maximum size.
 
