@@ -730,6 +730,9 @@ TEST(CatalogOrphanScanPools, RequestsWhenTheBudgetEndsBeforeAWalk)
     settings.objects_per_round = 10;
     auto next = empty.scanner(settings);
     empty.run(next, 1000, {empty.disk("alice")});
+    /// The walk keeps its number of slices, so the rest of them are empty now.
+    for (size_t i = 0; i < 50; ++i)
+        empty.data("alice").remove("other/" + toString(i));
     const size_t before = empty.fake.list_requests;
     empty.run(next, 1000, {empty.disk("alice")});
     EXPECT_GT(empty.fake.list_requests, before);

@@ -464,7 +464,8 @@ separation is enforced by the engine, not by Ceph: only GC performs physical del
 The disk settings `gc_client_name` and `gc_keyring` name the user of GC (`P3.2`). GC works on a `rados` disk through a connection of its own
 with this user, for everything: reads, its state, the orphan scan of all tenants, and every deletion. It uses the
 same pools and the same namespace as the disk. The meta store of all other code of a server refuses to remove an object (`ACCESS_DENIED`); only
-`clickhouse disks`, a tool of the operator, removes with the ordinary user of the disk. Without the credential GC
+`clickhouse disks`, a tool of the operator, removes with the ordinary user of the disk. (Every server also removes the probe file with which
+it checks the access to a writable disk at startup; it is not an object of the catalog.) Without the credential GC
 does not fall back to the ordinary user: it deletes nothing on that disk. A server that has the keyring can become the GC leader, one
 without it cannot (section 5.16), so the keyring belongs on the merge nodes that are to collect garbage, and not on query nodes.
 See the [cephx deployment notes](clickhouse-on-ceph-cephx.md) for exact caps and disk settings.

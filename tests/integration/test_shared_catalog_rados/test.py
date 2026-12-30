@@ -92,6 +92,9 @@ def started_cluster():
 
 
 def test_gc_with_its_own_keyring(started_cluster):
+    # At startup a server writes and removes a file on each disk to check the access. That is all that it ever removes with
+    # its ordinary users.
+    wait_until(lambda: removals(query_node) == len(TENANTS))
     for node in NODES:
         node.query("CREATE DATABASE d ENGINE = Replicated('/clickhouse/databases/d', 's1', '{replica}')")
     dropped = {}
@@ -144,7 +147,7 @@ def test_gc_with_its_own_keyring(started_cluster):
     assert sorted(rados("data", "carol", "ls").splitlines()) == sorted(foreign)
 
     assert gc_status(gc_node) == "1\t1\t0"
-    assert removals(gc_node) > 0
+    assert removals(gc_node) > len(TENANTS)
 
     # The only server that can collect garbage stops: nobody takes over.
     gc_node.stop_clickhouse()
@@ -156,10 +159,10 @@ def test_gc_with_its_own_keyring(started_cluster):
         assert objects(tenant, kept[tenant])
     assert gc_status(query_node) == "0\t0\t0"
     assert gc_candidates() == []
-    assert removals(query_node) == 0
+    assert removals(query_node) == len(TENANTS)
 
     gc_node.start_clickhouse()
     for tenant in TENANTS:
         wait_until(lambda: not objects(tenant, kept[tenant]))
         query_node.query(f"DROP TABLE d.{tenant} SYNC")
-    assert removals(query_node) == 0
+    assert removals(query_node) == len(TENANTS)
