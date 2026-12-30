@@ -96,7 +96,7 @@ for _ in {1..600}; do
     [ "$(q "
         SYSTEM FLUSH LOGS text_log;
         SELECT count() > 0 FROM system.text_log
-        WHERE event_date >= yesterday() AND query_id = '$query_id' AND message LIKE 'Waiting for the merges of partition%'")" = 1 ] && break
+        WHERE event_date >= yesterday() AND event_time >= now() - 600 AND query_id = '$query_id' AND message LIKE 'Waiting for the merges of partition%'")" = 1 ] && break
     sleep 0.1
 done
 q "ALTER TABLE dedup_wait ADD COLUMN x UInt64"
