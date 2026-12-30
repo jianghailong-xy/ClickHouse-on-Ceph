@@ -2233,6 +2233,13 @@ gate, on 2026-12-29. Status and evidence of each: plan section 7, "Decision reco
 
 ## 13. Changes
 
+### Tables detached `PERMANENTLY` in a `Replicated` database (2026-12-30)
+
+- **`DROP DATABASE` of a `Replicated` database drops its detached tables too**, for every engine: it releases the UUID, removes the replica of a
+  `Replicated*MergeTree` table from Keeper, and moves a local data directory to `trash/`. Before, the server could not join the database again if another
+  replica had attached the table. The catalog of a `SharedCatalogMergeTree` table keeps its owner, as before (section 5.12).
+- **A lost replica attaches such a table** if the database has it again; its recovery failed forever before.
+
 ### `CHECK_STAT` at start, and `OPTIMIZE` that notices changes and cancellation (follow-up of the merge of 5c034c374b94, 2026-12-30)
 
 - **A catalog node refuses to start without the Keeper feature `CHECK_STAT`**, as without `CHECK_NOT_EXISTS` and `CREATE_IF_NOT_EXISTS`, and the

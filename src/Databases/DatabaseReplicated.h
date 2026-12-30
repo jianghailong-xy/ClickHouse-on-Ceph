@@ -10,8 +10,10 @@
 #include <Interpreters/QueryFlags.h>
 #include <Parsers/SyncReplicaMode.h>
 #include <QueryPipeline/BlockIO.h>
+#include <Storages/TableZnodeInfo.h>
 #include <base/defines.h>
 #include <Common/SecretString.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 
 
@@ -171,6 +173,12 @@ public:
     ClusterPtr tryGetAllGroupsCluster() const;
 
     void drop(ContextPtr /*context*/) override;
+
+    /// `DROP DATABASE` drops the detached tables too (see `dropDetachedTables`), and calls these two before `drop`, when the
+    /// replication is stopped. The first one waits for the queries that still read the detached tables.
+    void waitDetachedTablesNotInUse(const std::function<void()> & throw_if_cancelled);
+    /// Changes nothing. The Keeper paths of the tables are resolved while the database is still in `DatabaseCatalog`.
+    void prepareDropOfDetachedTables(ContextPtr query_context);
 
     void beforeLoadingMetadata(ContextMutablePtr context_, LoadingStrictnessLevel mode) override;
 
@@ -354,6 +362,23 @@ private:
     /// `MultiGetResponses` is `zkutil::ZooKeeper::MultiTryGetResponse`: a template only to keep `ZooKeeper.h` out of this header.
     template <typename MultiGetResponses>
     ReplicasInfo parseReplicasInfo(const Cluster & cluster_, MultiGetResponses & responses) const;
+
+    struct DetachedTableToDrop
+    {
+        String name;
+        UUID uuid;
+        /// Only for a `Replicated*MergeTree` table.
+        std::optional<TableZnodeInfo> znode_info;
+    };
+
+    /// The replicas of a `Replicated` database share the UUIDs of its tables, so a table that is detached when this replica of
+    /// the database is dropped can come back with the same UUID when the server joins the database again. So nothing of the
+    /// table can stay in its place: its replica in Keeper is removed, its UUID is released, and its data directory is moved to
+    /// `trash` on the same disk. The data is not deleted, because the user detached the table to keep it.
+    void dropDetachedTables();
+
+    /// Set by `prepareDropOfDetachedTables` and used by `drop`, both under the exclusive DDL guard of the database.
+    VectorWithMemoryTracking<DetachedTableToDrop> detached_tables_to_drop;
 
     std::atomic_bool is_readonly = true;
     std::atomic_bool is_probably_dropped = false;

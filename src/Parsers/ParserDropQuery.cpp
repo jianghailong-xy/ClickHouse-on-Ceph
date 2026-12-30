@@ -227,6 +227,8 @@ Deletes existing entity. If the `IF EXISTS` clause is specified, these queries d
 
 Deletes all tables inside the `db` database, then deletes the `db` database itself.
 
+The data of a table that is [detached](/reference/statements/detach) at that time is not deleted, but the table can no longer be attached by its name. If the database has the [Replicated](/reference/engines/database-engines/replicated) engine, the data directory of such a table is moved from `store/` to `trash/store/` on the same disk, and a `Replicated*MergeTree` table also loses its replica in ClickHouse Keeper. So the server can create the database again and get the table from another replica. ClickHouse does not clean the `trash` directory: delete the data yourself if you do not need it.
+
 Syntax:
 
 ```sql
