@@ -87,6 +87,22 @@ do
         attach
         query "ALTER TABLE dst RENAME COLUMN a TO e"
         check "altered in src, then renamed in dst" e
+
+        # The part has the first and the last name of the column that was renamed twice.
+        create src "a UInt16, d UInt16"
+        create dst "a UInt16"
+        query "INSERT INTO src VALUES (1, 1, 0, 1001, 4001); INSERT INTO dst VALUES (1, 9, 0, 1009);
+            ALTER TABLE dst RENAME COLUMN a TO c; ALTER TABLE dst ADD COLUMN a UInt16 DEFAULT 7; ALTER TABLE dst RENAME COLUMN c TO d"
+        attach
+        check "renamed twice in dst" "a, d"
+
+        # The column with the name of the column of the part was renamed and dropped, and added again.
+        create src "a UInt16"
+        create dst "a UInt16"
+        query "INSERT INTO src VALUES (1, 1, 0, 1001); INSERT INTO dst VALUES (1, 9, 0, 1009);
+            ALTER TABLE dst RENAME COLUMN a TO c; ALTER TABLE dst ADD COLUMN a UInt16 DEFAULT 7; ALTER TABLE dst DROP COLUMN c"
+        attach
+        check "renamed, added and dropped in dst" a
     done
 
     # A part of the same table.
