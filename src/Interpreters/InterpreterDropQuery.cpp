@@ -1391,6 +1391,16 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
             });
     }
 
+    if (drop && db_replicated)
+    {
+        QueryStatusPtr query_status = getContext()->getProcessListElementSafe();
+        db_replicated->waitDetachedTablesNotInUse([&]()
+        {
+            if (query_status)
+                query_status->throwIfKilled();
+        });
+    }
+
     /// Allow tests to pause here: all tables have been processed but the database has not yet
     /// been detached. A concurrent DROP TABLE can add table UUIDs to tables_marked_dropped_ids
     /// while this query's implicit transaction still holds StoragePtrs, reproducing RC2a.
@@ -1408,6 +1418,9 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
     if (drop && !db_replicated)
         if (auto * db_atomic = dynamic_cast<DatabaseAtomic *>(database.get()); db_atomic && db_atomic->empty())
             db_atomic->dropSharedCatalogsWithoutLoadedTable(getContext());
+
+    if (drop && db_replicated)
+        db_replicated->prepareDropOfDetachedTables(getContext());
 
     /// DETACH or DROP database itself. If TRUNCATE skip dropping/erasing the database.
     if (!truncate)
