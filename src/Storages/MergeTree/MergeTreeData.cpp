@@ -15575,6 +15575,57 @@ bool MergeTreeData::assertNoPatchesForParts(const DataPartsVector & parts, const
     return true;
 }
 
+void MergeTreeData::checkPartHasNoUnappliedMetadataMutations(
+    const IMergeTreeDataPart & part,
+    const MutationCommands & commands,
+    const NameSet & table_columns,
+    bool share_nested,
+    const String & source_table_name,
+    std::string_view command,
+    const ContextPtr & local_context)
+{
+    if (commands.empty())
+        return;
+
+    /// A lost conversion matters only where it changes which column of the part a column of the table
+    /// reads, so these are a reader's own lookups: the `Nested` sharing that decides whether dropping
+    /// `n` also drops the part's `n.a`, and the marker that stands in for a column skipped on insert.
+    AlterConversions conversions(commands, PatchPartsForReader{}, local_context);
+    auto part_columns = part.getColumns().getNameSet();
+    const auto & serialization_infos = part.getSerializationInfos();
+
+    bool reads_differently = std::ranges::any_of(table_columns, [&](const auto & column_name)
+    {
+        auto read_in_source = tryGetColumnReadFromPart(part, conversions, column_name, share_nested);
+        bool read_in_clone = part_columns.contains(column_name) || serialization_infos.isMissingColumn(column_name);
+
+        return read_in_source.has_value() != read_in_clone || (read_in_source && read_in_source->name != column_name);
+    });
+
+    if (!reads_differently)
+        return;
+
+    const auto & partition_id = part.info.getPartitionId();
+
+    /// A merge does replace a cleared column's values with defaults, but leaves the command pending,
+    /// so only the mutation itself discharges a `CLEAR COLUMN`.
+    bool any_clear = std::ranges::any_of(commands, [](const auto & mutation_command) { return mutation_command.clear; });
+    auto materialize_step = any_clear
+        ? fmt::format("1. Wait for the pending CLEAR COLUMN mutation of table {} to complete.", source_table_name)
+        : fmt::format("1. Run query \"OPTIMIZE TABLE {} PARTITION ID '{}' FINAL\" to materialize them into the parts.",
+            source_table_name, partition_id);
+
+    throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+        "Cannot execute command \"{}\" because part {} of table {} has {} unapplied metadata mutation command(s). "
+        "They are applied while reading from {}, but a part cloned into another table records that table's "
+        "metadata version, whose mutation history does not contain them, so the affected columns would read "
+        "as default (or as stale pre-drop data) with no error.\n"
+        "To execute it you need to:\n"
+        "{}\n"
+        "2. Retry command \"{}\"",
+        command, part.name, source_table_name, commands.size(), source_table_name, materialize_step, command);
+}
+
 void MergeTreeData::assertNoUnappliedMetadataMutationsForParts(
     const DataPartsVector & parts, const StorageMetadataPtr & metadata_snapshot, std::string_view command) const
 {
@@ -15600,53 +15651,16 @@ void MergeTreeData::assertNoUnappliedMetadataMutationsForParts(
     for (const auto & column : live_metadata->getColumns().getAllPhysical())
         table_columns.insert(column.name);
 
+    const bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
+    const auto table_name = getStorageID().getFullTableName();
+    const auto context = getContext();
+
     for (const auto & part : parts)
     {
         for (const auto & mutations_snapshot : mutations_snapshots)
         {
             auto commands = mutations_snapshot->getOnFlyMutationCommandsForPart(part);
-            if (commands.empty())
-                continue;
-
-            /// A lost conversion matters only where it changes which column of the part a column of the table
-            /// reads, so these are a reader's own lookups: the `Nested` sharing that decides whether dropping
-            /// `n` also drops the part's `n.a`, and the marker that stands in for a column skipped on insert.
-            AlterConversions conversions(commands, PatchPartsForReader{}, getContext());
-            bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
-            auto part_columns = part->getColumns().getNameSet();
-            const auto & serialization_infos = part->getSerializationInfos();
-
-            bool reads_differently = std::ranges::any_of(table_columns, [&](const auto & column_name)
-            {
-                auto read_in_source = tryGetColumnReadFromPart(*part, conversions, column_name, share_nested);
-                bool read_in_clone = part_columns.contains(column_name) || serialization_infos.isMissingColumn(column_name);
-
-                return read_in_source.has_value() != read_in_clone || (read_in_source && read_in_source->name != column_name);
-            });
-
-            if (!reads_differently)
-                continue;
-
-            const auto & partition_id = part->info.getPartitionId();
-            auto table_name = getStorageID().getFullTableName();
-
-            /// A merge does replace a cleared column's values with defaults, but leaves the command pending,
-            /// so only the mutation itself discharges a `CLEAR COLUMN`.
-            bool any_clear = std::ranges::any_of(commands, [](const auto & mutation_command) { return mutation_command.clear; });
-            auto materialize_step = any_clear
-                ? fmt::format("1. Wait for the pending CLEAR COLUMN mutation of table {} to complete.", table_name)
-                : fmt::format("1. Run query \"OPTIMIZE TABLE {} PARTITION ID '{}' FINAL\" to materialize them into the parts.",
-                    table_name, partition_id);
-
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "Cannot execute command \"{}\" because part {} of table {} has {} unapplied metadata mutation command(s). "
-                "They are applied while reading from {}, but a part cloned into another table records that table's "
-                "metadata version, whose mutation history does not contain them, so the affected columns would read "
-                "as default (or as stale pre-drop data) with no error.\n"
-                "To execute it you need to:\n"
-                "{}\n"
-                "2. Retry command \"{}\"",
-                command, part->name, table_name, commands.size(), table_name, materialize_step, command);
+            checkPartHasNoUnappliedMetadataMutations(*part, commands, table_columns, share_nested, table_name, command, context);
         }
     }
 }
@@ -17412,15 +17426,6 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
 {
     auto settings = getSettings();
 
-    /// `getPath` returns a UTF-8 string, so it has to enter `std::filesystem` through
-    /// `pathFromString`; the derived paths stay `fs::path` until `Increment` asks for a string.
-    const fs::path clickhouse_path = fs::canonical(pathFromString(local_context->getPath()));
-    const fs::path default_shadow_path = clickhouse_path / "shadow/";
-    fs::create_directories(default_shadow_path);
-    auto increment = Increment(pathToGenericString(default_shadow_path / "increment.txt")).get(true);
-
-    const String shadow_path = "shadow/";
-
     /// Acquire a snapshot of active data parts to prevent removing while doing backup.
     const auto data_parts = getVisibleDataPartsVector(local_context);
 
@@ -17437,6 +17442,30 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
     if (supportsReplication() && (*settings)[MergeTreeSetting::disable_freeze_partition_for_zero_copy_replication]
         && (*settings)[MergeTreeSetting::allow_remote_fs_zero_copy_replication] && has_zero_copy_part)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "FREEZE PARTITION queries are disabled.");
+
+    DataPartsVector parts_to_freeze;
+    for (const auto & part : data_parts)
+    {
+        if (auto query_status = local_context->getProcessListElementSafe())
+            query_status->throwIfKilled();
+        if (matcher(part->info.getPartitionId()))
+            parts_to_freeze.push_back(part);
+    }
+
+    /// Check before creating `shadow/` directories or advancing `shadow/increment.txt`.
+    auto metadata_handle = getInMemoryMetadataPtr(local_context, /*bypass_metadata_cache=*/ true);
+    StorageMetadataPtr metadata_snapshot = metadata_handle;
+    const String freeze_command = with_name.empty() ? "FREEZE" : fmt::format("FREEZE WITH NAME '{}'", with_name);
+    assertNoUnappliedMetadataMutationsForParts(parts_to_freeze, metadata_snapshot, freeze_command);
+
+    /// `getPath` returns a UTF-8 string, so it has to enter `std::filesystem` through
+    /// `pathFromString`; the derived paths stay `fs::path` until `Increment` asks for a string.
+    const fs::path clickhouse_path = fs::canonical(pathFromString(local_context->getPath()));
+    const fs::path default_shadow_path = clickhouse_path / "shadow/";
+    fs::create_directories(default_shadow_path);
+    auto increment = Increment(pathToGenericString(default_shadow_path / "increment.txt")).get(true);
+
+    const String shadow_path = "shadow/";
 
     String backup_name = (!with_name.empty() ? escapeForFileName(with_name) : toString(increment));
     String backup_path = pathToGenericString(fs::path(shadow_path) / backup_name / "");
@@ -17457,12 +17486,10 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
 
     ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::MERGETREE_FREEZE_PART);
 
-    for (const auto & part : data_parts)
+    for (const auto & part : parts_to_freeze)
     {
         if (auto query_status = local_context->getProcessListElementSafe())
             query_status->throwIfKilled();
-        if (!matcher(part->info.getPartitionId()))
-            continue;
 
         /// Passing by reference here is fine. All variables outlive the runner.
         runner.enqueueAndKeepTrack(

@@ -1084,6 +1084,18 @@ public:
     void assertNoUnappliedMetadataMutationsForParts(
         const DataPartsVector & parts, const StorageMetadataPtr & metadata_snapshot, std::string_view command) const;
 
+protected:
+    static void checkPartHasNoUnappliedMetadataMutations(
+        const IMergeTreeDataPart & part,
+        const MutationCommands & commands,
+        const NameSet & table_columns,
+        bool share_nested,
+        const String & source_table_name,
+        std::string_view command,
+        const ContextPtr & local_context);
+
+public:
+
     /// If the table contains too many active parts, sleep for a while to give them time to merge.
     /// If until is non-null, wake up from the sleep earlier if the event happened.
     /// The decision to delay or throw is made according to settings 'parts_to_delay_insert' and 'parts_to_throw_insert'.
