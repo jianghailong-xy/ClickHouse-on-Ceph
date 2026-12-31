@@ -987,9 +987,33 @@ static void splitAndModifyMutationCommands(
     auto part_columns = part->getColumnsDescription();
     const auto & table_columns = metadata_snapshot->getColumns();
     const bool clears_block_columns = hasClearOfBlockColumns(commands, *metadata_snapshot);
+    /// Unlike the rename map, `commands` are ordered. Keep the names a column has in the part after each of
+    /// them, so a `DROP` or `CLEAR` of a newly added column is not applied to the source column renamed away above.
+    auto command_part_columns = part_columns;
+
+    /// A column of the part can also be renamed by an `ALTER` older than `commands`, e.g. if the part was attached: then the commands with
+    /// the name it has in the part are of a newer column, `RENAME COLUMN a TO b, ADD COLUMN a`, which the part does not have.
+    NameSet names_of_newer_columns;
+    for (const auto & [final_name, name_in_part] : alter_conversions->getRenameMap())
+    {
+        String current_name = name_in_part;
+        for (const auto & command : commands)
+            if (command.type == MutationCommand::Type::RENAME_COLUMN && command.column_name == current_name)
+                current_name = command.rename_to;
+
+        if (current_name != final_name)
+        {
+            names_of_newer_columns.insert(name_in_part);
+            if (command_part_columns.has(name_in_part))
+                command_part_columns.remove(name_in_part);
+        }
+    }
+
     auto nameInPart = [&](String name)
     {
-        if (alter_conversions->isColumnRenamed(name))
+        /// The next commands can rename the column, then the name belongs to a newer column only after them.
+        const bool is_renamed_later = alter_conversions->isNameOfNewerColumn(name) && command_part_columns.has(name);
+        if (alter_conversions->isColumnRenamed(name) && !is_renamed_later)
             name = alter_conversions->getColumnOldName(name);
         return name;
     };
@@ -1020,10 +1044,6 @@ static void splitAndModifyMutationCommands(
             if (column_in_storage && !part_columns.has(*column_in_storage))
                 extra_columns_for_rebuild.emplace(*column_in_storage);
         };
-
-        /// Unlike the rename map, these commands are ordered. Keep the names a column has in the part after each of
-        /// them, so a `DROP` or `CLEAR` of a newly added column is not applied to the source column renamed away above.
-        auto command_part_columns = part_columns;
 
         if (clears_block_columns)
         {
@@ -1059,7 +1079,7 @@ static void splitAndModifyMutationCommands(
                 else
                 {
                     auto column_ordinary = table_columns.getOrdinary().tryGetByName(command.column_name);
-                    if (!column_ordinary
+                    if (!column_ordinary || alter_conversions->isNameOfNewerColumn(command.column_name)
                         || ((!part->tryGetColumnForTable(command.column_name, table_columns) || !part->hasColumnFiles(*column_ordinary))
                             && !columns_read_for_patch.contains(command.column_name)))
                     {
@@ -1398,7 +1418,7 @@ static void splitAndModifyMutationCommands(
                 else
                 {
                     auto column_ordinary = table_columns.getOrdinary().tryGetByName(command.column_name);
-                    if (!column_ordinary
+                    if (!column_ordinary || alter_conversions->isNameOfNewerColumn(command.column_name)
                         || ((!part->tryGetColumnForTable(command.column_name, table_columns) || !part->hasColumnFiles(*column_ordinary))
                             && !columns_read_for_patch.contains(command.column_name)))
                     {
@@ -1477,7 +1497,7 @@ static void splitAndModifyMutationCommands(
                 }
             }
             /// If we don't have this column in source part, we don't need to materialize it.
-            else if (part_columns.has(command.column_name))
+            else if (command_part_columns.has(command.column_name))
             {
                 if (command.type == MutationCommand::Type::RENAME_COLUMN)
                 {
@@ -1485,6 +1505,7 @@ static void splitAndModifyMutationCommands(
                         continue;
 
                     removed_names.erase(command.rename_to);
+                    command_part_columns.rename(command.column_name, command.rename_to);
                     part_columns.rename(command.column_name, command.rename_to);
                 }
 
@@ -1505,7 +1526,7 @@ static void splitAndModifyMutationCommands(
             /// Transitive renames are refused, so the source of a RENAME is the name the part stores.
             else if (command.type == MutationCommand::Type::RENAME_COLUMN)
             {
-                if (part->getSerializationInfos().isMissingColumn(command.column_name))
+                if (part->getSerializationInfos().isMissingColumn(command.column_name) && !names_of_newer_columns.contains(command.column_name))
                     renamed_markers_in_batch[command.rename_to] = command.column_name;
             }
             else if (command.type == MutationCommand::Type::DROP_COLUMN)
@@ -1609,9 +1630,15 @@ static void splitAndModifyMutationCommands(
             names_to_free.insert(rename_to);
         };
         /// The part stores the sources of these commands.
+        NameSet columns_renamed_by_commands;
         for (const auto & command : for_file_renames)
+        {
             if (command.type == MutationCommand::Type::RENAME_COLUMN)
+            {
                 free_name_for(command.column_name, command.rename_to);
+                columns_renamed_by_commands.insert(command.column_name);
+            }
+        }
         for (const auto & [rename_to, rename_from] : alter_conversions->getRenameMap())
             if (part->getColumns().contains(rename_from))
                 free_name_for(rename_from, rename_to);
@@ -1620,6 +1647,15 @@ static void splitAndModifyMutationCommands(
         {
             const bool is_dropped = dropped_columns_are_known && alter_conversions->isColumnDropped(column.name, share_nested);
             const bool gives_way = names_to_free.contains(column.name) && !renamed_part_columns.contains(column.name);
+
+            /// `DROP COLUMN a, ADD COLUMN a, RENAME COLUMN a TO b, ADD COLUMN a` before the part was attached, and now `UPDATE a = ...`:
+            /// the rewritten `a` is the newest column. The stored values are of the removed one, they must not become `b`.
+            if (is_dropped && mutated_columns.contains(column.name) && !columns_renamed_by_commands.contains(column.name))
+            {
+                removed_part_columns.insert(column.name);
+                continue;
+            }
+
             if ((!is_dropped && !gives_way)
                 || mutated_columns.contains(column.name) || !removed_part_columns.insert(column.name).second)
                 continue;

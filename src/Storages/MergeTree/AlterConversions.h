@@ -34,14 +34,19 @@ public:
 
     [[nodiscard]] const std::vector<RenamePair> & getRenameMap() const { return rename_map; }
 
-    /// Column was renamed (lookup by value in rename_map)
+    /// These two take a name in the part and give the name in the table.
     [[nodiscard]] bool columnHasNewName(const std::string & old_name) const;
-    /// Get new name for column (lookup by value in rename_map)
     [[nodiscard]] std::string getColumnNewName(const std::string & old_name) const;
-    /// Is this name is new name of column (lookup by key in rename_map)
+
+    /// These two take a name in the table: whether the part has the column under another name, and that name.
+    /// After `RENAME COLUMN a TO b, ADD COLUMN a` the column `a` of the part belongs to `b`, and the part does not have the new
+    /// column `a` (see `isNameOfNewerColumn`). It counts as renamed too, from a name that no column of a part has.
     [[nodiscard]] bool isColumnRenamed(const std::string & new_name) const;
-    /// Get column old name before rename (lookup by key in rename_map)
     [[nodiscard]] std::string getColumnOldName(const std::string & new_name) const;
+
+    /// The column that the part has under this name was renamed, and no other column was renamed to it. So if the table has
+    /// a column with this name, it was added later.
+    [[nodiscard]] bool isNameOfNewerColumn(const std::string & name) const;
 
     /// Column was dropped by a pending mutation (data in part is stale).
     /// `name` is the name the column has in the part, not in the current metadata.
@@ -129,6 +134,9 @@ private:
 
     /// Rename map new_name -> old_name.
     std::vector<RenamePair> rename_map;
+
+    /// Makes the names of such columns in `rename_map` different.
+    size_t num_renamed_newer_columns = 0;
 
     /// The conversions are for a patch part, whose system columns are not columns of the table.
     bool is_patch_part = false;

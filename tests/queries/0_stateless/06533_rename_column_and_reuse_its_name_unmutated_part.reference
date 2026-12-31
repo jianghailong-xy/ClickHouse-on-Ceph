@@ -1,0 +1,280 @@
+-- wide, merge
+detached before RENAME and ADD
+read	1	2	11
+read	2	3	12
+only a	2
+only a	3
+only b	11
+only b	12
+prewhere a	1	2	11
+prewhere b	1	2	11
+nothing	0
+after a merge	1	2	11	0
+after a merge	2	3	12	0
+Nested
+read	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']
+only the new one	[0,0]
+only the new one	['p','q']
+length	2	2	2
+prewhere	[0,0]	[11,12]
+after a merge	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	0
+without a default, and a default that reads the renamed column
+read		11	12	c
+only c	12
+after a merge		11	12	c	0
+the name goes to a column that the part does not have
+read	1	7	2000	1000
+read	9	7	1	1
+after a merge	1	7	2000	1000	0
+after a merge	9	7	1	1	0
+the new column is renamed too, after ATTACH
+read	2000	1000	7
+one more	8	2000	1000	7
+after a merge	8	2000	1000	0
+a part of another table: the renames are applied to it if the table had the partition
+read	7	1000
+read	7	1
+after a merge	7	1000	0
+after a merge	7	1	0
+a part of another table: the names are reused by renames only
+read	2000	0	4000
+read	2	1	0
+one more	2000	0	4000
+one more	2	1	0
+after a merge	2000	0	4000	0
+after a merge	2	1	0	0
+a part of another table: a chain of renames
+read	7	1000	3000
+read	7	1	2
+after a merge	7	1000	3000	0
+after a merge	7	1	2	0
+the renamed column was skipped on insert
+read	2	0
+prewhere	2	0
+after a merge	2	0	0
+an UPDATE of the new column, the old one was dropped before its name was used again
+read	102	1000	101
+after the UPDATE	103	1001	101
+after a merge	103	1001	101	0
+a pending mutation of plain MergeTree
+read	2	11	[3,4]	[1,2]
+prewhere	2	11
+after a merge	2	11	[3,4]	[1,2]	0
+-- wide, mutation
+detached before RENAME and ADD
+read	1	2	11
+read	2	3	12
+only a	2
+only a	3
+only b	11
+only b	12
+prewhere a	1	2	11
+prewhere b	1	2	11
+nothing	0
+after a mutation	1	2	11	1
+after a mutation	2	3	12	1
+after a merge	1	2	11	1
+after a merge	2	3	12	1
+Nested
+read	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']
+only the new one	[0,0]
+only the new one	['p','q']
+length	2	2	2
+prewhere	[0,0]	[11,12]
+after a mutation	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	1
+after a merge	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	1
+without a default, and a default that reads the renamed column
+read		11	12	c
+only c	12
+after a mutation		11	12	c	1
+after a merge		11	12	c	1
+the name goes to a column that the part does not have
+read	1	7	2000	1000
+read	9	7	1	1
+after a mutation	1	7	2000	1000	1
+after a mutation	9	7	1	1	1
+after a merge	1	7	2000	1000	1
+after a merge	9	7	1	1	1
+the new column is renamed too, after ATTACH
+read	2000	1000	7
+one more	8	2000	1000	7
+after a mutation	8	2000	1000	1
+after a merge	8	2000	1000	1
+a part of another table: the renames are applied to it if the table had the partition
+read	7	1000
+read	7	1
+after a mutation	7	1000	1
+after a mutation	7	1	1
+after a merge	7	1000	1
+after a merge	7	1	1
+a part of another table: the names are reused by renames only
+read	2000	0	4000
+read	2	1	0
+one more	2000	0	4000
+one more	2	1	0
+after a mutation	2000	0	4000	1
+after a mutation	2	1	0	1
+after a merge	2000	0	4000	1
+after a merge	2	1	0	1
+a part of another table: a chain of renames
+read	7	1000	3000
+read	7	1	2
+after a mutation	7	1000	3000	1
+after a mutation	7	1	2	1
+after a merge	7	1000	3000	1
+after a merge	7	1	2	1
+the renamed column was skipped on insert
+read	2	0
+prewhere	2	0
+after a mutation	2	0	1
+after a merge	2	0	1
+an UPDATE of the new column, the old one was dropped before its name was used again
+read	102	1000	101
+after the UPDATE	103	1001	101
+after a mutation	103	1001	101	1
+after a merge	103	1001	101	1
+a pending mutation of plain MergeTree
+read	2	11	[3,4]	[1,2]
+prewhere	2	11
+after a mutation	2	11	[3,4]	[1,2]	1
+after a merge	2	11	[3,4]	[1,2]	1
+-- compact, merge
+detached before RENAME and ADD
+read	1	2	11
+read	2	3	12
+only a	2
+only a	3
+only b	11
+only b	12
+prewhere a	1	2	11
+prewhere b	1	2	11
+nothing	0
+after a merge	1	2	11	0
+after a merge	2	3	12	0
+Nested
+read	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']
+only the new one	[0,0]
+only the new one	['p','q']
+length	2	2	2
+prewhere	[0,0]	[11,12]
+after a merge	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	0
+without a default, and a default that reads the renamed column
+read		11	12	c
+only c	12
+after a merge		11	12	c	0
+the name goes to a column that the part does not have
+read	1	7	2000	1000
+read	9	7	1	1
+after a merge	1	7	2000	1000	0
+after a merge	9	7	1	1	0
+the new column is renamed too, after ATTACH
+read	2000	1000	7
+one more	8	2000	1000	7
+after a merge	8	2000	1000	0
+a part of another table: the renames are applied to it if the table had the partition
+read	7	1000
+read	7	1
+after a merge	7	1000	0
+after a merge	7	1	0
+a part of another table: the names are reused by renames only
+read	2000	0	4000
+read	2	1	0
+one more	2000	0	4000
+one more	2	1	0
+after a merge	2000	0	4000	0
+after a merge	2	1	0	0
+a part of another table: a chain of renames
+read	7	1000	3000
+read	7	1	2
+after a merge	7	1000	3000	0
+after a merge	7	1	2	0
+the renamed column was skipped on insert
+read	2	0
+prewhere	2	0
+after a merge	2	0	0
+an UPDATE of the new column, the old one was dropped before its name was used again
+read	102	1000	101
+after the UPDATE	103	1001	101
+after a merge	103	1001	101	0
+a pending mutation of plain MergeTree
+read	2	11	[3,4]	[1,2]
+prewhere	2	11
+after a merge	2	11	[3,4]	[1,2]	0
+-- compact, mutation
+detached before RENAME and ADD
+read	1	2	11
+read	2	3	12
+only a	2
+only a	3
+only b	11
+only b	12
+prewhere a	1	2	11
+prewhere b	1	2	11
+nothing	0
+after a mutation	1	2	11	1
+after a mutation	2	3	12	1
+after a merge	1	2	11	1
+after a merge	2	3	12	1
+Nested
+read	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']
+only the new one	[0,0]
+only the new one	['p','q']
+length	2	2	2
+prewhere	[0,0]	[11,12]
+after a mutation	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	1
+after a merge	[0,0]	[11,12]	[5,6]	['p','q']	['x','y']	1
+without a default, and a default that reads the renamed column
+read		11	12	c
+only c	12
+after a mutation		11	12	c	1
+after a merge		11	12	c	1
+the name goes to a column that the part does not have
+read	1	7	2000	1000
+read	9	7	1	1
+after a mutation	1	7	2000	1000	1
+after a mutation	9	7	1	1	1
+after a merge	1	7	2000	1000	1
+after a merge	9	7	1	1	1
+the new column is renamed too, after ATTACH
+read	2000	1000	7
+one more	8	2000	1000	7
+after a mutation	8	2000	1000	1
+after a merge	8	2000	1000	1
+a part of another table: the renames are applied to it if the table had the partition
+read	7	1000
+read	7	1
+after a mutation	7	1000	1
+after a mutation	7	1	1
+after a merge	7	1000	1
+after a merge	7	1	1
+a part of another table: the names are reused by renames only
+read	2000	0	4000
+read	2	1	0
+one more	2000	0	4000
+one more	2	1	0
+after a mutation	2000	0	4000	1
+after a mutation	2	1	0	1
+after a merge	2000	0	4000	1
+after a merge	2	1	0	1
+a part of another table: a chain of renames
+read	7	1000	3000
+read	7	1	2
+after a mutation	7	1000	3000	1
+after a mutation	7	1	2	1
+after a merge	7	1000	3000	1
+after a merge	7	1	2	1
+the renamed column was skipped on insert
+read	2	0
+prewhere	2	0
+after a mutation	2	0	1
+after a merge	2	0	1
+an UPDATE of the new column, the old one was dropped before its name was used again
+read	102	1000	101
+after the UPDATE	103	1001	101
+after a mutation	103	1001	101	1
+after a merge	103	1001	101	1
+a pending mutation of plain MergeTree
+read	2	11	[3,4]	[1,2]
+prewhere	2	11
+after a mutation	2	11	[3,4]	[1,2]	1
+after a merge	2	11	[3,4]	[1,2]	1
