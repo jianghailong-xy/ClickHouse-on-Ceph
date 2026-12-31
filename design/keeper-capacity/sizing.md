@@ -18,6 +18,7 @@ generator: `utils/keeper-bench/scmt/` (`sizing.py`, `scmt_keeper_bench.cpp`). It
 | Idle tables | about 0.05 requests/s per table and node, about 25,000/s at 10,000 tables × 50 nodes. One server answered 655,000/s at most. It was 2.6 per table, 1.3 million/s, when this report was written (fixed on 2026-12-26) |
 | Garbage collection by one thread | about **170 removed parts/s**, enough for about 155 one-part inserts/s |
 | Real GC after the follow-up, 16 workers | **340.9–366.5 removed parts/s** on local NVMe; **835.4 parts/s** with only the object store on tmpfs, above the current roughly 790 removals/s but below the 1,000 parts/s target |
+| Real GC on RADOS (2026-12-31), one OSD | **702–770 removed parts/s** with 16 workers, 1,001–1,036 with 64, when nothing else runs. Next to about 590 inserts/s it falls behind with the defaults |
 
 **Does the 10,000-table, 50-node deployment fit one Keeper cluster?** Yes: its memory, its writes, and since 2026-12-26 also the reads of its
 idle tables, by extrapolation from one server with 500 tables.
@@ -196,11 +197,16 @@ roughly 790 removals/s.
 Moving only the object store to tmpfs, with the same collector and Keeper, collected 12,000 continuation parts in **14,365 ms**: **835.4
 parts/s**, about **759.5 one-part inserts/s** at 1.1 removed parts per insert. Object deletion fell to 10,711 ms, while selection, collection
 and node removal took 41, 277 and 108 ms. This exceeds the current roughly 790 removals/s and isolates the remaining gap to local object
-deletion. It does not show that the default configuration reaches 1,000 parts/s, and it does not measure RADOS. The [RADOS throughput
-follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
+deletion. It does not show that the default configuration reaches 1,000 parts/s.
+
+On a `rados` disk (2026-12-31, the same machine, one BlueStore OSD without replication) three low-load repetitions sustained **747.2, 770.4 and 701.8
+parts/s** with the default 16 workers, and 1,035.5, 1,001.0 and 1,022.7 with 64. Object deletion is again the limit (77–82% of the rounds with 16 workers), not
+Keeper. Next to about 590 one-part inserts/s on eight tables GC collected 181 parts/s with 16 workers while 651 were removed, and the backlog grew to 113,161 parts
+in 240 s; at 211 inserts/s on one table it stayed below 16,500. The backlog matters for Keeper: its blobsets and removal records stay
+there until they are collected. The [follow-up](orbit-task:35O4k7DtKIulzGncOznGk) covers it.
 
 Complete phase totals, per-round timestamps, raw rows and environments: `design/scmt-hot-paths/README.md`, section "Concurrent GC and its
-measured limit", and its `2026-12-28-gc-phase-*` result directories.
+measured limit" and "GC on RADOS", and its result directories `2026-12-28-gc-phase-*` and `2026-12-31-gc-rados-*`.
 
 An insert costs about 32 write operations over its life: 12 for the insert itself, 14 for the collection of the parts, the rest for merges, truncation and
 deduplication cleanup.
