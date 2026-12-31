@@ -27,11 +27,11 @@ GC_MAX_LOAD=${GC_MAX_LOAD:-0}
 GC_INTERVAL_MS=${GC_INTERVAL_MS:-0}
 GC_SUSTAINED=${GC_SUSTAINED:-0}
 GC_SUSTAINED_PARTS=${GC_SUSTAINED_PARTS:-22000}
-GC_SIZES=${GC_SIZES:-"500 1000 2000"}
+GC_SIZES=${GC_SIZES-"500 1000 2000"}
 GC_BLOBS_DIR=${GC_BLOBS_DIR:-$WORK/gc_blobs}
 GC_PROFILE_PERIOD_NS=${GC_PROFILE_PERIOD_NS:-0}
-# The object storage of `scmt_gc_disk`: `local_blob_storage`, or `rados` in the namespace `$GC_RADOS_PREFIX/$GC_RADOS_TENANT` of the
-# cluster of /etc/ceph (design/scmt-hot-paths/scripts/start_bench_ceph.sh). Every run needs a new tenant.
+# The object storage of `scmt_gc_disk`: `local_blob_storage`, or `rados` in the cluster of /etc/ceph (start_bench_ceph.sh). Every start of the
+# servers begins with an empty Keeper, so it gets a new namespace `$GC_RADOS_PREFIX/$GC_RADOS_TENANT-<number>`: GC would be latched in an old one.
 GC_OBJECT_STORAGE=${GC_OBJECT_STORAGE:-local_blob_storage}
 GC_RADOS_PREFIX=${GC_RADOS_PREFIX:-scmt_bench}
 GC_RADOS_TENANT=${GC_RADOS_TENANT:-run$(date +%s)}
@@ -58,6 +58,7 @@ if [[ ! -x "$CH" ]]; then
 fi
 
 PIDS=()
+CLUSTER_STARTS=0
 cleanup()
 {
     for pid in "${PIDS[@]:-}"; do
@@ -112,7 +113,7 @@ record_env()
 {
     {
         echo "date_utc=$(date -u +%FT%TZ)"
-        echo "git_commit=$(git -C "$REPO" rev-parse HEAD)"
+        echo "git_commit=${GIT_COMMIT:-$(git -C "$REPO" rev-parse HEAD)}"
         echo "hostname=$(hostname)"
         echo "uname=$(uname -a)"
         lscpu | grep -E "Model name|CPU\(s\):|Thread|Core|Socket"
@@ -131,7 +132,7 @@ record_env()
             ceph -s
             ceph osd pool ls detail
             ceph osd metadata 0 | grep -E "bluestore_bdev_(type|rotational|size)|osd_objectstore|osd_data"
-            ceph config show-with-defaults osd.0 | grep -E "^(osd_memory_target|bluestore_cache_size|bluestore_cache_autotune|osd_op_num_shards_ssd|osd_op_num_threads_per_shard_ssd) "
+            ceph config show-with-defaults osd.0 | grep -E "^(osd_memory_target|bluestore_cache_size|bluestore_cache_autotune|osd_op_num_shards_ssd|osd_op_num_threads_per_shard_ssd) " | tr -s ' ' 
             df -hT /var/lib/ceph
         fi
     } > "$OUT/env.txt"
@@ -158,7 +159,7 @@ write_node_config()
                 <data_pool>clickhouse-data</data_pool>
                 <meta_pool>clickhouse-meta</meta_pool>
                 <namespace_prefix>$GC_RADOS_PREFIX</namespace_prefix>
-                <tenant>$GC_RADOS_TENANT</tenant>"
+                <tenant>$GC_RADOS_TENANT-$CLUSTER_STARTS</tenant>"
     fi
     mkdir -p "$dir/etc/config.d" "$dir/data" "$dir/tmp" "$dir/log" "$dir/user_files" "$dir/format_schemas" "$dir/caches" "$dir/blobs" "$dir/custom_local_disks"
     sed "s|/var/lib/clickhouse/|$dir/data/|g" "$REPO/programs/server/config.xml" > "$dir/etc/config.xml"
@@ -281,6 +282,12 @@ start_cluster()
 {
     local nodes=$1 orphan_grace=${2:-3600000} orphan_scan_interval=${3:-86400000} gc_interval_ms=${4:-0}
     cleanup
+    CLUSTER_STARTS=$((CLUSTER_STARTS + 1))
+    # Before the files are removed: they could belong to a server of an earlier run, which would also satisfy `wait_for_port` below.
+    if "$CH" client --port 19001 --connect_timeout 1 -q "SELECT 1" >/dev/null 2>&1; then
+        echo "Another server already answers on port 19001" >&2
+        exit 1
+    fi
     rm -rf "$WORK"/node* "$WORK/shared_insert_blobs" "$GC_BLOBS_DIR" "$WORK/orph_blobs"
     for i in $(seq 1 "$nodes"); do
         local tcp=$((19000 + i))
@@ -502,6 +509,37 @@ storage_events()
         SELECT event, value FROM system.events
         WHERE event LIKE 'Rados%' OR event IN ('SharedCatalogJournalKeys', 'SharedCatalogJournalWrites', 'ZooKeeperTransactions', 'ZooKeeperMulti', 'ZooKeeperSync', 'ZooKeeperWaitMicroseconds')
         ORDER BY event"
+    printf "WallMilliseconds\t%s\n" "$(date +%s%3N)"
+    process_cpu_ms ServerCpuMilliseconds "${PIDS[0]}"
+    if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+        process_cpu_ms OsdCpuMilliseconds "$(pgrep -x ceph-osd)"
+        # The disk of the OSD: completed writes and flushes, and the milliseconds in which it had I/O in flight.
+        awk -v dev="$(basename "$(findmnt -n -o SOURCE -T /var/lib/ceph | sed 's/\[.*//')")" '
+            $3 == dev { print "OsdDiskReads\t" $4 "\nOsdDiskWrites\t" $8 "\nOsdDiskWriteSectors\t" $10 "\nOsdDiskBusyMilliseconds\t" $13 "\nOsdDiskFlushes\t" $19 "\nOsdDiskFlushMilliseconds\t" $20 }' /proc/diskstats
+        # Operations of the OSD, and the sums of their latencies in microseconds.
+        ceph tell osd.0 perf dump 2>/dev/null | "$PYTHON" -c "
+import json, sys
+dump = json.load(sys.stdin)
+for section, name in [('osd', 'op_r'), ('osd', 'op_w'), ('osd', 'op_rw')]:
+    latency = dump[section][name + '_latency']
+    print(f'Osd_{name}\t{dump[section][name]}\nOsd_{name}_latency_us\t{round(latency[\"sum\"] * 1e6)}')
+for name in ['kv_sync_lat', 'kv_commit_lat', 'kv_flush_lat', 'txc_commit_lat']:
+    latency = dump['bluestore'][name]
+    print(f'Bluestore_{name}_count\t{latency[\"avgcount\"]}\nBluestore_{name}_us\t{round(latency[\"sum\"] * 1e6)}')
+"
+    fi
+}
+
+# `$1`: the name of the counter, `$2`: a process whose parent is a watchdog, or the watchdog. The CPU time of both.
+process_cpu_ms()
+{
+    local pid total=0 ticks
+    for pid in "$2" $(pgrep -P "$2"); do
+        # The fields after the name of the process, which is in parentheses: 12 and 13 are `utime` and `stime`.
+        ticks=$(sed 's/.*) //' "/proc/$pid/stat" | awk '{ print $12 + $13 }')
+        total=$((total + ticks * 1000 / $(getconf CLK_TCK)))
+    done
+    printf "%s\t%s\n" "$1" "$total"
 }
 
 # `$1` and `$2`: files of `storage_events`. Prints the differences.
@@ -515,7 +553,7 @@ rados_leftovers()
 {
     local pool
     for pool in clickhouse-data clickhouse-meta; do
-        rados -p "$pool" -N "$GC_RADOS_PREFIX/$GC_RADOS_TENANT" ls | awk -v pool="$pool" '
+        rados -p "$pool" -N "$GC_RADOS_PREFIX/$GC_RADOS_TENANT-$CLUSTER_STARTS" ls | awk -v pool="$pool" '
             { split($0, a, "/"); kind = a[1] ~ /^[0-9a-f]+-[0-9a-f]+-/ ? "blob" : a[1]; if (kind == "scmt" || kind == "gc") kind = a[1] "/" a[2]; ++count[kind] }
             END { for (kind in count) print pool "\t" kind "\t" count[kind] }' | sort
     done
@@ -551,7 +589,7 @@ for i in range(3000 * $GC_CONCURRENT_SECONDS // $GC_CONCURRENT_TABLES):
 
     local insert_pids=()
     for t in $(seq 1 "$GC_CONCURRENT_TABLES"); do
-        "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_CONCURRENT_CLIENTS" -t "$GC_CONCURRENT_SECONDS" --json "$OUT/gc_concurrent_insert_$t.json" \
+        "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_CONCURRENT_CLIENTS" -t "$GC_CONCURRENT_SECONDS" --delay 0 \
             < "$WORK/concurrent_$t.sql" > "$OUT/gc_concurrent_insert_$t.log" 2>&1 &
         insert_pids+=("$!")
     done
@@ -717,7 +755,7 @@ run_gc_bench()
 for i in range($GC_SUSTAINED_PARTS):
     print(f'INSERT INTO bench_gc (p, k) VALUES ({i}, 0)')
 " > "$WORK/queries.sql"
-            "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_INSERT_CLIENTS" -i "$GC_SUSTAINED_PARTS" --json "$OUT/gc_sustained_insert.json" < "$WORK/queries.sql" > "$OUT/gc_sustained_insert.log" 2>&1
+            "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_INSERT_CLIENTS" -i "$GC_SUSTAINED_PARTS" --delay 0 < "$WORK/queries.sql" > "$OUT/gc_sustained_insert.log" 2>&1
         else
             local insert_pids=()
             for client in $(seq 0 "$((GC_INSERT_CLIENTS - 1))"); do
@@ -775,6 +813,10 @@ for i in range($GC_SUSTAINED_PARTS):
             rsel=${rsel:-0}; rcollect=${rcollect:-0}; robject=${robject:-0}; rnode=${rnode:-0}; rsnapshot=${rsnapshot:-0}
             rprep=${rprep:-0}; rhorizon=${rhorizon:-0}; rglobal=${rglobal:-0}; rorphan=${rorphan:-0}; rround=${rround:-0}
             if [[ "$generation" == "$last_generation" ]]; then
+                if [[ "$("$CH" client --port 19001 -q "SELECT latched FROM system.scmt_gc")" == "1" ]]; then
+                    echo "GC is latched: $("$CH" client --port 19001 -q "SELECT latch_data FROM system.scmt_gc")" >&2
+                    exit 1
+                fi
                 sleep 0.1
                 continue
             fi
