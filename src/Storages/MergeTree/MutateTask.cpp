@@ -1630,9 +1630,15 @@ static void splitAndModifyMutationCommands(
             names_to_free.insert(rename_to);
         };
         /// The part stores the sources of these commands.
+        NameSet columns_renamed_by_commands;
         for (const auto & command : for_file_renames)
+        {
             if (command.type == MutationCommand::Type::RENAME_COLUMN)
+            {
                 free_name_for(command.column_name, command.rename_to);
+                columns_renamed_by_commands.insert(command.column_name);
+            }
+        }
         for (const auto & [rename_to, rename_from] : alter_conversions->getRenameMap())
             if (part->getColumns().contains(rename_from))
                 free_name_for(rename_from, rename_to);
@@ -1641,6 +1647,15 @@ static void splitAndModifyMutationCommands(
         {
             const bool is_dropped = dropped_columns_are_known && alter_conversions->isColumnDropped(column.name, share_nested);
             const bool gives_way = names_to_free.contains(column.name) && !renamed_part_columns.contains(column.name);
+
+            /// `DROP COLUMN a, ADD COLUMN a, RENAME COLUMN a TO b, ADD COLUMN a` before the part was attached, and now `UPDATE a = ...`:
+            /// the rewritten `a` is the newest column. The stored values are of the removed one, they must not become `b`.
+            if (is_dropped && mutated_columns.contains(column.name) && !columns_renamed_by_commands.contains(column.name))
+            {
+                removed_part_columns.insert(column.name);
+                continue;
+            }
+
             if ((!is_dropped && !gives_way)
                 || mutated_columns.contains(column.name) || !removed_part_columns.insert(column.name).second)
                 continue;
