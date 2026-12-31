@@ -2742,6 +2742,8 @@ MergeTreeData::MutableDataPartPtr StorageReplicatedMergeTree::attachPartHelperFo
             continue;
         }
 
+        /// Outside of the `try`: an error of Keeper does not mean that the part is broken.
+        fixMetadataVersionOfAttachedPart(part);
         return part;
     }
 
@@ -8243,6 +8245,7 @@ PartitionCommandsResultInfo StorageReplicatedMergeTree::attachPartitionImpl(
         /// level would wrongly mark its ORDER BY keys as collapsed and let FINAL skip collapsing them.
         loaded_parts[i]->info.level = 0;
         loaded_parts[i]->info.use_legacy_max_level = false;
+        fixMetadataVersionOfAttachedPart(loaded_parts[i]);
 
         output.writeExistingPart(loaded_parts[i], deduplicate_part);
 
@@ -11874,6 +11877,29 @@ String StorageReplicatedMergeTree::getTableSharedID() const
     }
 
     return toString(table_shared_id);
+}
+
+UUID StorageReplicatedMergeTree::getMetadataVersionTableID() const
+{
+    std::lock_guard lock(table_shared_id_mutex);
+    return table_shared_id;
+}
+
+void StorageReplicatedMergeTree::fixMetadataVersionOfAttachedPart(MutableDataPartPtr & part) const
+{
+    auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
+    if (part->getMetadataVersion() <= metadata_snapshot->getMetadataVersion())
+        return;
+
+    /// This replica may lag behind.
+    Coordination::Stat metadata_stat;
+    getZooKeeper()->get(zkutil::joinZooKeeperPath(zookeeper_path, "metadata"), &metadata_stat);
+    if (part->getMetadataVersion() <= metadata_stat.version)
+        return;
+
+    LOG_INFO(log, "Attached part {} has metadata version {} of another table, will use version {} of this table",
+        part->name, part->getMetadataVersion(), metadata_stat.version);
+    part->writeMetadataVersion(getContext(), metadata_stat.version, (*getSettings())[MergeTreeSetting::fsync_after_insert]);
 }
 
 std::map<std::string, MutationCommands> StorageReplicatedMergeTree::getUnfinishedMutationCommands() const

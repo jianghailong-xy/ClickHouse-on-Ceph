@@ -2483,6 +2483,8 @@ How many records about mutations that are done to keep. If zero, then no
 finished mutation entries are kept: the entry of a mutation is removed by the
 background cleanup once the mutation is finished. To keep all the entries, set
 a large value instead (in previous versions, zero meant keeping all of them).
+The entry of a mutation that renamed or dropped a column is kept longer if a
+part still has to be read with it.
 )", 0) \
     DECLARE(Bool, count_affected_rows_in_mutations, true, R"(
 Count the rows affected by each `ALTER TABLE ... DELETE` and `ALTER TABLE ... UPDATE` command and show them in

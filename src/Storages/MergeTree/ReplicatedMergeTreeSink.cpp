@@ -1059,6 +1059,11 @@ ReplicatedMergeTreeSink::CommitPartResult ReplicatedMergeTreeSink::commitPart(
 
         auto block_number = block_number_lock.getNumber();
 
+        /// The mutations of the ALTERs executed since the INSERT started are not applied to the part if their block numbers are
+        /// lower. They are applied on the fly, so they have to be known.
+        if (!is_attach)
+            storage.queue.checkMetadataMutationsAreKept(part->getMetadataVersion());
+
         /// Set part attributes according to part_number.
         part->info.min_block = block_number;
         part->info.max_block = block_number;

@@ -207,6 +207,10 @@ private:
 
     /// Partition -> (block_number -> MutationStatus)
     std::unordered_map<String, std::map<Int64, MutationStatus *>> mutations_by_partition;
+    /// The highest metadata version of the ALTERs that renamed or dropped columns and whose mutations were removed.
+    Int64 max_alter_version_of_removed_metadata_mutations = -1;
+    /// Requires `state_mutex`.
+    void rememberRemovedMetadataMutation(const ReplicatedMergeTreeMutationEntry & entry);
     /// Znode ID of the latest mutation that is done.
     String mutation_pointer;
     /// Modification time of the `mutation_pointer` znode, i.e. the time when the mutation
@@ -493,6 +497,15 @@ public:
     /// Count the total number of active mutations that are finished (is_done = true).
     size_t countFinishedMutations() const;
 
+    /// Returns the mutations that rename or drop columns that the parts of this replica, or the parts it has yet to fetch, may
+    /// still store under the old names. Such a part was committed after the mutation, which therefore has not rewritten it.
+    /// Pulls the log if there are such mutations at all.
+    StringSet getMetadataMutationsRequiredByParts(zkutil::ZooKeeperPtr zookeeper);
+
+    /// Throws if a mutation that renamed or dropped columns after `metadata_version` is already removed: it could not be applied
+    /// on the fly to a new part written with this version.
+    void checkMetadataMutationsAreKept(Int64 metadata_version) const;
+
     std::map<std::string, MutationCommands> getUnfinishedMutations() const;
 
     /// Returns functor which used by MergeTreeMergerMutator to select parts for merge
@@ -514,12 +527,34 @@ public:
         using MutationsByPartititon = std::unordered_map<String, std::map<Int64, ReplicatedMergeTreeMutationEntryPtr>>;
         MutationsByPartititon mutations_by_partition;
 
+        /// Alter version -> mutation that renames or drops columns.
+        using MetadataMutations = std::map<Int64, ReplicatedMergeTreeMutationEntryPtr>;
+        MetadataMutations metadata_mutations;
+
+        /// See `MergeTreeData::getMetadataVersionTableID`.
+        UUID table_id{};
+
         MutationsSnapshot() = default;
-        MutationsSnapshot(Params params_, MutationCounters counters_, MutationsByPartititon mutations_by_partition_, DataPartsVector patches_);
+        MutationsSnapshot(
+            Params params_,
+            MutationCounters counters_,
+            MutationsByPartititon mutations_by_partition_,
+            MetadataMutations metadata_mutations_,
+            UUID table_id_,
+            DataPartsVector patches_);
 
         [[nodiscard]] MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override;
         [[nodiscard]] std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override { return std::make_shared<MutationsSnapshot>(); }
         [[nodiscard]] NameSet getColumnsChangedOnFly() const override;
+
+    private:
+        /// A mutation has no block number for a partition created after it. A part of such a partition can still be older than
+        /// the ALTER: it was inserted by a query that had started before.
+        MutationCommands getMetadataCommandsOlderThanPartition(const MergeTreeData::DataPartPtr & part) const;
+
+        /// Whether the metadata version of the part counts the ALTERs of this table. If not, the part was attached and may come from
+        /// another table, so the version does not tell which renames and drops are already applied to it.
+        bool isMetadataVersionOfThisTable(const MergeTreeData::DataPartPtr & part) const;
     };
 
     /// Return mutation commands for part which could be not applied to

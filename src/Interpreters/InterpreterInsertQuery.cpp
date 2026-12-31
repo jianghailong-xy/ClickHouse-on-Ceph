@@ -141,6 +141,7 @@ namespace MergeTreeSetting
 
 namespace FailPoints
 {
+    extern const char insert_pause_before_building_sinks[];
     extern const char insert_pause_before_reading_serialization_hints[];
 }
 
@@ -511,11 +512,11 @@ Block InterpreterInsertQuery::convertSelectToInsertSchema(
     QueryPipelineBuilder & pipeline,
     const ASTInsertQuery & query,
     const StoragePtr & table,
+    const StorageMetadataPtr & metadata_snapshot,
     const ContextPtr & context_,
     bool no_destination,
     bool allow_materialized)
 {
-    auto metadata_snapshot = table->getInMemoryMetadataPtr(context_, false);
     auto query_sample_block = getSampleBlock(query, table, metadata_snapshot, context_, no_destination, allow_materialized);
 
     pipeline.dropTotalsAndExtremes();
@@ -636,7 +637,9 @@ QueryPipeline InterpreterInsertQuery::addInsertToSelectPipeline(
         context = mutable_context;
     }
 
-    auto query_sample_block = convertSelectToInsertSchema(pipeline, query, table, context, no_destination, allow_materialized);
+    const auto metadata_snapshot = table->getInMemoryMetadataPtr(context, false);
+    auto query_sample_block
+        = convertSelectToInsertSchema(pipeline, query, table, metadata_snapshot, context, no_destination, allow_materialized);
     /// Frozen for a block diverted to the queue: `query_sample_block` is moved into
     /// `insert_dependencies` below.
     Names insert_column_names = query_sample_block.getNames();
@@ -646,8 +649,6 @@ QueryPipeline InterpreterInsertQuery::addInsertToSelectPipeline(
     bool select_reads_destination = false;
     if (add_async_insert_queue_transform)
     {
-        /// Named handle: converting a temporary `StorageMetadataHandle` to `StorageMetadataPtr` is deleted.
-        auto metadata_snapshot = table->getInMemoryMetadataPtr(context, false);
         needs_null_default_sync = !blocksHaveEqualStructure(
             query_sample_block,
             getSampleBlock(query, table, metadata_snapshot, context, no_destination, allow_materialized));
@@ -682,10 +683,13 @@ QueryPipeline InterpreterInsertQuery::addInsertToSelectPipeline(
             insert_threads = 1;
     }
 
+    /// The inserts into the system logs have a list of columns, do not pause them.
+    if (!query.columns)
+        FailPointInjection::pauseFailPoint(FailPoints::insert_pause_before_building_sinks);
     auto insert_dependencies = InsertDependenciesBuilder::create(
         table, query_ptr, std::make_shared<const Block>(std::move(query_sample_block)),
         async_insert, /*skip_destination_table*/ no_destination, insert_threads,
-        context, /*preserve_input_order=*/ pipeline.getNumStreams() == 1, query_snapshot_store);
+        context, /*preserve_input_order=*/ pipeline.getNumStreams() == 1, query_snapshot_store, metadata_snapshot);
     returning_insert_views_serial = query.returning && insert_dependencies->getViewProcessingNumThreads() == 1;
     if (query.returning)
         returning_metadata = insert_dependencies->getDestinationMetadata();
@@ -1319,6 +1323,9 @@ QueryPipeline InterpreterInsertQuery::buildInsertPipeline(ASTInsertQuery & query
         = (async_insert || dedup_single_stream || serial_hidden_views || sequential_quorum_insert || flushes_by_time)
         ? 1
         : max_insert_threads;
+    /// The inserts into the system logs are synchronous and have a list of columns, do not pause them.
+    if (async_insert || !query.columns)
+        FailPointInjection::pauseFailPoint(FailPoints::insert_pause_before_building_sinks);
     auto insert_dependencies = InsertDependenciesBuilder::create(
         table,
         query_ptr,
@@ -1326,7 +1333,10 @@ QueryPipeline InterpreterInsertQuery::buildInsertPipeline(ASTInsertQuery & query
         async_insert,
         /*skip_destination_table*/ no_destination,
         insert_threads,
-        context);
+        context,
+        /*preserve_input_order=*/ true,
+        /*query_snapshot_store_=*/ nullptr,
+        metadata_snapshot);
     returning_insert_views_serial = query.returning && insert_dependencies->getViewProcessingNumThreads() == 1;
     if (query.returning)
         returning_metadata = insert_dependencies->getDestinationMetadata();

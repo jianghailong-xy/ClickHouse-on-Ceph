@@ -12001,6 +12001,16 @@ void MergeTreeData::loadPartAndFixMetadataImpl(MergeTreeData::MutableDataPartPtr
     unique_key_dense_index_ops->onPartAttach(part);
 }
 
+void MergeTreeData::writeMetadataVersionText(int32_t metadata_version, WriteBuffer & out) const
+{
+    writeIntText(metadata_version, out);
+    if (auto table_id = getMetadataVersionTableID(); table_id != UUIDHelpers::Nil)
+    {
+        writeChar('\n', out);
+        writeUUIDText(table_id, out);
+    }
+}
+
 void MergeTreeData::unregisterFromMergeSelection(const MergeTreeSettingsPtr & settings)
 {
     if ((*settings)[MergeTreeSetting::merge_selector_algorithm].value == MergeSelectorAlgorithm::MANUAL)
@@ -16812,7 +16822,7 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
             /*buf_size=*/ 4096,
             getContext()->getWriteSettings());
 
-        writeText(metadata_snapshot->getMetadataVersion(), *out_metadata);
+        writeMetadataVersionText(metadata_snapshot->getMetadataVersion(), *out_metadata);
         out_metadata->finalize();
         if ((*getSettings())[MergeTreeSetting::fsync_after_insert])
             out_metadata->sync();

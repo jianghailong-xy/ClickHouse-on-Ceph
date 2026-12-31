@@ -101,6 +101,7 @@ public:
         QueryPipelineBuilder & pipeline,
         const ASTInsertQuery & query,
         const StoragePtr & table,
+        const StorageMetadataPtr & metadata_snapshot,
         const ContextPtr & context_,
         bool no_destination,
         bool allow_materialized);

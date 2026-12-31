@@ -2718,13 +2718,20 @@ void IMergeTreeDataPart::writeMetadataVersion(ContextPtr context, int32_t metada
         getDataPartStorage().removeFileIfExists(METADATA_VERSION_FILE_NAME);
 
         auto out_metadata = getDataPartStorage().writeFile(METADATA_VERSION_FILE_NAME, 4096, context->getWriteSettings());
-        writeText(metadata_version_, *out_metadata);
+        setAndWriteMetadataVersion(metadata_version_, *out_metadata);
         out_metadata->finalize();
         if (sync)
             out_metadata->sync();
     }
     getDataPartStorage().commitTransaction();
     old_part_with_no_metadata_version_on_disk = false;
+}
+
+void IMergeTreeDataPart::setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out)
+{
+    metadata_version = metadata_version_;
+    metadata_version_table_id = storage.getMetadataVersionTableID();
+    storage.writeMetadataVersionText(metadata_version, out);
 }
 
 void IMergeTreeDataPart::removeDeleteOnDestroyMarker()
@@ -3441,7 +3448,12 @@ void IMergeTreeDataPart::loadColumns(bool require, bool load_metadata_version)
     if (load_metadata_version)
     {
         if (auto metadata_version_file = read_non_empty_file_if_exists(METADATA_VERSION_FILE_NAME))
+        {
             readIntText(loaded_metadata_version.emplace(), *metadata_version_file);
+            skipWhitespaceIfAny(*metadata_version_file);
+            if (!metadata_version_file->eof())
+                readUUIDText(metadata_version_table_id, *metadata_version_file);
+        }
     }
 
     if (!loaded_metadata_version)

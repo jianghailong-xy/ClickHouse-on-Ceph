@@ -1,0 +1,36 @@
+MergeTree	select	RENAME	1	1000
+step	k	e
+mutated	1	1000
+MergeTree	select	DROP	1	7
+step	k	a
+mutated	1	7
+MergeTree	data	RENAME	1	1000
+step	k	e
+mutated	1	1000
+MergeTree	data	DROP	1	7
+step	k	a
+mutated	1	7
+MergeTree	async	RENAME	1	1000
+step	k	e
+mutated	1	1000
+MergeTree	async	DROP	1	7
+step	k	a
+mutated	1	7
+ReplicatedMergeTree	select	RENAME	1	1000
+step	k	e
+mutated	1	1000
+ReplicatedMergeTree	select	DROP	1	7
+step	k	a
+mutated	1	7
+ReplicatedMergeTree	data	RENAME	1	1000
+step	k	e
+mutated	1	1000
+ReplicatedMergeTree	data	DROP	1	7
+step	k	a
+mutated	1	7
+ReplicatedMergeTree	async	RENAME	1	1000
+step	k	e
+mutated	1	1000
+ReplicatedMergeTree	async	DROP	1	7
+step	k	a
+mutated	1	7

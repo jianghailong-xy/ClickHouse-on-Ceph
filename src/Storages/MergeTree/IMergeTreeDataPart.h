@@ -256,6 +256,14 @@ public:
     void setMetadataVersion(int32_t metadata_version_) noexcept { metadata_version = metadata_version_; }
     void writeMetadataVersion(ContextPtr local_context, int32_t metadata_version, bool sync);
 
+    /// The table that `metadata_version` belongs to (see `MergeTreeData::getMetadataVersionTableID`). A part that came through
+    /// `detached` may have the version of another table. Nil if it is not known, e.g. the part was written by an older server.
+    UUID getMetadataVersionTableID() const { return metadata_version_table_id; }
+
+    /// Sets the metadata version of the table of this part and writes the content of `metadata_version.txt`:
+    /// the version and, on the second line, the table that it belongs to (older servers do not read it).
+    void setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out);
+
     const NamesAndTypesList & getColumns() const { return shared_part_columns->columns; }
 
     /// The hash (see `ReplicatedMergeTreePartHeader`) of the `columns.txt` of the part as stored, set only when the
@@ -575,6 +583,7 @@ public:
 
     /// Version of part metadata (columns, pk and so on). Managed properly only for replicated merge tree.
     int32_t metadata_version{};
+    UUID metadata_version_table_id{};
 
     /// The number of temporary projection block.
     /// It is set while rebuilding projections in merges or mutations.

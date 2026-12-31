@@ -1131,11 +1131,12 @@ bool InsertDependenciesBuilder::insertReachesSerialDestination(
 InsertDependenciesBuilder::InsertDependenciesBuilder(
     StoragePtr table, ASTPtr query, SharedHeader insert_header,
     bool async_insert_, bool skip_destination_table_, size_t max_insert_threads,
-    ContextPtr context, bool preserve_input_order, QuerySnapshotStorePtr query_snapshot_store_)
+    ContextPtr context, bool preserve_input_order, QuerySnapshotStorePtr query_snapshot_store_, StorageMetadataPtr init_metadata_)
     : init_table_id(getInsertTableID(table, query))
     , init_storage(table)
     , init_query(query)
     , init_header(std::move(insert_header))
+    , init_metadata(std::move(init_metadata_))
     , init_context(context)
     , async_insert(async_insert_)
     , skip_destination_table(skip_destination_table_)
@@ -1754,6 +1755,10 @@ bool InsertDependenciesBuilder::observePath(const DependencyPath & path)
     auto * materialized_view = dynamic_cast<StorageMaterializedView *>(storage.get());
     /// The override of a materialized view also looks up its target, with no access check, only to copy its virtual columns.
     auto metadata = materialized_view ? storage->IStorage::getInMemoryMetadataPtr(init_context, false) : storage->getInMemoryMetadataPtr(init_context, false);
+    /// A `RENAME COLUMN` can be published after the header was made. With the new metadata, the sink would take the renamed column for
+    /// a missing one and fill it with defaults. With the old one, the table finds out at commit that the columns are outdated.
+    if (init_metadata && current == init_table_id && !materialized_view)
+        metadata = init_metadata;
 
     if (materialized_view && current != init_table_id)
     {
