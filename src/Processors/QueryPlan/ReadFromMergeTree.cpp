@@ -2176,7 +2176,7 @@ static std::optional<size_t> estimateReadBytes(
                 return col;
 
             auto name_in_part = col_in_storage->getNameInStorage();
-            if (!col && alter_conversions->isColumnRenamed(name_in_part))
+            if (alter_conversions->isColumnRenamed(name_in_part))
             {
                 name_in_part = alter_conversions->getColumnOldName(name_in_part);
                 col = col_in_storage->isSubcolumn()
