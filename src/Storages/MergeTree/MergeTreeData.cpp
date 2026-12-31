@@ -13369,15 +13369,27 @@ private:
     MutationCommands commands;
 };
 
-MutationCommand makeDropColumnCommand(const String & column_name)
+MutationCommand makeDropOrClearColumnCommand(const String & column_name, bool clear = false)
 {
     auto drop_ast = make_intrusive<ASTAlterCommand>();
     drop_ast->type = ASTAlterCommand::DROP_COLUMN;
-    drop_ast->clear_column = false;
+    drop_ast->clear_column = clear;
     drop_ast->column = drop_ast->children.emplace_back(make_intrusive<ASTIdentifier>(column_name)).get();
     auto parsed = MutationCommand::parse(*drop_ast, /*parse_alter_commands=*/ true, /*with_pure_metadata_commands=*/ false);
     if (!parsed)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to construct DROP COLUMN command for {}", backQuote(column_name));
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to construct {} COLUMN command for {}", clear ? "CLEAR" : "DROP", backQuote(column_name));
+    return std::move(*parsed);
+}
+
+MutationCommand makeRenameColumnCommand(const String & rename_from, const String & rename_to)
+{
+    auto rename_ast = make_intrusive<ASTAlterCommand>();
+    rename_ast->type = ASTAlterCommand::RENAME_COLUMN;
+    rename_ast->column = rename_ast->children.emplace_back(make_intrusive<ASTIdentifier>(rename_from)).get();
+    rename_ast->rename_to = rename_ast->children.emplace_back(make_intrusive<ASTIdentifier>(rename_to)).get();
+    auto parsed = MutationCommand::parse(*rename_ast, /*parse_alter_commands=*/ true, /*with_pure_metadata_commands=*/ false);
+    if (!parsed)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to construct RENAME COLUMN command {} TO {}", backQuote(rename_from), backQuote(rename_to));
     return std::move(*parsed);
 }
 
@@ -13468,7 +13480,7 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(
                 if (cmd.type == MutationCommand::Type::DROP_COLUMN && cmd.clear
                     && !dest_columns.has(cmd.column_name) && !dest_columns.hasNested(cmd.column_name))
                 {
-                    metadata_only_commands.push_back(makeDropColumnCommand(cmd.column_name));
+                    metadata_only_commands.push_back(makeDropOrClearColumnCommand(cmd.column_name));
                 }
                 else
                 {
@@ -13476,20 +13488,109 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(
                 }
             }
 
+            auto is_stored_or_missing_in_part = [&](const String & col_name)
+            {
+                return part->getColumns().contains(col_name)
+                    || part->getSerializationInfos().isMissingColumn(col_name);
+            };
+
             /// Under `allow_different_table_def = 1`, a renamed column target may not exist in the
             /// destination table; dropping that target keeps the mutation aligned with the destination schema.
             {
                 AlterConversions preview_conv(metadata_only_commands, PatchPartsForReader{}, effective_context);
                 for (const auto & [rename_to, rename_from] : preview_conv.getRenameMap())
                 {
-                    if (!dest_columns.hasPhysical(rename_to))
-                        metadata_only_commands.push_back(makeDropColumnCommand(rename_to));
+                    if (is_stored_or_missing_in_part(rename_from)
+                        && !preview_conv.isColumnDropped(rename_from, share_nested)
+                        && !dest_columns.hasPhysical(rename_to))
+                    {
+                        metadata_only_commands.push_back(makeDropOrClearColumnCommand(rename_to));
+                    }
                 }
             }
 
-            MutationCommands task_commands = metadata_only_commands;
+            /// Collapse chained renames and drops into net commands matching `final_conv` so that
+            /// Wide-part file renames in `MutateTask` never drop an intermediate rename target before
+            /// moving the source stream to its final column name.
+            MutationCommands task_commands;
             {
                 AlterConversions final_conv(metadata_only_commands, PatchPartsForReader{}, effective_context);
+
+                MapWithMemoryTracking<String, String> current_to_source;
+                for (const auto & col : part->getColumns())
+                    current_to_source.emplace(col.name, col.name);
+                for (const auto & mc : part->getSerializationInfos().getMissingColumns())
+                    current_to_source.emplace(mc.name, mc.name);
+
+                UnorderedSetWithMemoryTracking<String> cleared_sources;
+                UnorderedSetWithMemoryTracking<String> hard_dropped_sources;
+
+                for (const auto & cmd : metadata_only_commands)
+                {
+                    if (cmd.type == MutationCommand::Type::RENAME_COLUMN)
+                    {
+                        auto it = current_to_source.find(cmd.column_name);
+                        if (it != current_to_source.end())
+                        {
+                            String src = std::move(it->second);
+                            current_to_source.erase(it);
+                            current_to_source[cmd.rename_to] = std::move(src);
+                        }
+                    }
+                    else if (cmd.type == MutationCommand::Type::DROP_COLUMN)
+                    {
+                        for (auto it = current_to_source.begin(); it != current_to_source.end();)
+                        {
+                            bool matches = it->first == cmd.column_name
+                                || (share_nested && Nested::extractTableName(it->first) == cmd.column_name);
+                            if (!matches)
+                            {
+                                ++it;
+                                continue;
+                            }
+                            if (cmd.clear)
+                            {
+                                cleared_sources.insert(it->second);
+                                ++it;
+                            }
+                            else
+                            {
+                                hard_dropped_sources.insert(it->second);
+                                it = current_to_source.erase(it);
+                            }
+                        }
+                    }
+                }
+
+                UnorderedSetWithMemoryTracking<String> emitted_drops;
+                auto maybe_emit_drop = [&](const String & src_col)
+                {
+                    if (!final_conv.isColumnDropped(src_col, share_nested))
+                        return;
+                    if (!emitted_drops.insert(src_col).second)
+                        return;
+                    bool is_clear = cleared_sources.contains(src_col)
+                        && !hard_dropped_sources.contains(src_col)
+                        && dest_columns.hasPhysical(src_col)
+                        && !final_conv.columnHasNewName(src_col);
+                    task_commands.push_back(makeDropOrClearColumnCommand(src_col, is_clear));
+                };
+
+                for (const auto & col : part->getColumns())
+                    maybe_emit_drop(col.name);
+                for (const auto & mc : part->getSerializationInfos().getMissingColumns())
+                    maybe_emit_drop(mc.name);
+
+                for (const auto & [rename_to, rename_from] : final_conv.getRenameMap())
+                {
+                    if (rename_from != rename_to
+                        && is_stored_or_missing_in_part(rename_from)
+                        && !final_conv.isColumnDropped(rename_from, share_nested))
+                    {
+                        task_commands.push_back(makeRenameColumnCommand(rename_from, rename_to));
+                    }
+                }
+
                 bool any_stored_column_survives = false;
                 for (const auto & col : part->getColumns())
                 {
@@ -13504,7 +13605,7 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(
                         break;
                     }
                 }
-                if (!any_stored_column_survives && !dest_columns.getAllPhysical().empty())
+                if (task_commands.empty() || (!any_stored_column_survives && !dest_columns.getAllPhysical().empty()))
                 {
                     MutationCommand rewrite_cmd;
                     rewrite_cmd.type = MutationCommand::Type::REWRITE_PARTS;
