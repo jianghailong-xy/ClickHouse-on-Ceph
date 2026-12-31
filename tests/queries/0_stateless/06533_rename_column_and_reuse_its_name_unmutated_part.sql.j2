@@ -142,6 +142,20 @@ ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
 SELECT 'read', a, b FROM t_reuse;
 SELECT 'prewhere', a, b FROM t_reuse PREWHERE a = 2 AND b = 0;
 {{ finish('t_reuse', 'a, b') }}
+SELECT 'an UPDATE of the new column, the old one was dropped before its name was used again';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 1000, 2000);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse DROP COLUMN b;
+ALTER TABLE t_reuse ADD COLUMN b UInt64 DEFAULT 101;
+ALTER TABLE t_reuse RENAME COLUMN b TO c;
+ALTER TABLE t_reuse RENAME COLUMN a TO b;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 102;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b, c FROM t_reuse;
+ALTER TABLE t_reuse UPDATE a = a + 1, b = b + 1 WHERE 1;
+SELECT 'after the UPDATE', a, b, c FROM t_reuse;
+{{ finish('t_reuse', 'a, b, c') }}
 SELECT 'a pending mutation of plain MergeTree';
 CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, `n.a` Array(UInt64)) ENGINE = MergeTree ORDER BY id {{ settings }};
 INSERT INTO t_reuse VALUES (1, 0, 11, [1, 2]);
