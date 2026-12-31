@@ -1,0 +1,169 @@
+-- Tags: zookeeper
+-- After `RENAME COLUMN a TO b` and `ADD COLUMN a`, a part that is not rewritten yet stores `b` under the name `a`, and does not have the new `a`.
+
+SET alter_sync = 2, mutations_sync = 2;
+
+{% for type, wide_part in [('wide', 0), ('compact', 1000000000)] -%}
+{% set settings = 'SETTINGS min_bytes_for_wide_part = ' ~ wide_part ~ ', min_rows_for_wide_part = 0' -%}
+{% for check in ['merge', 'mutation'] -%}
+
+{% macro finish(table, columns) -%}
+{% if check == 'mutation' -%}
+ALTER TABLE {{ table }} UPDATE v = v + 1 WHERE 1;
+SELECT 'after a mutation', {{ columns }}, v FROM {{ table }} ORDER BY id;
+{% endif -%}
+OPTIMIZE TABLE {{ table }} FINAL;
+SELECT 'after a merge', {{ columns }}, v FROM {{ table }} ORDER BY id;
+DROP TABLE {{ table }} SYNC;
+{% endmacro -%}
+
+SELECT '-- {{ type }}, {{ check }}';
+
+DROP TABLE IF EXISTS t_reuse SYNC;
+DROP TABLE IF EXISTS t_reuse_other SYNC;
+
+SELECT 'detached before RENAME and ADD';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 11);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN a TO b;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 2;
+INSERT INTO t_reuse (id, v, a, b) VALUES (2, 0, 3, 12);
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', id, a, b FROM t_reuse ORDER BY id;
+SELECT 'only a', a FROM t_reuse ORDER BY id;
+SELECT 'only b', b FROM t_reuse ORDER BY id;
+SELECT 'prewhere a', id, a, b FROM t_reuse PREWHERE a = 2 ORDER BY id;
+SELECT 'prewhere b', id, a, b FROM t_reuse PREWHERE b = 11 ORDER BY id;
+SELECT 'nothing', count() FROM t_reuse PREWHERE a = 11;
+{{ finish('t_reuse', 'id, a, b') }}
+SELECT 'Nested';
+CREATE TABLE t_reuse (id UInt8, v UInt64, `n.a` Array(UInt64), `n.x` Array(String)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, [11, 12], ['x', 'y']);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN `n.a` TO `n.b`;
+ALTER TABLE t_reuse ADD COLUMN `n.a` Array(UInt64);
+ALTER TABLE t_reuse ADD COLUMN `n.c` Array(UInt64) DEFAULT [5, 6];
+ALTER TABLE t_reuse RENAME COLUMN `n.x` TO `n.y`;
+ALTER TABLE t_reuse ADD COLUMN `n.x` Array(String) DEFAULT ['p', 'q'];
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', n.a, n.b, n.c, n.x, n.y FROM t_reuse;
+SELECT 'only the new one', n.a FROM t_reuse;
+SELECT 'only the new one', n.x FROM t_reuse;
+SELECT 'length', length(n.a), length(n.b), n.x.size0 FROM t_reuse;
+SELECT 'prewhere', n.a, n.b FROM t_reuse PREWHERE n.a = [0, 0] AND n.x = ['p', 'q'];
+{{ finish('t_reuse', 'n.a, n.b, n.c, n.x, n.y') }}
+SELECT 'without a default, and a default that reads the renamed column';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, c String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 11, 'c');
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN a TO b, RENAME COLUMN c TO d;
+ALTER TABLE t_reuse ADD COLUMN a String, ADD COLUMN c UInt64 DEFAULT b + 1;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b, c, d FROM t_reuse;
+SELECT 'only c', c FROM t_reuse PREWHERE c = 12;
+{{ finish('t_reuse', 'a, b, c, d') }}
+SELECT 'the name goes to a column that the part does not have';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 1000, 2000);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+INSERT INTO t_reuse VALUES (9, 0, 1, 1);
+ALTER TABLE t_reuse ADD COLUMN d UInt64 DEFAULT 7;
+ALTER TABLE t_reuse RENAME COLUMN a TO c;
+ALTER TABLE t_reuse RENAME COLUMN d TO a;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', id, a, b, c FROM t_reuse ORDER BY id;
+{{ finish('t_reuse', 'id, a, b, c') }}
+SELECT 'the new column is renamed too, after ATTACH';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 1000, 2000);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN a TO c;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 7;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN a TO d;
+SELECT 'read', b, c, d FROM t_reuse;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 8;
+SELECT 'one more', a, b, c, d FROM t_reuse;
+ALTER TABLE t_reuse DROP COLUMN d;
+{{ finish('t_reuse', 'a, b, c') }}
+SELECT 'a part of another table: the renames are applied to it if the table had the partition';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+CREATE TABLE t_reuse_other AS t_reuse ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse_other', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (9, 0, 1);
+INSERT INTO t_reuse_other VALUES (1, 0, 1000);
+ALTER TABLE t_reuse FETCH PARTITION ID 'all' FROM '/clickhouse/tables/{database}/t_reuse_other';
+ALTER TABLE t_reuse RENAME COLUMN a TO d;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 7;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, d FROM t_reuse ORDER BY id;
+{{ finish('t_reuse', 'a, d') }}
+DROP TABLE t_reuse_other SYNC;
+
+SELECT 'a part of another table: the names are reused by renames only';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+CREATE TABLE t_reuse_other (id UInt8, v UInt64, b UInt64, c UInt64, d UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse_other', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (9, 0, 1, 2);
+INSERT INTO t_reuse_other VALUES (1, 0, 2000, 3000, 4000);
+ALTER TABLE t_reuse FETCH PARTITION ID 'all' FROM '/clickhouse/tables/{database}/t_reuse_other';
+ALTER TABLE t_reuse RENAME COLUMN b TO c;
+ALTER TABLE t_reuse RENAME COLUMN a TO b;
+ALTER TABLE t_reuse ADD COLUMN d UInt64;
+ALTER TABLE t_reuse RENAME COLUMN c TO a;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b, d FROM t_reuse ORDER BY id;
+ALTER TABLE t_reuse RENAME COLUMN d TO c;
+SELECT 'one more', a, b, c FROM t_reuse ORDER BY id;
+{{ finish('t_reuse', 'a, b, c') }}
+DROP TABLE t_reuse_other SYNC;
+
+SELECT 'a part of another table: a chain of renames';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+CREATE TABLE t_reuse_other (id UInt8, v UInt64, a UInt64, c UInt64, d UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse_other', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (9, 0, 1, 2);
+INSERT INTO t_reuse_other VALUES (1, 0, 1000, 3000, 4000);
+ALTER TABLE t_reuse FETCH PARTITION ID 'all' FROM '/clickhouse/tables/{database}/t_reuse_other';
+ALTER TABLE t_reuse RENAME COLUMN b TO c;
+ALTER TABLE t_reuse RENAME COLUMN a TO d;
+ALTER TABLE t_reuse RENAME COLUMN d TO b;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 7;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b, c FROM t_reuse ORDER BY id;
+{{ finish('t_reuse', 'a, b, c') }}
+DROP TABLE t_reuse_other SYNC;
+
+SELECT 'the renamed column was skipped on insert';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64 DEFAULT 5) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }}, skip_empty_columns_on_insert = 1, serialization_info_version = 'with_missing_columns';
+INSERT INTO t_reuse VALUES (1, 0, 0);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse RENAME COLUMN a TO b;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 2;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b FROM t_reuse;
+SELECT 'prewhere', a, b FROM t_reuse PREWHERE a = 2 AND b = 0;
+{{ finish('t_reuse', 'a, b') }}
+SELECT 'an UPDATE of the new column, the old one was dropped before its name was used again';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, b UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_reuse', '1') ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 1000, 2000);
+ALTER TABLE t_reuse DETACH PARTITION ID 'all';
+ALTER TABLE t_reuse DROP COLUMN b;
+ALTER TABLE t_reuse ADD COLUMN b UInt64 DEFAULT 101;
+ALTER TABLE t_reuse RENAME COLUMN b TO c;
+ALTER TABLE t_reuse RENAME COLUMN a TO b;
+ALTER TABLE t_reuse ADD COLUMN a UInt64 DEFAULT 102;
+ALTER TABLE t_reuse ATTACH PARTITION ID 'all';
+SELECT 'read', a, b, c FROM t_reuse;
+ALTER TABLE t_reuse UPDATE a = a + 1, b = b + 1 WHERE 1;
+SELECT 'after the UPDATE', a, b, c FROM t_reuse;
+{{ finish('t_reuse', 'a, b, c') }}
+SELECT 'a pending mutation of plain MergeTree';
+CREATE TABLE t_reuse (id UInt8, v UInt64, a UInt64, `n.a` Array(UInt64)) ENGINE = MergeTree ORDER BY id {{ settings }};
+INSERT INTO t_reuse VALUES (1, 0, 11, [1, 2]);
+SYSTEM STOP MERGES t_reuse;
+ALTER TABLE t_reuse RENAME COLUMN a TO b, ADD COLUMN a UInt64 DEFAULT 2, RENAME COLUMN `n.a` TO `n.b`, ADD COLUMN `n.a` Array(UInt64) DEFAULT [3, 4] SETTINGS alter_sync = 0, mutations_sync = 0;
+SELECT 'read', a, b, n.a, n.b FROM t_reuse;
+SELECT 'prewhere', a, b FROM t_reuse PREWHERE a = 2 AND n.a = [3, 4];
+SYSTEM START MERGES t_reuse;
+{{ finish('t_reuse', 'a, b, n.a, n.b') }}
+{% endfor -%}
+{% endfor -%}

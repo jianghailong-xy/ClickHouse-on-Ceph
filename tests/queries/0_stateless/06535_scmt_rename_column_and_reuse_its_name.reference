@@ -1,0 +1,14 @@
+-- wide
+read	2	11	[3,4]	[1,2]
+only new	2	[3,4]
+prewhere	2	11
+nothing	0
+after a mutation	2	11	[3,4]	[1,2]	1
+after a merge	2	11	[3,4]	[1,2]	1
+-- compact
+read	2	11	[3,4]	[1,2]
+only new	2	[3,4]
+prewhere	2	11
+nothing	0
+after a mutation	2	11	[3,4]	[1,2]	1
+after a merge	2	11	[3,4]	[1,2]	1

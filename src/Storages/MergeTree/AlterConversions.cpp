@@ -131,6 +131,15 @@ static MutationCommand createLightweightDeleteCommand(const MutationCommand & co
     return *mutation_command;
 }
 
+/// A suffix that makes a name which no column of a part has.
+static constexpr std::string_view NEWER_COLUMN_SUFFIX{"\0newer", 6};
+
+/// The suffix keeps the name in the same `Nested`, so the array sizes are still found by the other columns of it.
+static String getNameOfNewerColumnInPart(const String & name)
+{
+    return name + String(NEWER_COLUMN_SUFFIX);
+}
+
 AlterConversions::AlterConversions(
     const MutationCommands & mutation_commands_,
     const PatchPartsForReader & patch_parts_,
@@ -237,7 +246,13 @@ void AlterConversions::addMutationCommand(const MutationCommand & command, const
             }
         }
         if (!chained)
-            rename_map.emplace_back(RenamePair{command.rename_to, command.column_name});
+        {
+            /// `RENAME COLUMN a TO b, ADD COLUMN a, RENAME COLUMN a TO c`: `c` is not the column `a` of the part.
+            String name_in_part = command.column_name;
+            if (isNameOfNewerColumn(name_in_part))
+                name_in_part = getNameOfNewerColumnInPart(name_in_part) + std::to_string(num_renamed_newer_columns++);
+            rename_map.emplace_back(RenamePair{command.rename_to, std::move(name_in_part)});
+        }
     }
     else if (command.type == DROP_COLUMN)
     {
@@ -325,6 +340,18 @@ void AlterConversions::addPatchPart(PatchPartInfoForReader patch_part)
     patch_parts.push_back(std::move(patch_part));
 }
 
+bool AlterConversions::isNameOfNewerColumn(const std::string & name) const
+{
+    bool is_renamed = false;
+    for (const auto & [new_name, prev_name] : rename_map)
+    {
+        if (new_name == name)
+            return false;
+        is_renamed |= prev_name == name;
+    }
+    return is_renamed;
+}
+
 bool AlterConversions::columnHasNewName(const std::string & old_name) const
 {
     for (const auto & [new_name, prev_name] : rename_map)
@@ -333,7 +360,7 @@ bool AlterConversions::columnHasNewName(const std::string & old_name) const
             return true;
     }
 
-    return false;
+    return old_name.ends_with(NEWER_COLUMN_SUFFIX);
 }
 
 std::string AlterConversions::getColumnNewName(const std::string & old_name) const
@@ -343,6 +370,9 @@ std::string AlterConversions::getColumnNewName(const std::string & old_name) con
         if (old_name == prev_name)
             return new_name;
     }
+
+    if (old_name.ends_with(NEWER_COLUMN_SUFFIX))
+        return old_name.substr(0, old_name.size() - NEWER_COLUMN_SUFFIX.size());
 
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Column {} was not renamed", old_name);
 }
@@ -354,10 +384,9 @@ bool AlterConversions::isColumnRenamed(const std::string & new_name) const
         if (name_to == new_name)
             return true;
     }
-    return false;
+    return isNameOfNewerColumn(new_name);
 }
 
-/// Get column old name before rename (lookup by key in rename_map)
 std::string AlterConversions::getColumnOldName(const std::string & new_name) const
 {
     for (const auto & [name_to, name_from] : rename_map)
@@ -365,6 +394,8 @@ std::string AlterConversions::getColumnOldName(const std::string & new_name) con
         if (name_to == new_name)
             return name_from;
     }
+    if (isNameOfNewerColumn(new_name))
+        return getNameOfNewerColumnInPart(new_name);
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Column {} was not renamed", new_name);
 }
 

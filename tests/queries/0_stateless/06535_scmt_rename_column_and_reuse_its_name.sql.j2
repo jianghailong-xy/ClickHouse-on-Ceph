@@ -1,0 +1,34 @@
+-- Tags: no-ordinary-database, no-fasttest
+-- no-ordinary-database: `SharedCatalogMergeTree` requires a table UUID.
+-- no-fasttest: needs Keeper and `local_disk_2`.
+--
+-- One `ALTER` renames a column and adds a new one with the old name. Until the mutation rewrites a part, the part has the renamed column under
+-- the old name, and does not have the new one. The other cases of it are in `06533_rename_column_and_reuse_its_name_unmutated_part`.
+
+SET scmt_keeper_fault_injection_probability = 0;
+
+{% for type, wide_part in [('wide', 0), ('compact', 1000000000)] -%}
+SELECT '-- {{ type }}';
+
+DROP TABLE IF EXISTS t_scmt_reuse SYNC;
+CREATE TABLE t_scmt_reuse (id UInt8, v UInt64, a UInt64, `n.a` Array(UInt64)) ENGINE = SharedCatalogMergeTree ORDER BY id
+SETTINGS disk = 'local_disk_2', min_bytes_for_wide_part = {{ wide_part }}, min_rows_for_wide_part = 0;
+
+INSERT INTO t_scmt_reuse VALUES (1, 0, 11, [1, 2]);
+SYSTEM STOP MERGES t_scmt_reuse;
+ALTER TABLE t_scmt_reuse RENAME COLUMN a TO b, ADD COLUMN a UInt64 DEFAULT 2, RENAME COLUMN `n.a` TO `n.b`, ADD COLUMN `n.a` Array(UInt64) DEFAULT [3, 4]
+SETTINGS alter_sync = 0, mutations_sync = 0;
+
+SELECT 'read', a, b, n.a, n.b FROM t_scmt_reuse;
+SELECT 'only new', a, n.a FROM t_scmt_reuse;
+SELECT 'prewhere', a, b FROM t_scmt_reuse PREWHERE a = 2 AND n.a = [3, 4];
+SELECT 'nothing', count() FROM t_scmt_reuse PREWHERE a = 11;
+
+SYSTEM START MERGES t_scmt_reuse;
+ALTER TABLE t_scmt_reuse UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 2;
+SELECT 'after a mutation', a, b, n.a, n.b, v FROM t_scmt_reuse;
+OPTIMIZE TABLE t_scmt_reuse FINAL;
+SELECT 'after a merge', a, b, n.a, n.b, v FROM t_scmt_reuse;
+
+DROP TABLE t_scmt_reuse SYNC;
+{% endfor -%}
