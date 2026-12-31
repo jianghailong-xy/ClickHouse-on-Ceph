@@ -1,0 +1,5 @@
+clickhouse-data	.ch.layout	1
+clickhouse-meta	gc_state	2
+clickhouse-meta	orphans	1
+clickhouse-meta	snapshots	21651
+clickhouse-meta	tombstones	22000

@@ -1,0 +1,2 @@
+parts	duration_ms	continuation_rounds	parts_per_sec	first_parts	collection_threads	max_parts_per_table	insert_batch	insert_clients	remove_batch	interval_ms	max_gap_ms	loadavg_1m	selection_ms	collect_ms	object_deletion_ms	node_removal_ms	snapshot_truncation_ms	preparation_ms	horizon_ms	global_cleanup_ms	orphan_scan_ms	round_ms
+12000	17098	2	701.8	10000	16	10000	1	16	100	30000	13483	2.70	31	167	13944	96	2	9	10	4	0	17041

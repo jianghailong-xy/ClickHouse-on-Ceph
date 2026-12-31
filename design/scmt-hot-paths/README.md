@@ -252,9 +252,81 @@ Wall-clock phase totals for those continuation rounds, in milliseconds. Orphan s
 
 **The default local-NVMe configuration misses the 1,000 parts/s target and the current insert path.** One table reaches about 720 one-part inserts/s with 32 clients, approximately 790 removed parts/s. Object deletion accounts for 29.0–31.3 s of each 32.7–35.3 s NVMe measurement, while selection, collection, node removal and the other phases are small and nearly unchanged on tmpfs.
 
-Moving only the object store to tmpfs raises sustained collection to **835.4 parts/s**, above those 790 removals/s. This isolates the remaining gap to local object deletion and shows that the current insert rate is sustainable without that storage cost. It does not establish throughput on RADOS: `StorageSharedCatalogMergeTree` does not yet accept a `rados` disk, so the [RADOS GC measurement follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.1` and `P3.2`.
+Moving only the object store to tmpfs raises sustained collection to **835.4 parts/s**, above those 790 removals/s. This isolates the remaining gap to local object deletion and shows that the current insert rate is sustainable without that storage cost. RADOS was measured later: section [GC on RADOS](#gc-rados).
 
 The earlier global profile (`bgj_1928a801889c`) agrees with this attribution: its largest sampled costs were the leader waiting for the worker pool, tombstone finalization and `fsync`, and the exclusive local object-removal lock. Profiling every worker itself slowed collection, so no throughput from that run is used here. Raw stacks: [`gc_profile_stacks.txt`](results/2026-12-26-gc-profile-final-16/gc_profile_stacks.txt).
+
+### GC on RADOS (`P1.25` follow-up, 2026-12-31) {#gc-rados}
+
+The real `GarbageCollector` on a `rados` disk, with everything it deletes: blobs in `clickhouse-data`, manifests, journals and commit records in
+`clickhouse-meta`, then the tombstones and the Keeper nodes. Machine `ch-ceph-bench` (`n2-standard-16`), Ceph Squid 19.2.3 with **one BlueStore OSD on
+local NVMe and no replication**, server, embedded Keeper and Ceph on the same host, so there is no network latency. The binary is a Release build of
+`f25db361b266`; the product code is that of the project branch at `05714db7e158`. No product code was changed for these runs. Details of the cluster:
+[`2026-12-31-gc-rados-ceph.txt`](results/2026-12-31-gc-rados-ceph.txt).
+
+**Alone, at low load.** The same workload as above: 22,000 parts with one blobset each, rounds of 10,000, 10,000 and 2,000 parts, `remove_batch = 100`,
+`max_parts_per_table = 10000`. The numbers cover the 12,000 parts of the two continuation rounds. Every run removed all 22,000 parts and blobsets and all
+198,000 objects with zero errors. A listing of the pools afterwards found no object of a collected part, only the 22,000 tombstones and the state of the catalog.
+
+| Workers | Run | Duration ms | Parts/s | Inserts/s at 1.1 | `loadavg_1m` | Raw rows |
+|---:|---:|---:|---:|---:|---:|---|
+| 16 (default) | 1 | 16,060 | **747.2** | 679 | 2.63 | [`gc-rados-1`](results/2026-12-31-gc-rados-1) |
+| 16 (default) | 2 | 15,577 | **770.4** | 700 | 3.10 | [`gc-rados-2`](results/2026-12-31-gc-rados-2) |
+| 16 (default) | 3 | 17,098 | **701.8** | 638 | 2.70 | [`gc-rados-3`](results/2026-12-31-gc-rados-3) |
+| 64 | 1 | 11,589 | **1,035.5** | 941 | 2.97 | [`gc-rados-64-workers`](results/2026-12-31-gc-rados-64-workers) |
+| 64 | 2 | 11,988 | **1,001.0** | 910 | 2.67 | [`gc-rados-64-workers-2`](results/2026-12-31-gc-rados-64-workers-2) |
+| 64 | 3 | 11,734 | **1,022.7** | 930 | 2.97 | [`gc-rados-64-workers-3`](results/2026-12-31-gc-rados-64-workers-3) |
+
+Phase totals of the continuation rounds, in milliseconds:
+
+| Run | Selection | Collection | Object deletion | Node removal | Snapshot / truncation | Preparation | Horizon | Global cleanup | Orphan scan | Whole rounds |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 workers, 1 | 29 | 163 | **12,262** | 90 | 4 | 10 | 13 | 3 | 0 | 15,905 |
+| 16 workers, 2 | 29 | 153 | **12,574** | 67 | 2 | 10 | 10 | 4 | 0 | 15,635 |
+| 16 workers, 3 | 31 | 167 | **13,944** | 96 | 2 | 9 | 10 | 4 | 0 | 17,041 |
+| 64 workers, 1 | 30 | 237 | **8,603** | 69 | 2 | 10 | 11 | 3 | 0 | 11,657 |
+| 64 workers, 2 | 26 | 237 | **8,646** | 74 | 2 | 9 | 13 | 4 | 0 | 11,815 |
+| 64 workers, 3 | 30 | 226 | **8,507** | 75 | 2 | 10 | 11 | 4 | 0 | 11,631 |
+
+- **With its defaults GC misses both rates**: 702–770 parts/s against about 790 removed parts/s of the insert path and the goal of 1,000. It is about
+  twice as fast as on local NVMe. With 64 workers, which is only a setting (`shared_catalog.gc.collection_threads`), it reaches 1,001–1,036 when nothing else runs.
+- **Object deletion is the limiting phase**: 77–82% of the rounds with 16 workers, 73–74% with 64. A part costs the OSD 10 writes (9 removals and the tombstone),
+  and the server 8 requests for metadata and 1 read. With 16 workers the single `kv_sync` thread of BlueStore was busy for a time equal to 99% of the
+  object deletion, with about 10 transactions per commit of 1.0–1.1 ms. More workers put 15–17 transactions into a commit, which is why they help.
+- **Where the workers wait** ([profile](results/2026-12-31-gc-rados-profile), wall-clock samples every 10 ms, 745.9 parts/s): removal of the manifest and the journal 29%,
+  reads of the xattr `ch.count` before a removal 24%, creation of the tombstone 17%, removal of the commit record 14%, of the blobs 13%, the read of the journal 4%.
+  These steps of a blobset run one after the other.
+- **2.2–2.9 s of the second round are in no phase.** The profile shows the leader in `DropCommit::clearDeduplication` (`M-DEDUP-CLEAR`), which runs after the workers
+  and has no timer. The workload has one partition per part, so it is the worst case for this step.
+
+**Next to inserts.** `clickhouse benchmark` inserts one part per query for 240 s, with ordinary merges, `old_parts_lifetime_ms = 0` and `interval_ms = 30000`.
+The backlog is the number of blobsets in Keeper minus the active parts. "Collected" is the mean over the time of the inserts, and object deletion the rate inside that phase.
+There were no GC errors, and after the inserts every backlog drained to 0.
+
+| Tables × clients | Workers | Inserts/s, mean | Removed parts/s | Collected parts/s | Parts/s in object deletion | Largest backlog | Trend in the second half | Drained in |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| [1 × 32](results/2026-12-31-gc-rados-inserts-32) | 16 | 211 | 218 | 204 | 767–867 | 16,473 | **−30 parts/s: bounded** | 12 s |
+| [8 × 16](results/2026-12-31-gc-rados-inserts-8x16) | 16 | 594 (806 → 462) | 651 | 181 | 408–569 | 113,161 | **+357 parts/s: grows** | 123 s |
+| [8 × 16](results/2026-12-31-gc-rados-inserts-8x16-64-workers) | 64 | 583 (785 → 447) | 638 | 351 | 601–649 | 78,248 | −7 parts/s, see below | 86 s |
+
+- **At the highest rate that this setup held, about 590 inserts/s, the backlog grows with the defaults.** 720 inserts/s were reached only at the beginning of a run
+  (about 800/s, falling to about 450/s) and in [pilots of 45 s](results/2026-12-31-gc-rados-pilots): 740/s with 8 × 16. One table got only 211/s,
+  because its merges on RADOS did not keep up and more than 1,000 active parts delay the inserts.
+- **With 64 workers the backlog stopped growing at 68–78 thousand parts**, but during one long round and while the insert rate had fallen to about 450–525/s.
+  This does not show that it stays bounded at 720 inserts/s.
+- **Why GC falls behind.** (1) Inserts, merges and GC share the commits of one OSD: a write took 5–6 ms instead of 2 ms, and object deletion fell to 408–649 parts/s.
+  (2) The leader deletes the blobsets of abandoned attempts one by one: 1,600–2,000 of them took 23–30 s of the second round.
+  (3) After a round that did not reach `max_parts_per_table`, GC waits the whole `interval_ms`, although parts were removed during the round: no round ran for 25% of the time.
+
+**What would close the gap**, without a change of a commit check, a fence, the `refs` rule, a horizon rule, the tombstone order or a durability rule:
+
+1. More workers. Measured: 1,001–1,036 parts/s alone, not enough next to inserts.
+2. No separate read of `ch.count` before a removal, or parallel reads; and the independent removals of a blobset in one window, still objects, then journal and commit record, then tombstone, then node.
+3. Blobsets of abandoned attempts through the worker pool instead of the leader.
+4. The next round at once when much is pending, not only after a full one.
+5. More than one OSD: here one `kv_sync` thread commits everything, and it was busy for 80–91% of the time in the runs with eight tables (inserts and drain).
+
+Only the first was measured. The others are the [follow-up task](orbit-task:35O4k7DtKIulzGncOznGk).
 
 ### Orphan-scan throughput (`orphan_scan_interval_ms = 1`, job `bgj_0e0909e130bd`)
 
@@ -322,9 +394,23 @@ The `gc` phase takes `GC_THREADS` (default 16), `GC_MAX_PARTS_PER_TABLE` (defaul
 
 For a background measurement, set `GC_SUSTAINED=1`, `GC_INTERVAL_MS=30000`, and `GC_SUSTAINED_PARTS` (default 22,000), above twice `GC_MAX_PARTS_PER_TABLE`. `GC_INSERT_CLIENTS` (default 1) splits only the insert setup over that many independent clients, preserving one blobset per part when `GC_INSERT_BATCH=1`; `GC_MAX_LOAD` (default 0, disabled) waits after insertion until the one-minute load average is below the given bound before `TRUNCATE`. The run writes every observed round to `gc_sustained_rounds.tsv`, including load and the wall time of selection, part collection, object deletion, node removal, snapshot/truncation, preparation, horizon confirmation, global cleanup, orphan scanning and the whole round. `gc_sustained.tsv` measures from the first capped round's completion through at least two continuation rounds, reports the largest gap and the phase totals of those continuations, and fails if the parts, blobsets and objects do not match. `GC_SIZES` selects the explicit-round sizes (default `500 1000 2000`; set it empty for a sustained-only run).
 
+`GC_OBJECT_STORAGE=rados` puts the tables on a `rados` disk. It needs a Ceph cluster with the pools and users of `setup_ceph.sh`; `start_bench_ceph.sh` starts one on a dedicated machine, as root (it overwrites `/etc/ceph`).
+Every start of the servers gets its own namespace `GC_RADOS_PREFIX/GC_RADOS_TENANT-<number>`. `GC_CONCURRENT=1` collects while one-part inserts continue: `GC_CONCURRENT_TABLES`, `GC_CONCURRENT_CLIENTS` per table, `GC_CONCURRENT_SECONDS`. The runs of 2026-12-31:
+
+```bash
+export GC_OBJECT_STORAGE=rados GC_SIZES="" GC_INTERVAL_MS=30000 GC_MAX_LOAD=4 CH=<binary> OUT=<directory>
+# Alone; GC_THREADS=64 for more workers, GC_PROFILE_PERIOD_NS=10000000 and a binary with symbols for the profile
+GC_SUSTAINED=1 GC_SUSTAINED_PARTS=22000 GC_INSERT_BATCH=1 GC_INSERT_CLIENTS=16 bash design/scmt-hot-paths/scripts/run_benchmarks.sh gc
+# Next to inserts
+GC_SUSTAINED=0 GC_CONCURRENT=1 GC_CONCURRENT_TABLES=8 GC_CONCURRENT_CLIENTS=16 GC_CONCURRENT_SECONDS=240 bash design/scmt-hot-paths/scripts/run_benchmarks.sh gc
+```
+
+`gc_concurrent_summary.py <directory>` prints the rates, the rounds and the backlog of a run next to inserts from its raw rows.
+
 ## Gaps {#gaps}
 
 - **Sustained GC throughput**: three final NVMe repetitions sustained 340.9–366.5 removed parts/s, below the current roughly 790 removals/s and the 1,000 parts/s target. Moving only the object store to tmpfs reached 835.4 parts/s, above the current insert path's removal rate; object deletion accounts for the difference. The default-storage target remains unmet.
+- **GC on RADOS next to inserts**: with its defaults GC falls behind at about 590 one-part inserts/s ([GC on RADOS](#gc-rados), [follow-up](orbit-task:35O4k7DtKIulzGncOznGk)). Measured on one OSD without replication and without a network; replicated pools and several OSDs were not measured. A steady 720 inserts/s was not reached.
 - **Batched `async_insert = 1` under concurrency**: `SharedCatalogMergeTree` rejected flushes with multiple sub-inserts per part when this was measured; since `P1.10` (2026-12-29) it commits them. Only `async_insert = 0` was measured.
-- **`rados` / Ceph storage**: `SharedCatalogMergeTree` did not support the `rados` disk when this was measured (it does since `P3.1`, 2026-12-30); measurements used `local_blob_storage`. The [RADOS GC throughput follow-up](orbit-task:35MCOso225OFnN7oNSN4P) depends on `P3.2`.
+- **`rados` / Ceph storage**: `SharedCatalogMergeTree` did not support the `rados` disk when this was measured (it does since `P3.1`, 2026-12-30); measurements used `local_blob_storage`, except those of [GC on RADOS](#gc-rados).
 - **Host background load**: a resident `VLLM::Worker_TP` service ran on `workstation` during measurements (`loadavg_1m` 10.58–22.58, recorded per row).

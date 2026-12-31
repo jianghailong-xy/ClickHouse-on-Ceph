@@ -1,0 +1,5 @@
+ended_ms	generation	parts_collected	backlog	blobsets_deleted	blobsets_still_referenced	objects_deleted	log_entries_deleted	errors	selection_ms	collect_ms	object_deletion_ms	node_removal_ms	snapshot_truncation_ms	preparation_ms	horizon_ms	global_cleanup_ms	orphan_scan_ms	round_ms
+1798693772398	1	0	0	0	0	0	0	0	0	0	0	0	0	41	6	2	1197	1252
+1798693869960	2	23993	0	25612	0	215937	77542	0	427	353	39891	202	2403	38	698	22726	520	67561
+1798694022605	3	69782	0	70550	0	628038	169638	0	1351	995	107544	570	5178	21	1521	3322	290	122631
+1798694099417	4	60041	0	60041	0	540369	60264	0	270	487	43493	366	974	5	294	1	198	46801
