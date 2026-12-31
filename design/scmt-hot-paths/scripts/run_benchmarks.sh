@@ -639,6 +639,38 @@ for i in range(3000 * $GC_CONCURRENT_SECONDS // $GC_CONCURRENT_TABLES):
     cleanup
 }
 
+# The stacks of the garbage collection in the wall-clock samples of the server: of all its threads, and of the thread that leads the rounds alone,
+# by the innermost function of the collector.
+write_gc_profile()
+{
+    "$CH" client --port 19001 -q "SYSTEM FLUSH LOGS"
+    "$CH" client --port 19001 --allow_introspection_functions 1 -q "
+    WITH (SELECT count() FROM system.trace_log WHERE trace_type = 'Real'
+          AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)) AS total_samples
+    SELECT total_samples, count() AS samples,
+        round(100.0 * samples / greatest(1, total_samples), 2) AS pct,
+        arrayStringConcat(arrayMap(x -> demangle(addressToSymbol(x)), arraySlice(trace, 1, 16)), ' <- ') AS stack
+    FROM system.trace_log
+    WHERE trace_type = 'Real'
+      AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)
+    GROUP BY total_samples, stack
+    ORDER BY samples DESC
+    LIMIT 30
+    FORMAT PrettyCompact
+    " > "$OUT/gc_profile_stacks.txt"
+    "$CH" client --port 19001 --allow_introspection_functions 1 -q "
+        WITH arrayMap(x -> demangle(addressToSymbol(x)), trace) AS symbols
+        SELECT count() AS samples, multiIf(
+                arrayExists(x -> x LIKE '%GarbageCollector::runRound%', symbols), 'leader',
+                arrayExists(x -> x LIKE '%GarbageCollector%', symbols), 'worker', 'other') AS thread,
+            extract(arrayFirst(x -> x LIKE '%SharedCatalog::%', symbols), 'SharedCatalog::[A-Za-z:_]+') AS innermost,
+            extract(arrayFirst(x -> x LIKE '%SharedCatalog::GarbageCollector::%', symbols), 'GarbageCollector::[A-Za-z_]+') AS step,
+            extract(arrayFirst(x -> x LIKE '%Rados%', symbols), 'Rados[A-Za-z:_]+') AS rados
+        FROM system.trace_log
+        WHERE trace_type = 'Real' AND thread != 'other' AND event_time >= toDateTime(${1:-0})
+        GROUP BY thread, innermost, step, rados ORDER BY samples DESC LIMIT 60 FORMAT TSVWithNames" > "$OUT/gc_profile_steps.tsv"
+}
+
 run_gc_bench()
 {
     echo "=== Running GC Throughput Benchmark ==="
@@ -712,22 +744,8 @@ run_gc_bench()
         done
     done
 
-    if (( GC_PROFILE_PERIOD_NS != 0 )); then
-        "$CH" client --port 19001 -q "SYSTEM FLUSH LOGS"
-        "$CH" client --port 19001 --allow_introspection_functions 1 -q "
-        WITH (SELECT count() FROM system.trace_log WHERE trace_type = 'Real'
-              AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)) AS total_samples
-        SELECT total_samples, count() AS samples,
-            round(100.0 * samples / greatest(1, total_samples), 2) AS pct,
-            arrayStringConcat(arrayMap(x -> demangle(addressToSymbol(x)), arraySlice(trace, 1, 16)), ' <- ') AS stack
-        FROM system.trace_log
-        WHERE trace_type = 'Real'
-          AND arrayExists(x -> demangle(addressToSymbol(x)) LIKE '%SharedCatalog::GarbageCollector%', trace)
-        GROUP BY total_samples, stack
-        ORDER BY samples DESC
-        LIMIT 30
-        FORMAT PrettyCompact
-        " > "$OUT/gc_profile_stacks.txt"
+    if (( GC_PROFILE_PERIOD_NS != 0 && ${#GC_SIZES} != 0 )); then
+        write_gc_profile
     fi
 
     if (( GC_SUSTAINED )); then
@@ -796,6 +814,7 @@ for i in range($GC_SUSTAINED_PARTS):
             fi
         fi
         storage_events > "$WORK/events_before.tsv"
+        local truncated_at=$(date +%s)
         "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
 
         local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
@@ -874,6 +893,10 @@ for i in range($GC_SUSTAINED_PARTS):
                 cat "$OUT/gc_objects_after.tsv" >&2
                 exit 1
             fi
+        fi
+        gc_rounds_from_log > "$OUT/gc_sustained_log_rounds.tsv"
+        if (( GC_PROFILE_PERIOD_NS != 0 )); then
+            write_gc_profile "$truncated_at"
         fi
         local duration=$((last - t0))
         local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
