@@ -1,0 +1,21 @@
+inserts for                      46 s
+inserted parts/s                 620.0
+removed parts/s                  719.8   (1.161 per inserted part)
+collected parts/s                118.1
+a round is running for           36% of the time
+  round 2: 23569 parts in 35.1 s, 671 parts/s (736 parts/s in the object deletion), ended after the inserts
+GC errors                        0, part errors 0
+backlog of removed parts, by tenth of the insert time (minimum / mean / maximum), and active parts:
+      0 s       64 /    1872 /    3806   active 141
+      5 s     4776 /    6103 /    7416   active 165
+      9 s     8372 /    9706 /   11036   active 133
+     14 s    11896 /   13213 /   14511   active 128
+     18 s    15361 /   17042 /   18714   active 141
+     23 s    19572 /   20790 /   22018   active 151
+     28 s    22842 /   24002 /   25131   active 120
+     32 s    25804 /   26920 /   28010   active 153
+     37 s    25823 /   26844 /   27841   active 138
+     42 s    27726 /   28678 /   30013   active 26
+slope of the backlog, second half +403.6 parts/s
+after the inserts: backlog 27832 -> 0 in 60 s
+phase totals of the rounds that ended during the inserts, ms: selection 0, collect 0, object_deletion 0, node_removal 0, snapshot_truncation 0, preparation 0, horizon 0, global_cleanup 0, orphan_scan 0, round 0

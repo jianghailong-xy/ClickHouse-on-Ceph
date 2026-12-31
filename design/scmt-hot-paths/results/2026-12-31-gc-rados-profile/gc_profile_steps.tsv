@@ -1,0 +1,60 @@
+samples	thread	innermost	step	rados
+9563	worker		GarbageCollector::deleteBlobsetObjects	RadosMetaObjects::remove
+7873	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAPI
+5475	worker		GarbageCollector::deleteBlobsetObjects	RadosMetaObjects::create
+4486	worker		GarbageCollector::deleteBlobsetObjects	RadosAioOperation::wait
+4212	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioOperation::wait
+2361	leader	SharedCatalog::GarbageCollector::collectParts	GarbageCollector::collectParts	
+1464	leader	SharedCatalog::catalogTryMulti	GarbageCollector::fencedMultiForTables	
+1214	worker		GarbageCollector::deleteBlobsetObjects	RadosMetaObjects::getOmap
+510	leader	SharedCatalog::CatalogTablePaths	GarbageCollector::collectRemovedParts	
+271	worker	SharedCatalog::catalogTryMulti	GarbageCollector::fencedMultiForTables	
+241	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosStripedObjects::startRemove
+196	worker	SharedCatalog::GarbageCollector::collectPartBatch	GarbageCollector::collectPartBatch	
+142	worker	SharedCatalog::GarbageCollector::removeBlobsetNodes	GarbageCollector::removeBlobsetNodes	
+85	worker	SharedCatalog::GarbageCollector::deleteUnreferencedBlobsetObjects	GarbageCollector::deleteUnreferencedBlobsetObjects	
+42	worker		GarbageCollector::deleteBlobsetObjects	RadosStripedObjects::startRemove
+30	worker	SharedCatalog::GarbageCollector::deleteBlobsetObjects	GarbageCollector::deleteBlobsetObjects	
+17	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioOperation::
+11	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioOperation::prepareStart
+9	leader	SharedCatalog::GarbageCollector::cleanupDeduplication	GarbageCollector::cleanupDeduplication	
+8	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioOperation::newWriteOperation
+8	leader	SharedCatalog::GarbageCollector::collectRemovedParts	GarbageCollector::collectRemovedParts	
+7	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosStripedObjects::remove
+7	worker	SharedCatalog::GcMetaState::tombstoneKey	GarbageCollector::deleteBlobsetObjects	
+7	worker	SharedCatalog::CommitRecorder::remove	GarbageCollector::deleteBlobsetObjects	
+7	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioWindow::add
+6	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioOperation::collectResult
+4	worker		GarbageCollector::deleteBlobsetObjects	RadosAioOperation::
+4	worker		GarbageCollector::deleteBlobsetObjects	RadosStripedObjects::remove
+4	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosObjectStorage::removeObjectsIfExist
+4	worker		GarbageCollector::deleteBlobsetObjects	RadosWriteOperation::RadosWriteOperation
+3	worker		GarbageCollector::deleteBlobsetObjects	RadosAioOperation::collectResult
+3	worker	SharedCatalog::findMissingKeeperFeature	GarbageCollector::fencedMultiForTables	
+2	leader	SharedCatalog::CatalogState::applyGroup	GarbageCollector::passOverTable	
+2	worker	SharedCatalog::BlobsetRecord::BlobsetRecord	GarbageCollector::deleteUnreferencedBlobsetObjects	
+2	worker	SharedCatalog::BlobsetRecord::BlobsetRecord	GarbageCollector::removeBlobsetNodes	
+2	worker		GarbageCollector::deleteBlobsetObjects	Rados::removeKeys
+2	worker	SharedCatalog::BlobsetRecord::parse	GarbageCollector::deleteUnreferencedBlobsetObjects	
+1	leader	SharedCatalog::GarbageCollector::fencedMultiForTables	GarbageCollector::fencedMultiForTables	
+1	leader	SharedCatalog::GarbageCollector::collectOperations	GarbageCollector::collectOperations	
+1	worker		GarbageCollector::deleteBlobsetObjects	Rados::Indexed::tryParse
+1	worker		GarbageCollector::deleteBlobsetObjects	RadosStripedObjects::generateObjectID
+1	leader	SharedCatalog::GarbageCollector::collectAttempts	GarbageCollector::collectAttempts	
+1	leader	SharedCatalog::CatalogRemovedPart	GarbageCollector::collectRemovedParts	
+1	leader	SharedCatalog::BlobsetRecord::	GarbageCollector::BlobsetBatchResult	
+1	worker		GarbageCollector::useStorage	Rados::identity
+1	worker		GarbageCollector::deleteBlobsetObjects	Rados::createIndexed
+1	worker		GarbageCollector::deleteBlobsetObjects	RadosAioOperation
+1	leader	SharedCatalog::GarbageCollector::snapshotAndTruncate	GarbageCollector::snapshotAndTruncate	
+1	worker		GarbageCollector::deleteBlobsetObjects	RadosAioWindow::
+1	leader	SharedCatalog::CatalogTablePaths	GarbageCollector::passOverTable	
+1	worker	SharedCatalog::CatalogPaths::blobsetPath	GarbageCollector::deleteUnreferencedBlobsetObjects	
+1	worker		GarbageCollector::deleteBlobsetObjects	Rados::putIfAbsent
+1	worker	SharedCatalog::GcMetaState::GcMetaState	GarbageCollector::deleteBlobsetObjects	
+1	leader	SharedCatalog::CatalogLogTailer::readAhead	GarbageCollector::passOverTable	
+1	worker	SharedCatalog::createRadosCatalogMetaStore	GarbageCollector::resolveStorage	RadosCluster::getFSID
+1	leader	SharedCatalog::GarbageCollector::checkRegression	GarbageCollector::checkRegression	
+1	leader		GarbageCollector::Round	
+1	worker	SharedCatalog::FaultInjectingObjectStorage::removeObjectsIfExist	GarbageCollector::deleteBlobsetObjects	RadosAioWindow::popFront
+1	leader		GarbageCollector::useMetaStore	RadosMetaObjects::size

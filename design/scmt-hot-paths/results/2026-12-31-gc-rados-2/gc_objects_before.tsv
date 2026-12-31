@@ -1,0 +1,8 @@
+clickhouse-data	.ch.layout	1
+clickhouse-data	blob	132000
+clickhouse-meta	commits	22000
+clickhouse-meta	gc_state	2
+clickhouse-meta	journals	22000
+clickhouse-meta	manifests	22000
+clickhouse-meta	orphans	1
+clickhouse-meta	snapshots	21651
