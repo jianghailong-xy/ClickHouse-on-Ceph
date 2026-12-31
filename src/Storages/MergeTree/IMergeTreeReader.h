@@ -282,8 +282,8 @@ protected:
     /// The same for the column of the part named @name_in_part.
     [[nodiscard]] bool isColumnDroppedByPendingMutation(const String & name_in_part) const;
 
-    /// If a pending mutation drops a column of a requested `Nested`: the names of the columns of `columns_to_read` that the
-    /// part does not have without the dropped ones. The files of the dropped ones are still in the part, and they must not be read for them.
+    /// The names of the columns of `columns_to_read` that are missing from the part only because a pending mutation
+    /// drops their column. Its files are still in the part, and they must not be read for them.
     NameSet columns_read_in_place_of_dropped;
 
     /// Returns true if the column at position @pos in columns_to_read is a system column that was invalidated.
@@ -386,7 +386,7 @@ private:
         NameAndTypePair column;
         SerializationPtr serialization;
         bool frozen = false; /// absent from the part, with a marker of the type whose default the values are
-        bool in_place_of_dropped = false; /// absent from the part, see `columns_read_in_place_of_dropped`
+        bool in_place_of_dropped = false; /// absent from the part because a pending mutation drops its column
     };
 
     /// Resolves both at once: they share the lookup of the column in the part and, for a subcolumn, the
