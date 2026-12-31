@@ -954,64 +954,39 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     /// 2. Default expressions may introduce semantic changes if re-evaluated during merges, leading to
     ///    non-deterministic results across parts.
     {
+        /// The columns that the parts have, under the names of the table: a pending `RENAME COLUMN` is applied on read, so
+        /// a part may still store a column under its old name, which can already belong to another column.
         NameSet columns_present_in_parts;
         columns_present_in_parts.reserve(global_ctx->storage_columns.size());
 
-        /// Collect all column names that actually exist in the source parts
-        for (const auto & part : global_ctx->future_part->parts)
+        auto add_columns = [&](const IMergeTreeDataPart & part, const AlterConversions * conversions)
         {
-            for (const auto & col : part->getColumns())
-                columns_present_in_parts.emplace(col.name);
-        }
+            for (const auto & column : part.getColumns())
+            {
+                if (conversions && conversions->columnHasNewName(column.name))
+                    columns_present_in_parts.emplace(conversions->getColumnNewName(column.name));
+                else
+                    columns_present_in_parts.emplace(column.name);
+            }
+        };
 
         /// The only live values of a column may sit in the patch parts selected for this merge: a
         /// column added by `ADD COLUMN` and then filled by a lightweight `UPDATE` is physically
         /// absent from all base parts. Such a column is not expired - expiring it would drop the
         /// column from the read set, so the patch would never be requested and its values lost.
-        NameSet columns_present_in_patch_parts;
         for (const auto & patch_part : patch_parts)
-        {
-            for (const auto & col : patch_part->getColumns())
-                columns_present_in_patch_parts.emplace(col.name);
-        }
+            add_columns(*patch_part, nullptr);
 
-        NameSet storage_column_names;
-        storage_column_names.reserve(global_ctx->storage_columns.size());
-        for (const auto & storage_column : global_ctx->storage_columns)
-            storage_column_names.emplace(storage_column.name);
-
-        /// A pending `RENAME COLUMN old -> new` is applied on-fly at read time: `storage_columns`
-        /// already carries `new`, while the source parts still physically store `old`. Treat `new`
-        /// as present whenever a base or patch part holds the matching `old` name, so the merge does not wrongly
-        /// expire and drop a not-yet-materialized rename target of a column with no default
-        /// expression (see #80648). If `old` is itself a live storage column (re-added while the
-        /// rename is pending), the physical data will belong to `new` only after the rename
-        /// materializes, so fall back to expiring `new` and let the rename mutation re-derive it.
-        NameSet renamed_column_targets;
-        for (const auto & part : global_ctx->future_part->parts)
+        for (size_t i = 0; i < global_ctx->future_part->parts.size(); ++i)
         {
-            auto conversions = MergeTreeData::getAlterConversionsForPart(part, mutations_snapshot, global_ctx->context
-#if CLICKHOUSE_CLOUD
-                , nullptr
-#endif
-                );
-            for (const auto & rename : conversions->getRenameMap())
-            {
-                if ((columns_present_in_parts.contains(rename.rename_from)
-                     || columns_present_in_patch_parts.contains(rename.rename_from))
-                    && !storage_column_names.contains(rename.rename_from))
-                    renamed_column_targets.emplace(rename.rename_to);
-            }
+            const auto & conversions = global_ctx->alter_conversions[i];
+            add_columns(*global_ctx->future_part->parts[i], conversions.get());
 
             /// A patch may still need a rename that every base part has already passed.
             for (const auto & patch : conversions->getAllPatches())
-            {
                 for (const auto & rename : patch.part->getAlterConversions()->getRenameMap())
-                {
-                    if (columns_present_in_patch_parts.contains(rename.rename_from) && !storage_column_names.contains(rename.rename_from))
-                        renamed_column_targets.emplace(rename.rename_to);
-                }
-            }
+                    if (patch.part->getColumnsDescription().has(rename.rename_from))
+                        columns_present_in_parts.emplace(rename.rename_to);
         }
 
         const auto & columns_desc = global_ctx->metadata_snapshot->getColumns();
@@ -1028,8 +1003,6 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
         for (const auto & storage_column : global_ctx->storage_columns)
         {
             if (!columns_present_in_parts.contains(storage_column.name)
-                && !columns_present_in_patch_parts.contains(storage_column.name)
-                && !renamed_column_targets.contains(storage_column.name)
                 && !missing_columns_to_materialize.contains(storage_column.name)
                 && !group_by_ttl_set_columns.contains(storage_column.name)
                 && !columns_desc.getDefault(storage_column.name))
