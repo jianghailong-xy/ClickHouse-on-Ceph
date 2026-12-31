@@ -669,6 +669,10 @@ write_gc_profile()
         FROM system.trace_log
         WHERE trace_type = 'Real' AND thread != 'other' AND event_time >= toDateTime(${1:-0})
         GROUP BY thread, innermost, step, rados ORDER BY samples DESC LIMIT 60 FORMAT TSVWithNames" > "$OUT/gc_profile_steps.tsv"
+    if [[ ! -s "$OUT/gc_profile_stacks.txt" ]]; then
+        echo "The profile has no stack of the garbage collection: is the binary stripped?" >&2
+        exit 1
+    fi
 }
 
 run_gc_bench()

@@ -26,14 +26,22 @@ in_load = [p for p in parts if start <= p["second"] * 1000 < stop]
 removed = sum(p["removed_parts"] for p in in_load)
 inserted = sum(p["inserted_parts"] for p in in_load)
 during = [r for r in rounds if start < r["ended_ms"] <= stop]
-collected = sum(r["parts_collected"] for r in during)
-busy = sum(r["round_ms"] for r in during) / 1000
 
 print(f"inserts for                      {seconds:.0f} s")
 print(f"inserted parts/s                 {inserted / seconds:.1f}")
 print(f"removed parts/s                  {removed / seconds:.1f}   ({removed / max(1, inserted):.3f} per inserted part)")
-print(f"collected parts/s, wall clock    {collected / seconds:.1f}")
-print(f"collected parts/s, inside rounds {collected / max(0.001, busy):.1f}   (rounds take {100 * busy / seconds:.0f}% of the time)")
+# From the backlog, because a long round can end after the inserts.
+print(f"collected parts/s                {(removed - (load[-1]['backlog'] - load[0]['backlog'])) / seconds:.1f}")
+in_round = sum(max(0, min(stop, r["ended_ms"]) - max(start, r["ended_ms"] - r["round_ms"])) for r in rounds) / 1000
+print(f"a round is running for           {100 * in_round / seconds:.0f}% of the time")
+for r in rounds:
+    if r["ended_ms"] - r["round_ms"] < stop:
+        print(
+            f"  round {r['generation']:.0f}: {r['parts_collected']:.0f} parts in {r['round_ms'] / 1000:.1f} s, {r['parts_collected'] / r['round_ms'] * 1000:.0f} parts/s"
+            f" ({r['parts_collected'] / max(1, r['object_deletion_ms']) * 1000:.0f} parts/s in the object deletion)"
+            + (f", and {r['blobsets_deleted'] - r['parts_collected']:.0f} blobsets of abandoned attempts" if r["blobsets_deleted"] > r["parts_collected"] else "")
+            + (", ended after the inserts" if r["ended_ms"] > stop else "")
+        )
 print(f"GC errors                        {sum(r['errors'] for r in rounds):.0f}, part errors {sum(p['errors'] for p in parts):.0f}")
 print("backlog of removed parts, by tenth of the insert time (minimum / mean / maximum), and active parts:")
 for i in range(10):
@@ -50,4 +58,4 @@ drain = [s for s in samples if not s["inserting"]]
 if drain:
     print(f"after the inserts: backlog {drain[0]['backlog']:.0f} -> {drain[-1]['backlog']:.0f} in {(drain[-1]['observed_ms'] - drain[0]['observed_ms']) / 1000:.0f} s")
 phases = [k for k in rounds[0] if k.endswith("_ms") and k not in ("ended_ms",)]
-print("phase totals of the rounds during the inserts, ms: " + ", ".join(f"{p[:-3]} {sum(r[p] for r in during):.0f}" for p in phases))
+print("phase totals of the rounds that ended during the inserts, ms: " + ", ".join(f"{p[:-3]} {sum(r[p] for r in during):.0f}" for p in phases))
