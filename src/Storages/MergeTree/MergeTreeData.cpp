@@ -12990,7 +12990,7 @@ MergeTreeData::PartsBackupEntries MergeTreeData::backupParts(
                         auto parsed = MutationCommand::parse(
                             *alter_ast,
                             /*parse_alter_commands=*/ true,
-                            /*with_pure_metadata_commands=*/ true,
+                            /*with_pure_metadata_commands=*/ false,
                             cmd.max_parser_depth,
                             cmd.max_parser_backtracks);
                         if (!parsed)
@@ -13000,7 +13000,7 @@ MergeTreeData::PartsBackupEntries MergeTreeData::backupParts(
 
                     WriteBufferFromOwnString buf;
                     writeString("format version: 1\non fly commands: ", buf);
-                    unscoped_commands.writeText(buf, /*with_pure_metadata_commands=*/ true);
+                    unscoped_commands.writeText(buf, /*with_pure_metadata_commands=*/ false);
                     writeChar('\n', buf);
                     backup_entries_from_part.emplace_back(
                         joinBackupPath(data_path_in_backup, "mutations", "parts", part->name + ".txt"),
@@ -13375,7 +13375,7 @@ MutationCommand makeDropColumnCommand(const String & column_name)
     drop_ast->type = ASTAlterCommand::DROP_COLUMN;
     drop_ast->clear_column = false;
     drop_ast->column = drop_ast->children.emplace_back(make_intrusive<ASTIdentifier>(column_name)).get();
-    auto parsed = MutationCommand::parse(*drop_ast, /*parse_alter_commands=*/ true, /*with_pure_metadata_commands=*/ true);
+    auto parsed = MutationCommand::parse(*drop_ast, /*parse_alter_commands=*/ true, /*with_pure_metadata_commands=*/ false);
     if (!parsed)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to construct DROP COLUMN command for {}", backQuote(column_name));
     return std::move(*parsed);
@@ -13442,7 +13442,7 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(
                     throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
                         "Unsupported format version {} in {}", fmt_version, part_mutations_path_in_backup);
                 assertString("\non fly commands: ", *in);
-                raw_commands.readText(*in, /*with_pure_metadata_commands=*/ true);
+                raw_commands.readText(*in, /*with_pure_metadata_commands=*/ false);
                 assertChar('\n', *in);
                 assertEOF(*in);
             }
