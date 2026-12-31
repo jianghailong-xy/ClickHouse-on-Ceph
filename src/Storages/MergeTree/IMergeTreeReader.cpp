@@ -929,8 +929,9 @@ IMergeTreeReader::ColumnAndSerializationInPart IMergeTreeReader::getColumnAndSer
 
     if (!column_in_part)
     {
-        const bool in_place_of_dropped = stored_columns_without_dropped
-            && isColumnDroppedByPendingMutation(nested_leaf_in_part ? *nested_leaf_in_part : name_pair.first);
+        /// Not only a dropped column: any other column that the part does not have, such as a new one renamed by a pending
+        /// mutation, must not read the array sizes of a `Nested` whose stored columns are all dropped.
+        const bool in_place_of_dropped = stored_columns_without_dropped.has_value();
 
         /// A column `a.x` requested as the subcolumn `x` of a `Nested` column `a` is missing from a part that has another
         /// kind of column `a`, such as a `JSON` column. The streams of the `Nested` column, like its shared sizes `a.size0`,

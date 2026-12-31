@@ -1,0 +1,7 @@
+both	[4,5,6]	[1,2,3]
+both, another order	[1,2,3]	[4,5,6]
+one	[4,5,6]
+one	[1,2,3]
+length	3	3
+prewhere	[4,5,6]
+after a mutation	[4,5,6]	[1,2,3]	1
