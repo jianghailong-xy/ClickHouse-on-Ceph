@@ -4,6 +4,7 @@
 #   2. Insert commit latency under concurrency (1-node and 3-node, async_insert=0), also with a wide part of 101 columns (1-node)
 #   3. GC throughput (removed parts, blobsets, objects)
 #   4. Orphan-scan throughput (scan + recheck/delete, plus >= 100,000-object scan)
+#      GC_OBJECT_STORAGE=rados puts its tables on a `rados` disk; GC_CONCURRENT=1 collects while one-part inserts continue
 #   5. The time in which a node applies the catalog log entries that another node wrote (2-node)
 set -euo pipefail
 
@@ -29,6 +30,17 @@ GC_SUSTAINED_PARTS=${GC_SUSTAINED_PARTS:-22000}
 GC_SIZES=${GC_SIZES:-"500 1000 2000"}
 GC_BLOBS_DIR=${GC_BLOBS_DIR:-$WORK/gc_blobs}
 GC_PROFILE_PERIOD_NS=${GC_PROFILE_PERIOD_NS:-0}
+# The object storage of `scmt_gc_disk`: `local_blob_storage`, or `rados` in the namespace `$GC_RADOS_PREFIX/$GC_RADOS_TENANT` of the
+# cluster of /etc/ceph (design/scmt-hot-paths/scripts/start_bench_ceph.sh). Every run needs a new tenant.
+GC_OBJECT_STORAGE=${GC_OBJECT_STORAGE:-local_blob_storage}
+GC_RADOS_PREFIX=${GC_RADOS_PREFIX:-scmt_bench}
+GC_RADOS_TENANT=${GC_RADOS_TENANT:-run$(date +%s)}
+# Collection while GC_CONCURRENT_CLIENTS clients insert one part per query for GC_CONCURRENT_SECONDS into each of GC_CONCURRENT_TABLES tables,
+# with ordinary merges, then the drain of what is left. GC_CONCURRENT_PHASE names the output files.
+GC_CONCURRENT=${GC_CONCURRENT:-0}
+GC_CONCURRENT_SECONDS=${GC_CONCURRENT_SECONDS:-240}
+GC_CONCURRENT_CLIENTS=${GC_CONCURRENT_CLIENTS:-32}
+GC_CONCURRENT_TABLES=${GC_CONCURRENT_TABLES:-1}
 # The clients of the insert phases.
 INSERT_CONCURRENCY=${INSERT_CONCURRENCY:-"1 4 16 32"}
 # The numbers of nodes, the engines, and the inserts per repetition with 16 and more clients, of the insert phase.
@@ -110,6 +122,18 @@ record_env()
         mkdir -p "$GC_BLOBS_DIR"
         echo "gc_blobs_dir=$GC_BLOBS_DIR"
         echo "gc_blobs_fstype=$(stat -f -c %T "$GC_BLOBS_DIR")"
+        echo "gc_object_storage=$GC_OBJECT_STORAGE"
+        echo "binary_sha256=$(sha256sum "$CH" | cut -d' ' -f1)"
+        if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+            echo "gc_rados_namespace=$GC_RADOS_PREFIX/$GC_RADOS_TENANT"
+            echo "librados=$(readlink -f /usr/lib/x86_64-linux-gnu/librados.so.2)"
+            ceph versions
+            ceph -s
+            ceph osd pool ls detail
+            ceph osd metadata 0 | grep -E "bluestore_bdev_(type|rotational|size)|osd_objectstore|osd_data"
+            ceph config show-with-defaults osd.0 | grep -E "^(osd_memory_target|bluestore_cache_size|bluestore_cache_autotune|osd_op_num_shards_ssd|osd_op_num_threads_per_shard_ssd) "
+            df -hT /var/lib/ceph
+        fi
     } > "$OUT/env.txt"
 }
 
@@ -120,6 +144,22 @@ write_node_config()
     local orphan_scan_interval_ms=${7:-86400000}
     local gc_interval_ms=${8:-0}
     mkdir -p "$WORK/shared_insert_blobs" "$GC_BLOBS_DIR" "$WORK/orph_blobs"
+    local gc_disk="<object_storage_type>local_blob_storage</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <path>$GC_BLOBS_DIR/</path>"
+    if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+        gc_disk="<object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>$GC_RADOS_PREFIX</namespace_prefix>
+                <tenant>$GC_RADOS_TENANT</tenant>"
+    fi
     mkdir -p "$dir/etc/config.d" "$dir/data" "$dir/tmp" "$dir/log" "$dir/user_files" "$dir/format_schemas" "$dir/caches" "$dir/blobs" "$dir/custom_local_disks"
     sed "s|/var/lib/clickhouse/|$dir/data/|g" "$REPO/programs/server/config.xml" > "$dir/etc/config.xml"
     cp "$REPO/programs/server/users.xml" "$dir/etc/users.xml"
@@ -161,9 +201,7 @@ write_node_config()
             </scmt_shared_disk>
             <scmt_gc_disk>
                 <type>object_storage</type>
-                <object_storage_type>local_blob_storage</object_storage_type>
-                <metadata_type>local</metadata_type>
-                <path>$GC_BLOBS_DIR/</path>
+                $gc_disk
             </scmt_gc_disk>
             <scmt_orph_disk>
                 <type>object_storage</type>
@@ -457,6 +495,112 @@ drain_gc()
     done
 }
 
+# The counters of the requests to the object storage and to Keeper, as `event<TAB>value`.
+storage_events()
+{
+    "$CH" client --port 19001 -q "
+        SELECT event, value FROM system.events
+        WHERE event LIKE 'Rados%' OR event IN ('SharedCatalogJournalKeys', 'SharedCatalogJournalWrites', 'ZooKeeperTransactions', 'ZooKeeperMulti', 'ZooKeeperSync', 'ZooKeeperWaitMicroseconds')
+        ORDER BY event"
+}
+
+# `$1` and `$2`: files of `storage_events`. Prints the differences.
+events_difference()
+{
+    awk -F'\t' 'NR == FNR { before[$1] = $2; next } { print $1 "\t" $2 - before[$1] }' "$1" "$2"
+}
+
+# The objects of the run left in the pools, by the first component of their name (`<blobset>/...` of the data pool as `blob`).
+rados_leftovers()
+{
+    local pool
+    for pool in clickhouse-data clickhouse-meta; do
+        rados -p "$pool" -N "$GC_RADOS_PREFIX/$GC_RADOS_TENANT" ls | awk -v pool="$pool" '
+            { split($0, a, "/"); kind = a[1] ~ /^[0-9a-f]+-[0-9a-f]+-/ ? "blob" : a[1]; if (kind == "scmt" || kind == "gc") kind = a[1] "/" a[2]; ++count[kind] }
+            END { for (kind in count) print pool "\t" kind "\t" count[kind] }' | sort
+    done
+}
+
+# Every GC round of the server's log as one line: when it ended (Unix ms), and the fields of system.scmt_gc of the same names.
+gc_rounds_from_log()
+{
+    "$PYTHON" "$REPO/design/scmt-hot-paths/scripts/gc_rounds.py" "$WORK/node1/log/clickhouse-server.log"
+}
+
+run_gc_concurrent()
+{
+    echo "=== Running GC While Inserts Continue ==="
+    if (( GC_INTERVAL_MS == 0 )); then
+        echo "Concurrent GC needs a nonzero interval" >&2
+        exit 1
+    fi
+    start_cluster 1 3600000 86400000 "$GC_INTERVAL_MS"
+    local t samples="$OUT/gc_concurrent_samples.tsv"
+    for t in $(seq 1 "$GC_CONCURRENT_TABLES"); do
+        "$CH" client --port 19001 -q "CREATE TABLE bench_gc_$t (k UInt64, v UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'scmt_gc_disk', merges_executor = 'local'"
+        # Distinct rows, or the inserts would be deduplicated.
+        "$PYTHON" -c "
+for i in range(3000 * $GC_CONCURRENT_SECONDS // $GC_CONCURRENT_TABLES):
+    print(f'INSERT INTO bench_gc_$t (k, v) VALUES ({i}, {i * 7})')
+" > "$WORK/concurrent_$t.sql"
+    done
+    if (( GC_MAX_LOAD > 0 )); then
+        wait_for_load_below "$GC_MAX_LOAD"
+    fi
+    storage_events > "$WORK/events_before.tsv"
+
+    local insert_pids=()
+    for t in $(seq 1 "$GC_CONCURRENT_TABLES"); do
+        "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_CONCURRENT_CLIENTS" -t "$GC_CONCURRENT_SECONDS" --json "$OUT/gc_concurrent_insert_$t.json" \
+            < "$WORK/concurrent_$t.sql" > "$OUT/gc_concurrent_insert_$t.log" 2>&1 &
+        insert_pids+=("$!")
+    done
+
+    # `backlog` is the number of blobsets in Keeper that belong to no active part: removed parts that are not collected, and the few parts
+    # that are being written.
+    printf "observed_ms\tinserting\tinserts\tactive_parts\tblobsets\tbacklog\tmerges\tgeneration\tloadavg_1m\n" > "$samples"
+    local inserting=1 deadline=$((SECONDS + GC_CONCURRENT_SECONDS + 900)) backlog=0
+    while (( SECONDS < deadline )); do
+        local row
+        row=$("$CH" client --port 19001 -q "
+            SELECT toUnixTimestamp64Milli(now64(3)), $inserting, (SELECT sum(value) FROM system.events WHERE event = 'InsertQuery') AS inserts,
+                (SELECT count() FROM system.parts WHERE active AND table LIKE 'bench_gc_%') AS active,
+                (SELECT numChildren FROM system.zookeeper WHERE path = '/clickhouse/scmt' AND name = 'blobsets') AS blobsets,
+                toInt64(blobsets) - toInt64(active), (SELECT count() FROM system.merges),
+                (SELECT coalesce(max(generation), 0) FROM system.scmt_gc)")
+        printf "%s\t%s\n" "$row" "$(load_avg_1m)" >> "$samples"
+        backlog=$(cut -f6 <<< "$row")
+        if (( inserting )) && ! kill -0 "${insert_pids[@]}" 2>/dev/null; then
+            for pid in "${insert_pids[@]}"; do
+                wait "$pid"
+            done
+            inserting=0
+        elif (( ! inserting && backlog <= 0 )); then
+            break
+        fi
+        sleep 1
+    done
+    storage_events > "$WORK/events_after.tsv"
+    events_difference "$WORK/events_before.tsv" "$WORK/events_after.tsv" > "$OUT/gc_concurrent_events.tsv"
+    "$CH" client --port 19001 -q "SYSTEM FLUSH LOGS"
+    # Per second: parts written by inserts, and parts that merges removed.
+    "$CH" client --port 19001 -q "
+        SELECT toUnixTimestamp(event_time) AS second, countIf(event_type = 'NewPart') AS inserted_parts,
+            sumIf(length(merged_from), event_type = 'MergeParts' AND error = 0) AS removed_parts, countIf(event_type = 'MergeParts' AND error = 0) AS merges,
+            countIf(error != 0) AS errors
+        FROM system.part_log WHERE table LIKE 'bench_gc_%' GROUP BY second ORDER BY second FORMAT TSVWithNames" > "$OUT/gc_concurrent_parts.tsv"
+    gc_rounds_from_log > "$OUT/gc_concurrent_rounds.tsv"
+    if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+        rados_leftovers > "$OUT/gc_concurrent_leftovers.tsv"
+    fi
+    "$PYTHON" "$REPO/design/scmt-hot-paths/scripts/gc_concurrent_summary.py" "$OUT" | tee "$OUT/gc_concurrent_summary.txt"
+    if (( backlog > 0 )); then
+        echo "The backlog was not drained: $backlog" >&2
+        exit 1
+    fi
+    cleanup
+}
+
 run_gc_bench()
 {
     echo "=== Running GC Throughput Benchmark ==="
@@ -567,6 +711,13 @@ run_gc_bench()
                 "$CH" client --port 19001 --max_partitions_per_insert_block 500 -q "INSERT INTO bench_gc SELECT $inserted + number, number FROM numbers($batch)"
                 inserted=$((inserted + batch))
             done
+        elif (( GC_INSERT_BATCH == 1 )); then
+            # One part and one blobset per insert, as with the clients below, without starting a process for each.
+            "$PYTHON" -c "
+for i in range($GC_SUSTAINED_PARTS):
+    print(f'INSERT INTO bench_gc (p, k) VALUES ({i}, 0)')
+" > "$WORK/queries.sql"
+            "$CH" benchmark --port 19001 --async_insert 0 -c "$GC_INSERT_CLIENTS" -i "$GC_SUSTAINED_PARTS" --json "$OUT/gc_sustained_insert.json" < "$WORK/queries.sql" > "$OUT/gc_sustained_insert.log" 2>&1
         else
             local insert_pids=()
             for client in $(seq 0 "$((GC_INSERT_CLIENTS - 1))"); do
@@ -592,11 +743,26 @@ run_gc_bench()
         if (( GC_MAX_LOAD > 0 )); then
             wait_for_load_below "$GC_MAX_LOAD"
         fi
+        local active expected_objects
+        active=$("$CH" client --port 19001 -q "SELECT count() FROM system.parts WHERE active AND table = 'bench_gc'")
+        if (( active != GC_SUSTAINED_PARTS )); then
+            echo "Sustained GC: $active active parts instead of $GC_SUSTAINED_PARTS" >&2
+            exit 1
+        fi
+        # Every key of the journals is deleted once.
+        expected_objects=$("$CH" client --port 19001 -q "SELECT sum(value) FROM system.events WHERE event = 'SharedCatalogJournalKeys'")
+        if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+            rados_leftovers > "$OUT/gc_objects_before.tsv"
+            if (( GC_MAX_LOAD > 0 )); then
+                wait_for_load_below "$GC_MAX_LOAD"
+            fi
+        fi
+        storage_events > "$WORK/events_before.tsv"
         "$CH" client --port 19001 -q "TRUNCATE TABLE bench_gc"
 
         local rounds_tsv="$OUT/gc_sustained_rounds.tsv"
         printf "observed_ms\tgeneration\tparts_collected\tblobsets_deleted\tobjects_deleted\terrors\tloadavg_1m\tselection_ms\tcollect_ms\tobject_deletion_ms\tnode_removal_ms\tsnapshot_truncation_ms\tpreparation_ms\thorizon_ms\tglobal_cleanup_ms\torphan_scan_ms\tround_ms\n" > "$rounds_tsv"
-        local last_generation=-1 total_parts=0 total_bs=0 total_objs=0 load1m=0
+        local last_generation=-1 total_parts=0 total_bs=0 total_objs=0 total_errors=0 load1m=0
         local first_parts=0 continued_parts=0 continued_rounds=0 t0=0 previous=0 last=0 max_gap=0
         local continued_selection=0 continued_collect=0 continued_object=0 continued_nodes=0 continued_snapshot=0
         local continued_preparation=0 continued_horizon=0 continued_global=0 continued_orphan=0 continued_round=0
@@ -643,6 +809,7 @@ run_gc_bench()
                 total_parts=$((total_parts + rp))
                 total_bs=$((total_bs + rbs))
                 total_objs=$((total_objs + robj))
+                total_errors=$((total_errors + rerr))
                 printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
                     "$now" "$generation" "$rp" "$rbs" "$robj" "$rerr" "$load1m" \
                     "$rsel" "$rcollect" "$robject" "$rnode" "$rsnapshot" "$rprep" "$rhorizon" "$rglobal" "$rorphan" "$rround" >> "$rounds_tsv"
@@ -652,9 +819,19 @@ run_gc_bench()
             fi
             sleep 0.1
         done
-        if (( total_parts != GC_SUSTAINED_PARTS || total_bs != GC_SUSTAINED_PARTS || total_objs != 9 * GC_SUSTAINED_PARTS || continued_rounds < 2 )); then
-            echo "Sustained GC failed: parts=$total_parts blobsets=$total_bs objects=$total_objs continuation_rounds=$continued_rounds" >&2
+        if (( total_parts != GC_SUSTAINED_PARTS || total_bs != GC_SUSTAINED_PARTS || total_objs != expected_objects || total_errors != 0 || continued_rounds < 2 )); then
+            echo "Sustained GC failed: parts=$total_parts blobsets=$total_bs objects=$total_objs of $expected_objects errors=$total_errors continuation_rounds=$continued_rounds" >&2
             exit 1
+        fi
+        storage_events > "$WORK/events_after.tsv"
+        events_difference "$WORK/events_before.tsv" "$WORK/events_after.tsv" > "$OUT/gc_sustained_events.tsv"
+        if [[ "$GC_OBJECT_STORAGE" == "rados" ]]; then
+            rados_leftovers > "$OUT/gc_objects_after.tsv"
+            if grep -qP "\t(blob|manifests|journals|commits)\t" "$OUT/gc_objects_after.tsv"; then
+                echo "Sustained GC left objects of the collected parts:" >&2
+                cat "$OUT/gc_objects_after.tsv" >&2
+                exit 1
+            fi
         fi
         local duration=$((last - t0))
         local pps=$("$PYTHON" -c "print(f'{($continued_parts * 1000.0 / max(1, $duration)):.1f}')")
@@ -664,6 +841,9 @@ run_gc_bench()
             "$GC_THREADS" "$GC_MAX_PARTS_PER_TABLE" "$GC_INSERT_BATCH" "$GC_INSERT_CLIENTS" "$GC_REMOVE_BATCH" "$GC_INTERVAL_MS" "$max_gap" "$load1m" \
             "$continued_selection" "$continued_collect" "$continued_object" "$continued_nodes" "$continued_snapshot" \
             "$continued_preparation" "$continued_horizon" "$continued_global" "$continued_orphan" "$continued_round" >> "$OUT/gc_sustained.tsv"
+    fi
+    if (( GC_CONCURRENT )); then
+        run_gc_concurrent
     fi
     cleanup
 }
