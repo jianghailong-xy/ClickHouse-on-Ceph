@@ -38,6 +38,7 @@
 #include <Analyzer/TableNode.h>
 #include <Analyzer/Utils.h>
 #include <Analyzer/createUniqueAliasesIfNecessary.h>
+#include <Backups/BackupEntryFromMemory.h>
 #include <Backups/BackupPathUtils.h>
 #include <Backups/BackupEntriesCollector.h>
 #include <Backups/IBackup.h>
@@ -163,6 +164,8 @@
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/MutateTask.h>
+#include <Storages/MergeTree/PartitionActionBlocker.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
 #include <Storages/MergeTree/MergeTreeIOSettings.h>
@@ -12789,13 +12792,37 @@ MergeTreeData::PartsBackupEntries MergeTreeData::backupParts(
     const DataPartsVector & data_parts,
     const String & data_path_in_backup,
     const BackupSettings & backup_settings,
-    const ContextPtr & local_context)
+    const ContextPtr & local_context,
+    std::optional<Int64> metadata_version_override)
 {
     auto component_guard = Coordination::setCurrentComponent("MergeTreeData::backupParts");
     MergeTreeData::PartsBackupEntries res;
     std::map<DiskPtr, std::shared_ptr<TemporaryFileOnDisk>> temp_dirs;
     TableLockHolder table_lock;
 
+    MutationsSnapshotPtr mutations_snapshot;
+    if (!data_parts.empty())
+    {
+        auto metadata_snapshot = getInMemoryMetadataPtr(local_context, /*bypass_metadata_cache=*/ true);
+        Int64 target_metadata_version = metadata_version_override
+            ? std::max<Int64>(*metadata_version_override, metadata_snapshot->getMetadataVersion())
+            : metadata_snapshot->getMetadataVersion();
+        auto parts_info = getPartsSnapshotInfo(data_parts);
+        IMutationsSnapshot::Params snapshot_params
+        {
+            .metadata_version = target_metadata_version,
+            .min_part_metadata_version = parts_info.min_metadata_version,
+            .min_part_data_versions = std::move(parts_info.min_data_versions),
+            .max_mutation_versions = nullptr,
+            .need_data_mutations = false,
+            .need_alter_mutations = false,
+            .need_patch_parts = false,
+            .has_lightweight_delete_parts = parts_info.has_lightweight_delete_parts,
+        };
+        mutations_snapshot = getMutationsSnapshot(snapshot_params);
+    }
+
+    const bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
     size_t num_entries = 0;
 
     for (const auto & part : data_parts)
@@ -12910,6 +12937,78 @@ MergeTreeData::PartsBackupEntries MergeTreeData::backupParts(
         /// by this function. This catches an implementation that drops it for a whole part.
         chassert(!files_holder || backup_entries_from_part.empty() || !isSharedPtrUnique(files_holder));
 
+        if (!part->info.isPatch() && mutations_snapshot && mutations_snapshot->hasMetadataMutations())
+        {
+            auto on_fly_commands = mutations_snapshot->getOnFlyMutationCommandsForPart(part);
+            if (!on_fly_commands.empty())
+            {
+                AlterConversions conversions(on_fly_commands, PatchPartsForReader{}, local_context);
+                bool affects_part = false;
+                for (const auto & col : part->getColumns())
+                {
+                    if (conversions.isColumnDropped(col.name, share_nested) || conversions.columnHasNewName(col.name))
+                    {
+                        affects_part = true;
+                        break;
+                    }
+                }
+                if (!affects_part)
+                {
+                    for (const auto & [missing_col, _] : part->getSerializationInfos().getMissingColumns())
+                    {
+                        if (conversions.isColumnDropped(missing_col, share_nested) || conversions.columnHasNewName(missing_col))
+                        {
+                            affects_part = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (affects_part)
+                {
+                    MutationCommands unscoped_commands;
+                    unscoped_commands.reserve(on_fly_commands.size());
+                    for (const auto & cmd : on_fly_commands)
+                    {
+                        if (!cmd.has_partition)
+                        {
+                            unscoped_commands.push_back(cmd);
+                            continue;
+                        }
+                        auto src_ast = cmd.ast();
+                        if (!src_ast)
+                            throw Exception(ErrorCodes::LOGICAL_ERROR, "Scoped metadata mutation command has no AST");
+                        auto cloned = src_ast->clone();
+                        auto * alter_ast = assert_cast<ASTAlterCommand *>(cloned.get());
+                        const IAST * old_p = std::exchange(alter_ast->partition, nullptr);
+                        const IAST * old_ps = std::exchange(alter_ast->partitions, nullptr);
+                        auto removed = std::ranges::remove_if(alter_ast->children, [&](const ASTPtr & child)
+                        {
+                            return child.get() == old_p || child.get() == old_ps;
+                        });
+                        alter_ast->children.erase(removed.begin(), removed.end());
+                        auto parsed = MutationCommand::parse(
+                            *alter_ast,
+                            /*parse_alter_commands=*/ true,
+                            /*with_pure_metadata_commands=*/ true,
+                            cmd.max_parser_depth,
+                            cmd.max_parser_backtracks);
+                        if (!parsed)
+                            throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to re-parse unscoped metadata mutation command");
+                        unscoped_commands.push_back(std::move(*parsed));
+                    }
+
+                    WriteBufferFromOwnString buf;
+                    writeString("format version: 1\non fly commands: ", buf);
+                    unscoped_commands.writeText(buf, /*with_pure_metadata_commands=*/ true);
+                    writeChar('\n', buf);
+                    backup_entries_from_part.emplace_back(
+                        joinBackupPath(data_path_in_backup, "mutations", "parts", part->name + ".txt"),
+                        std::make_shared<BackupEntryFromMemory>(buf.str()));
+                }
+            }
+        }
+
         BackupUtils::checkMemoryLimitPeriodically(num_entries, num_entries + backup_entries_from_part.size());
         num_entries += backup_entries_from_part.size();
         auto & part_backup_entries = res.emplace_back();
@@ -12955,14 +13054,17 @@ public:
     RestoredPartsHolder(
         const std::shared_ptr<MergeTreeData> & storage_,
         const BackupPtr & backup_,
+        const String & data_path_in_backup_,
         const ContextPtr & query_context_,
         const ZooKeeperRetriesInfo & zookeeper_retries_info_,
         bool reset_level_)
-        : storage(storage_), backup(backup_), query_context(query_context_), zookeeper_retries_info(zookeeper_retries_info_), reset_level(reset_level_)
+        : storage(storage_), backup(backup_), data_path_in_backup(data_path_in_backup_), query_context(query_context_), zookeeper_retries_info(zookeeper_retries_info_), reset_level(reset_level_)
     {
     }
 
     BackupPtr getBackup() const { return backup; }
+    const String & getDataPathInBackup() const { return data_path_in_backup; }
+    const ContextPtr & getQueryContext() const { return query_context; }
 
     void setNumParts(size_t num_parts_)
     {
@@ -13032,6 +13134,7 @@ private:
 
     const std::shared_ptr<MergeTreeData> storage;
     const BackupPtr backup;
+    const String data_path_in_backup;
     const ContextPtr query_context;
     const ZooKeeperRetriesInfo zookeeper_retries_info;
     const bool reset_level;
@@ -13062,6 +13165,7 @@ void MergeTreeData::restorePartsFromBackup(RestorerFromBackup & restorer, const 
     auto restored_parts_holder = std::make_shared<RestoredPartsHolder>(
         std::static_pointer_cast<MergeTreeData>(shared_from_this()),
         backup,
+        data_path_in_backup,
         restorer.getContext(),
         restorer.getZooKeeperRetriesInfo(),
         reset_level);
@@ -13161,7 +13265,9 @@ void MergeTreeData::restorePartFromBackup(std::shared_ptr<RestoredPartsHolder> r
         reservation->update(reservation->getSize() - file_size);
     }
 
-    if (auto part = loadPartRestoredFromBackup(part_name, disk, pathToGenericString(temp_part_dir), detach_if_broken))
+    String part_mutations_path_in_backup = joinBackupPath(restored_parts_holder->getDataPathInBackup(), "mutations", "parts", part_name + ".txt");
+    if (auto part = loadPartRestoredFromBackup(
+            part_name, disk, pathToGenericString(temp_part_dir), detach_if_broken, backup, part_mutations_path_in_backup, restored_parts_holder->getQueryContext()))
         restored_parts_holder->addPart(part);
     else
         restored_parts_holder->increaseNumBrokenParts();
@@ -13233,9 +13339,58 @@ bool classifyAndRecordRestoreError(std::exception_ptr & error, bool retryable, b
     }
 }
 
+class SinglePartMetadataMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
+{
+public:
+    explicit SinglePartMetadataMutationsSnapshot(MutationCommands commands_)
+        : MergeTreeData::MutationsSnapshotBase(Params{}, MutationCounters{.num_metadata = 1}, MergeTreeData::DataPartsVector{})
+        , commands(std::move(commands_))
+    {
+    }
+
+    [[nodiscard]] MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr &) const override
+    {
+        return commands;
+    }
+
+    [[nodiscard]] std::shared_ptr<IMutationsSnapshot> cloneEmpty() const override
+    {
+        return std::make_shared<SinglePartMetadataMutationsSnapshot>(MutationCommands{});
+    }
+
+    [[nodiscard]] NameSet getColumnsChangedOnFly() const override
+    {
+        NameSet result;
+        addColumnsChangedOnFly(commands, result);
+        return result;
+    }
+
+private:
+    MutationCommands commands;
+};
+
+MutationCommand makeDropColumnCommand(const String & column_name)
+{
+    auto drop_ast = make_intrusive<ASTAlterCommand>();
+    drop_ast->type = ASTAlterCommand::DROP_COLUMN;
+    drop_ast->clear_column = false;
+    drop_ast->column = drop_ast->children.emplace_back(make_intrusive<ASTIdentifier>(column_name)).get();
+    auto parsed = MutationCommand::parse(*drop_ast, /*parse_alter_commands=*/ true, /*with_pure_metadata_commands=*/ true);
+    if (!parsed)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to construct DROP COLUMN command for {}", backQuote(column_name));
+    return std::move(*parsed);
 }
 
-MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(const String & part_name, const DiskPtr & disk, const String & temp_part_dir, bool detach_if_broken) const
+}
+
+MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(
+    const String & part_name,
+    const DiskPtr & disk,
+    const String & temp_part_dir,
+    bool detach_if_broken,
+    const BackupPtr & backup,
+    const String & part_mutations_path_in_backup,
+    const ContextPtr & restore_query_context) const
 {
     MutableDataPartPtr part;
 
@@ -13254,6 +13409,9 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(cons
     /// Set while `load_part` runs a step that only writes to the destination, so that its failure is not
     /// attributed to the backup.
     bool in_local_step = false;
+    /// Once the original restored directory has been deleted to make way for the mutated part, retrying
+    /// `load_part` would only see a missing directory.
+    bool source_dir_removed = false;
 
     /// Load this part from the directory `temp_part_dir`.
     auto load_part = [&]
@@ -13271,6 +13429,144 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(cons
             ErrnoException::throwWithErrno(ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR, ENOSPC,
                 "Injected failure to write a file of part {} restored from backup", part_name);
         });
+
+        if (backup && !part_mutations_path_in_backup.empty() && backup->fileExists(part_mutations_path_in_backup))
+        {
+            MutationCommands raw_commands;
+            {
+                auto in = backup->readFile(part_mutations_path_in_backup);
+                assertString("format version: ", *in);
+                UInt64 fmt_version = 0;
+                readText(fmt_version, *in);
+                if (fmt_version != 1)
+                    throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
+                        "Unsupported format version {} in {}", fmt_version, part_mutations_path_in_backup);
+                assertString("\non fly commands: ", *in);
+                raw_commands.readText(*in, /*with_pure_metadata_commands=*/ true);
+                assertChar('\n', *in);
+                assertEOF(*in);
+            }
+
+            for (const auto & cmd : raw_commands)
+            {
+                if (cmd.has_partition || !AlterConversions::isSupportedMetadataMutation(cmd.type))
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "Invalid on-the-fly metadata mutation command in {}", part_mutations_path_in_backup);
+            }
+
+            in_local_step = true;
+            const ContextPtr effective_context = restore_query_context ? restore_query_context : getContext();
+            auto metadata_handle = getInMemoryMetadataPtr(effective_context, /*bypass_metadata_cache=*/ true);
+            StorageMetadataPtr metadata_snapshot = metadata_handle;
+            const auto & dest_columns = metadata_snapshot->getColumns();
+            const bool share_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets];
+
+            MutationCommands metadata_only_commands;
+            metadata_only_commands.reserve(raw_commands.size());
+            for (const auto & cmd : raw_commands)
+            {
+                if (cmd.type == MutationCommand::Type::DROP_COLUMN && cmd.clear
+                    && !dest_columns.has(cmd.column_name) && !dest_columns.hasNested(cmd.column_name))
+                {
+                    metadata_only_commands.push_back(makeDropColumnCommand(cmd.column_name));
+                }
+                else
+                {
+                    metadata_only_commands.push_back(cmd);
+                }
+            }
+
+            /// Under `allow_different_table_def = 1`, a renamed column target may not exist in the
+            /// destination table; dropping that target keeps the mutation aligned with the destination schema.
+            {
+                AlterConversions preview_conv(metadata_only_commands, PatchPartsForReader{}, effective_context);
+                for (const auto & [rename_to, rename_from] : preview_conv.getRenameMap())
+                {
+                    if (!dest_columns.hasPhysical(rename_to))
+                        metadata_only_commands.push_back(makeDropColumnCommand(rename_to));
+                }
+            }
+
+            MutationCommands task_commands = metadata_only_commands;
+            {
+                AlterConversions final_conv(metadata_only_commands, PatchPartsForReader{}, effective_context);
+                bool any_stored_column_survives = false;
+                for (const auto & col : part->getColumns())
+                {
+                    if (final_conv.isColumnDropped(col.name, share_nested))
+                        continue;
+                    String final_name = final_conv.columnHasNewName(col.name)
+                        ? final_conv.getColumnNewName(col.name)
+                        : col.name;
+                    if (dest_columns.hasPhysical(final_name))
+                    {
+                        any_stored_column_survives = true;
+                        break;
+                    }
+                }
+                if (!any_stored_column_survives && !dest_columns.getAllPhysical().empty())
+                {
+                    MutationCommand rewrite_cmd;
+                    rewrite_cmd.type = MutationCommand::Type::REWRITE_PARTS;
+                    task_commands.push_back(std::move(rewrite_cmd));
+                }
+            }
+
+            auto future_part = std::make_shared<FutureMergedMutatedPart>();
+            future_part->name = part->name;
+            future_part->uuid = part->uuid;
+            future_part->parts = {part};
+            future_part->part_info = part->info;
+            future_part->part_format = part->getFormat();
+
+            ReservationSharedPtr space_reservation = reserveSpace(part->getBytesOnDisk(), part->getDataPartStorage());
+            auto & mutable_this = const_cast<MergeTreeData &>(*this);
+            TableLockHolder table_lock = mutable_this.lockForShare(
+                effective_context->getCurrentQueryId(),
+                (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
+            MergeTreeDataMergerMutator local_mutator(mutable_this);
+            PartitionActionBlocker local_merges_blocker;
+            ContextMutablePtr task_context = Context::createCopy(effective_context);
+            MergeList::EntryPtr mutate_entry = getContext()->getMergeList().insert(
+                getStorageID(), future_part, task_context, /*thread_group=*/ nullptr);
+            auto explicit_snapshot = std::make_shared<SinglePartMetadataMutationsSnapshot>(std::move(metadata_only_commands));
+            String tmp_prefix = fmt::format("tmp_restore_mut_{}_", toString(UUIDHelpers::generateV4()));
+
+            auto mutate_task = std::make_shared<MutateTask>(
+                future_part,
+                metadata_snapshot,
+                std::make_shared<MutationCommands>(std::move(task_commands)),
+                mutate_entry.get(),
+                time(nullptr),
+                task_context,
+                space_reservation,
+                table_lock,
+                MergeTreeTransactionPtr{},
+                mutable_this,
+                local_mutator,
+                local_merges_blocker,
+                MutateTask::PartStorageFactory{},
+                std::move(explicit_snapshot),
+                std::move(tmp_prefix));
+
+            MutableDataPartPtr mutated_part = executeHere(mutate_task);
+            if (mutated_part->getDataPartStorage().hasActiveTransaction())
+                mutated_part->getDataPartStorage().commitTransaction();
+
+            part.reset();
+            disk->removeRecursive(temp_part_dir);
+            source_dir_removed = true;
+            mutated_part->renameTo(part_dir_name, /*remove_new_dir_if_exists=*/ true);
+            mutated_part->is_temp = false;
+            mutate_task.reset();
+
+            mutated_part->version->setAndStoreCreationTID(Tx::NonTransactionalTID, nullptr);
+            IMergeTreeDataPart::writeInvalidatedSystemColumnsFile(
+                *mutated_part->getDataPartStoragePtr(), "", IMergeTreeDataPart::getSystemColumnsToInvalidate(mutated_part->info), getContext()->getWriteSettings());
+            part = std::move(mutated_part);
+            in_local_step = false;
+        }
+
         /// UNIQUE KEY: a restored part may not ship its `unique_key_index.sst`
         /// (older backup, or one taken before UK). Build it here so the part is
         /// usable; a failure throws and routes the part to `mark_broken` below
@@ -13348,7 +13644,7 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(cons
                       part_name);
         }
 
-        if (!retryable || (try_no + 1 == loading_parts_max_tries))
+        if (!retryable || source_dir_removed || (try_no + 1 == loading_parts_max_tries))
         {
             try
             {

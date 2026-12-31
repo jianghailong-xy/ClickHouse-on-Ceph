@@ -13245,7 +13245,30 @@ void StorageReplicatedMergeTree::backupData(
     else
         data_parts = getVisibleDataPartsVector(local_context);
 
-    auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context);
+    /// Refresh mutations up to Keeper's `/metadata` version so a lagging replica still records
+    /// on-the-fly metadata mutations matching the backed-up table definition.
+    std::optional<Int64> keeper_metadata_version;
+    {
+        const String metadata_node_path = zkutil::joinZooKeeperPath(zookeeper_path, "metadata");
+        const auto local_metadata = getInMemoryMetadataPtr(local_context, false);
+        zkutil::ZooKeeperPtr zookeeper;
+        bool metadata_exists = false;
+        Coordination::Stat metadata_stat{};
+        ZooKeeperRetriesControl retries_ctl("getMetadataForBackup", log.load(), zookeeper_retries_info);
+        retries_ctl.retryLoop([&]()
+        {
+            if (!zookeeper || zookeeper->expired())
+                zookeeper = local_context->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name);
+            String unused_metadata;
+            metadata_exists = zookeeper->tryGet(metadata_node_path, unused_metadata, &metadata_stat);
+            if (metadata_exists && metadata_stat.version > local_metadata->getMetadataVersion())
+                queue.updateMutations(zookeeper);
+        });
+        if (metadata_exists)
+            keeper_metadata_version = metadata_stat.version;
+    }
+
+    auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context, keeper_metadata_version);
 
     /// The post task below keeps these entries until all tables are collected.
     size_t num_backup_entries = 0;

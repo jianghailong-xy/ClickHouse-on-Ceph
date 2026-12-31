@@ -982,7 +982,8 @@ static void splitAndModifyMutationCommands(
     MergeTreeDataPartStorageType future_storage_type,
     size_t & num_for_file_renames_from_commands,
     LoggerPtr log,
-    const ContextPtr & context)
+    const ContextPtr & context,
+    bool known_dropped_columns)
 {
     auto part_columns = part->getColumnsDescription();
     const auto & table_columns = metadata_snapshot->getColumns();
@@ -1596,7 +1597,7 @@ static void splitAndModifyMutationCommands(
 
         /// If the table of the metadata version is not known, the part may come from another table where the column was not dropped,
         /// so its values are not removed for good.
-        const bool dropped_columns_are_known = part->getMetadataVersionTableID() != UUIDHelpers::Nil;
+        const bool dropped_columns_are_known = known_dropped_columns;
         const bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets];
 
         /// A column can only be renamed to a name that the table does not have. If the part, e.g. of another table, stores the renamed
@@ -3322,6 +3323,9 @@ struct MutationContext
     /// If set, creates the storage of the new part, which is then not on a disk of the table (`SharedCatalogMergeTree`).
     /// There is no space reservation and no temporary directory.
     MutateTask::PartStorageFactory part_storage_factory;
+    /// If set, overrides the table's mutation snapshot (used when materializing backed-up on-the-fly metadata mutations during `RESTORE`).
+    MergeTreeData::MutationsSnapshotPtr explicit_mutations_snapshot;
+    String temp_directory_prefix{MutateTask::TEMP_DIRECTORY_PREFIX};
 
     CompressionCodecPtr compression_codec;
     bool is_explicit_recompression = false;
@@ -5154,7 +5158,9 @@ MutateTask::MutateTask(
     MergeTreeData & data_,
     MergeTreeDataMergerMutator & mutator_,
     PartitionActionBlocker & merges_blocker_,
-    PartStorageFactory part_storage_factory_)
+    PartStorageFactory part_storage_factory_,
+    MergeTreeData::MutationsSnapshotPtr explicit_mutations_snapshot_,
+    String temp_directory_prefix_)
     : ctx(std::make_shared<MutationContext>())
 {
     ctx->data = &data_;
@@ -5170,6 +5176,8 @@ MutateTask::MutateTask(
     ctx->storage_snapshot = ctx->data->getStorageSnapshotWithoutData(ctx->metadata_snapshot, context_);
     ctx->space_reservation = space_reservation_;
     ctx->part_storage_factory = std::move(part_storage_factory_);
+    ctx->explicit_mutations_snapshot = std::move(explicit_mutations_snapshot_);
+    ctx->temp_directory_prefix = std::move(temp_directory_prefix_);
     ctx->storage_columns = metadata_snapshot_->getColumns().getAllPhysical();
     ctx->txn = txn;
     ctx->source_part = ctx->future_part->parts[0];
@@ -5785,7 +5793,9 @@ bool MutateTask::prepare()
         .need_patch_parts = !ctx->part_storage_factory,
     };
 
-    auto mutations_snapshot = ctx->data->getMutationsSnapshot(params);
+    auto mutations_snapshot = ctx->explicit_mutations_snapshot
+        ? ctx->explicit_mutations_snapshot
+        : ctx->data->getMutationsSnapshot(params);
     if (ctx->part_storage_factory && !ctx->future_part->patch_parts.empty())
     {
         LOG_DEBUG(ctx->log, "Will apply {} patches up to version {}", ctx->future_part->patch_parts.size(), ctx->future_part->part_info.getMutationVersion());
@@ -6034,8 +6044,8 @@ bool MutateTask::prepare()
 
     const bool materialize_ttl_recalculate_only = (*merge_tree_settings)[MergeTreeSetting::materialize_ttl_recalculate_only];
     const bool ttl_only_drop_parts = (*merge_tree_settings)[MergeTreeSetting::ttl_only_drop_parts];
-    const bool suitable_for_ttl_optimization = ctx->metadata_snapshot->hasOnlyRowsTTL() && ttl_only_drop_parts;
-    ctx->recalculate_ttl_only = materialize_ttl_recalculate_only && MutationHelpers::canRecalculateTTLWithoutRewritingData(
+    const bool suitable_for_ttl_optimization = !ctx->explicit_mutations_snapshot && ctx->metadata_snapshot->hasOnlyRowsTTL() && ttl_only_drop_parts;
+    ctx->recalculate_ttl_only = !ctx->explicit_mutations_snapshot && materialize_ttl_recalculate_only && MutationHelpers::canRecalculateTTLWithoutRewritingData(
         ctx->source_part, ctx->future_part->part_format, ctx->metadata_snapshot, ctx->commands_for_part, *alter_conversions);
 
     FailPointInjection::pauseFailPoint(FailPoints::mt_mutate_task_pause_after_ttl_mode_selection);
@@ -6045,6 +6055,9 @@ bool MutateTask::prepare()
     /// split-and-modify path. This avoids creating the interpreter twice.
     if (ctx->recalculate_ttl_only && MutationHelpers::mustRebuildProjection(ctx->source_part, ctx->metadata_snapshot))
         ctx->recalculate_ttl_only = false;
+
+    const bool known_dropped_columns = ctx->explicit_mutations_snapshot != nullptr
+        || ctx->source_part->getMetadataVersionTableID() != UUIDHelpers::Nil;
 
     if (ctx->recalculate_ttl_only)
     {
@@ -6064,7 +6077,8 @@ bool MutateTask::prepare()
             ctx->future_part->part_format.storage_type,
             ctx->num_for_file_renames_from_commands,
             ctx->log,
-            ctx->context);
+            ctx->context,
+            known_dropped_columns);
     }
 
     if (commands_for_execution != &ctx->commands_for_part)
@@ -6084,7 +6098,8 @@ bool MutateTask::prepare()
             ctx->future_part->part_format.storage_type,
             unused_num_file_renames_from_commands,
             ctx->log,
-            ctx->context);
+            ctx->context,
+            known_dropped_columns);
     }
 
     ctx->stage_progress = std::make_unique<MergeStageProgress>(1.0);
@@ -6160,7 +6175,7 @@ bool MutateTask::prepare()
         }
         ctx->disk = single_disk_volume->getDisk();
 
-        String tmp_part_dir_name = TEMP_DIRECTORY_PREFIX + ctx->future_part->name;
+        String tmp_part_dir_name = ctx->temp_directory_prefix + ctx->future_part->name;
 
         /// The name is deterministic, so claim it and reclaim a leftover of an interrupted mutation.
         ctx->temporary_directory_lock = ctx->data->claimTemporaryPartDirectory(ctx->disk, tmp_part_dir_name);
