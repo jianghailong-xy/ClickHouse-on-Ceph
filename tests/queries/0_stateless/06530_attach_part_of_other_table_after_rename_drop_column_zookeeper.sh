@@ -123,4 +123,10 @@ do
     query "INSERT INTO dst VALUES (1, 1, 0, 1001); ALTER TABLE dst DETACH PARTITION 1;
         ALTER TABLE dst DROP COLUMN a; ALTER TABLE dst ADD COLUMN a UInt16 DEFAULT 7; ALTER TABLE dst ATTACH PARTITION 1"
     check "dropped and added" a
+
+    # The second rename is about a newer column.
+    create dst "a UInt16"
+    query "INSERT INTO dst VALUES (1, 1, 0, 1001); ALTER TABLE dst DETACH PARTITION 1; ALTER TABLE dst RENAME COLUMN a TO c;
+        ALTER TABLE dst ADD COLUMN a UInt16 DEFAULT 7; ALTER TABLE dst RENAME COLUMN a TO d; ALTER TABLE dst DROP COLUMN d; ALTER TABLE dst ATTACH PARTITION 1"
+    check "renamed, added and renamed" c
 done

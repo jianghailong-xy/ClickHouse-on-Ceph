@@ -2702,6 +2702,38 @@ static void removeCommandsNotForAttachedPart(MutationCommands & commands, const 
             commands.erase(commands.begin() + (i - 1));
 }
 
+/// Removes the renames of columns that were added after a column of the part with the same name was renamed.
+static void removeRenamesOfNewerColumns(MutationCommands & commands, const MergeTreeData::DataPartPtr & part)
+{
+    NameSet names_in_part = part->getColumns().getNameSet();
+    NameSet old_names;
+    NameSet new_names;
+    std::erase_if(commands, [&](const MutationCommand & command)
+    {
+        if (command.type == MutationCommand::DROP_COLUMN && !command.clear)
+        {
+            new_names.erase(command.column_name);
+        }
+        else if (command.type == MutationCommand::RENAME_COLUMN)
+        {
+            if (new_names.erase(command.column_name))
+            {
+                new_names.insert(command.rename_to);
+            }
+            else if (old_names.contains(command.column_name))
+            {
+                return true;
+            }
+            else if (names_in_part.contains(command.column_name))
+            {
+                old_names.insert(command.column_name);
+                new_names.insert(command.rename_to);
+            }
+        }
+        return false;
+    });
+}
+
 MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getMetadataCommandsOlderThanPartition(const MergeTreeData::DataPartPtr & part) const
 {
     /// A patch at metadata version 0 may have been written after the ALTER.
@@ -2733,7 +2765,10 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
     /// They are older than all mutations that have a block number for the partition.
     MutationCommands older_commands = getMetadataCommandsOlderThanPartition(part);
     if (in_partition == mutations_by_partition.end())
+    {
+        removeRenamesOfNewerColumns(older_commands, part);
         return older_commands;
+    }
 
     Int64 part_data_version = part->info.getDataVersion();
     Int64 part_metadata_version = part->getMetadataVersion();
@@ -2798,6 +2833,8 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
     if (!version_of_this_table && !part->info.isPatch())
         removeCommandsNotForAttachedPart(result, part, version_of_other_table);
     result.insert(result.begin(), older_commands.begin(), older_commands.end());
+    if (version_of_this_table && !part->info.isPatch())
+        removeRenamesOfNewerColumns(result, part);
     return result;
 }
 
