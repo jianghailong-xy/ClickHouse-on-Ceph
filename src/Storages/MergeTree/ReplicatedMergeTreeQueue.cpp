@@ -2618,6 +2618,13 @@ bool ReplicatedMergeTreeQueue::MutationsSnapshot::isMetadataVersionOfThisTable(c
 /// So these columns of the part keep the names that they have in the part.
 static void removeCommandsNotForAttachedPart(MutationCommands & commands, const MergeTreeData::DataPartPtr & part, bool is_of_other_table)
 {
+    auto is_rename_or_drop = [](const MutationCommand & command)
+    {
+        return command.type == MutationCommand::RENAME_COLUMN || command.type == MutationCommand::DROP_COLUMN;
+    };
+    if (std::ranges::none_of(commands, is_rename_or_drop))
+        return;
+
     struct RenamedColumn
     {
         String name_in_part;
@@ -2648,7 +2655,7 @@ static void removeCommandsNotForAttachedPart(MutationCommands & commands, const 
     {
         const auto & command = commands[i];
         const bool is_drop = command.type == MutationCommand::DROP_COLUMN;
-        if (!is_drop && command.type != MutationCommand::RENAME_COLUMN)
+        if (!is_rename_or_drop(command))
             continue;
         if (!command.mutation_version || *command.mutation_version > part_data_version)
             continue;
@@ -2705,6 +2712,9 @@ static void removeCommandsNotForAttachedPart(MutationCommands & commands, const 
 /// Removes the renames of columns that were added after a column of the part with the same name was renamed.
 static void removeRenamesOfNewerColumns(MutationCommands & commands, const MergeTreeData::DataPartPtr & part)
 {
+    if (std::ranges::none_of(commands, [](const auto & command) { return command.type == MutationCommand::RENAME_COLUMN; }))
+        return;
+
     NameSet names_in_part = part->getColumns().getNameSet();
     NameSet old_names;
     NameSet new_names;
