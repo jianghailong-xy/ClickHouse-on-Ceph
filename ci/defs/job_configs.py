@@ -1773,7 +1773,7 @@ class JobConfigs:
     )
     # The tests of the `rados` disk and of the catalog on it, which skip themselves in the other builds.
     integration_test_rados_jobs = common_integration_test_job_config.set_command(
-        "python3 ./ci/jobs/integration_test_job.py --options '{PARAMETER}' --test test_rados_disk/ test_shared_catalog_rados/"
+        "python3 ./ci/jobs/integration_test_job.py --options '{PARAMETER}' --test test_rados_disk test_shared_catalog_rados"
     ).parametrize(
         *[
             Job.ParamSet(
