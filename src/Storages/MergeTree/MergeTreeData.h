@@ -690,6 +690,9 @@ public:
         struct Params
         {
             Int64 metadata_version = -1;
+            /// `StorageInMemoryMetadata::getMetadataAlterVersion` of the metadata that the snapshot is used with. Newer `ALTER`s that
+            /// rename or drop columns are left out: by them, the columns of this metadata would be missing in the parts.
+            UInt64 metadata_alter_version = std::numeric_limits<UInt64>::max();
             Int64 min_part_metadata_version = -1;
             /// The lowest metadata version of the patch parts the snapshot is applied with.
             Int64 min_patch_metadata_version = std::numeric_limits<Int64>::max();

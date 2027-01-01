@@ -5820,6 +5820,7 @@ bool MutateTask::prepare()
     MergeTreeData::IMutationsSnapshot::Params params
     {
         .metadata_version = ctx->metadata_snapshot->getMetadataVersion(),
+        .metadata_alter_version = ctx->metadata_snapshot->getMetadataAlterVersion(),
         .min_part_metadata_version = ctx->source_part->getMetadataVersion(),
         .min_part_data_versions = nullptr,
         .max_mutation_versions = std::move(max_partition_blocks),

@@ -855,6 +855,7 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     MergeTreeData::IMutationsSnapshot::Params params
     {
         .metadata_version = global_ctx->metadata_snapshot->getMetadataVersion(),
+        .metadata_alter_version = global_ctx->metadata_snapshot->getMetadataAlterVersion(),
         .min_part_metadata_version = parts_info.min_metadata_version,
         .min_patch_metadata_version = min_patch_metadata_version,
         .min_part_data_versions = nullptr,
