@@ -20,7 +20,11 @@ WriteBufferFromRados::WriteBufferFromRados(
     const WriteSettings & write_settings,
     size_t max_inflight_ops_,
     ThreadPoolCallbackRunnerUnsafe<void> schedule_)
-    : WriteBufferFromFileBase(std::min<size_t>(buf_size, objects_.getStripeSize()), nullptr, 0)
+    : WriteBufferFromFileBase(
+        adaptiveBufferInitialSize(
+            write_settings.use_adaptive_write_buffer, write_settings.adaptive_write_buffer_initial_size,
+            std::min<size_t>(buf_size, objects_.getStripeSize())),
+        nullptr, 0)
     , objects(std::move(objects_))
     , key(std::move(key_))
     , id(RadosStripedObjects::generateObjectID())
@@ -29,6 +33,8 @@ WriteBufferFromRados::WriteBufferFromRados(
     , window(objects.getCluster()->getReaper(), max_inflight_ops_)
     , schedule(std::move(schedule_))
 {
+    /// A part of a wide table has a buffer for every stream, most of them for a few bytes: they start small and grow with the data.
+    enableAdaptiveBufferGrowth(write_settings.use_adaptive_write_buffer, std::min<size_t>(buf_size, objects.getStripeSize()));
 }
 
 WriteBufferFromRados::~WriteBufferFromRados()
@@ -61,10 +67,14 @@ void WriteBufferFromRados::nextImpl()
         remaining -= n;
         total_size += n;
     }
+
+    growAdaptiveBufferAfterFlush();
 }
 
 void WriteBufferFromRados::emitLast()
 {
+    /// No more data comes.
+    use_adaptive_buffer_size = false;
     next();
     if (!current.empty() || stripes_emitted == 0)
         emitCurrent();
