@@ -1569,6 +1569,7 @@
 06495_text_index_merges_filesystem_cache  # [non-goal | manifest-part-storage] a merge or mutation loads its committed part from object storage, so a few hundred bytes of the part's metadata enter the filesystem cache; the data that the merge misses stays out of it
 06502_streaming_queries_joined_table_modifiers  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06505_projection_and_log_file_name_length  # [non-goal | attach-without-catalog] ATTACH TABLE without an existing catalog entry in Keeper is unsupported (design section 5.2)
+06506_function_lookup_executable_wasm  # [non-goal | local-disk-storage-policy] test creates the table in clickhouse-local, on its local default disk (design section 1)
 06526_insert_overlaps_alter_rename_drop_column  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
 06527_replicated_insert_overlaps_alter_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06528_replicated_mutations_cleanup_keeps_rename_for_late_part_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
