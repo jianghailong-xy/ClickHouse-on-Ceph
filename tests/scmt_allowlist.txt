@@ -156,6 +156,7 @@
 01528_clickhouse_local_prepare_parts  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 01530_drop_database_atomic_sync  # [non-goal | replicated-mergetree-internals] test expects ReplicatedMergeTree ZooKeeper replica path or REPLICA_ALREADY_EXISTS semantics
 01532_execute_merges_on_single_replica_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+01533_multiple_nested  # [non-goal | object-storage-reads] test (tag no-object-storage) counts the files that a query opens; the parts on a `rados` disk are objects, and no file is opened
 01576_alter_low_cardinality_and_select  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01581_deduplicate_by_columns_replicated_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01586_replicated_mutations_empty_partition  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
