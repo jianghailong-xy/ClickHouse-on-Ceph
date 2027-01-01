@@ -14,6 +14,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc"
 blob_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_blobs/"
 blob_path2="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_blobs2/"
+# Inside of the directory of the custom disks: an encrypted disk checks the path of the metadata too, whose default is in the data directory of the server.
+metadata_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_metadata/"
+metadata_path2="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_metadata2/"
 gc_blob_path="${CLICKHOUSE_DISKS_FILES%/}/${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_gc_blobs/"
 isolated_root="/clickhouse/scmt_enc_refused_${CLICKHOUSE_TEST_UNIQUE_NAME}"
 # Every `clickhouse-local` has the same all-zero server UUID: under the default `/clickhouse/sessions`, concurrent tests
@@ -33,11 +36,11 @@ cleanup()
 {
     "${keeper_client[@]}" -q "rmr '${isolated_root}'" >/dev/null 2>&1 || true
     "${keeper_client[@]}" -q "rmr '${sessions_root}'" >/dev/null 2>&1 || true
-    rm -rf "$work_dir" "$blob_path" "$blob_path2" "$gc_blob_path"
+    rm -rf "$work_dir" "$blob_path" "$blob_path2" "$metadata_path" "$metadata_path2" "$gc_blob_path"
 }
 trap cleanup EXIT
 
-rm -rf "$work_dir" "$blob_path" "$blob_path2" "$gc_blob_path"
+rm -rf "$work_dir" "$blob_path" "$blob_path2" "$metadata_path" "$metadata_path2" "$gc_blob_path"
 mkdir -p "$work_dir/node1" "$work_dir/node2" "$gc_blob_path"
 
 enc_disk="${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_disk"
@@ -50,7 +53,7 @@ cache_path="${CLICKHOUSE_TEST_UNIQUE_NAME}_enc_cache/"
 out1=$($CLICKHOUSE_CLIENT -q "
     CREATE TABLE scmt_enc (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS disk = disk(name = '${enc_disk}', type = 'encrypted', key = '1234567812345678',
-        disk = disk(name = '${raw_disk}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${blob_path}'))
+        disk = disk(name = '${raw_disk}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', metadata_path = '${metadata_path}', path = '${blob_path}'))
 " 2>&1 || true)
 echo "$out1" | grep -q "SUPPORT_IS_DISABLED" && echo "create_encrypted_refused=1" || echo "create_encrypted_refused=0 ($out1)"
 
@@ -58,7 +61,7 @@ out2=$($CLICKHOUSE_CLIENT -q "
     CREATE TABLE scmt_enc_cached (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k
     SETTINGS disk = disk(name = '${enc_disk2}', type = 'encrypted', key = '1234567812345678',
         disk = disk(name = '${cache_disk}', type = 'cache', path = '${cache_path}', max_size = '16Mi', max_file_segment_size = '4Mi',
-            disk = disk(name = '${raw_disk2}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', path = '${blob_path2}')))
+            disk = disk(name = '${raw_disk2}', type = 'object_storage', object_storage_type = 'local_blob_storage', metadata_type = 'local', metadata_path = '${metadata_path2}', path = '${blob_path2}')))
 " 2>&1 || true)
 echo "$out2" | grep -q "SUPPORT_IS_DISABLED" && echo "create_cached_encrypted_refused=1" || echo "create_cached_encrypted_refused=0 ($out2)"
 
