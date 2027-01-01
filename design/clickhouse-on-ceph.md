@@ -194,8 +194,9 @@ Supported build matrix:
 
 In unsupported builds the disk type is registered but throws `SUPPORT_IS_DISABLED` at creation. Those builds can
 still use Ceph through RGW with `type=s3`. The `rados` disk is therefore shipped as a separate glibc build
-(`-DUSE_MUSL=OFF`) for nodes that use Ceph natively; CI needs a glibc release build and a glibc ASan build for every
-`rados` job (`P1R.2`, `P3.3`).
+(`-DUSE_MUSL=OFF`) for nodes that use Ceph natively; CI has a glibc release build and a glibc ASan build for the
+`rados` jobs, `amd_rados_release` with jemalloc and `amd_rados_asan_ubsan` without it, as in every ASan build
+(`P1R.2`, `P3.3`).
 
 Rules that follow from loading a foreign shared library into the process:
 
@@ -2208,6 +2209,11 @@ position, so every acknowledged insert is visible) and commits at position `Q > 
   rebalancing under load, merge service failover. Ceph tests use a single-host cluster in one container, bootstrapped
   the way `cephadm` does for one host from the official `quay.io/ceph/ceph` image (`clickhouse/ceph-single-host`,
   plan item `P1R.2`); `quay.io/ceph/demo` is no longer published and is not used.
+- **Stateless tests on Ceph** (`P3.3`): the jobs `Stateless tests (amd_rados_*, SCMT, rados, ...)` of `MasterTests` run the
+  whole suite with `SharedCatalogMergeTree` and a `rados` disk as the default of all tables, in the image
+  `clickhouse/stateless-test-ceph`: the image of the other stateless jobs with the Ceph daemons, which `setup_ceph.sh`
+  starts in the container of the job. A test that counts the RADOS operations of its server, or pauses Ceph, starts a
+  server of its own (`rados_private_server.lib`), because the system logs of the main server are on Ceph too.
 
 ## 11. Phased plan
 
