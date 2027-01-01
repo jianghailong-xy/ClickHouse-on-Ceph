@@ -90,9 +90,9 @@ XML
         exit 1
     fi
 
-    CLICKHOUSE_CLIENT="$(sed -E 's/ --(host|port)[= ][^ ]+//g' <<< "$CLICKHOUSE_CLIENT") --host=127.0.0.1 --port=$port"
     # The test runner can enable parallel replicas at random, on a cluster that is not defined here; and the tests count the requests of one server.
-    CLICKHOUSE_CLIENT+=" --enable_parallel_replicas=0"
+    CLICKHOUSE_CLIENT=$(sed -E 's/ --(host|port|enable_parallel_replicas)[= ][^ ]+//g' <<< "$CLICKHOUSE_CLIENT")
+    CLICKHOUSE_CLIENT+=" --host=127.0.0.1 --port=$port --enable_parallel_replicas=0"
     $CLICKHOUSE_CLIENT_BINARY --host=127.0.0.1 --port="$port" -q "CREATE DATABASE ${CLICKHOUSE_DATABASE}"
 }
 
