@@ -7,6 +7,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # The asynchronous read and write buffers of the `rados` disk (design/clickhouse-on-ceph.md sections 4.2 and 4.4, plan
 # item P1R.6): a write starts one full write per stripe, with at most `max_inflight_ops` in flight, and the head last; a
 # read starts one read per stripe it touches, with the same bound, and copies them in order; nothing is abandoned when
@@ -21,7 +26,7 @@ CEPH_CONF_DIR="${CEPH_EXPORT_DIR:-/etc/ceph}"
 ROWS=30000
 
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 # The objects of the parts the insert wrote are counted below: merges would replace them.
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t"
@@ -105,7 +110,7 @@ XML
 LOCAL_PATH="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_rados_local"
 mkdir -p "$LOCAL_PATH"
 $CLICKHOUSE_LOCAL --config-file "$CONFIG" --path "$LOCAL_PATH" --multiquery "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_local', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0;
     INSERT INTO t SELECT number, toString(cityHash64(number)) FROM numbers($ROWS);
     CREATE TABLE before ENGINE = Memory AS SELECT event, value FROM system.events;

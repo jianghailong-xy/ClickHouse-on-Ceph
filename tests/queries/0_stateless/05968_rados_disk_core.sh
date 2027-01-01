@@ -7,6 +7,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # The core of the `rados` disk (design/clickhouse-on-ceph.md section 4.4, plan item P1R.5): a logical object is striped
 # into `<key>` (stripe 0 and the xattrs `ch.*`) and `<key>.<n>`; reads cross the stripes; a removal computes the stripes
 # from the logical size, also without a head; the stripe size of a namespace is fixed; `plain` metadata is refused.
@@ -40,7 +45,7 @@ function exists()
 }
 
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 $CLICKHOUSE_CLIENT -q "INSERT INTO t SELECT number, repeat(toString(number), 3) FROM numbers(20000)"
 
@@ -100,12 +105,12 @@ function rados_disk()
 echo "another stripe size in the same namespace"
 # The server logs of the exception would repeat its message.
 $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "
-    CREATE TABLE t2 (n UInt64) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t2 (n UInt64) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS disk = $(rados_disk "${CLICKHOUSE_DATABASE}_other_stripe" local small_stripes 2000)" 2>&1 \
     | grep -o 'The objects in rados://[^ ]* are striped with stripe_size = 1000, but the disk has stripe_size = 2000' | sed 's|rados://[^ ]*|<namespace>|'
 
 echo "plain metadata"
 $CLICKHOUSE_CLIENT --send_logs_level=fatal -q "
-    CREATE TABLE t3 (n UInt64) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t3 (n UInt64) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS disk = $(rados_disk "${CLICKHOUSE_DATABASE}_plain" plain small_stripes 1000)" 2>&1 \
     | grep -o 'The metadata type `plain` is not supported with the `rados` object storage'

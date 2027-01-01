@@ -9,6 +9,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # Query cancellation with RADOS operations in flight (design/clickhouse-on-ceph.md section 4.2, "Buffer lifetime and
 # cancellation", plan item P1R.6). While the cluster is paused, the operations of a query wait in librados. A killed
 # query ends at once with QUERY_WAS_CANCELLED, not after `op_timeout_ms` (30 s here): its buffers give the operations in
@@ -157,7 +162,7 @@ function query_log()
 }
 
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 $CLICKHOUSE_CLIENT --async_insert 0 -q "INSERT INTO t SELECT number, toString(cityHash64(number)) FROM numbers($ROWS)"
 # One part, so that the bound of `query_log` is tight.

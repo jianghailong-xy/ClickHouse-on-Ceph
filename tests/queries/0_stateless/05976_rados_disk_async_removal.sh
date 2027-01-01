@@ -8,6 +8,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # Asynchronous batch removal on a `rados` disk (design/clickhouse-on-ceph.md section 4.4, P1R.15 follow-up):
 # - One `BlobKillerThread` task (default `blobs_in_task` = 100) removes all blobs of a table with fewer than 100 blobs
 #   concurrently through one `RadosAioWindow` (`max_inflight_ops`), rather than one blob and one stripe at a time.
@@ -93,7 +98,7 @@ function wait_metric()
 echo "1. single-stripe blobs (< 100) fill the max_inflight_ops = 4 window concurrently"
 # Without statistics: their files can be larger than a stripe.
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t_single (c1 UInt64, c2 UInt64, c3 UInt64, c4 UInt64) ENGINE = MergeTree ORDER BY c1
+    CREATE TABLE t_single (c1 UInt64, c2 UInt64, c3 UInt64, c4 UInt64) ENGINE = $TABLE_ENGINE ORDER BY c1
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0,
         auto_statistics_types = ''"
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t_single"
@@ -123,7 +128,7 @@ wait_metric RadosAioOperations "= 0" && echo "completed cleanly: 1"
 
 echo "2. multi-stripe blobs (< 100) issue all non-head stripes concurrently and hold heads until stripes finish"
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t_multi (a String, b String) ENGINE = MergeTree ORDER BY tuple()
+    CREATE TABLE t_multi (a String, b String) ENGINE = $TABLE_ENGINE ORDER BY tuple()
     SETTINGS storage_policy = 'rados', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0,
         min_compress_block_size = 1048576"
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t_multi"

@@ -8,6 +8,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+
 # A `rados` disk defined in a query (`disk(...)`) on a server with the `filesystem_isolation` of the default
 # configuration (`best_effort`, programs/server/config.xml) and no `rados` disk in its configuration: the isolation does
 # not know the disk, so neither librados nor the Ceph files are visible, and the disk says so in one exception naming
@@ -104,7 +108,7 @@ function client()
 function create_table()
 {
     client -q "
-        CREATE TABLE $1 (n UInt64) ENGINE = MergeTree ORDER BY n
+        CREATE TABLE $1 (n UInt64) ENGINE = $TABLE_ENGINE ORDER BY n
         SETTINGS disk = disk(
             name = '$1', type = 'object_storage', object_storage_type = 'rados', metadata_type = 'local',
             ceph_conf = '$2', client_name = 'client.clickhouse-query',
