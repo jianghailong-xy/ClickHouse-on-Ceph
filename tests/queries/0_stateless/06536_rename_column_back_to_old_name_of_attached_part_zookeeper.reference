@@ -1,0 +1,20 @@
+compact_back: b:d a:b, then b:a: columns of the part	['a','c','d','id']
+compact_back: b:d a:b, then b:a: merged	1000	2000	3000
+compact_back: b:d a:b, then b:a: mutated	1000	2000	3000
+compact_back: b:d a:b, then b:a: on the fly	1000	2000	3000
+compact_back: b:d a:b, then b:a: unfinished mutations	0
+compact_rotated: b:d a:b c:a, then b:c: columns of the part	['a','c','d','id']
+compact_rotated: b:d a:b c:a, then b:c: merged	1000	2000	3000
+compact_rotated: b:d a:b c:a, then b:c: mutated	1000	2000	3000
+compact_rotated: b:d a:b c:a, then b:c: on the fly	1000	2000	3000
+compact_rotated: b:d a:b c:a, then b:c: unfinished mutations	0
+wide_back: b:d a:b, then b:a: columns of the part	['a','c','d','id']
+wide_back: b:d a:b, then b:a: merged	1000	2000	3000
+wide_back: b:d a:b, then b:a: mutated	1000	2000	3000
+wide_back: b:d a:b, then b:a: on the fly	1000	2000	3000
+wide_back: b:d a:b, then b:a: unfinished mutations	0
+wide_rotated: b:d a:b c:a, then b:c: columns of the part	['a','c','d','id']
+wide_rotated: b:d a:b c:a, then b:c: merged	1000	2000	3000
+wide_rotated: b:d a:b c:a, then b:c: mutated	1000	2000	3000
+wide_rotated: b:d a:b c:a, then b:c: on the fly	1000	2000	3000
+wide_rotated: b:d a:b c:a, then b:c: unfinished mutations	0
