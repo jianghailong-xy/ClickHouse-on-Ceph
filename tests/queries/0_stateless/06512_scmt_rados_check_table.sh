@@ -47,7 +47,8 @@ function check_fails()
 {
     local single_value
     for single_value in 0 1; do
-        node "$2 CHECK TABLE d.t SETTINGS check_query_single_value_result = ${single_value}" 2>&1 | grep -oE '^blocklisting|^[01]$|^[0-9]+_[0-9_]+\s[01]|\([A-Z_]+\)|'"$1" \
+        [ -z "$2" ] || client_addresses > "$node_dir/known_addresses"
+        node "$2 CHECK TABLE d.t SETTINGS check_query_single_value_result = ${single_value}" 2>&1 | grep -oE '^blocklisting|^blocklist failed.*|^[01]$|^[0-9]+_[0-9_]+\s[01]|\([A-Z_]+\)|'"$1" \
             | sed -E 's/^RADOS [a-z ]+ of$/RADOS request refused/' | sort -u
     done
 }
@@ -62,28 +63,50 @@ ceph_cli auth caps "client.${cephx_user}" mon 'allow r' osd "${all_blobs}, allow
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- Ceph puts the client on its blocklist"
+# The addresses of the processes that Ceph has a session with.
+function client_addresses()
+{
+    ceph_cli tell 'mon.*' sessions --format json 2> /dev/null < /dev/null \
+        | grep -oE '"entity_name":"client.'"${cephx_user}"'","addrs":\{"addrvec":\[\{"type":"[a-z0-9]+","addr":"[^"]+","nonce":[0-9]+' \
+        | sed -E 's|.*"addr":"([^"]+)","nonce":([0-9]+)|\1/\2|' | sort -u
+}
 # The query that runs before the check puts this process on the list: it finds the address by the user, which only this test has.
 mkdir -p "$node_dir/data/user_scripts"
 cat > "$node_dir/data/user_scripts/blocklist.sh" <<SCRIPT
 #!/usr/bin/env bash
 $(declare -p ceph_exec admin)
-$(declare -f ceph_cli)
-# Ceph may still know the sessions of the processes before this one.
-addresses=\$(ceph_cli tell 'mon.*' sessions --format json 2> /dev/null < /dev/null \\
-    | grep -oE '"entity_name":"client.${cephx_user}","addrs":\{"addrvec":\[\{"type":"[a-z0-9]+","addr":"[^"]+","nonce":[0-9]+' \\
-    | sed -E 's|.*"addr":"([^"]+)","nonce":([0-9]+)|\1/\2|' | sort -u)
-for address in \$addresses; do
-    ceph_cli osd blocklist add "\$address" 600 2>&1 < /dev/null
-done | grep -oE '^blocklisting' | sort -u
-# The OSD refuses the client from the epoch of the OSD map on that has the entry.
-epoch=\$(ceph_cli osd dump --format json 2> /dev/null < /dev/null | grep -oE '"epoch":[0-9]+' | head -n 1 | grep -oE '[0-9]+')
-for _ in {1..300}; do
-    [ "\$(ceph_cli tell osd.0 status 2> /dev/null < /dev/null | grep -oE '"newest_map": *"?[0-9]+' | grep -oE '[0-9]+')" -ge "\$epoch" ] && break
-    sleep 0.1
+$(declare -f ceph_cli client_addresses)
+cephx_user=${cephx_user}
+# Ceph may still know the sessions of the processes before this one: wait for an address that it did not know before.
+addresses=""
+while [ -z "\$(comm -13 "$node_dir/known_addresses" <(echo "\$addresses"))" ]; do
+    [ \$SECONDS -lt 50 ] || { echo "blocklist failed: the monitor has no session of this process"; exit 0; }
+    addresses=\$(client_addresses)
 done
+for address in \$addresses; do
+    ceph_cli osd blocklist add "\$address" 600 2>&1 < /dev/null | grep -qE '^blocklisting' || { echo "blocklist failed: \$address"; exit 0; }
+done
+# A placement group refuses the client once it has applied the epoch of the OSD map that has the entry. The OSD has received
+# the map before that (\`newest_map\` of its status), so each placement group is asked.
+epoch=\$(ceph_cli osd dump --format json 2> /dev/null < /dev/null | grep -oE '"epoch":[0-9]+' | head -n 1 | grep -oE '[0-9]+')
+function behind()
+{
+    local applied
+    applied=\$(ceph_cli tell "\$1" query --format json 2> /dev/null < /dev/null | grep -oE '"epoch": *[0-9]+' | head -n 1 | grep -oE '[0-9]+')
+    [ "\${applied:-0}" -ge "\$epoch" ] || echo "\$1"
+}
+pgs=\$(for pool in clickhouse-data clickhouse-meta; do
+    ceph_cli pg ls-by-pool "\$pool" --format json 2> /dev/null < /dev/null | grep -oE '"pgid":"[0-9a-f.]+"' | cut -d'"' -f4
+done)
+[ -n "\$epoch" ] && [ -n "\$pgs" ] || { echo "blocklist failed: no state of the cluster"; exit 0; }
+while [ -n "\$pgs" ]; do
+    [ \$SECONDS -lt 100 ] || { echo "blocklist failed: placement groups without the OSD map \$epoch:" \$pgs; exit 0; }
+    pgs=\$(for pg in \$pgs; do behind "\$pg" & done; wait)
+done
+echo blocklisting
 SCRIPT
 chmod +x "$node_dir/data/user_scripts/blocklist.sh"
-check_fails 'RADOS [a-z ]+ of' "SELECT count() FROM d.t; SELECT * FROM executable('blocklist.sh', 'TabSeparated', 'result String', SETTINGS max_command_execution_time = 60, command_read_timeout = 60000);"
+check_fails 'RADOS [a-z ]+ of' "SELECT count() FROM d.t; SELECT * FROM executable('blocklist.sh', 'TabSeparated', 'result String', SETTINGS max_command_execution_time = 120, command_read_timeout = 120000);"
 node "CHECK TABLE d.t SETTINGS check_query_single_value_result = 1"
 
 echo "-- the disk has another data pool than the one the parts were written to"

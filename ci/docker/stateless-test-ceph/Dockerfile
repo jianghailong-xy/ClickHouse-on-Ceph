@@ -10,6 +10,8 @@
 ARG FROM_TAG=latest
 FROM clickhouse/stateless-test:$FROM_TAG
 
+# `python3` of the base image is newer than that of Ubuntu, which the packages `python3-rados` and `python3-ceph-argparse` are
+# built for, so the `ceph` command gets the interpreter of Ubuntu.
 RUN apt-get update -y \
     && env DEBIAN_FRONTEND=noninteractive \
         apt-get install --yes --no-install-recommends \
@@ -22,4 +24,5 @@ RUN apt-get update -y \
             uuid-runtime \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf /tmp/* \
-    && ceph-mon --version
+    && sed -i '1s|^#!.*$|#!/usr/bin/python3.12|' /usr/bin/ceph \
+    && ceph --version
