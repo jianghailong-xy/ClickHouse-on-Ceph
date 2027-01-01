@@ -11,7 +11,9 @@ ARG FROM_TAG=latest
 FROM clickhouse/stateless-test:$FROM_TAG
 
 # `python3` of the base image is newer than that of Ubuntu, which the packages `python3-rados` and `python3-ceph-argparse` are
-# built for, so the `ceph` command gets the interpreter of Ubuntu.
+# built for, so the `ceph` command gets the interpreter of Ubuntu. Both interpreters search /usr/lib/python3/dist-packages, and
+# `urllib3` imports the package `OpenSSL` if it is there, which does not load in the newer one: the scripts of the job could not
+# use `boto3`. In Ceph only the HTTPS modules of the manager need it, which the test cluster does not enable.
 RUN apt-get update -y \
     && env DEBIAN_FRONTEND=noninteractive \
         apt-get install --yes --no-install-recommends \
@@ -25,4 +27,6 @@ RUN apt-get update -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf /tmp/* \
     && sed -i '1s|^#!.*$|#!/usr/bin/python3.12|' /usr/bin/ceph \
-    && ceph --version
+    && rm -r /usr/lib/python3/dist-packages/OpenSSL \
+    && ceph --version \
+    && python3 -c 'import boto3, requests, yaml'
