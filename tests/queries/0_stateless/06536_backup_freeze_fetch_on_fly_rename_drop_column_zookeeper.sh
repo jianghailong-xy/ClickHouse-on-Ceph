@@ -76,15 +76,16 @@ function overlap_insert_with_alter()
     $CLICKHOUSE_CLIENT "${COMMON_CLIENT_OPTS[@]}" --input_format_parallel_parsing 0 --max_insert_block_size 1 \
         --min_insert_block_size_rows 1 --min_insert_block_size_bytes 0 -q "INSERT INTO s FORMAT TSV" < "$FIFO" &
     local pid=$!
-    exec 3> "$FIFO"
-    echo -e "$first_row" >&3
+    # Not 3: `shell_config.sh` uses it for the trace (`clickhouse-test --trace`).
+    exec 4> "$FIFO"
+    echo -e "$first_row" >&4
     while clickhouse_test_time_left && [[ $(query "SELECT count() FROM s") == 0 ]]; do sleep 0.1; done
 
     $CLICKHOUSE_CLIENT "${COMMON_CLIENT_OPTS[@]}" --alter_sync 2 --mutations_sync 2 -q "$alter_sql"
     query "SYSTEM STOP MERGES s"
 
-    echo -e "$later_rows" >&3
-    exec 3>&-
+    echo -e "$later_rows" >&4
+    exec 4>&-
     wait "$pid"
 }
 

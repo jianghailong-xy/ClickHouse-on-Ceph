@@ -1498,6 +1498,7 @@ void StorageMergeTree::alter(
                 {
                     column_alters.emplace(prepared->version, column_alter_commands);
                     new_metadata.setMetadataAlterVersion(prepared->version);
+                    prepared->entry.metadata_alter_version = prepared->version;
                 }
 
                 /// Not under `currently_processing_in_background_mutex`: `alterTable` takes
@@ -5936,6 +5937,9 @@ MergeTreeData::MutationsSnapshotPtr StorageMergeTree::getMutationsSnapshot(const
 
     for (const auto & [version, entry] : current_mutations_by_version)
     {
+        if (entry.metadata_alter_version > params.metadata_alter_version)
+            continue;
+
         /// Copy a pointer to all commands to avoid extracting and copying them.
         /// Required commands will be copied later only for specific parts.
         if (version <= max_mutation_version && MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, *entry.commands))

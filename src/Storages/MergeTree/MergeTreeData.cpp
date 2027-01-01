@@ -9458,6 +9458,7 @@ void MergeTreeData::checkAlterEligibility(const AlterCommands & commands, Contex
         IMutationsSnapshot::Params params
         {
             .metadata_version = old_metadata.getMetadataVersion(),
+            .metadata_alter_version = old_metadata.getMetadataAlterVersion(),
             .min_part_metadata_version = parts_info.min_metadata_version,
             .min_part_data_versions = nullptr,
             .max_mutation_versions = nullptr,
@@ -12811,6 +12812,7 @@ MergeTreeData::PartsBackupEntries MergeTreeData::backupParts(
         IMutationsSnapshot::Params snapshot_params
         {
             .metadata_version = target_metadata_version,
+            .metadata_alter_version = metadata_snapshot->getMetadataAlterVersion(),
             .min_part_metadata_version = parts_info.min_metadata_version,
             .min_part_data_versions = std::move(parts_info.min_data_versions),
             .max_mutation_versions = nullptr,
@@ -15383,6 +15385,7 @@ MergeTreeData::MutationsSnapshotPtr MergeTreeData::getMutationsSnapshotForParts(
     IMutationsSnapshot::Params params
     {
         .metadata_version = metadata_snapshot->getMetadataVersion(),
+        .metadata_alter_version = metadata_snapshot->getMetadataAlterVersion(),
         .min_part_metadata_version = parts_info.min_metadata_version,
         .min_part_data_versions = std::move(parts_info.min_data_versions),
         .max_mutation_versions = nullptr,
@@ -19546,6 +19549,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
     IMutationsSnapshot::Params params
     {
         .metadata_version = metadata_snapshot->getMetadataVersion(),
+        .metadata_alter_version = metadata_snapshot->getMetadataAlterVersion(),
         .min_part_metadata_version = parts_info.min_metadata_version,
         .min_part_data_versions = std::move(parts_info.min_data_versions),
         .max_mutation_versions = std::move(max_mutation_versions),

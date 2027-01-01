@@ -19,14 +19,15 @@ function overlap()
     $CLICKHOUSE_CLIENT --async_insert 0 --input_format_parallel_parsing 0 --max_insert_block_size 1 \
         --min_insert_block_size_rows 1 --min_insert_block_size_bytes 0 -q "INSERT INTO t FORMAT TSV" "${@:4}" < "$FIFO" &
     local pid=$!
-    exec 3> "$FIFO"
-    echo -e "$1" >&3
+    # Not 3: `shell_config.sh` uses it for the trace (`clickhouse-test --trace`).
+    exec 4> "$FIFO"
+    echo -e "$1" >&4
     while clickhouse_test_time_left && [[ $($CLICKHOUSE_CLIENT -q "SELECT count() FROM t") == 0 ]]; do sleep 0.1; done
 
     $CLICKHOUSE_CLIENT --alter_sync 2 --mutations_sync 2 -q "$2"
 
-    echo -e "$3" >&3
-    exec 3>&-
+    echo -e "$3" >&4
+    exec 4>&-
     wait $pid
 }
 
