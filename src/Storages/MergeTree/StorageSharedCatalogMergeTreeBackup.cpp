@@ -923,6 +923,11 @@ void StorageSharedCatalogMergeTree::restoreDataFromBackup(
                     part_name, getName());
             if (partition_ids && !partition_ids->contains(info->getPartitionId()))
                 continue;
+            if (backup->fileExists(joinBackupPath(data_path_in_backup, "mutations", "parts", part_name + ".txt")))
+                throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                    "The backup has part {} with unapplied on-the-fly metadata mutations, which cannot be restored into {}: "
+                    "back up the table after `OPTIMIZE TABLE ... FINAL`",
+                    part_name, getName());
             parts.push_back({std::move(part_name), *info, std::nullopt});
         }
     }

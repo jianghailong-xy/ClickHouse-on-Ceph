@@ -5881,7 +5881,8 @@ bool StorageReplicatedMergeTree::fetchPart(
     bool to_detached,
     size_t quorum,
     zkutil::ZooKeeper::Ptr zookeeper_,
-    bool try_fetch_shared)
+    bool try_fetch_shared,
+    std::function<void(const DataPartPtr &)> check_part_before_detached)
 {
     if (isStaticStorage())
         throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY, "Table is in readonly mode due to static storage");
@@ -5943,6 +5944,9 @@ bool StorageReplicatedMergeTree::fetchPart(
     };
 
     DataPartPtr part_to_clone;
+    /// A cross-table FETCH must download the source part with the source table's `metadata_version.txt`,
+    /// never substitute a local part that records this table's metadata version.
+    if (!check_part_before_detached)
     {
         /// If the desired part is a result of a part mutation, try to find the source part and compare
         /// its checksums to the checksums of the desired part. If they match, we can just clone the local part.
@@ -6134,6 +6138,8 @@ bool StorageReplicatedMergeTree::fetchPart(
         }
         else
         {
+            if (check_part_before_detached)
+                check_part_before_detached(part);
             // The fetched part is valuable and should not be cleaned like a temp part.
             part->is_temp = false;
             part->renameTo(pathToGenericString(fs::path(DETACHED_DIR_NAME) / part_name), true);
@@ -9253,6 +9259,112 @@ void StorageReplicatedMergeTree::fetchPartition(
     if (from.back() == '/')
         from.resize(from.size() - 1);
 
+    const bool is_same_table = (from_zookeeper_name == zookeeper_info.zookeeper_name && from == zookeeper_path);
+    auto make_cross_table_metadata_mutations_checker = [&](const String & command_name) -> std::function<void(const DataPartPtr &)>
+    {
+        if (is_same_table)
+            return {};
+
+        Strings mutation_ids;
+        if (zookeeper->tryGetChildren(zkutil::joinZooKeeperPath(from, "mutations"), mutation_ids) != Coordination::Error::ZOK
+            || mutation_ids.empty())
+            return {};
+
+        std::ranges::sort(mutation_ids);
+        VectorWithMemoryTracking<ReplicatedMergeTreeMutationEntryPtr> loaded_entries;
+        loaded_entries.reserve(mutation_ids.size());
+        bool has_any_metadata_mutation = false;
+
+        for (const auto & id : mutation_ids)
+        {
+            String entry_data;
+            if (!zookeeper->tryGet(zkutil::joinZooKeeperPath(from, "mutations", id), entry_data))
+                continue;
+            auto entry = std::make_shared<ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(entry_data, id));
+            resolvePartitionIdsOfScopedCommands(entry->commands, getContext(), /*only_pinned=*/ true);
+            if (entry->alter_version != -1
+                && std::ranges::any_of(entry->commands, [](const auto & c) { return AlterConversions::isSupportedMetadataMutation(c.type); }))
+                has_any_metadata_mutation = true;
+            loaded_entries.push_back(std::move(entry));
+        }
+
+        if (!has_any_metadata_mutation)
+            return {};
+
+        Coordination::Stat metadata_stat{};
+        zookeeper->get(zkutil::joinZooKeeperPath(from, "metadata"), &metadata_stat);
+        auto source_columns = ColumnsDescription::parse(zookeeper->get(zkutil::joinZooKeeperPath(from, "columns")));
+        UUID source_table_id = UUIDHelpers::Nil;
+        String shared_id_str;
+        if (zookeeper->tryGet(zkutil::joinZooKeeperPath(from, "table_shared_id"), shared_id_str))
+            tryParse(source_table_id, shared_id_str);
+
+        IMutationsSnapshot::Params snapshot_params
+        {
+            .metadata_version = metadata_stat.version,
+            .min_part_metadata_version = -1,
+            .min_part_data_versions = nullptr,
+            .max_mutation_versions = nullptr,
+            .need_data_mutations = false,
+            .need_alter_mutations = false,
+            .need_patch_parts = false,
+        };
+        MutationCounters counters;
+        ReplicatedMergeTreeQueue::MutationsSnapshot::MutationsByPartititon by_partition;
+        ReplicatedMergeTreeQueue::MutationsSnapshot::MetadataMutations meta_mutations;
+
+        for (const auto & entry : loaded_entries)
+        {
+            if (entry->alter_version == -1 || entry->alter_version > metadata_stat.version)
+                continue;
+
+            MutationCommands meta_cmds;
+            for (const auto & c : entry->commands)
+            {
+                if (AlterConversions::isSupportedMetadataMutation(c.type))
+                    meta_cmds.push_back(c);
+            }
+            if (meta_cmds.empty())
+                continue;
+
+            meta_mutations.emplace(entry->alter_version, entry);
+            incrementMutationsCounters(counters, meta_cmds);
+
+            for (const auto & [part_id, block_num] : entry->block_numbers)
+            {
+                if (part_id.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
+                    continue;
+                by_partition[part_id].emplace(block_num, entry);
+                incrementMutationsCounters(counters, entry->commands);
+            }
+        }
+
+        if (counters.num_metadata <= 0)
+            return {};
+
+        auto source_snapshot = std::make_shared<ReplicatedMergeTreeQueue::MutationsSnapshot>(
+            snapshot_params, std::move(counters), std::move(by_partition), std::move(meta_mutations), source_table_id, DataPartsVector{});
+
+        NameSet table_columns = metadata_snapshot->getColumns().getAllPhysical().getNameSet();
+        auto live_meta = getInMemoryMetadataPtr(nullptr, /*bypass_metadata_cache=*/ true);
+        for (const auto & col : live_meta->getColumns().getAllPhysical())
+            table_columns.insert(col.name);
+        for (const auto & col : source_columns.getAllPhysical())
+            table_columns.insert(col.name);
+
+        const bool share_nested = (*settings)[MergeTreeSetting::share_nested_offsets];
+        const String source_table_label = from_;
+        const ContextPtr ctx = getContext();
+
+        return [source_snapshot, all_table_columns = std::move(table_columns), share_nested, source_table_label, command_name, ctx](const DataPartPtr & part)
+        {
+            auto commands = source_snapshot->getOnFlyMutationCommandsForPart(part);
+            if (!commands.empty())
+                MergeTreeData::checkPartHasNoUnappliedMetadataMutations(
+                    *part, commands, all_table_columns, share_nested, source_table_label, command_name, ctx);
+        };
+    };
+
     if (fetch_part)
     {
         const auto * literal = partition->as<ASTLiteral>();
@@ -9276,6 +9388,7 @@ void StorageReplicatedMergeTree::fetchPartition(
             command);
         assertNoReplicaHasNewerVersionOfParts(
             source_replicas_parts, {part_name}, format_version, part_info.getPartitionId(), from, command);
+        auto check_source_part = make_cross_table_metadata_mutations_checker(command);
         /** Let's check that there is no such part in the `detached` directory (where we will write the downloaded parts).
           * Unreliable (there is a race condition) - such a part may appear a little later.
           */
@@ -9284,7 +9397,7 @@ void StorageReplicatedMergeTree::fetchPartition(
         LOG_INFO(log, "Will fetch part {} from shard {}", part_name, from_);
 
         /// part name, metadata, part_path, true, 0, zookeeper
-        if (!fetchPart(part_name, metadata_snapshot, from_zookeeper_name, part_path, true, 0, zookeeper, /* try_fetch_shared = */ false))
+        if (!fetchPart(part_name, metadata_snapshot, from_zookeeper_name, part_path, true, 0, zookeeper, /* try_fetch_shared = */ false, check_source_part))
             throw Exception(ErrorCodes::UNFINISHED, "Failed to fetch part {} from {}", part_name, from_);
         return;
     }
@@ -9364,115 +9477,136 @@ void StorageReplicatedMergeTree::fetchPartition(
 
     unsigned try_no = 0;
     Strings missing_parts;
-    do
+    std::mutex fetched_to_detached_mutex;
+    VectorWithMemoryTracking<String> fetched_to_detached;
+    try
     {
-        if (try_no)
-            LOG_INFO(log, "Some of parts ({}) are missing. Will try to fetch covering parts.", missing_parts.size());
-
-        if (try_no >= query_context->getSettingsRef()[Setting::max_fetch_partition_retries_count])
-            throw Exception(ErrorCodes::TOO_MANY_RETRIES_TO_FETCH_PARTS,
-                "Too many retries to fetch parts from {}:{}", from_zookeeper_name, best_replica_path);
-
-        /// The parts of the best replica come from the same batched read as the parts of the other replicas,
-        /// so the checks below cost one extra request to Keeper per attempt, whatever the number of replicas.
-        auto source_replicas_parts = getPartsOfAllReplicas(zookeeper, from, format_version);
-        auto best_replica_parts = std::find_if(source_replicas_parts.begin(), source_replicas_parts.end(),
-            [&](const SourceReplicaParts & replica_parts) { return replica_parts.replica == best_replica; });
-        if (best_replica_parts == source_replicas_parts.end())
-            throw Coordination::Exception::fromPath(Coordination::Error::ZNONODE, zkutil::joinZooKeeperPath(best_replica_path, "parts"));
-
-        ActiveDataPartSet active_parts_set(format_version, best_replica_parts->parts);
-        Strings parts_to_fetch;
-
-        String command = "FETCH PARTITION " + partition_id + " FROM " + from_;
-        assertSourceHasNoPatchesForPartition(
-            getPatchParts(source_replicas_parts),
-            format_version,
-            partition_id,
-            getMinDataVersion(active_parts_set.getParts(), format_version, partition_id),
-            from,
-            command);
-        assertNoReplicaHasNewerVersionOfParts(
-            source_replicas_parts, active_parts_set.getParts(), format_version, partition_id, from, command);
-
-        if (missing_parts.empty())
+        do
         {
-            parts_to_fetch = active_parts_set.getParts();
+            if (try_no)
+                LOG_INFO(log, "Some of parts ({}) are missing. Will try to fetch covering parts.", missing_parts.size());
 
-            /// Leaving only the parts of the desired partition.
-            Strings parts_to_fetch_partition;
+            if (try_no >= query_context->getSettingsRef()[Setting::max_fetch_partition_retries_count])
+                throw Exception(ErrorCodes::TOO_MANY_RETRIES_TO_FETCH_PARTS,
+                    "Too many retries to fetch parts from {}:{}", from_zookeeper_name, best_replica_path);
+
+            /// The parts of the best replica come from the same batched read as the parts of the other replicas,
+            /// so the checks below cost one extra request to Keeper per attempt, whatever the number of replicas.
+            auto source_replicas_parts = getPartsOfAllReplicas(zookeeper, from, format_version);
+            auto best_replica_parts = std::find_if(source_replicas_parts.begin(), source_replicas_parts.end(),
+                [&](const SourceReplicaParts & replica_parts) { return replica_parts.replica == best_replica; });
+            if (best_replica_parts == source_replicas_parts.end())
+                throw Coordination::Exception::fromPath(Coordination::Error::ZNONODE, zkutil::joinZooKeeperPath(best_replica_path, "parts"));
+
+            ActiveDataPartSet active_parts_set(format_version, best_replica_parts->parts);
+            Strings parts_to_fetch;
+
+            String command = "FETCH PARTITION " + partition_id + " FROM " + from_;
+            assertSourceHasNoPatchesForPartition(
+                getPatchParts(source_replicas_parts),
+                format_version,
+                partition_id,
+                getMinDataVersion(active_parts_set.getParts(), format_version, partition_id),
+                from,
+                command);
+            assertNoReplicaHasNewerVersionOfParts(
+                source_replicas_parts, active_parts_set.getParts(), format_version, partition_id, from, command);
+            auto check_source_part = make_cross_table_metadata_mutations_checker(command);
+
+            if (missing_parts.empty())
+            {
+                parts_to_fetch = active_parts_set.getParts();
+
+                /// Leaving only the parts of the desired partition.
+                Strings parts_to_fetch_partition;
+                for (const String & part : parts_to_fetch)
+                {
+                    if (MergeTreePartInfo::fromPartName(part, format_version).getPartitionId() == partition_id)
+                        parts_to_fetch_partition.push_back(part);
+                }
+
+                parts_to_fetch = std::move(parts_to_fetch_partition);
+
+                if (parts_to_fetch.empty())
+                    throw Exception(ErrorCodes::PARTITION_DOESNT_EXIST,
+                        "Partition {} on {}:{} doesn't exist", partition_id, from_zookeeper_name, best_replica_path);
+            }
+            else
+            {
+                ActiveDataPartSet containing_parts(format_version);
+                for (const String & missing_part : missing_parts)
+                {
+                    String containing_part = active_parts_set.getContainingPart(missing_part);
+                    if (!containing_part.empty())
+                        containing_parts.add(containing_part);
+                    else
+                        LOG_WARNING(log, "Part {} on replica {}:{} has been vanished.", missing_part, from_zookeeper_name, best_replica_path);
+                }
+                parts_to_fetch = containing_parts.getParts();
+            }
+
+            LOG_INFO(log, "Parts to fetch: {}", parts_to_fetch.size());
+
+            missing_parts.clear();
+
+            std::mutex missing_parts_mutex; /// Must be created before runner, so it outlives it
+            ThreadPoolCallbackRunnerLocal<void> fetch_partition_runner(getFetchPartitionThreadPool().get(), ThreadName::MERGETREE_FETCH_PARTITION);
+
             for (const String & part : parts_to_fetch)
             {
-                if (MergeTreePartInfo::fromPartName(part, format_version).getPartitionId() == partition_id)
-                    parts_to_fetch_partition.push_back(part);
+                /// Passing by reference here is ok. All passed variables are created before the runner, so they will outlive it
+                fetch_partition_runner.enqueueAndKeepTrack([this, &part, &metadata_snapshot, &from_zookeeper_name, &best_replica_path, &zookeeper, &missing_parts_mutex, &missing_parts, &check_source_part, &fetched_to_detached_mutex, &fetched_to_detached]()
+                {
+                    bool fetched = false;
+
+                    try
+                    {
+                        fetched = fetchPart(
+                            part,
+                            metadata_snapshot,
+                            from_zookeeper_name,
+                            best_replica_path,
+                            /*to_detached=*/ true,
+                            /*quorum=*/ 0,
+                            zookeeper,
+                            /*try_fetch_shared=*/ false,
+                            check_source_part);
+                    }
+                    catch (const DB::Exception & e)
+                    {
+                        if (e.code() != ErrorCodes::RECEIVED_ERROR_FROM_REMOTE_IO_SERVER && e.code() != ErrorCodes::RECEIVED_ERROR_TOO_MANY_REQUESTS
+                            && e.code() != ErrorCodes::CANNOT_READ_ALL_DATA)
+                            throw;
+
+                        LOG_INFO(log, getExceptionMessageAndPattern(e, /* with_stacktrace */ false));
+                    }
+
+                    if (!fetched)
+                    {
+                        std::lock_guard lock(missing_parts_mutex);
+                        missing_parts.push_back(part);
+                    }
+                    else
+                    {
+                        std::lock_guard lock(fetched_to_detached_mutex);
+                        fetched_to_detached.push_back(part);
+                    }
+                });
             }
+            fetch_partition_runner.waitForAllToFinishAndRethrowFirstError();
 
-            parts_to_fetch = std::move(parts_to_fetch_partition);
-
-            if (parts_to_fetch.empty())
-                throw Exception(ErrorCodes::PARTITION_DOESNT_EXIST,
-                    "Partition {} on {}:{} doesn't exist", partition_id, from_zookeeper_name, best_replica_path);
-        }
-        else
+            ++try_no;
+        } while (!missing_parts.empty());
+    }
+    catch (...)
+    {
+        for (const auto & detached_part_name : fetched_to_detached)
         {
-            ActiveDataPartSet containing_parts(format_version);
-            for (const String & missing_part : missing_parts)
-            {
-                String containing_part = active_parts_set.getContainingPart(missing_part);
-                if (!containing_part.empty())
-                    containing_parts.add(containing_part);
-                else
-                    LOG_WARNING(log, "Part {} on replica {}:{} has been vanished.", missing_part, from_zookeeper_name, best_replica_path);
-            }
-            parts_to_fetch = containing_parts.getParts();
+            if (auto disk = tryGetDiskForDetachedPart(detached_part_name))
+                disk->removeRecursive(pathToGenericString(fs::path(getRelativeDataPath()) / DETACHED_DIR_NAME / detached_part_name));
         }
-
-        LOG_INFO(log, "Parts to fetch: {}", parts_to_fetch.size());
-
-        missing_parts.clear();
-
-        std::mutex missing_parts_mutex; /// Must be created before runner, so it outlives it
-        ThreadPoolCallbackRunnerLocal<void> fetch_partition_runner(getFetchPartitionThreadPool().get(), ThreadName::MERGETREE_FETCH_PARTITION);
-
-        for (const String & part : parts_to_fetch)
-        {
-            /// Passing by reference here is ok. All passed variables are created before the runner, so they will outlive it
-            fetch_partition_runner.enqueueAndKeepTrack([this, &part, &metadata_snapshot, &from_zookeeper_name, &best_replica_path, &zookeeper, &missing_parts_mutex, &missing_parts]()
-            {
-                bool fetched = false;
-
-                try
-                {
-                    fetched = fetchPart(
-                        part,
-                        metadata_snapshot,
-                        from_zookeeper_name,
-                        best_replica_path,
-                        /*to_detached=*/ true,
-                        /*quorum=*/ 0,
-                        zookeeper,
-                        /*try_fetch_shared=*/ false);
-                }
-                catch (const DB::Exception & e)
-                {
-                    if (e.code() != ErrorCodes::RECEIVED_ERROR_FROM_REMOTE_IO_SERVER && e.code() != ErrorCodes::RECEIVED_ERROR_TOO_MANY_REQUESTS
-                        && e.code() != ErrorCodes::CANNOT_READ_ALL_DATA)
-                        throw;
-
-                    LOG_INFO(log, getExceptionMessageAndPattern(e, /* with_stacktrace */ false));
-                }
-
-                if (!fetched)
-                {
-                    std::lock_guard lock(missing_parts_mutex);
-                    missing_parts.push_back(part);
-                }
-            });
-        }
-        fetch_partition_runner.waitForAllToFinishAndRethrowFirstError();
-
-        ++try_no;
-    } while (!missing_parts.empty());
+        throw;
+    }
 
     LOG_TRACE(log, "Fetch took {:.3f} sec. ({} tries)", watch.elapsedSeconds(), try_no);
 }
@@ -13245,7 +13379,30 @@ void StorageReplicatedMergeTree::backupData(
     else
         data_parts = getVisibleDataPartsVector(local_context);
 
-    auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context);
+    /// Refresh mutations up to Keeper's `/metadata` version so a lagging replica still records
+    /// on-the-fly metadata mutations matching the backed-up table definition.
+    std::optional<Int64> keeper_metadata_version;
+    {
+        const String metadata_node_path = zkutil::joinZooKeeperPath(zookeeper_path, "metadata");
+        const auto local_metadata = getInMemoryMetadataPtr(local_context, false);
+        zkutil::ZooKeeperPtr zookeeper;
+        bool metadata_exists = false;
+        Coordination::Stat metadata_stat{};
+        ZooKeeperRetriesControl retries_ctl("getMetadataForBackup", log.load(), zookeeper_retries_info);
+        retries_ctl.retryLoop([&]()
+        {
+            if (!zookeeper || zookeeper->expired())
+                zookeeper = local_context->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name);
+            String unused_metadata;
+            metadata_exists = zookeeper->tryGet(metadata_node_path, unused_metadata, &metadata_stat);
+            if (metadata_exists && metadata_stat.version > local_metadata->getMetadataVersion())
+                queue.updateMutations(zookeeper);
+        });
+        if (metadata_exists)
+            keeper_metadata_version = metadata_stat.version;
+    }
+
+    auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context, keeper_metadata_version);
 
     /// The post task below keeps these entries until all tables are collected.
     size_t num_backup_entries = 0;

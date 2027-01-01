@@ -48,4 +48,6 @@ Data can be restored from backup using the `ALTER TABLE ... ATTACH PARTITION ...
 For more information about queries related to partition manipulations, see the 
 [`ALTER` documentation](/reference/statements/alter/partition).
 
+If any matched part still has unapplied on-the-fly `RENAME COLUMN`, `DROP COLUMN`, or `CLEAR COLUMN` mutations, `FREEZE` fails with `SUPPORT_IS_DISABLED`. Run `OPTIMIZE TABLE ... PARTITION ID '...' FINAL` (or wait for a pending `CLEAR COLUMN` mutation) before freezing. Raw filesystem copies of `detached/` directories between tables also do not carry the source table's mutation history, so materialize pending metadata mutations first or use `BACKUP` and `RESTORE`, which preserve them.
+
 A third-party tool is available to automate this approach: [clickhouse-backup](https://github.com/AlexAkulov/clickhouse-backup).
