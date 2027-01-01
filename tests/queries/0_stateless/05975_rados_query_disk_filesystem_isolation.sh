@@ -97,6 +97,11 @@ EOF
         $CLICKHOUSE_CLIENT_BINARY --host 127.0.0.1 --port "$port" -q "SELECT 1" >/dev/null 2>&1 && break
         sleep 0.1
     done
+    # A container can forbid the namespaces, as the default AppArmor profile of Docker does: then there is nothing to test.
+    if grep -q 'the filesystem cannot be isolated: ' "$dir/server.log"; then
+        echo "@@SKIP@@: the filesystem cannot be isolated here"
+        exit 0
+    fi
     echo "isolated: $(grep -c 'Isolated the filesystem of this process' "$dir/server.log")"
 }
 

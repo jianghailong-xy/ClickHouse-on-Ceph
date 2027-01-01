@@ -1,0 +1,104 @@
+# shellcheck shell=bash
+# A server of its own for a test that counts the RADOS operations of the server: in the `rados` job the tables of the system logs and
+# the garbage collection of `SharedCatalogMergeTree` of the main server use RADOS too. The disks and the policies `rados` and
+# `rados_small_stripes` are like those of `tests/config/config.d/rados.xml`, in tenants of the test; everything else is on the local disk.
+# `start_private_server` points `CLICKHOUSE_CLIENT` to the server, and the test calls `stop_private_server` when it exits.
+
+private_server_dir="${CLICKHOUSE_TMP}/${CLICKHOUSE_DATABASE}_rados_server"
+private_server_pid=""
+rados_tenant="${CLICKHOUSE_DATABASE}"
+
+function private_server_disk()
+{
+    cat <<XML
+            <$1>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>${CEPH_EXPORT_DIR:-/etc/ceph}/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>${CEPH_EXPORT_DIR:-/etc/ceph}/ceph.client.clickhouse-query.keyring</keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <namespace_prefix>stateless</namespace_prefix>
+                <op_timeout_ms>30000</op_timeout_ms>
+                $2
+            </$1>
+XML
+}
+
+function start_private_server()
+{
+    local port=""
+    rm -rf "$private_server_dir"
+    mkdir -p "$private_server_dir"
+    private_server_dir=$(realpath "$private_server_dir")
+    cat > "$private_server_dir/config.xml" <<XML
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>$private_server_dir/server.log</log>
+        <errorlog>$private_server_dir/server.err.log</errorlog>
+        <console>0</console>
+    </logger>
+    <listen_host>127.0.0.1</listen_host>
+    <tcp_port>0</tcp_port>
+    <path>$private_server_dir/data/</path>
+    <tmp_path>$private_server_dir/data/tmp/</tmp_path>
+    <user_files_path>$private_server_dir/data/user_files/</user_files_path>
+    <query_log>
+        <database>system</database>
+        <table>query_log</table>
+    </query_log>
+    <storage_configuration>
+        <disks>
+$(private_server_disk rados "<tenant>$rados_tenant</tenant>")
+$(private_server_disk rados_small_stripes "<tenant>${rados_tenant}_small_stripes</tenant>
+                <stripe_size>1000</stripe_size>
+                <max_inflight_ops>4</max_inflight_ops>")
+        </disks>
+        <policies>
+            <rados><volumes><main><disk>rados</disk></main></volumes></rados>
+            <rados_small_stripes><volumes><main><disk>rados_small_stripes</disk></main></volumes></rados_small_stripes>
+        </policies>
+    </storage_configuration>
+    <users>
+        <default>
+            <password></password>
+            <profile>default</profile>
+            <quota>default</quota>
+            <networks><ip>127.0.0.1</ip></networks>
+        </default>
+    </users>
+    <profiles><default/></profiles>
+    <quotas><default/></quotas>
+</clickhouse>
+XML
+    $CLICKHOUSE_BINARY server --config-file="$private_server_dir/config.xml" > "$private_server_dir/stdout.log" 2>&1 &
+    private_server_pid=$!
+
+    for _ in {1..1200}; do
+        if grep -q 'Ready for connections' "$private_server_dir/server.log" 2>/dev/null; then
+            port=$(grep -oE 'Listening for native protocol \(tcp\): 127\.0\.0\.1:[0-9]+' "$private_server_dir/server.log" | head -n1 | grep -oE '[0-9]+$')
+            break
+        fi
+        kill -0 "$private_server_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ -z "$port" ]; then
+        echo "The server of the test did not start"
+        cat "$private_server_dir/stdout.log" "$private_server_dir/server.err.log" >&2
+        exit 1
+    fi
+
+    CLICKHOUSE_CLIENT="$(sed -E 's/ --(host|port)[= ][^ ]+//g' <<< "$CLICKHOUSE_CLIENT") --host=127.0.0.1 --port=$port"
+    $CLICKHOUSE_CLIENT_BINARY --host=127.0.0.1 --port="$port" -q "CREATE DATABASE ${CLICKHOUSE_DATABASE}"
+}
+
+function stop_private_server()
+{
+    if [ -n "$private_server_pid" ]; then
+        kill "$private_server_pid" 2>/dev/null
+        wait "$private_server_pid" 2>/dev/null
+    fi
+    rm -rf "$private_server_dir"
+}

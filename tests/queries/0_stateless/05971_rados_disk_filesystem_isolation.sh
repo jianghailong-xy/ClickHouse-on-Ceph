@@ -110,6 +110,11 @@ for _ in {1..100}; do
     sleep 0.1
 done
 
+# A container can forbid the namespaces, as the default AppArmor profile of Docker does: then there is nothing to test.
+if grep -q 'the filesystem cannot be isolated: ' "$work/server.log"; then
+    echo "@@SKIP@@: the filesystem cannot be isolated here"
+    exit 0
+fi
 echo "isolated: $(grep -c 'Isolated the filesystem of this process' "$work/server.log")"
 client=($CLICKHOUSE_CLIENT_BINARY --host 127.0.0.1 --port "$port")
 "${client[@]}" -q "SELECT name, type, object_storage_type FROM system.disks WHERE name = 'rados'"

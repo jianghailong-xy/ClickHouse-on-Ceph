@@ -2,11 +2,13 @@
 # Tags: rados, no-fasttest, no-parallel
 # rados: needs the Ceph cluster of the optional `rados` configuration (`tests/config/install.sh --rados`,
 # `clickhouse-test --rados`, ci/jobs/scripts/functional_tests/setup_ceph.sh) and a glibc build with ENABLE_RADOS.
-# no-parallel: pauses the shared `clickhouse-data` pool and reads server-wide RADOS metrics.
+# no-parallel: pauses the shared `clickhouse-data` pool.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+# shellcheck source=./rados_private_server.lib
+. "$CUR_DIR"/rados_private_server.lib
 
 # The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
 # replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
@@ -82,8 +84,10 @@ function cleanup()
     resume_cluster
     # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
     kill -- -"$watchdog"
+    stop_private_server
 }
 trap cleanup EXIT
+start_private_server
 
 function wait_metric()
 {
@@ -187,7 +191,7 @@ after_rm=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 
 wait_metric RadosAioOperations "= 0"
 echo "all stripes and heads removed: $(( after_rm - before_rm == all_table_stripes ))"
 
-existing=$(rados_cli -p "$DATA_POOL" -N "stateless/default" ls)
+existing=$(rados_cli -p "$DATA_POOL" -N "stateless/$rados_tenant" ls)
 left=0
 for k in $keys_multi; do
     if echo "$existing" | grep -qxE "${k}(\.[0-9]+)?"; then
