@@ -234,6 +234,7 @@
 02361_fsync_profile_events  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 02362_part_log_merge_algorithm  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 02377_majority_insert_quorum_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+02378_part_log_profile_events  # [non-goal | object-storage-reads] test counts the files that a mutation opens; the parts on a `rados` disk are objects, and no file is opened
 02378_part_log_profile_events_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02399_merge_tree_mutate_in_partition  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 02400_create_table_on_cluster_normalization  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
@@ -1538,6 +1539,7 @@
 06323_parallel_replicas_correlated_subquery_settings  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06323_streaming_queries_hop_aggregation  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06327_backup_to_s3_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+06327_unique_key_write_syncs_bitmaps_as_data_files  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06351_lazy_table_exchange_and_move_with_ttl_subquery  # [non-goal | move-between-databases-loads-table] a table that is not loaded yet is loaded to move it to another database, because the owner in its catalog moves too: it needs the source of its TTL subquery
 06355_scmt_attach_partition_from  # [non-goal | harness-both-engines-replaced] test of this engine needs a plain MergeTree table beside it, and the harness replaces that table too
 06358_scmt_restore_database_detached_table  # [non-goal | harness-both-engines-replaced] test of this engine needs a plain MergeTree table beside it, and the harness replaces that table too
@@ -1561,4 +1563,12 @@
 06495_text_index_merges_filesystem_cache  # [non-goal | manifest-part-storage] a merge or mutation loads its committed part from object storage, so a few hundred bytes of the part's metadata enter the filesystem cache; the data that the merge misses stays out of it
 06502_streaming_queries_joined_table_modifiers  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06505_projection_and_log_file_name_length  # [non-goal | attach-without-catalog] ATTACH TABLE without an existing catalog entry in Keeper is unsupported (design section 5.2)
+06526_insert_overlaps_alter_rename_drop_column  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06527_replicated_insert_overlaps_alter_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06528_replicated_mutations_cleanup_keeps_rename_for_late_part_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06529_mutation_after_on_fly_rename_of_nested_column_zookeeper  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+06530_attach_part_of_other_table_after_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06532_rename_column_to_unknown_column_of_attached_part_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06533_rename_column_and_reuse_its_name_unmutated_part  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+06536_backup_freeze_fetch_on_fly_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 4061_truncate_many_dedup_blocks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
