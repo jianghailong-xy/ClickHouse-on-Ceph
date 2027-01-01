@@ -1574,6 +1574,7 @@
 06528_replicated_mutations_cleanup_keeps_rename_for_late_part_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06529_mutation_after_on_fly_rename_of_nested_column_zookeeper  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 06530_attach_part_of_other_table_after_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06531_insert_metadata_race_rename_drop_column_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
 06532_rename_column_to_unknown_column_of_attached_part_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
 06533_rename_column_and_reuse_its_name_unmutated_part  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 06536_backup_freeze_fetch_on_fly_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
