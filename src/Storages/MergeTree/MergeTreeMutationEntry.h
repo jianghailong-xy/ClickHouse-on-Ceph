@@ -49,6 +49,10 @@ struct MergeTreeMutationEntry
 
     UInt64 block_number = 0;
 
+    /// For an `ALTER` that renames or drops columns since the table was loaded, the version that the metadata has after it
+    /// (`StorageInMemoryMetadata::getMetadataAlterVersion`).
+    UInt64 metadata_alter_version = 0;
+
     String latest_failed_part;
     MergeTreePartInfo latest_failed_part_info;
     time_t latest_fail_time = 0;
