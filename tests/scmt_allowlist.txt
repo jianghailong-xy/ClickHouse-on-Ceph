@@ -257,6 +257,8 @@
 02461_alter_update_respect_part_column_type_bug  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 02475_packed_storage_for_parts  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 02480_tets_show_full  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
+02481_async_insert_dedup  # [non-goal | harness-engine-in-variable] the engine is an argument of a Python script, which the harness does not replace
+02481_async_insert_dedup_token  # [non-goal | harness-engine-in-variable] the engine is an argument of a Python script, which the harness does not replace
 02482_load_parts_refcounts  # [non-goal | outdated-parts-not-loaded-on-attach] a table loads the active parts of the catalog state: there are no outdated parts to load at startup, ATTACH TABLE or the end of table_readonly
 02486_truncate_and_unexpected_parts  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02487_create_index_normalize_functions  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
