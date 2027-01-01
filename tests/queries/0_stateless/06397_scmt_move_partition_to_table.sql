@@ -128,7 +128,7 @@ ALTER TABLE dst_month MOVE PARTITION 202601 TO TABLE src_day; -- { serverError B
 SELECT '-- what is refused';
 ALTER TABLE src_day MOVE PARTITION ('2026-01-01', 1) TO TABLE dst; -- { serverError INCOMPATIBLE_COLUMNS }
 SET scmt_forbid_non_replaced_merge_tree = 0;
-CREATE TABLE plain (d Date, x UInt8, k UInt64) ENGINE = MergeTree PARTITION BY (d, x) ORDER BY k;
+CREATE TABLE plain (d Date, x UInt8, k UInt64) ENGINE = /* hides the engine from the test runner, which would replace it */ MergeTree PARTITION BY (d, x) ORDER BY k;
 ALTER TABLE src_day MOVE PARTITION ('2026-01-01', 1) TO TABLE plain; -- { serverError NOT_IMPLEMENTED }
 INSERT INTO src_day SELECT '2026-01-01', 1, 30 + number FROM numbers(10);
 ALTER TABLE src_day MOVE PARTITION ('2026-01-01', 1) TO TABLE dst_month SETTINGS max_parts_to_move = 1; -- { serverError TOO_MANY_PARTS }
