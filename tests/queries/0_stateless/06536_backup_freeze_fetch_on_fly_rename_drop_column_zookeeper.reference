@@ -1,0 +1,154 @@
+wide 1 src	1	1001
+wide 1 src	2	1002
+wide 1 full_restore	1	1001
+wide 1 full_restore	2	1002
+wide 1 inc_restore	1	1001
+wide 1 inc_restore	2	1002
+wide 1 inc_restore	3	1003
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+wide 10 frozen_after_refusal	0
+SUPPORT_IS_DISABLED
+wide 11 dst_detached_after_partition_refusal	0
+SUPPORT_IS_DISABLED
+wide 11 dst_detached_after_part_refusal	0
+wide 11 same_table_fetch_ok	1
+wide 10 frozen_after_optimize	1
+wide 11 fetch_after_optimize	1	1001
+wide 11 fetch_after_optimize	2	1002
+wide 11 fetch_after_optimize	3	1003
+wide 2 overlap_restore	1	10
+wide 2 overlap_restore	1	11
+wide 2 overlap_restore	2	12
+wide 3 drop_add	1	77
+wide 3 drop_add	2	77
+wide 3 drop_then_add_after_restore	1	77
+wide 3 drop_then_add_after_restore	2	77
+wide 4 drop_b_rename_a_to_b	1	1001
+wide 4 drop_b_rename_a_to_b	2	1002
+wide 5 chain_rename	1	1001
+wide 5 chain_rename	2	1002
+wide 5 swap_rename	1	2002	1001
+wide 5 swap_rename	2	2004	1003
+wide 5 reuse_renamed_name	1	8	1001	7
+wide 5 reuse_renamed_name	2	8	1002	7
+wide 6 nested_drop_add	1	[]
+wide 6 nested_drop_add	2	[]
+wide 7 marker_files	0
+wide 7 marker_drop_add	1	999
+wide 7 marker_drop_add	2	999
+wide 8 non_key_dropped	2	3	84
+wide 8 non_key_readd	14
+NO_SUCH_COLUMN_IN_TABLE
+wide 8 all_dropped_after_optimize	2	84
+wide 8 all_dropped_with_block_num	2	84
+SUPPORT_IS_DISABLED
+wide 9 mt_frozen_after_refusal	0
+wide 9 mt_rename	1	1001
+wide 9 mt_rename	2	1002
+wide 9 mt_drop_add	1	77
+wide 9 mt_drop_add	2	77
+wide 9 mt_clear	1	1	0
+wide 9 mt_clear	2	2	2001
+compact 1 src	1	1001
+compact 1 src	2	1002
+compact 1 full_restore	1	1001
+compact 1 full_restore	2	1002
+compact 1 inc_restore	1	1001
+compact 1 inc_restore	2	1002
+compact 1 inc_restore	3	1003
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+compact 10 frozen_after_refusal	0
+SUPPORT_IS_DISABLED
+compact 11 dst_detached_after_partition_refusal	0
+SUPPORT_IS_DISABLED
+compact 11 dst_detached_after_part_refusal	0
+compact 11 same_table_fetch_ok	1
+compact 10 frozen_after_optimize	1
+compact 11 fetch_after_optimize	1	1001
+compact 11 fetch_after_optimize	2	1002
+compact 11 fetch_after_optimize	3	1003
+compact 2 overlap_restore	1	10
+compact 2 overlap_restore	1	11
+compact 2 overlap_restore	2	12
+compact 3 drop_add	1	77
+compact 3 drop_add	2	77
+compact 3 drop_then_add_after_restore	1	77
+compact 3 drop_then_add_after_restore	2	77
+compact 4 drop_b_rename_a_to_b	1	1001
+compact 4 drop_b_rename_a_to_b	2	1002
+compact 5 chain_rename	1	1001
+compact 5 chain_rename	2	1002
+compact 5 swap_rename	1	2002	1001
+compact 5 swap_rename	2	2004	1003
+compact 5 reuse_renamed_name	1	8	1001	7
+compact 5 reuse_renamed_name	2	8	1002	7
+compact 6 nested_drop_add	1	[]
+compact 6 nested_drop_add	2	[]
+compact 7 marker_files	0
+compact 7 marker_drop_add	1	999
+compact 7 marker_drop_add	2	999
+compact 8 non_key_dropped	2	3	84
+compact 8 non_key_readd	14
+compact 8 all_dropped_direct	2	84
+compact 8 all_dropped_with_block_num	2	84
+SUPPORT_IS_DISABLED
+compact 9 mt_frozen_after_refusal	0
+compact 9 mt_rename	1	1001
+compact 9 mt_rename	2	1002
+compact 9 mt_drop_add	1	77
+compact 9 mt_drop_add	2	77
+compact 9 mt_clear	1	1	0
+compact 9 mt_clear	2	2	2001
+packed 1 src	1	1001
+packed 1 src	2	1002
+packed 1 full_restore	1	1001
+packed 1 full_restore	2	1002
+packed 1 inc_restore	1	1001
+packed 1 inc_restore	2	1002
+packed 1 inc_restore	3	1003
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+packed 10 frozen_after_refusal	0
+SUPPORT_IS_DISABLED
+packed 11 dst_detached_after_partition_refusal	0
+SUPPORT_IS_DISABLED
+packed 11 dst_detached_after_part_refusal	0
+packed 11 same_table_fetch_ok	1
+packed 10 frozen_after_optimize	1
+packed 11 fetch_after_optimize	1	1001
+packed 11 fetch_after_optimize	2	1002
+packed 11 fetch_after_optimize	3	1003
+packed 2 overlap_restore	1	10
+packed 2 overlap_restore	1	11
+packed 2 overlap_restore	2	12
+packed 3 drop_add	1	77
+packed 3 drop_add	2	77
+packed 3 drop_then_add_after_restore	1	77
+packed 3 drop_then_add_after_restore	2	77
+packed 4 drop_b_rename_a_to_b	1	1001
+packed 4 drop_b_rename_a_to_b	2	1002
+packed 5 chain_rename	1	1001
+packed 5 chain_rename	2	1002
+packed 5 swap_rename	1	2002	1001
+packed 5 swap_rename	2	2004	1003
+packed 5 reuse_renamed_name	1	8	1001	7
+packed 5 reuse_renamed_name	2	8	1002	7
+packed 6 nested_drop_add	1	[]
+packed 6 nested_drop_add	2	[]
+packed 7 marker_files	0
+packed 7 marker_drop_add	1	999
+packed 7 marker_drop_add	2	999
+packed 8 non_key_dropped	2	3	84
+packed 8 non_key_readd	14
+packed 8 all_dropped_direct	2	84
+packed 8 all_dropped_with_block_num	2	84
+SUPPORT_IS_DISABLED
+packed 9 mt_frozen_after_refusal	0
+packed 9 mt_rename	1	1001
+packed 9 mt_rename	2	1002
+packed 9 mt_drop_add	1	77
+packed 9 mt_drop_add	2	77
+packed 9 mt_clear	1	1	0
+packed 9 mt_clear	2	2	2001

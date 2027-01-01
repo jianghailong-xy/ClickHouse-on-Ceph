@@ -2002,6 +2002,10 @@ If there is no part with the correct checksums, the data is downloaded from any 
 
 You can put data to the `detached` directory on one replica and use the `ALTER ... ATTACH` query to add it to the table on all replicas.
 
+<Note>
+Copying a part directory at the filesystem level (for example, after `DETACH PARTITION`) from another table does not carry pending on-the-fly `RENAME COLUMN`, `DROP COLUMN`, or `CLEAR COLUMN` conversions from the source table's mutation history. Materialize them with `OPTIMIZE TABLE ... FINAL` (or wait for a pending `CLEAR COLUMN` mutation) before detaching and copying, or use `BACKUP` and `RESTORE` instead.
+</Note>
+
 ## ATTACH PARTITION FROM {#attach-partition-from}
 
 ```sql
@@ -2147,6 +2151,8 @@ Restoring from a backup does not require stopping the server.
 
 The query processes parts in parallel, the number of threads is regulated by the `max_threads` setting.
 
+If any matched part still has unapplied on-the-fly `RENAME COLUMN`, `DROP COLUMN`, or `CLEAR COLUMN` mutations, `FREEZE` throws `SUPPORT_IS_DISABLED` without creating `shadow/` directories or incrementing `shadow/increment.txt`. Run `OPTIMIZE TABLE ... PARTITION ID '...' FINAL` (or wait for a pending `CLEAR COLUMN` mutation) first, or use `BACKUP` and `RESTORE`.
+
 For more information about backups and restoring data, see section ["Backup and Restore in ClickHouse"](/concepts/features/backup-restore/overview) section.
 
 ## UNFREEZE PARTITION {#unfreeze-partition}
@@ -2199,6 +2205,8 @@ Note that:
 Before downloading, the system checks if the partition exists and the table structure matches. The most appropriate replica is selected automatically from the healthy replicas.
 
 Although the query is called `ALTER TABLE`, it does not change the table structure and does not immediately change the data available in the table.
+
+When fetching from another table, `FETCH PARTITION` and `FETCH PART` throw `SUPPORT_IS_DISABLED` if a fetched part still has unapplied on-the-fly `RENAME COLUMN`, `DROP COLUMN`, or `CLEAR COLUMN` mutations in the source table, and clean up any sibling parts already placed in `detached/` by the same query. Materialize them in the source table with `OPTIMIZE TABLE ... PARTITION ID '...' FINAL` (or wait for a pending `CLEAR COLUMN` mutation) before fetching.
 
 ## MOVE PARTITION\|PART {#move-partitionpart}
 

@@ -43,7 +43,9 @@ public:
         MergeTreeData & data_,
         MergeTreeDataMergerMutator & mutator_,
         PartitionActionBlocker & merges_blocker_,
-        PartStorageFactory part_storage_factory_ = {});
+        PartStorageFactory part_storage_factory_ = {},
+        MergeTreeData::MutationsSnapshotPtr explicit_mutations_snapshot_ = nullptr,
+        String temp_directory_prefix_ = TEMP_DIRECTORY_PREFIX);
 
     bool execute();
     void cancel() noexcept;
