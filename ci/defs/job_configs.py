@@ -332,6 +332,17 @@ common_ft_job_config = Job.Config(
     timeout=int(3600 * 2.5),
 )
 
+# The stateless jobs on the `rados` disk: the image that has the Ceph daemons, and the scripts that start them.
+common_ft_rados_job_config = common_ft_job_config.copy()
+common_ft_rados_job_config.run_in_docker = common_ft_job_config.run_in_docker.replace(
+    "clickhouse/stateless-test+", "clickhouse/stateless-test-ceph+", 1
+)
+common_ft_rados_job_config.digest_config.include_paths += [
+    "./ci/docker/stateless-test-ceph",
+    "./ci/docker/integration/ceph",
+    "./ci/jobs/scripts/functional_tests/setup_ceph.sh",
+]
+
 common_unit_test_job_config = Job.Config(
     name=JobNames.UNITTEST,
     runs_on=[],  # from parametrize()
@@ -764,6 +775,19 @@ class JobConfigs:
         Job.ParamSet(
             parameter=BuildTypes.ARM_RELEASE_PERFORMANCE_REFERENCE,
             provides=[ArtifactNames.CH_ARM_RELEASE_PERFORMANCE_REFERENCE],
+            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+        ),
+    )
+    # The builds with the `rados` disk (MasterCI only), for `functional_tests_rados_jobs` and `integration_test_rados_jobs`.
+    rados_build_jobs = common_build_job_config.parametrize(
+        Job.ParamSet(
+            parameter=BuildTypes.AMD_RADOS_RELEASE,
+            provides=[ArtifactNames.CH_AMD_RADOS_RELEASE],
+            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+        ),
+        Job.ParamSet(
+            parameter=BuildTypes.AMD_RADOS_ASAN_UBSAN,
+            provides=[ArtifactNames.CH_AMD_RADOS_ASAN_UBSAN],
             runs_on=RunnerLabels.ARM_MEDIUM_CPU,
         ),
     )
@@ -1463,6 +1487,38 @@ class JobConfigs:
             requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
         ),
     )
+    # The same suite on the `rados` disk of a single-host Ceph cluster that runs in the job (`setup_ceph.sh`), with the tests
+    # tagged `rados` (P3.3).
+    functional_tests_rados_jobs = common_ft_rados_job_config.parametrize(
+        *[
+            Job.ParamSet(
+                parameter=f"amd_rados_release, SCMT, rados, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+                requires=[ArtifactNames.CH_AMD_RADOS_RELEASE],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
+        Job.ParamSet(
+            parameter="amd_rados_release, SCMT, rados, sequential",
+            runs_on=RunnerLabels.AMD_SMALL,
+            requires=[ArtifactNames.CH_AMD_RADOS_RELEASE],
+        ),
+        *[
+            Job.ParamSet(
+                parameter=f"amd_rados_asan_ubsan, SCMT, rados, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_MEDIUM,
+                requires=[ArtifactNames.CH_AMD_RADOS_ASAN_UBSAN],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
+        Job.ParamSet(
+            parameter="amd_rados_asan_ubsan, SCMT, rados, sequential",
+            runs_on=RunnerLabels.AMD_SMALL_MEM,
+            requires=[ArtifactNames.CH_AMD_RADOS_ASAN_UBSAN],
+        ),
+    )
     # PRs run the azure configuration as one targeted job (the changed tests, the tests covering
     # the changed lines and the tests that failed in the PR before) instead of the full suite:
     # over 30 days its PR failure rate (1.55% parallel, 0.76% sequential) was the same as on
@@ -1714,6 +1770,22 @@ class JobConfigs:
             runs_on=RunnerLabels.AMD_MEDIUM,
             requires=[ArtifactNames.DEB_AMD_RELEASE],
         ),
+    )
+    # The tests of the `rados` disk and of the catalog on it, which skip themselves in the other builds.
+    integration_test_rados_jobs = common_integration_test_job_config.set_command(
+        "python3 ./ci/jobs/integration_test_job.py --options '{PARAMETER}' --test test_rados_disk/ test_shared_catalog_rados/"
+    ).parametrize(
+        *[
+            Job.ParamSet(
+                parameter=f"{build_type}, rados",
+                runs_on=RunnerLabels.AMD_MEDIUM,
+                requires=[artifact],
+            )
+            for build_type, artifact in (
+                (BuildTypes.AMD_RADOS_RELEASE, ArtifactNames.CH_AMD_RADOS_RELEASE),
+                (BuildTypes.AMD_RADOS_ASAN_UBSAN, ArtifactNames.CH_AMD_RADOS_ASAN_UBSAN),
+            )
+        ],
     )
     integration_test_jobs_required = common_integration_test_job_config.parametrize(
         # `ASAN_IT_NUM_BATCHES` in ci/defs/defs.py explains the batch count.
