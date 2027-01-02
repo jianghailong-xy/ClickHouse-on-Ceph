@@ -1771,9 +1771,11 @@ class JobConfigs:
             requires=[ArtifactNames.DEB_AMD_RELEASE],
         ),
     )
-    # The tests of the `rados` disk and of the catalog on it, which skip themselves in the other builds.
+    # The tests of the `rados` disk and of the catalog on it, which skip themselves in the other builds. The modules of the catalog run on
+    # several object storages, here only on this one: the ordinary integration jobs test the others.
     integration_test_rados_jobs = common_integration_test_job_config.set_command(
-        "python3 ./ci/jobs/integration_test_job.py --options '{PARAMETER}' --test test_rados_disk test_shared_catalog_rados"
+        "python3 ./ci/jobs/integration_test_job.py --options '{PARAMETER}' --param SHARED_CATALOG_TEST_STORAGE=rados "
+        "--test test_rados_disk test_shared_catalog_rados test_shared_catalog test_scmt_replicated_database test_shared_catalog_keeper_restore"
     ).parametrize(
         *[
             Job.ParamSet(

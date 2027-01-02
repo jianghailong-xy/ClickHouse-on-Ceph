@@ -1,14 +1,14 @@
 <clickhouse>
-    <!-- The filesystem cache over the `s3` disk (the file name sorts after `config.xml`, which declares `s3`: a cache
+    <!-- The filesystem cache over the disk `shared` (the file name sorts after `storage_*.xml`, which declare it: a cache
          disk must follow the disk it wraps), for the merges whose sources the merge worker reads without it. -->
     <storage_configuration>
         <disks>
-            <s3_cache>
+            <shared_cache>
                 <type>cache</type>
-                <disk>s3</disk>
-                <path>/var/lib/clickhouse/filesystem_caches/s3_cache/</path>
+                <disk>shared</disk>
+                <path>/var/lib/clickhouse/filesystem_caches/shared_cache/</path>
                 <max_size>1Gi</max_size>
-            </s3_cache>
+            </shared_cache>
         </disks>
     </storage_configuration>
 </clickhouse>

@@ -1,16 +1,4 @@
 <clickhouse>
-    <!-- The data of `SharedCatalogMergeTree` tables is in object storage that every node reads: MinIO. -->
-    <storage_configuration>
-        <disks>
-            <shared>
-                <type>s3</type>
-                <endpoint>http://minio1:9001/root/data/</endpoint>
-                <access_key_id>minio</access_key_id>
-                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
-            </shared>
-        </disks>
-    </storage_configuration>
-
     <!-- Background GC runs all the time and takes the claims and the blobsets of an owner without a heartbeat (every 5 s)
          after 30 s, so that a merge which outlives these times shows that its lease and its sources are kept. -->
     <shared_catalog>

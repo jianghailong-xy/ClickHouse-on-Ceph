@@ -1,0 +1,22 @@
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <blobs>
+                <type>object_storage</type>
+                <object_storage_type>rados</object_storage_type>
+                <metadata_type>local</metadata_type>
+                <ceph_conf>/etc/ceph/ceph.conf</ceph_conf>
+                <client_name>client.clickhouse-query</client_name>
+                <keyring>/etc/ceph/ceph.client.clickhouse-query.keyring</keyring>
+                <gc_client_name>client.clickhouse-gc</gc_client_name>
+                <gc_keyring>/etc/ceph/ceph.client.clickhouse-gc.keyring</gc_keyring>
+                <data_pool>clickhouse-data</data_pool>
+                <meta_pool>clickhouse-meta</meta_pool>
+                <namespace_prefix>scmt</namespace_prefix>
+                <tenant>blobs</tenant>
+                <!-- Small, so that the blobs have several stripes. -->
+                <stripe_size>65536</stripe_size>
+            </blobs>
+        </disks>
+    </storage_configuration>
+</clickhouse>

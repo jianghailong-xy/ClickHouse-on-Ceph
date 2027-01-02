@@ -1355,7 +1355,8 @@ failed attempt. The **commit record** `commits/<b>` in the meta store, which a r
 `M-ATTACH-COPY`, `M-RESTORE-ATTACH`) does the following between its commit and its acknowledgement:
 
 1. The commit is known to have applied: its answer, or the resolution of section 3.6.
-2. `putIfAbsent(commits/<b>)`. If it fails, the statement ends with an exception that says that the outcome is unknown.
+2. `putIfAbsent(commits/<b>)` in the meta store of `b`, where GC looks for it. For `M-OP-COMMIT-MOVE` this is the one of the target table, which can be on
+   another disk than the source. If it fails, the statement ends with an exception that says that the outcome is unknown.
 3. Confirmation: `sync`, then read `R/blobsets/<b>`. `committed` and `deleting` are as expected. Anything else (`writing`, `abandoned`, or no
    node) means that Keeper was restored since step 1, or that `b` was merged and collected meanwhile, which cannot be told from it: the outcome is
    unknown. Without this step, GC of the restored Keeper could look for the record before step 2, and delete the objects after it. The step is left

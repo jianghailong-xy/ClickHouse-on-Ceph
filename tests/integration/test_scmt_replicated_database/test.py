@@ -32,62 +32,51 @@
 # P2.7: an `ALTER` is committed once to the shared catalog, and every node takes the new metadata from it: the other query
 # node, the worker, which converts the parts, and a server that was down, which then starts without Keeper from the
 # definition it rewrote on its disk. `ON CLUSTER` is refused also by a host that executes the query of another initiator.
+# P3.4: every test runs on each object storage of `helpers/shared_catalog_storage.py`, in a cluster of its own: on MinIO, and on a `rados`
+# disk in Ceph. P5.1: the worker also merges, mutates and rebuilds projections.
 
 import pytest
 
 from helpers.cluster import ClickHouseCluster
 from helpers.network import PartitionManager
+from helpers.shared_catalog_storage import create_storage, storages
 from helpers.test_tools import assert_eq_with_retry
 
-cluster = ClickHouseCluster(__file__)
-# The catalog requires these Keeper features, and a catalog node refuses to start without them. The harness turns Keeper
-# feature flags on and off at random.
-KEEPER_FEATURE_FLAGS = ["create_if_not_exists", "check_not_exists", "check_stat"]
-
-node1 = cluster.add_instance(
-    "node1",
-    main_configs=[
-        "configs/config.xml",
-        "configs/s3_cache_disk.xml",
-        "configs/query_and_merge_cluster.xml",
-    ],
-    macros={"replica": "r1"},
-    with_zookeeper=True,
-    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
-    with_minio=True,
-    stay_alive=True,
-)
-node2 = cluster.add_instance(
-    "node2",
-    main_configs=["configs/config.xml", "configs/not_gc_leader.xml"],
-    with_zookeeper=True,
-    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
-    with_minio=True,
-    stay_alive=True,
-)
-
-worker = cluster.add_instance(
-    "worker",
-    main_configs=[
-        "configs/config.xml",
-        "configs/not_gc_leader.xml",
-        "configs/s3_cache_disk.xml",
-        "configs/query_and_merge_cluster.xml",
-        "configs/merge_worker.xml",
-    ],
-    macros={"replica": "worker"},
-    with_zookeeper=True,
-    keeper_required_feature_flags=KEEPER_FEATURE_FLAGS,
-    with_minio=True,
-)
+# The cluster of the object storage that the tests run on now, set by `started_cluster`.
+cluster = storage = None
+node1 = node2 = worker = None
 
 CATALOG_ROOT = "/clickhouse/scmt"
 # A DDL query does not wait for a replica that is stopped.
 NO_WAIT = {"distributed_ddl_task_timeout": 0}
 
 
-@pytest.fixture(scope="module")
-def started_cluster():
+def add_node(name, extra_configs, **kwargs):
+    return cluster.add_instance(
+        name,
+        main_configs=["configs/config.xml", f"configs/storage_{storage.name}.xml"] + extra_configs,
+        with_zookeeper=True,
+        # The catalog requires these Keeper features, and a catalog node refuses to start without them. The harness turns Keeper
+        # feature flags on and off at random.
+        keeper_required_feature_flags=["create_if_not_exists", "check_not_exists", "check_stat"],
+        **storage.instance_options,
+        **kwargs,
+    )
+
+
+@pytest.fixture(scope="module", params=storages("minio", "rados"))
+def started_cluster(request):
+    global cluster, storage, node1, node2, worker
+    cluster = ClickHouseCluster(__file__, name=request.param)
+    storage = create_storage(request.param, cluster, {"shared": {"minio": "root", "rados": "scmt/shared"}})
+    cache_and_merge_cluster = ["configs/storage_with_cache.xml", "configs/query_and_merge_cluster.xml"]
+    node1 = add_node("node1", cache_and_merge_cluster, macros={"replica": "r1"}, stay_alive=True)
+    node2 = add_node("node2", ["configs/not_gc_leader.xml"], stay_alive=True)
+    worker = add_node(
+        "worker",
+        ["configs/not_gc_leader.xml", *cache_and_merge_cluster, "configs/merge_worker.xml"],
+        macros={"replica": "worker"},
+    )
     try:
         cluster.start()
         yield cluster
@@ -157,7 +146,7 @@ def test_new_replica(started_cluster):
     create_database(node1, "new_replica", "r1")
     node1.query(
         "CREATE TABLE new_replica.t (k UInt64, v String DEFAULT 'x' COMMENT 'a value') "
-        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3', index_granularity = 64 "
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared', index_granularity = 64 "
         "COMMENT 'a table of the shared catalog'"
     )
     node1.query("INSERT INTO new_replica.t (k) SELECT number FROM numbers(100)")
@@ -217,7 +206,7 @@ def test_drop_last_database_replica(started_cluster):
     create_database(node1, "drop_last", "r1")
     create_database(node2, "drop_last", "r2")
     node1.query(
-        "CREATE TABLE drop_last.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE drop_last.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO drop_last.t SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA drop_last")
@@ -239,7 +228,7 @@ def test_drop_last_database_replica_with_another_attachment(started_cluster):
     create_database(node1, "drop_attached", "r1")
     create_database(node2, "drop_attached", "r2")
     node1.query(
-        "CREATE TABLE drop_attached.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE drop_attached.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO drop_attached.t SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA drop_attached")
@@ -287,7 +276,7 @@ def test_drop_last_database_replica_with_another_attachment(started_cluster):
 def test_start_after_removal_of_database_replica(started_cluster):
     create_database(node2, "removed", "r2")
     node2.query(
-        "CREATE TABLE removed.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE removed.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node2.query("INSERT INTO removed.t SELECT number FROM numbers(10)")
     uuid = table_uuid(node2, "removed", "t")
@@ -323,7 +312,7 @@ def test_restore_of_database_with_two_replicas(started_cluster):
     create_database(node1, "restored", "r1")
     create_database(node2, "restored", "r2")
     node1.query(
-        "CREATE TABLE restored.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE restored.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO restored.t SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA restored")
@@ -368,10 +357,10 @@ def test_attachment_rename_and_exchange_with_restart(started_cluster):
     node1.query("CREATE DATABASE rename_a ENGINE = Atomic")
     node1.query("CREATE DATABASE rename_b ENGINE = Atomic")
     node1.query(
-        "CREATE TABLE rename_a.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE rename_a.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query(
-        "CREATE TABLE rename_a.u (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE rename_a.u (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     t_uuid = table_uuid(node1, "rename_a", "t")
     u_uuid = table_uuid(node1, "rename_a", "u")
@@ -403,7 +392,7 @@ def test_rename_right_after_restart(started_cluster):
         )
     for i in range(count):
         node1.query(
-            f"CREATE TABLE restart_a.t{i} (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+            f"CREATE TABLE restart_a.t{i} (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
         )
     uuids = [table_uuid(node1, "restart_a", f"t{i}") for i in range(count)]
 
@@ -433,7 +422,7 @@ def test_drop_last_replica_retry_after_failure(started_cluster):
     create_database(node1, "retry_drop", "r1")
     create_database(node2, "retry_drop", "r2")
     node1.query(
-        "CREATE TABLE retry_drop.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "CREATE TABLE retry_drop.t (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO retry_drop.t SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA retry_drop")
@@ -477,7 +466,7 @@ def test_lost_replica_recovery(started_cluster):
     for table in ["renamed", "detached"]:
         node1.query(
             f"CREATE TABLE recovery.{table} (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k "
-            "SETTINGS disk = 's3'"
+            "SETTINGS disk = 'shared'"
         )
         node1.query(f"INSERT INTO recovery.{table} SELECT number FROM numbers(10)")
     node2.query("SYSTEM SYNC DATABASE REPLICA recovery")
@@ -529,9 +518,9 @@ def test_join_again_after_drop_with_detached_table(started_cluster):
     database = "rejoin"
     engines = {
         "mt": "MergeTree ORDER BY k",
-        "mt_s3": "MergeTree ORDER BY k SETTINGS disk = 's3'",
+        "mt_shared": "MergeTree ORDER BY k SETTINGS disk = 'shared'",
         "rmt": "ReplicatedMergeTree ORDER BY k",
-        "scmt": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'",
+        "scmt": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
     }
     sum_query = f"SELECT count(), sum(k) FROM {database}."
     create_database(node1, database, "r1")
@@ -553,7 +542,7 @@ def test_join_again_after_drop_with_detached_table(started_cluster):
     assert {table: table_uuid(node1, database, table) for table in engines} == uuids
     # The new replica of a `MergeTree` table is empty, as for a table that was not detached. The others get the data back.
     node1.query(f"SYSTEM SYNC REPLICA {database}.rmt")
-    for table in ["mt", "mt_s3"]:
+    for table in ["mt", "mt_shared"]:
         assert node1.query(sum_query + table) == "0\t0\n"
         node1.query(f"INSERT INTO {database}.{table} VALUES (1)")
         assert node1.query(sum_query + table) == "1\t1\n"
@@ -561,7 +550,7 @@ def test_join_again_after_drop_with_detached_table(started_cluster):
         assert node1.query(sum_query + table) == "10\t45\n"
 
     # The old data of the replica is not deleted.
-    for disk_path, table in [("", "mt"), ("disks/s3/", "mt_s3"), ("", "rmt")]:
+    for disk_path, table in [("", "mt"), ("disks/shared/", "mt_shared"), ("", "rmt")]:
         trash = f"/var/lib/clickhouse/{disk_path}trash/store/{uuids[table][:3]}/{uuids[table]}"
         assert "all_" in node1.exec_in_container(["bash", "-c", f"ls {trash}/*"])
 
@@ -580,8 +569,8 @@ def test_lost_replica_recovery_with_detached_table(started_cluster):
     create_database(node2, database, "r2")
     engines = {
         "mt": "MergeTree ORDER BY k",
-        "scmt": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'",
-        "scmt_to_rename": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'",
+        "scmt": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
+        "scmt_to_rename": "SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
         "still_detached": "MergeTree ORDER BY k",
     }
     for table, engine in engines.items():
@@ -625,7 +614,7 @@ def test_start_without_keeper(started_cluster):
     )
     node1.query(
         "CREATE TABLE no_keeper.t (k UInt64, v String DEFAULT dictGet('no_keeper.d', 'v', k)) "
-        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO no_keeper.t (k) SELECT number FROM numbers(10)")
     show_create = node1.query("SHOW CREATE TABLE no_keeper.t")
@@ -690,12 +679,12 @@ def test_start_without_keeper_and_cached_definition(started_cluster, async_load_
     )
     node1.query(
         f"CREATE TABLE {database}.t (k UInt64, v String DEFAULT dictGet('{database}.d', 'v', k)) "
-        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3' COMMENT 'a table of the shared catalog'"
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared' COMMENT 'a table of the shared catalog'"
     )
     node1.query(f"INSERT INTO {database}.t (k) SELECT number FROM numbers(10)")
     show_create = node1.query(f"SHOW CREATE TABLE {database}.t")
     node1.query(
-        f"CREATE TABLE {database}.purged (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        f"CREATE TABLE {database}.purged (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     purged_uuid = table_uuid(node1, database, "purged")
     cache = "/var/lib/clickhouse/shared_catalog/metadata_cache"
@@ -834,7 +823,7 @@ def test_merge_worker_database_replica(started_cluster):
     # A query node does not wait for a replica in another group, so the worker applies the DDL asynchronously.
     node1.query(
         "CREATE TABLE mw.t (k UInt64, v String DEFAULT 'x') "
-        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 's3'"
+        "ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'"
     )
     node1.query("INSERT INTO mw.t (k) SELECT number FROM numbers(100)")
     uuid = table_uuid(node1, "mw", "t")
@@ -872,10 +861,10 @@ def test_merge_worker_database_replica(started_cluster):
 
 
 def merge_read_events(node, database, table):
-    """The profile events of the merge of `database`.`table` about the filesystem cache and the reads from S3."""
+    """The profile events of the merge of `database`.`table` about the filesystem cache and the reads from the object storage."""
     node.query("SYSTEM FLUSH LOGS part_log")
     rows = node.query(
-        "SELECT arrayJoin(mapFilter((k, v) -> v > 0 AND match(k, 'Cache|S3|Remote'), ProfileEvents)) AS e "
+        "SELECT arrayJoin(mapFilter((k, v) -> v > 0 AND match(k, 'Cache|S3|Rados|Remote'), ProfileEvents)) AS e "
         f"FROM system.part_log WHERE database = '{database}' AND table = '{table}' AND event_type = 'MergeParts' "
         "FORMAT TSV"
     )
@@ -893,8 +882,8 @@ def cache_read_bytes(events):
     return events.get("CachedReadBufferReadFromSourceBytes", 0) + events.get("CachedReadBufferReadFromCacheBytes", 0)
 
 
-def s3_reads(events):
-    return events.get("DiskS3GetObject", 0) + events.get("S3GetObject", 0) + events.get("ReadBufferFromS3Bytes", 0)
+def storage_reads(events):
+    return sum(events.get(name, 0) for name in storage.read_events)
 
 
 def test_merge_worker_reads_sources_without_cache(started_cluster):
@@ -906,7 +895,7 @@ def test_merge_worker_reads_sources_without_cache(started_cluster):
     )
     node1.query(
         "CREATE TABLE mw_cache.r (k UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY k "
-        "SETTINGS disk = 's3_cache', force_read_through_cache_for_merges = 1, min_bytes_for_wide_part = 0"
+        "SETTINGS disk = 'shared_cache', force_read_through_cache_for_merges = 1, min_bytes_for_wide_part = 0"
     )
     for i in range(3):
         node1.query(
@@ -922,13 +911,13 @@ def test_merge_worker_reads_sources_without_cache(started_cluster):
     assert worker.query(active_parts) == "1\n"
     assert worker.query("SELECT count(), sum(k) FROM mw_cache.r") == "3000\t4498500\n"
 
-    # The query node read the sources through the cache; the worker read them from S3 and never through the cache.
+    # The query node read the sources through the cache; the worker read them from the object storage and never through the cache.
     query_node_events = merge_read_events(node1, "mw_cache", "r")
     worker_events = merge_read_events(worker, "mw_cache", "r")
     assert cache_read_bytes(query_node_events) > 0, query_node_events
     assert cache_read_bytes(worker_events) == 0, worker_events
     assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
-    assert s3_reads(worker_events) > 0, worker_events
+    assert storage_reads(worker_events) > 0, worker_events
 
     node1.query("DROP TABLE mw_cache.r SYNC")
     node1.query("DROP DATABASE mw_cache ON CLUSTER query_and_merge SYNC")
@@ -944,7 +933,7 @@ def test_merge_worker_executes_scmt_merges(started_cluster):
     )
     node1.query(
         "CREATE TABLE mw_scmt.t (k UInt64, s String) ENGINE = SharedCatalogMergeTree ORDER BY k "
-        "SETTINGS disk = 's3_cache', merges_executor = 'service', min_bytes_for_wide_part = 0"
+        "SETTINGS disk = 'shared_cache', merges_executor = 'service', min_bytes_for_wide_part = 0"
     )
     worker.query("SYSTEM SYNC DATABASE REPLICA mw_scmt")
     uuid = table_uuid(node1, "mw_scmt", "t")
@@ -968,11 +957,11 @@ def test_merge_worker_executes_scmt_merges(started_cluster):
     assert len(candidates) == 1, candidates
     assert b"worker" in zk.get(f"{table_root}/leaders/scheduler/{candidates[0]}")[0]
 
-    # The worker executed the merge and read its sources from S3, never through the cache; the query node merged nothing.
+    # The worker executed the merge and read its sources from the object storage, never through the cache; the query node merged nothing.
     worker_events = merge_read_events(worker, "mw_scmt", "t")
     assert cache_read_bytes(worker_events) == 0, worker_events
     assert not any(name.startswith("CachedReadBuffer") for name in worker_events), worker_events
-    assert s3_reads(worker_events) > 0, worker_events
+    assert storage_reads(worker_events) > 0, worker_events
     node1.query("SYSTEM FLUSH LOGS part_log")
     assert node1.query(
         "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
@@ -998,8 +987,54 @@ def test_merge_worker_executes_scmt_merges(started_cluster):
             "SELECT count() FROM system.part_log WHERE database = 'mw_scmt' AND table = 't' AND event_type = 'MergeParts'"
         ).strip()
     ) >= 2
-
     node1.query("DROP TABLE mw_scmt.t SYNC")
+
+    # P5.1: the worker writes the projections, in a merge, in a mutation of a column that is in both, and in a merge that rebuilds them.
+    node1.query(
+        "CREATE TABLE mw_scmt.p (k UInt64, v UInt64, PROJECTION agg (SELECT v, count(), sum(k) GROUP BY v), "
+        "PROJECTION by_v (SELECT v, k ORDER BY v, k)) ENGINE = SharedCatalogMergeTree ORDER BY k "
+        "SETTINGS disk = 'shared_cache', merges_executor = 'service', max_bytes_to_merge_at_max_space_in_pool = 1, "
+        "deduplicate_merge_projection_mode = 'rebuild'"
+    )
+    worker.query("SYSTEM SYNC DATABASE REPLICA mw_scmt")
+    # Above 1048576 rows, a rebuilt projection is made from several blocks. `DEDUPLICATE` removes the second copy of 1000 rows.
+    for first, rows in [(0, 1_200_000), (1_200_000, 1000), (0, 1000)]:
+        node1.query(f"INSERT INTO mw_scmt.p SELECT number, number % 10 FROM numbers({first}, {rows})")
+
+    def check_projections(rows, sum_v):
+        without = {"optimize_use_projections": 0}
+        assert node1.query("SELECT count(), sum(v) FROM mw_scmt.p", settings=without) == f"{rows}\t{sum_v}\n"
+        in_table = node1.query("SELECT v, count(), sum(k) FROM mw_scmt.p GROUP BY v ORDER BY v", settings=without)
+        assert in_table == node1.query(
+            "SELECT v, countMerge(`count()`), sumMerge(`sum(k)`) FROM mergeTreeProjection('mw_scmt', 'p', 'agg') GROUP BY v ORDER BY v"
+        )
+        content = "SELECT count(), sum(cityHash64(v, k)) FROM "
+        assert node1.query(content + "mw_scmt.p", settings=without) == node1.query(
+            content + "mergeTreeProjection('mw_scmt', 'p', 'by_v')"
+        )
+        # One part, whose projection has one row per group, so the blocks of a rebuild were merged.
+        assert node1.query(
+            "SELECT name, count(), sum(rows) FROM system.projection_parts WHERE database = 'mw_scmt' AND table = 'p' AND active "
+            "GROUP BY name ORDER BY name"
+        ) == f"agg\t1\t10\nby_v\t1\t{rows}\n"
+
+    node1.query("OPTIMIZE TABLE mw_scmt.p FINAL")
+    check_projections(1_202_000, 1_202_000 * 9 // 2)
+    node1.query("ALTER TABLE mw_scmt.p UPDATE v = v + 1 WHERE 1", settings={"mutations_sync": 2})
+    check_projections(1_202_000, 1_202_000 * 11 // 2)
+    node1.query("OPTIMIZE TABLE mw_scmt.p FINAL DEDUPLICATE")
+    check_projections(1_201_000, 1_201_000 * 11 // 2)
+    work = (
+        "SYSTEM FLUSH LOGS part_log; SELECT event_type, merge_reason, count() FROM system.part_log WHERE database = 'mw_scmt' "
+        "AND table = 'p' AND event_type IN ('MergeParts', 'MutatePart') AND error = 0 GROUP BY ALL ORDER BY ALL"
+    )
+    # The entry is written after the commit that ends the wait of the query.
+    assert_eq_with_retry(worker, work, "MergeParts\tRegularMerge\t2\nMutatePart\tNotAMerge\t1\n", retry_count=120, sleep_time=0.5)
+    assert node1.query(work) == ""
+    for node in [node1, worker]:
+        storage.check_requests(node)
+
+    node1.query("DROP TABLE mw_scmt.p SYNC")
     node1.query("DROP DATABASE mw_scmt ON CLUSTER query_and_merge SYNC")
 
 
@@ -1014,7 +1049,7 @@ def test_mutations_are_applied_once(started_cluster):
     create_database(node2, "mut", "r2")
     node1.query(
         "CREATE TABLE mut.t (k UInt64, a UInt64, b String) ENGINE = SharedCatalogMergeTree ORDER BY k "
-        "SETTINGS disk = 's3', merges_executor = 'service', min_bytes_for_wide_part = 0"
+        "SETTINGS disk = 'shared', merges_executor = 'service', min_bytes_for_wide_part = 0"
     )
     for node in [node2, worker]:
         node.query("SYSTEM SYNC DATABASE REPLICA mut")
@@ -1080,7 +1115,7 @@ def test_alter(started_cluster):
     )
     node1.query(
         "CREATE TABLE alt.t (k UInt64, a UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k "
-        "SETTINGS disk = 's3', merges_executor = 'service', min_bytes_for_wide_part = 0"
+        "SETTINGS disk = 'shared', merges_executor = 'service', min_bytes_for_wide_part = 0"
     )
     for node in [node2, worker]:
         node.query("SYSTEM SYNC DATABASE REPLICA alt")
@@ -1161,7 +1196,7 @@ def test_alter_on_cluster_is_refused_by_hosts(started_cluster):
     node1.query("CREATE DATABASE on_cluster ON CLUSTER query_and_merge ENGINE = Atomic")
     node1.query(
         "CREATE TABLE on_cluster.t ON CLUSTER query_and_merge (k UInt64, a UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k "
-        "SETTINGS disk = 's3', enable_block_number_column = 1, enable_block_offset_column = 1"
+        "SETTINGS disk = 'shared', enable_block_number_column = 1, enable_block_offset_column = 1"
     )
     node1.query("INSERT INTO on_cluster.t VALUES (1, 0)")
     uuid = table_uuid(node1, "on_cluster", "t")
