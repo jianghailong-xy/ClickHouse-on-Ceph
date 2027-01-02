@@ -19,8 +19,8 @@ function cleanup()
 }
 trap cleanup EXIT
 
-# The record of a scan is removed after the grace.
-gc_config "<orphan_grace_ms>3600000</orphan_grace_ms><orphan_scan_objects_per_round>1</orphan_scan_objects_per_round>"
+# More than one object per round, because a round of GC writes an object, which the listing of this disk finds.
+gc_config "<orphan_scan_objects_per_round>5</orphan_scan_objects_per_round>"
 node "CREATE DATABASE d ENGINE = Atomic; CREATE TABLE d.t (k UInt64, p UInt8) ENGINE = SharedCatalogMergeTree PARTITION BY p ORDER BY k SETTINGS ${disk_definition};
     INSERT INTO d.t SELECT number, number FROM numbers(10)"
 
@@ -31,9 +31,8 @@ function finished_scans()
 }
 echo "before: $(finished_scans)"
 
-# More than 50 objects, each in a round of its own: with the interval between them the scan would take more than 8 minutes. The first rounds
-# may wait for it, because the node becomes the GC leader in the meantime.
-sed -i -e "s|<interval_ms>0</interval_ms>|<interval_ms>10000</interval_ms>|" "$node_dir/config.xml"
+# More than 50 objects, 5 in a round: with the interval between the rounds the scan would take more than 5 minutes.
+sed -i -e "s|<interval_ms>0</interval_ms>|<interval_ms>30000</interval_ms>|" "$node_dir/config.xml"
 echo "many objects: $(( $(find "$disk_path" -type f -not -name '.tmp_*' | wc -l) > 50 ))"
 ${CLICKHOUSE_BINARY} local --config-file "$node_dir/config.xml" --path "$node_dir/data" --log-level=fatal --function_sleep_max_microseconds_per_block=0 \
     -q "$load_table SELECT sleepEachRow(1) FROM numbers(300) SETTINGS max_block_size = 1 FORMAT Null" > /dev/null 2>&1 &
