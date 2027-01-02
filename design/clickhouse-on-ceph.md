@@ -2259,6 +2259,29 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 
 ## 13. Changes
 
+### The stateless suite on `rados` as a CI job (`P3.3`, 2027-01-01)
+
+- **Builds.** `amd_rados_release` (jemalloc on) and `amd_rados_asan_ubsan` (jemalloc off, as in every ASan build) are glibc builds with
+  `-DUSE_MUSL=OFF -DENABLE_RADOS=1`. They run in `MasterCI` only.
+- **Jobs.** For each build: the whole stateless suite with `SharedCatalogMergeTree` and a `rados` disk as the default of all tables (two
+  parallel batches and a sequential job), and `test_rados_disk` with `test_shared_catalog_rados`.
+- **Image.** `clickhouse/stateless-test-ceph` is the image of the other stateless jobs plus the Ceph daemons, so `setup_ceph.sh` needs no Docker.
+- **Fix in the product: small write buffers.** The `rados` and the local object storage ignored `use_adaptive_write_buffer`. An `INSERT` into a
+  wide table took a full buffer for every stream, 1 MiB or a stripe of 4 MiB, where `s3` starts with 16 KiB. Found by `03770`, `04933` and `05568`.
+- **Fix in the product: programs in `PATH`.** In a glibc build with ASan, `posix_spawnp` of `base/glibc-compatibility` did not search `PATH`: the
+  sanitizer passed the call to glibc, which ignores the field that asks for the search. Found by `06037`.
+- **Tests that share the server with Ceph tables.** The system logs of the job are on `rados` too. A test that counts RADOS operations, pauses
+  Ceph, or sets a failpoint of the disk starts a server of its own (`rados_private_server.lib`).
+- **Skipped in the job:** `05971` and `05975` need mounts that the AppArmor profile of Docker forbids. They say so, and pass in a container without it.
+- **The allow-list has 1,567 entries, and before this change 1,545.** Of the 22 new ones, most are tests of the latest upstream merges: in six
+  the engine is in a variable or an argument of a script, five need replicas of `ReplicatedMergeTree`, three attach a part with an older layout,
+  one uses `UNIQUE KEY`, one the disk of `clickhouse-local`, and one waits for a reader that `DETACH` cancels. Five count opened files, and no file is opened on `rados`.
+- **Runs** (2027-01-02, with the scripts of the jobs, on a development machine and not on CI hosts): release 22,410 tests passed, ASan 22,502, without
+  a sanitizer report or a server that died. These local builds had no Rust; 298 tests that failed in the release run were run again with Rust, and 295
+  passed. The ASan build was not made with Rust. `test_rados_disk` with `test_shared_catalog_rados`: 12 of 12 in both builds.
+- **An ASan job needs about 24 GB for a batch of 1,500 tests.** The server grows by about 0.4 GB per minute, with the `rados` disk and without it.
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
+
 ### GC throughput on RADOS, measured (follow-up of `P1.25`, 2026-12-31)
 
 - **Measurements only**: no product code, commit check, fence, `refs` rule, GC horizon rule, tombstone order or durability rule changed.

@@ -1429,6 +1429,7 @@
 06016_time_series_selector_tags_one_row_per_series  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
 06017_check_table_projection_deleted_rows  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 06017_merge_tree_deduplication_window_shrink_reattach  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
+06017_reattach_tables_before_query_cancel_wait_while_in_use  # [non-goal | drop-database-sync-semantics] DETACH cancels the queries that read the table (their reader pin ends with the registration), so there is no wait to kill: NOTHING_TO_KILL, or a pass by luck
 06017_streaming_queries_read_limits  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06018_streaming_queries_watermark_columns_require_select  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06019_gcs_read_big_at_unique_key_sst  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
