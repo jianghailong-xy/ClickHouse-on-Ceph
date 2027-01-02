@@ -2438,8 +2438,20 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
   `M-INSERT` or, on error, before cancelling unfinished uploads and issuing `M-ABANDON-OWN`. The operation lists in
   protocol sections 7.1, 8.2 and 8.3 still apply to `M-INSERT`, `M-INTENT` and `M-ABANDON-OWN`, respectively.
 - The node loads missing parts from the applied catalog state using the active-parts loading pool and the calling thread.
-  Failed reads or validation leave the active parts and the working-set position as they were. The catalog checks, fences,
+  Failed reads or manifest checks leave the active parts and the working-set position as they were. The catalog checks, fences,
   `refs` rule (R1) and GC horizon continue to apply.
+- **Measured:** one block of 100,000 rows into 100 partitions on a `rados` disk, with one compact part per partition.
+  Release builds ran in before/after/after/before order on the same single-OSD Ceph Squid 19.2.3 cluster. Linux `netem`
+  delayed packets sent by the OSD. Each build and delay has ten measured inserts into fresh tables, after warm-up.
+  Each insert produced 100 active parts and the expected rows and values. Time and peak query memory are medians from `system.query_log`.
+
+  | Added OSD delay | Insert before | Insert after | Peak memory before | Peak memory after |
+  | --- | ---: | ---: | ---: | ---: |
+  | 0 ms | 612 ms | 209 ms | 164,618,218 bytes | 164,606,138 bytes |
+  | 5 ms | 4,407.5 ms | 276 ms | 164,618,254 bytes | 164,606,854 bytes |
+
+  Both builds recorded 808 RADOS write requests per insert. The extra 5 ms per response added 3.80 s to the baseline median and
+  67 ms to the parallel median.
 
 ### Flushes that meet a layout-changing `ALTER` (follow-up of `P1.10`, 2026-12-30)
 
