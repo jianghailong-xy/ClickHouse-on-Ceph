@@ -163,7 +163,7 @@ Entry: P1 exit. `P2.1` may start during P1.
 Exit:
 
 - [x] `kill -9` of workers and of the scheduler under load: part count stays bounded, results exact (`P2.10`:
-      `test_shared_catalog`, `test_kill_workers_and_scheduler`, on MinIO; on Ceph with `P3.4`).
+      `test_shared_catalog`, `test_kill_workers_and_scheduler`, on MinIO; `P3.4`: also on Ceph).
 - [x] Continuous inserts into one partition while a merge longer than 10 minutes commits (§5.5: inserts do not
       abort merges) (`P2.10`: `test_long_merge_under_inserts`).
 - [x] Layout-changing and metadata-only `ALTER` during merges; `ALTER ... ON CLUSTER` rejected with a clear
@@ -183,8 +183,10 @@ Entry: P1 exit and P1R exit. Final exit also needs P2 exit.
 
 Exit:
 
-- [ ] P1 exit criteria hold on `rados` (stateless suite, 3-node test, GC tests).
-- [ ] P2 exit criteria hold on `rados`.
+- [ ] P1 exit criteria hold on `rados` (stateless suite, 3-node test, GC tests). (The stateless suite: `P3.3`; the 3-node and GC tests:
+      `P3.4`, 2027-01-02. Open until the P1 exit itself is complete.)
+- [x] P2 exit criteria hold on `rados`. (`P3.4`, 2027-01-02: `test_shared_catalog` and `test_scmt_replicated_database` with the
+      parameter `rados`; the stateless tests of mutations and lightweight changes: `P3.3`.)
 - [x] GC runs with its own cephx user. Read-only query credentials cannot delete; tenant writer credentials
       cannot delete across tenant namespaces. The catalog engine routes physical deletion only through GC (§4.10).
       (`P3.2`, 2026-12-31: `test_shared_catalog_rados`, `06527_scmt_rados_gc_credential`, `test_rados_disk`.)

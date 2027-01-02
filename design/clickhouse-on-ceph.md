@@ -2274,6 +2274,8 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 - **New tests.** `test_move_partition`: moves on one disk and between two disks next to inserts, with a server killed before and after the commit, and the
   acknowledged rows counted over all tables. `test_merge_worker_executes_scmt_merges` also covers projections (a merge, a mutation, a deduplicating
   merge of more than 1.05 million rows).
+- **Runs** (2027-01-02, release build, on a development machine and not on CI hosts): `rados` 48 of 48 with the script of the CI job, MinIO and local
+  disk 36 of 36. Each of five deliberate breaks of the code or of a test's setup made the test that covers it fail.
 - **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
 ### The stateless suite on `rados` as a CI job (`P3.3`, 2027-01-01)
