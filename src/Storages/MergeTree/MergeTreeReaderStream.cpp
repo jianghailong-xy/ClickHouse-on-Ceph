@@ -976,8 +976,15 @@ std::pair<size_t, size_t> MergeTreeReaderStreamAllOfMultipleColumns::estimateMar
     /// the stripe, or to its end in the next stripe if its mark there is in the middle of a compressed block (see
     /// `getRightOffsetOneColumn`). The latter is not a tight bound, but a smaller buffer makes reading several columns of
     /// a stripe slower: the reader refills the buffer more often and reads the skipped columns between them again.
+    ///
+    /// If the reader named the columns it reads, the buffer does not have to hold more than what it reads of a stripe without a seek:
+    /// the columns with small gaps between them. Otherwise one small column costs a read of the size of the largest one in every stripe,
+    /// where the storage does not read through the gaps (`isSeekCheap`), and a vertical merge of compact parts reads them as a whole for
+    /// every column.
     const size_t last_column = num_columns - 1;
+    constexpr size_t max_gap_bytes = 64 * 1024;
     size_t max_range_bytes = 0;
+    size_t max_run_bytes = 0;
     size_t sum_range_bytes = 0;
 
     /// The first mark after the stripe of `mark` is the first one whose first column starts after the last column of
@@ -1015,6 +1022,8 @@ std::pair<size_t, size_t> MergeTreeReaderStreamAllOfMultipleColumns::estimateMar
             /// If `mark` is in the middle of the stripe, the next column starts before its mark at `mark`, so this is an
             /// upper bound of the span.
             size_t column_begin = begin_offset;
+            std::optional<size_t> run_begin;
+            size_t run_end = 0;
             for (size_t column = 0; column < num_columns; ++column)
             {
                 const size_t next_column_offset = column == last_column
@@ -1040,6 +1049,14 @@ std::pair<size_t, size_t> MergeTreeReaderStreamAllOfMultipleColumns::estimateMar
                 if (column_end > column_begin)
                     max_range_bytes = std::max(max_range_bytes, column_end - column_begin);
 
+                if (columns_to_read.contains(column))
+                {
+                    if (!run_begin || (column_begin > run_end && column_begin - run_end > max_gap_bytes))
+                        run_begin = column_begin;
+                    run_end = std::max(run_end, column_end);
+                    max_run_bytes = std::max(max_run_bytes, run_end - *run_begin);
+                }
+
                 column_begin = std::max(column_begin, next_column_offset);
             }
 
@@ -1049,6 +1066,8 @@ std::pair<size_t, size_t> MergeTreeReaderStreamAllOfMultipleColumns::estimateMar
         }
     }
 
+    if (max_run_bytes)
+        max_range_bytes = std::min(max_range_bytes, max_run_bytes);
     return {max_range_bytes, sum_range_bytes};
 }
 

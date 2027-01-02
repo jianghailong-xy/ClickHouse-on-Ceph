@@ -51,6 +51,10 @@ public:
 
     bool supportsReadAt() override { return true; }
 
+    /// Every read is an operation of its own, so there is no open stream that a seek would close. To read through a gap costs its bytes and
+    /// saves nothing.
+    bool isSeekCheap() override { return true; }
+
     size_t readBigAt(char * to, size_t n, size_t range_begin, const std::function<bool(size_t)> & progress_callback) const override;
 
 private:

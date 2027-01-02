@@ -143,12 +143,26 @@ try
     if (initialized)
         return;
 
-    stream = std::make_unique<MergeTreeReaderStreamAllOfMultipleColumns>(
+    auto stream_of_columns = std::make_unique<MergeTreeReaderStreamAllOfMultipleColumns>(
         data_part_info_for_read->getDataPartStorage(), MergeTreeDataPartCompact::DATA_FILE_NAME,
         MergeTreeDataPartCompact::DATA_FILE_EXTENSION, data_part_info_for_read->getMarksCount(),
         all_mark_ranges, settings, uncompressed_cache,
         data_part_info_for_read->getFileSizeOrZero(MergeTreeDataPartCompact::DATA_FILE_NAME_WITH_EXTENSION),
         marks_loader, profile_callback, clock_type);
+
+    UnorderedSetWithMemoryTracking<size_t> positions_to_read;
+    for (const auto & position : column_positions)
+    {
+        if (!position)
+            continue;
+        const size_t first = has_substream_marks ? columns_substreams.getFirstSubstreamPosition(*position) : *position;
+        const size_t last = has_substream_marks ? columns_substreams.getLastSubstreamPosition(*position) : *position;
+        for (size_t i = first; i <= last; ++i)
+            positions_to_read.insert(i);
+    }
+    stream_of_columns->setColumnsToRead(std::move(positions_to_read));
+    stream = std::move(stream_of_columns);
+
     stream->updateReadRequestMap(read_request_map);
     if (read_ranges_registry)
     {

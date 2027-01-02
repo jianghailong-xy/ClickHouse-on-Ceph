@@ -348,7 +348,7 @@ off_t ReadBufferFromRemoteFSGather::seek(off_t offset, int whence)
         }
 
         off_t position = getPosition();
-        if (current_buf && offset > position)
+        if (current_buf && !current_buf->isSeekCheap() && offset > position)
         {
             size_t diff = offset - position;
             if (diff < min_bytes_for_seek)

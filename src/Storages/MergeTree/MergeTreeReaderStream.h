@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <base/defines.h>
 #include <Common/CacheLine.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <array>
@@ -321,6 +322,13 @@ public:
     std::optional<size_t> getLeftOffset(size_t mark) override { return getLeftOffsetOneColumn(mark, 0); }
     std::pair<size_t, size_t> estimateMarkRangeBytes(const MarkRanges & mark_ranges) override;
     void seekToMark(size_t row_index) override { seekToMarkAndColumn(row_index, 0); }
+
+    /// The positions in the marks of the columns (or of their substreams) that will be read. They only size the buffer, so this has to be
+    /// called before the first read; without it the buffer is sized for all columns.
+    void setColumnsToRead(UnorderedSetWithMemoryTracking<size_t> columns) { columns_to_read = std::move(columns); }
+
+private:
+    UnorderedSetWithMemoryTracking<size_t> columns_to_read;
 };
 
 }
