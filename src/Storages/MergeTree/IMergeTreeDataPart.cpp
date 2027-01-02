@@ -2710,7 +2710,7 @@ void IMergeTreeDataPart::writeColumns(const NamesAndTypesList & columns_, const 
     });
 }
 
-void IMergeTreeDataPart::writeMetadataVersion(ContextPtr context, int32_t metadata_version_, bool sync)
+void IMergeTreeDataPart::writeMetadataVersion(ContextPtr context, int32_t metadata_version_, bool sync, std::optional<UUID> table_id)
 {
     getDataPartStorage().beginTransaction();
     {
@@ -2718,7 +2718,7 @@ void IMergeTreeDataPart::writeMetadataVersion(ContextPtr context, int32_t metada
         getDataPartStorage().removeFileIfExists(METADATA_VERSION_FILE_NAME);
 
         auto out_metadata = getDataPartStorage().writeFile(METADATA_VERSION_FILE_NAME, 4096, context->getWriteSettings());
-        setAndWriteMetadataVersion(metadata_version_, *out_metadata);
+        setAndWriteMetadataVersion(metadata_version_, *out_metadata, table_id);
         out_metadata->finalize();
         if (sync)
             out_metadata->sync();
@@ -2727,11 +2727,11 @@ void IMergeTreeDataPart::writeMetadataVersion(ContextPtr context, int32_t metada
     old_part_with_no_metadata_version_on_disk = false;
 }
 
-void IMergeTreeDataPart::setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out)
+void IMergeTreeDataPart::setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out, std::optional<UUID> table_id)
 {
     metadata_version = metadata_version_;
-    metadata_version_table_id = storage.getMetadataVersionTableID();
-    storage.writeMetadataVersionText(metadata_version, out);
+    metadata_version_table_id = table_id.value_or(storage.getMetadataVersionTableID());
+    MergeTreeData::writeMetadataVersionText(metadata_version, metadata_version_table_id, out);
 }
 
 void IMergeTreeDataPart::removeDeleteOnDestroyMarker()
