@@ -1583,4 +1583,5 @@
 06536_backup_freeze_fetch_on_fly_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 06537_rename_column_back_to_old_name_of_attached_part_zookeeper  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 06538_select_overlaps_rename_column_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06544_scmt_min_bytes_for_wide_part  # [non-goal | harness-both-engines-replaced] test of this engine needs a plain MergeTree table beside it, and the harness replaces that table too
 4061_truncate_many_dedup_blocks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
