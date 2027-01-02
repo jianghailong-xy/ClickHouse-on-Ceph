@@ -12005,14 +12005,19 @@ void MergeTreeData::loadPartAndFixMetadataImpl(MergeTreeData::MutableDataPartPtr
     unique_key_dense_index_ops->onPartAttach(part);
 }
 
-void MergeTreeData::writeMetadataVersionText(int32_t metadata_version, WriteBuffer & out) const
+void MergeTreeData::writeMetadataVersionText(int32_t metadata_version, UUID table_id, WriteBuffer & out)
 {
     writeIntText(metadata_version, out);
-    if (auto table_id = getMetadataVersionTableID(); table_id != UUIDHelpers::Nil)
+    if (table_id != UUIDHelpers::Nil)
     {
         writeChar('\n', out);
         writeUUIDText(table_id, out);
     }
+}
+
+void MergeTreeData::writeMetadataVersionText(int32_t metadata_version, WriteBuffer & out) const
+{
+    writeMetadataVersionText(metadata_version, getMetadataVersionTableID(), out);
 }
 
 void MergeTreeData::unregisterFromMergeSelection(const MergeTreeSettingsPtr & settings)

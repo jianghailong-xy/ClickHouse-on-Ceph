@@ -254,7 +254,7 @@ public:
     /// Version of metadata for part (columns, pk and so on)
     int32_t getMetadataVersion() const { return metadata_version; }
     void setMetadataVersion(int32_t metadata_version_) noexcept { metadata_version = metadata_version_; }
-    void writeMetadataVersion(ContextPtr local_context, int32_t metadata_version, bool sync);
+    void writeMetadataVersion(ContextPtr local_context, int32_t metadata_version, bool sync, std::optional<UUID> table_id = std::nullopt);
 
     /// The table that `metadata_version` belongs to (see `MergeTreeData::getMetadataVersionTableID`). A part that came through
     /// `detached` may have the version of another table. Nil if it is not known, e.g. the part was written by an older server.
@@ -262,7 +262,7 @@ public:
 
     /// Sets the metadata version of the table of this part and writes the content of `metadata_version.txt`:
     /// the version and, on the second line, the table that it belongs to (older servers do not read it).
-    void setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out);
+    void setAndWriteMetadataVersion(int32_t metadata_version_, WriteBuffer & out, std::optional<UUID> table_id = std::nullopt);
 
     const NamesAndTypesList & getColumns() const { return shared_part_columns->columns; }
 
