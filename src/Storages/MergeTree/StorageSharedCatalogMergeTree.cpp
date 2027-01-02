@@ -10,6 +10,7 @@
 #include <Common/assert_cast.h>
 #include <Common/saturatedDuration.h>
 #include <Common/typeid_cast.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <Common/CurrentThread.h>
 #include <Common/formatReadable.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -1171,14 +1172,13 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
             to_remove.push_back(part);
     }
 
-    /// Loading reads the manifests, outside the parts lock.
-    MutableDataPartsVector to_add;
+    VectorWithMemoryTracking<const SharedCatalog::CatalogPartRecord *> to_load;
     for (const auto & [part_uuid, record] : active_records)
     {
         auto it = current.find(part_uuid);
         if (it == current.end())
         {
-            to_add.push_back(loadPartFromCatalog(record));
+            to_load.push_back(&record);
             continue;
         }
         /// A part never changes its block range: a merge or a mutation commits a part with a new UUID.
@@ -1186,6 +1186,28 @@ bool StorageSharedCatalogMergeTree::bringWorkingSetTo(const SharedCatalog::Catal
             || it->second->info.level != record.level || it->second->info.getPartitionId() != record.partition_id)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} ({}) of table {} does not match its catalog record",
                 it->second->name, part_uuid, getStorageID().getNameForLogs());
+    }
+
+    /// Read manifests outside the parts lock. Keep the loaded parts private until all reads and checks have succeeded.
+    MutableDataPartsVector to_add(to_load.size());
+    if (to_load.size() == 1)
+        to_add.front() = loadPartFromCatalog(*to_load.front());
+    else if (!to_load.empty())
+    {
+        auto & pool = getActivePartsLoadingThreadPool().get();
+        const size_t num_workers = std::min(to_load.size(), pool.getMaxThreads());
+        std::atomic<size_t> next_part{0};
+        const auto load_parts = [this, &next_part, &to_load, &to_add]
+        {
+            for (size_t i = next_part.fetch_add(1, std::memory_order_relaxed); i < to_load.size();
+                 i = next_part.fetch_add(1, std::memory_order_relaxed))
+                to_add[i] = loadPartFromCatalog(*to_load[i]);
+        };
+        ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
+        for (size_t worker = 1; worker < num_workers; ++worker)
+            runner.enqueueAndKeepTrack(load_parts);
+        load_parts();
+        runner.waitForAllToFinishAndRethrowFirstError();
     }
 
     const bool had_removals = !to_remove.empty();

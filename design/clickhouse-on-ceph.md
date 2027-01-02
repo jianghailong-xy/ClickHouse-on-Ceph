@@ -2409,6 +2409,17 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 - **No check was weakened.** The manifest of a part is still sealed after all its files are written, and the commit follows all manifests. The commit checks,
   fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
+### Parallel manifest seals and working-set loads (follow-up of `P5.7`, 2027-01-02)
+
+- The `SharedCatalogMergeTree` sink finishes each part's file uploads before scheduling its manifest seal. Up to 16 seals
+  run at a time, including on storage without asynchronous data uploads. An explicit
+  `max_insert_delayed_streams_for_parallel_write = 0` keeps the serial finish path. The sink joins the seals before
+  `M-INSERT` or, on error, before cancelling unfinished uploads and issuing `M-ABANDON-OWN`. The operation lists in
+  protocol sections 7.1, 8.2 and 8.3 still apply to `M-INSERT`, `M-INTENT` and `M-ABANDON-OWN`, respectively.
+- The node loads missing parts from the applied catalog state using the active-parts loading pool and the calling thread.
+  Failed reads or validation leave the active parts and the working-set position as they were. The catalog checks, fences,
+  `refs` rule (R1) and GC horizon continue to apply.
+
 ### Flushes that meet a layout-changing `ALTER` (follow-up of `P1.10`, 2026-12-30)
 
 - **The queue of asynchronous inserts repeats such a flush** from its buffer, at most 5 attempts in all (sections 5.5, 5.11; protocol section 7.1).
