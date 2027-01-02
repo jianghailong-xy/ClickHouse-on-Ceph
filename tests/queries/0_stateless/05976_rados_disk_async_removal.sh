@@ -2,11 +2,18 @@
 # Tags: rados, no-fasttest, no-parallel
 # rados: needs the Ceph cluster of the optional `rados` configuration (`tests/config/install.sh --rados`,
 # `clickhouse-test --rados`, ci/jobs/scripts/functional_tests/setup_ceph.sh) and a glibc build with ENABLE_RADOS.
-# no-parallel: pauses the shared `clickhouse-data` pool and reads server-wide RADOS metrics.
+# no-parallel: pauses the shared `clickhouse-data` pool.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+# shellcheck source=./rados_private_server.lib
+. "$CUR_DIR"/rados_private_server.lib
+
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
 
 # Asynchronous batch removal on a `rados` disk (design/clickhouse-on-ceph.md section 4.4, P1R.15 follow-up):
 # - One `BlobKillerThread` task (default `blobs_in_task` = 100) removes all blobs of a table with fewer than 100 blobs
@@ -77,8 +84,10 @@ function cleanup()
     resume_cluster
     # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
     kill -- -"$watchdog"
+    stop_private_server
 }
 trap cleanup EXIT
+start_private_server
 
 function wait_metric()
 {
@@ -93,7 +102,7 @@ function wait_metric()
 echo "1. single-stripe blobs (< 100) fill the max_inflight_ops = 4 window concurrently"
 # Without statistics: their files can be larger than a stripe.
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t_single (c1 UInt64, c2 UInt64, c3 UInt64, c4 UInt64) ENGINE = MergeTree ORDER BY c1
+    CREATE TABLE t_single (c1 UInt64, c2 UInt64, c3 UInt64, c4 UInt64) ENGINE = $TABLE_ENGINE ORDER BY c1
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0,
         auto_statistics_types = ''"
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t_single"
@@ -123,7 +132,7 @@ wait_metric RadosAioOperations "= 0" && echo "completed cleanly: 1"
 
 echo "2. multi-stripe blobs (< 100) issue all non-head stripes concurrently and hold heads until stripes finish"
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t_multi (a String, b String) ENGINE = MergeTree ORDER BY tuple()
+    CREATE TABLE t_multi (a String, b String) ENGINE = $TABLE_ENGINE ORDER BY tuple()
     SETTINGS storage_policy = 'rados', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0,
         min_compress_block_size = 1048576"
 $CLICKHOUSE_CLIENT -q "SYSTEM STOP MERGES t_multi"
@@ -182,7 +191,7 @@ after_rm=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.events WHERE event = 
 wait_metric RadosAioOperations "= 0"
 echo "all stripes and heads removed: $(( after_rm - before_rm == all_table_stripes ))"
 
-existing=$(rados_cli -p "$DATA_POOL" -N "stateless/default" ls)
+existing=$(rados_cli -p "$DATA_POOL" -N "stateless/$rados_tenant" ls)
 left=0
 for k in $keys_multi; do
     if echo "$existing" | grep -qxE "${k}(\.[0-9]+)?"; then

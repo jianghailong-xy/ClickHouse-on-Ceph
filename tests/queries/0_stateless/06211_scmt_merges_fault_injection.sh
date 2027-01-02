@@ -294,10 +294,14 @@ start_background "OPTIMIZE TABLE scmt_merge_fi PARTITION 6 FINAL"
 q "SYSTEM WAIT FAILPOINT scmt_m_merge_leader_lost PAUSE"
 cand=$(q "SELECT name FROM system.zookeeper WHERE path = '${table_root}/leaders/scheduler' ORDER BY name LIMIT 1")
 "${keeper_client[@]}" -q "rm '${table_root}/leaders/scheduler/${cand}'" >/dev/null
+# The merge itself is done, only its commit is left. Stopped merges keep the background pool from claiming the released
+# assignment again: after the backoff of 200 ms it would commit the merge, possibly before `log_delta` is read.
+q "SYSTEM STOP MERGES scmt_merge_fi"
 q "SYSTEM NOTIFY FAILPOINT scmt_m_merge_leader_lost"
 wait_background
 echo "leader_lost: ${bg_result}, log_delta $(( $(log_entries) - entries )), rows $(rows_in 6)"
 assert_consumed scmt_m_merge_leader_lost
+q "SYSTEM START MERGES scmt_merge_fi"
 # Re-win scheduler leadership synchronously.
 q "OPTIMIZE TABLE scmt_merge_fi PARTITION 0 FINAL"
 # The aborted partition-6 OPTIMIZE released its assignment; `M-CANCEL` needs the lost leadership, so the

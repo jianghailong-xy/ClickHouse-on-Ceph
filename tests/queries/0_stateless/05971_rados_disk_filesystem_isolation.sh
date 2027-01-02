@@ -7,6 +7,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+
 # A server with the `filesystem_isolation` of the default configuration (`best_effort`, programs/server/config.xml) and
 # a `rados` disk, without any `filesystem_isolation_paths`: the isolation keeps visible what the disk needs after it
 # (librados and its plugins, loaded with `dlopen`; the Ceph configuration and the keyrings), so the disk works.
@@ -106,10 +110,15 @@ for _ in {1..100}; do
     sleep 0.1
 done
 
+# A container can forbid the namespaces, as the default AppArmor profile of Docker does: then there is nothing to test.
+if grep -q 'the filesystem cannot be isolated: ' "$work/server.log"; then
+    echo "@@SKIP@@: the filesystem cannot be isolated here"
+    exit 0
+fi
 echo "isolated: $(grep -c 'Isolated the filesystem of this process' "$work/server.log")"
 client=($CLICKHOUSE_CLIENT_BINARY --host 127.0.0.1 --port "$port")
 "${client[@]}" -q "SELECT name, type, object_storage_type FROM system.disks WHERE name = 'rados'"
-"${client[@]}" -q "CREATE TABLE t (n UInt64) ENGINE = MergeTree ORDER BY n SETTINGS storage_policy = 'rados'"
+"${client[@]}" -q "CREATE TABLE t (n UInt64) ENGINE = $TABLE_ENGINE ORDER BY n SETTINGS storage_policy = 'rados'"
 "${client[@]}" -q "INSERT INTO t SELECT number FROM numbers(1000)"
 "${client[@]}" -q "SELECT count(), sum(n) FROM t"
 "${client[@]}" -q "DROP TABLE t SYNC"

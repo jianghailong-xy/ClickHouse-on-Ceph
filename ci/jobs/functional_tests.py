@@ -267,6 +267,7 @@ DIAGNOSTICS_MODE_RUNNER_ARGUMENTS = (
     "--azure-blob-storage",
     "--encrypted-storage",
     "--replace-merge-tree-engine=SharedCatalogMergeTree",
+    "--rados",
 )
 
 OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
@@ -276,7 +277,8 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "AsyncInsert": " --no-async-insert",
     "DBReplicated": " --no-stateful --replicated-database",
     "azure": " --azure-blob-storage --no-random-settings --no-random-merge-tree-settings",  # azurite is slow, with randomization it can be super slow
-    # The optional Ceph configuration (plan item P1R.2); the job that runs the suite on the `rados` disk is P3.3.
+    # The Ceph configuration (`functional_tests_rados_jobs`): with `SCMT` the tables are on the `rados` disk. Also runs the
+    # tests tagged `rados`.
     "rados": "--rados",
     "SCMT": "--replace-merge-tree-engine=SharedCatalogMergeTree --no-stateful",
     "parallel": "--no-sequential",

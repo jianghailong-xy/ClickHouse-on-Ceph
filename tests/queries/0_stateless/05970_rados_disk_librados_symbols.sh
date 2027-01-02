@@ -9,6 +9,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # librados is loaded with `dlopen` after the start, and `libceph-common` loads plugins when it connects. The unwinder
 # must get through their frames, and `SymbolIndex` must know them (load-spike result, section 4, items 3 and 4), so the
 # samples of the query profiler taken while a query thread is inside librados name librados frames. Reads are
@@ -17,7 +22,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # sample of one of them is inside `rados_aio_read`: one or two reads usually, and missing in 50 is improbable.
 
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0"
 $CLICKHOUSE_CLIENT -q "INSERT INTO t SELECT number, toString(cityHash64(number)) FROM numbers(20000)"
 

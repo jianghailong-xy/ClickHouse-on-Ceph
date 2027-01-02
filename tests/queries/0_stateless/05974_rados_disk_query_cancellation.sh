@@ -2,12 +2,18 @@
 # Tags: rados, no-fasttest, no-parallel
 # rados: needs the Ceph cluster of the optional `rados` configuration (`tests/config/install.sh --rados`,
 # `clickhouse-test --rados`, ci/jobs/scripts/functional_tests/setup_ceph.sh) and a glibc build with ENABLE_RADOS.
-# no-parallel: it makes the data pool of that cluster, which all `rados` tests use, unavailable for a while, and it
-# reads server-wide metrics.
+# no-parallel: it makes the data pool of that cluster, which all `rados` tests use, unavailable for a while.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+# shellcheck source=./rados_private_server.lib
+. "$CUR_DIR"/rados_private_server.lib
+
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
 
 # Query cancellation with RADOS operations in flight (design/clickhouse-on-ceph.md section 4.2, "Buffer lifetime and
 # cancellation", plan item P1R.6). While the cluster is paused, the operations of a query wait in librados. A killed
@@ -76,7 +82,7 @@ function resume_cluster_and_wait()
     echo "the placement groups of $DATA_POOL are still inactive"
 }
 
-# Never leave the cluster paused or the failpoint on. The trap does not run if the script is killed (a timeout), so a
+# Never leave the cluster paused. The trap does not run if the script is killed (a timeout), so a
 # watchdog in its own session also resumes the cluster once the script is gone: other `rados` tests run after this one.
 setsid bash -c "while kill -0 $$ 2> /dev/null; do sleep 1; done; CEPH_CONF_DIR='$CEPH_CONF_DIR'; DATA_POOL='$DATA_POOL';
     $(declare -f ceph_cli resume_cluster); resume_cluster" > /dev/null 2>&1 < /dev/null &
@@ -86,9 +92,10 @@ function cleanup()
     resume_cluster
     # Otherwise the watchdog would resume the cluster again up to a second later, when the next test may have paused it.
     kill -- -"$watchdog"
-    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT rados_aio_skip_cancel" > /dev/null 2>&1
+    stop_private_server
 }
 trap cleanup EXIT
+start_private_server
 
 # Waits up to 60 s until the server metric `$1` satisfies the condition `$2`, such as "> 0".
 function wait_metric()
@@ -157,7 +164,7 @@ function query_log()
 }
 
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (n UInt64, s String) ENGINE = MergeTree ORDER BY n
+    CREATE TABLE t (n UInt64, s String) ENGINE = $TABLE_ENGINE ORDER BY n
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 $CLICKHOUSE_CLIENT --async_insert 0 -q "INSERT INTO t SELECT number, toString(cityHash64(number)) FROM numbers($ROWS)"
 # One part, so that the bound of `query_log` is tight.

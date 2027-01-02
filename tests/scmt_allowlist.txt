@@ -141,6 +141,7 @@
 01451_replicated_detach_drop_and_quorum_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01451_replicated_detach_drop_part_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01465_ttl_recompression  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
+01475_read_subcolumns  # [non-goal | object-storage-reads] test (tag no-object-storage) counts the files that a query opens; the parts on a `rados` disk are objects, and no file is opened
 01475_read_subcolumns_storages  # [non-goal | engine-name-in-reference] test asserts literal MergeTree engine names in SHOW/EXPLAIN/TimeSeries inner-table definitions
 01493_alter_remove_properties_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01509_check_many_parallel_quorum_inserts_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -155,6 +156,7 @@
 01528_clickhouse_local_prepare_parts  # [non-goal | ordinary-database] SharedCatalogMergeTree requires table UUID (Atomic or Replicated database, not Ordinary/Memory)
 01530_drop_database_atomic_sync  # [non-goal | replicated-mergetree-internals] test expects ReplicatedMergeTree ZooKeeper replica path or REPLICA_ALREADY_EXISTS semantics
 01532_execute_merges_on_single_replica_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+01533_multiple_nested  # [non-goal | object-storage-reads] test (tag no-object-storage) counts the files that a query opens; the parts on a `rados` disk are objects, and no file is opened
 01576_alter_low_cardinality_and_select  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 01581_deduplicate_by_columns_replicated_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 01586_replicated_mutations_empty_partition  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -234,6 +236,7 @@
 02361_fsync_profile_events  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
 02362_part_log_merge_algorithm  # [non-goal | part-naming] hardcoded MergeTree block numbers (all_1_1_0 vs catalog sequence numbers)
 02377_majority_insert_quorum_zookeeper_long  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+02378_part_log_profile_events  # [non-goal | object-storage-reads] test counts the files that a mutation opens; the parts on a `rados` disk are objects, and no file is opened
 02378_part_log_profile_events_replicated  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02399_merge_tree_mutate_in_partition  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 02400_create_table_on_cluster_normalization  # [non-goal | replicated-mergetree-internals] test relies on ReplicatedMergeTree or per-replica ZooKeeper state
@@ -256,6 +259,8 @@
 02461_alter_update_respect_part_column_type_bug  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
 02475_packed_storage_for_parts  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 02480_tets_show_full  # [non-goal | engine-name-in-reference] test asserts literal MergeTree/ReplicatedMergeTree engine name rather than SharedCatalogMergeTree
+02481_async_insert_dedup  # [non-goal | harness-engine-in-variable] the engine is an argument of a Python script, which the harness does not replace
+02481_async_insert_dedup_token  # [non-goal | harness-engine-in-variable] the engine is an argument of a Python script, which the harness does not replace
 02482_load_parts_refcounts  # [non-goal | outdated-parts-not-loaded-on-attach] a table loads the active parts of the catalog state: there are no outdated parts to load at startup, ATTACH TABLE or the end of table_readonly
 02486_truncate_and_unexpected_parts  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 02487_create_index_normalize_functions  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -307,6 +312,7 @@
 02789_filesystem_cache_alignment  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage rather than Packed S3/local parts
 02790_packed_parts_refcount  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage: no Full or Packed parts, no packed skip index archive, and a uuid.txt in each part
 02806_system_parts_columns_modification_time  # [non-goal | object-storage-reads] test (tag no-object-storage) asserts the read pipeline, the memory or the counters of a local disk; the parts of this engine are in object storage
+02833_multiprewhere_extra_column  # [non-goal | object-storage-reads] test (tag no-object-storage) counts the files that a query opens; the parts on a `rados` disk are objects, and no file is opened
 02841_parallel_replicas_summary  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 02842_mutations_replace_non_deterministic  # [non-goal | nondeterministic-mutations] a part is mutated once and its result is shared, so mutations that replicas would execute differently are allowed
 02858_explicit_uuid_and_zk_path  # [non-goal | replicated-mergetree-internals] test expects ReplicatedMergeTree ZooKeeper replica path or REPLICA_ALREADY_EXISTS semantics
@@ -449,6 +455,7 @@
 03168_attach_as_replicated_materialized_view  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
 03168_column_modification_time_packed_part  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest object storage parts rather than Packed/Full local parts
 03169_attach_as_replicated  # [non-goal | table-engine-conversion] CONVERT TO/FROM ReplicatedMergeTree does not apply to SharedCatalogMergeTree
+03198_dynamic_read_subcolumns  # [non-goal | object-storage-reads] test (tag no-object-storage) counts the files that a query opens; the parts on a `rados` disk are objects, and no file is opened
 03198_unload_primary_key_outdated  # [non-goal | manifest-part-storage] SharedCatalogMergeTree uses FromManifest part storage: no Full or Packed parts, no packed skip index archive, and a uuid.txt in each part
 03202_system_load_primary_key  # [non-goal | primary-key-lifecycle] SYSTEM LOAD/UNLOAD PRIMARY KEY semantics are specific to MergeTree/local part memory management
 03217_filtering_in_system_tables  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
@@ -738,6 +745,7 @@
 04329_mv_target_view_insert_error  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
 04329_refreshable_mv_depends_on_database_qualification  # [non-goal | refreshable-mv-non-replicated-db] refreshable materialized view without APPEND cannot target a replicated/shared table in a non-replicated database
 04337_quorum_insert_honors_time_limit  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+04338_kill_quorum_insert  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
 04339_ast_fuzzer_replicated_ddl_metadata_transaction  # [non-goal | on-cluster-alter] ALTER, UPDATE and DELETE are not executed through the DDL log (design section 9.2): the catalog brings the change to every node
 04339_implicit_transaction_ast_fuzzer_commit  # [non-goal | transactions] MergeTreeTransaction is explicitly out of scope (design section 1)
 04339_leader_election_rename_database  # [non-goal | leader-election] the setting leader_election is refused: every node writes to a table of the catalog
@@ -1421,6 +1429,7 @@
 06016_time_series_selector_tags_one_row_per_series  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
 06017_check_table_projection_deleted_rows  # [non-goal | part-naming] test asserts part names, block numbers or mutation IDs (all_1_1_0, mutation_2.txt), which are positions of the catalog log here
 06017_merge_tree_deduplication_window_shrink_reattach  # [non-goal | default-insert-deduplication] identical INSERT blocks are deduplicated by default, unlike in MergeTree
+06017_reattach_tables_before_query_cancel_wait_while_in_use  # [non-goal | drop-database-sync-semantics] DETACH cancels the queries that read the table (their reader pin ends with the registration), so there is no wait to kill: NOTHING_TO_KILL, or a pass by luck
 06017_streaming_queries_read_limits  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06018_streaming_queries_watermark_columns_require_select  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06019_gcs_read_big_at_unique_key_sst  # [non-goal | temporary-table-engine] TEMPORARY tables cannot use SharedCatalogMergeTree
@@ -1538,6 +1547,7 @@
 06323_parallel_replicas_correlated_subquery_settings  # [P4 | parallel-replicas] parallel replicas support on SharedCatalogMergeTree awaits P4
 06323_streaming_queries_hop_aggregation  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06327_backup_to_s3_stops_at_memory_limit  # [non-goal | local-disk-storage-policy] local disk / multi-volume storage policies and FREEZE/UNFREEZE are out of scope (design section 1)
+06327_unique_key_write_syncs_bitmaps_as_data_files  # [non-goal | unique-key] the UNIQUE KEY clause is refused for this engine: its index of keys is a local structure of MergeTree
 06351_lazy_table_exchange_and_move_with_ttl_subquery  # [non-goal | move-between-databases-loads-table] a table that is not loaded yet is loaded to move it to another database, because the owner in its catalog moves too: it needs the source of its TTL subquery
 06355_scmt_attach_partition_from  # [non-goal | harness-both-engines-replaced] test of this engine needs a plain MergeTree table beside it, and the harness replaces that table too
 06358_scmt_restore_database_detached_table  # [non-goal | harness-both-engines-replaced] test of this engine needs a plain MergeTree table beside it, and the harness replaces that table too
@@ -1561,4 +1571,16 @@
 06495_text_index_merges_filesystem_cache  # [non-goal | manifest-part-storage] a merge or mutation loads its committed part from object storage, so a few hundred bytes of the part's metadata enter the filesystem cache; the data that the merge misses stays out of it
 06502_streaming_queries_joined_table_modifiers  # [non-goal | stream-queries] SharedCatalogMergeTree does not support STREAM queries
 06505_projection_and_log_file_name_length  # [non-goal | attach-without-catalog] ATTACH TABLE without an existing catalog entry in Keeper is unsupported (design section 5.2)
+06506_function_lookup_executable_wasm  # [non-goal | local-disk-storage-policy] test creates the table in clickhouse-local, on its local default disk (design section 1)
+06526_insert_overlaps_alter_rename_drop_column  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06527_replicated_insert_overlaps_alter_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06528_replicated_mutations_cleanup_keeps_rename_for_late_part_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06529_mutation_after_on_fly_rename_of_nested_column_zookeeper  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+06530_attach_part_of_other_table_after_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06531_insert_metadata_race_rename_drop_column_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06532_rename_column_to_unknown_column_of_attached_part_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
+06533_rename_column_and_reuse_its_name_unmutated_part  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+06536_backup_freeze_fetch_on_fly_rename_drop_column_zookeeper  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
+06537_rename_column_back_to_old_name_of_attached_part_zookeeper  # [non-goal | attach-older-layout] ATTACH of a part detached before an ALTER that converts the data is refused by design (protocol section 7.6, I-LAYOUT)
+06538_select_overlaps_rename_column_zookeeper  # [non-goal | harness-engine-in-variable] the engine is in a shell variable, which the harness does not replace
 4061_truncate_many_dedup_blocks  # [non-goal | replicated-mergetree-internals] test needs two replicas of one Keeper path, the replication queue, or the Keeper nodes of ReplicatedMergeTree
