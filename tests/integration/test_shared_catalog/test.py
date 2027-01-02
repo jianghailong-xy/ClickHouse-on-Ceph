@@ -174,9 +174,9 @@ class Table:
             result.setdefault(instance, []).append((reader_id, pinned, applied))
         return result
 
-    def blobsets(self, condition="1", node=node1):
+    def blobsets(self, condition="1", node=None):
         return set(
-            node.query(f"SELECT blobset FROM system.scmt_blobsets WHERE table = '{self.uuid}' AND ({condition})").split()
+            (node or node1).query(f"SELECT blobset FROM system.scmt_blobsets WHERE table = '{self.uuid}' AND ({condition})").split()
         )
 
     def assignments(self, condition="1"):
@@ -190,8 +190,8 @@ class Table:
     def owned_by(self, worker):
         return self.assignments(f"owner_node LIKE '%{worker.name}%'")
 
-    def active_parts(self, node=node1):
-        return int(node.query(f"SELECT count() FROM system.parts WHERE {self.filter} AND active"))
+    def active_parts(self, node=None):
+        return int((node or node1).query(f"SELECT count() FROM system.parts WHERE {self.filter} AND active"))
 
     def executions(self, worker, part):
         """The finished executions of the merge into `part` on `worker`: [(error code, duration)]."""
