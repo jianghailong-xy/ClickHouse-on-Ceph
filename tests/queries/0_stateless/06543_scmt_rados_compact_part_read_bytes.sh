@@ -33,7 +33,7 @@ function read_columns()
         CREATE TEMPORARY TABLE before AS SELECT value FROM system.events WHERE event = 'RadosReadBytes';
         SELECT $1 FROM d.t FORMAT Null SETTINGS max_threads = 1, merge_tree_read_split_ranges_into_intersecting_and_non_intersecting_injection_probability = 0,
             remote_filesystem_read_method = '$2', use_uncompressed_cache = 0, use_columns_cache = 0;
-        SELECT '$1, $2:', multiIf(bytes < $3 / 10, 'nothing', bytes <= $3 * 1.5, 'only the columns', toString(bytes))
+        SELECT '$1, $2:', multiIf(bytes = 0, 'nothing', bytes <= $3 * 1.5, 'only the columns', toString(bytes))
         FROM (SELECT value - (SELECT value FROM before) AS bytes FROM system.events WHERE event = 'RadosReadBytes')"
 }
 
