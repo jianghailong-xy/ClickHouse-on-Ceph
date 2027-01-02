@@ -116,7 +116,9 @@ struct GarbageCollectorRoundStats
     OrphanScannerStats orphans;
     UInt64 errors = 0;
 
-    bool shouldRunNextRoundImmediately() const { return backlog && parts_collected > 0 && !latched; }
+    /// An orphan scan that used up the budget of the round goes on at once too: a pool of many millions of objects takes hundreds of rounds,
+    /// and with a pause after each of them a scan would last for hours. A scan that failed waits for the interval.
+    bool shouldRunNextRoundImmediately() const { return ((backlog && parts_collected > 0) || orphans.has_more) && !latched; }
 
     String toString() const;
 };

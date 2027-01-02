@@ -175,6 +175,8 @@ TYPED_TEST(CatalogOrphanScan, OverSeveralRounds)
         /// RADOS keeps the size of a page on average only.
         if (!TypeParam::on_rados)
             EXPECT_LE(stats.objects_scanned, 3u);
+        /// The background goes on at once until the scan is finished.
+        EXPECT_EQ(stats.has_more, stats.scans_finished == 0);
         scanned += stats.objects_scanned;
         /// Another leader in between: the scan starts again.
         if (rounds == 1)
@@ -189,6 +191,7 @@ TYPED_TEST(CatalogOrphanScan, OverSeveralRounds)
 
     /// The next scan is not due, and the grace has not passed.
     stats = env.run(scanner, 1000 + HOUR - 1);
+    EXPECT_FALSE(stats.has_more);
     EXPECT_EQ(stats.objects_scanned, 0u);
     EXPECT_EQ(stats.objects_deleted, 0u);
     EXPECT_EQ(stats.candidates, 6u);

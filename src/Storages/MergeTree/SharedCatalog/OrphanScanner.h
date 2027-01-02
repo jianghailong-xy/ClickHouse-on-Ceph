@@ -49,6 +49,8 @@ struct OrphanScannerStats
     /// Objects without a node, a tombstone, and a journal of this catalog root: never deleted.
     UInt64 objects_unattributed = 0;
     UInt64 tombstones_expired = 0;
+    /// A scan stopped only because the round has looked at `objects_per_round` objects.
+    bool has_more = false;
 };
 
 /// Step 4 of the garbage collection (work item `P1.16`; design section 5.6; protocol section 8.9): finds and deletes the

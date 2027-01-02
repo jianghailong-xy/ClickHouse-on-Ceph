@@ -475,7 +475,10 @@ void OrphanScanner::scanPlain(Storage & storage, const Round & round, OrphanScan
     while (current.listing < LISTINGS.size())
     {
         if (listed >= settings.objects_per_round)
+        {
+            stats.has_more = true;
             return;
+        }
         round.check_stop();
 
         const bool blobs = current.listing == 0;
@@ -539,7 +542,10 @@ void OrphanScanner::scanPools(Storage & storage, const Round & round, OrphanScan
             continue;
         }
         if (listed >= settings.objects_per_round)
+        {
+            stats.has_more = true;
             return;
+        }
         round.check_stop();
 
         const auto pool = listing == PoolListing::Blobs ? RadosGcPools::Pool::Data : RadosGcPools::Pool::Meta;
