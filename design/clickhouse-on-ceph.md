@@ -2259,6 +2259,23 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 
 ## 13. Changes
 
+### The multi-node tests on MinIO and on Ceph (`P3.4`, 2027-01-02)
+
+- **One cluster per storage.** `test_shared_catalog` and `test_scmt_replicated_database` run each test on `s3` disks in MinIO and on `rados` disks in
+  Ceph, and `test_shared_catalog_keeper_restore` on a local and on a `rados` disk. `helpers/shared_catalog_storage.py` has what differs. A build
+  without the `rados` disk skips the Ceph part, except in the jobs of the `rados` builds, where it is an error.
+- **No S3 service on Ceph.** The servers of the `rados` configuration have no S3 disk and no S3 endpoint, and the Ceph cluster starts without the RADOS
+  Gateway unless a test asks for it (`with_ceph_gateway`; only `test_rados_disk` does). The tests check that no S3 request was counted.
+- **Fix in the product: the commit record of a move to another disk.** `MOVE PARTITION ... TO TABLE` wrote `commits/<blobset>` (section 5.6, protocol
+  section 8.11) to the disk of the source, but the blobset is on the disk of the target, where GC looks for the record and removes it. So the record
+  stayed forever, and after a restore of Keeper to a point before the move, GC could have deleted acknowledged rows instead of setting the latch. Any
+  storage was affected, and only moves between two disks. Records that such moves left are not deleted: the orphan scan cannot attribute them.
+  Found by `test_orphan_scan` after the new `test_move_partition`; `06539_scmt_move_partition_commit_record` fails without the fix.
+- **New tests.** `test_move_partition`: moves on one disk and between two disks next to inserts, with a server killed before and after the commit, and the
+  acknowledged rows counted over all tables. `test_merge_worker_executes_scmt_merges` also covers projections (a merge, a mutation, a deduplicating
+  merge of more than 1.05 million rows).
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
+
 ### The stateless suite on `rados` as a CI job (`P3.3`, 2027-01-01)
 
 - **Builds.** `amd_rados_release` (jemalloc on) and `amd_rados_asan_ubsan` (jemalloc off, as in every ASan build) are glibc builds with
