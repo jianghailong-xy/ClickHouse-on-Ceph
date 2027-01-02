@@ -5882,7 +5882,8 @@ bool StorageReplicatedMergeTree::fetchPart(
     size_t quorum,
     zkutil::ZooKeeper::Ptr zookeeper_,
     bool try_fetch_shared,
-    std::function<void(const DataPartPtr &)> check_part_before_detached)
+    std::function<void(const DataPartPtr &)> check_part_before_detached,
+    UUID source_table_id)
 {
     if (isStaticStorage())
         throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY, "Table is in readonly mode due to static storage");
@@ -5946,7 +5947,7 @@ bool StorageReplicatedMergeTree::fetchPart(
     DataPartPtr part_to_clone;
     /// A cross-table FETCH must download the source part with the source table's `metadata_version.txt`,
     /// never substitute a local part that records this table's metadata version.
-    if (!check_part_before_detached)
+    if (!check_part_before_detached && (source_table_id == UUIDHelpers::Nil || source_table_id == getMetadataVersionTableID()))
     {
         /// If the desired part is a result of a part mutation, try to find the source part and compare
         /// its checksums to the checksums of the desired part. If they match, we can just clone the local part.
@@ -6138,6 +6139,11 @@ bool StorageReplicatedMergeTree::fetchPart(
         }
         else
         {
+            /// A part fetched from an older server has no table id in `metadata_version.txt`,
+            /// but `FETCH` knows the source table in Keeper and can record its `table_shared_id`.
+            if (part->getMetadataVersionTableID() == UUIDHelpers::Nil && source_table_id != UUIDHelpers::Nil)
+                part->writeMetadataVersion(getContext(), part->getMetadataVersion(), (*getSettings())[MergeTreeSetting::fsync_after_insert], source_table_id);
+
             if (check_part_before_detached)
                 check_part_before_detached(part);
             // The fetched part is valuable and should not be cleaned like a temp part.
@@ -9260,6 +9266,18 @@ void StorageReplicatedMergeTree::fetchPartition(
         from.resize(from.size() - 1);
 
     const bool is_same_table = (from_zookeeper_name == zookeeper_info.zookeeper_name && from == zookeeper_path);
+    UUID source_table_id = UUIDHelpers::Nil;
+    if (is_same_table)
+    {
+        source_table_id = getMetadataVersionTableID();
+    }
+    else
+    {
+        String shared_id_str;
+        if (zookeeper->tryGet(zkutil::joinZooKeeperPath(from, "table_shared_id"), shared_id_str))
+            tryParse(source_table_id, shared_id_str);
+    }
+
     auto make_cross_table_metadata_mutations_checker = [&](const String & command_name) -> std::function<void(const DataPartPtr &)>
     {
         if (is_same_table)
@@ -9294,10 +9312,6 @@ void StorageReplicatedMergeTree::fetchPartition(
         Coordination::Stat metadata_stat{};
         zookeeper->get(zkutil::joinZooKeeperPath(from, "metadata"), &metadata_stat);
         auto source_columns = ColumnsDescription::parse(zookeeper->get(zkutil::joinZooKeeperPath(from, "columns")));
-        UUID source_table_id = UUIDHelpers::Nil;
-        String shared_id_str;
-        if (zookeeper->tryGet(zkutil::joinZooKeeperPath(from, "table_shared_id"), shared_id_str))
-            tryParse(source_table_id, shared_id_str);
 
         IMutationsSnapshot::Params snapshot_params
         {
@@ -9397,7 +9411,7 @@ void StorageReplicatedMergeTree::fetchPartition(
         LOG_INFO(log, "Will fetch part {} from shard {}", part_name, from_);
 
         /// part name, metadata, part_path, true, 0, zookeeper
-        if (!fetchPart(part_name, metadata_snapshot, from_zookeeper_name, part_path, true, 0, zookeeper, /* try_fetch_shared = */ false, check_source_part))
+        if (!fetchPart(part_name, metadata_snapshot, from_zookeeper_name, part_path, true, 0, zookeeper, /* try_fetch_shared = */ false, check_source_part, source_table_id))
             throw Exception(ErrorCodes::UNFINISHED, "Failed to fetch part {} from {}", part_name, from_);
         return;
     }
@@ -9555,7 +9569,7 @@ void StorageReplicatedMergeTree::fetchPartition(
             for (const String & part : parts_to_fetch)
             {
                 /// Passing by reference here is ok. All passed variables are created before the runner, so they will outlive it
-                fetch_partition_runner.enqueueAndKeepTrack([this, &part, &metadata_snapshot, &from_zookeeper_name, &best_replica_path, &zookeeper, &missing_parts_mutex, &missing_parts, &check_source_part, &fetched_to_detached_mutex, &fetched_to_detached]()
+                fetch_partition_runner.enqueueAndKeepTrack([this, &part, &metadata_snapshot, &from_zookeeper_name, &best_replica_path, &zookeeper, &missing_parts_mutex, &missing_parts, &check_source_part, &fetched_to_detached_mutex, &fetched_to_detached, source_table_id]()
                 {
                     bool fetched = false;
 
@@ -9570,7 +9584,8 @@ void StorageReplicatedMergeTree::fetchPartition(
                             /*quorum=*/ 0,
                             zookeeper,
                             /*try_fetch_shared=*/ false,
-                            check_source_part);
+                            check_source_part,
+                            source_table_id);
                     }
                     catch (const DB::Exception & e)
                     {

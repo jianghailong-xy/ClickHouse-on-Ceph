@@ -1981,7 +1981,8 @@ public:
     /// Nil if the engine does not have it or it is not known yet.
     virtual UUID getMetadataVersionTableID() const { return UUIDHelpers::Nil; }
 
-    /// Content of `metadata_version.txt` of a part with a metadata version of this table.
+    /// Content of `metadata_version.txt` of a part with a metadata version of this table (or of `table_id`).
+    static void writeMetadataVersionText(int32_t metadata_version, UUID table_id, WriteBuffer & out);
     void writeMetadataVersionText(int32_t metadata_version, WriteBuffer & out) const;
 
     /// Store metadata for replicated tables
