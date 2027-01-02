@@ -28,6 +28,7 @@
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/VectorWithMemoryTracking.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <base/scope_guard.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
@@ -82,6 +83,7 @@ namespace
 
 /// How long an insert waits for this node to apply its own commit before it reports an unknown status.
 constexpr UInt64 APPLY_OWN_COMMIT_TIMEOUT_MS = 300'000;
+constexpr size_t MAX_MANIFEST_SEAL_THREADS = 16;
 
 struct PendingPart
 {
@@ -103,7 +105,7 @@ struct WrittenPart
     bool is_async_insert = false;
 };
 
-/// A part whose data was given to the write buffers, which may still upload it in the background.
+/// A part whose upload, seal, or commit record is still being finished.
 struct UnfinishedPart
 {
     size_t pending_index = 0;
@@ -322,17 +324,22 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
                     ExecutionStatus(ErrorCodes::INSERT_WAS_DEDUPLICATED, "The part was deduplicated"));
             };
 
-            /// Waits for the uploads of the part and seals it.
-            const auto finish_part = [&](UnfinishedPart & unfinished_part) -> WrittenPart::Version
+            const auto finish_upload = [](UnfinishedPart & unfinished_part)
+            {
+                unfinished_part.temp_part->part->uuid = unfinished_part.part_uuid;
+                unfinished_part.temp_part->finalize();
+            };
+            const auto seal_manifest = [](IMergeTreeDataPart & part)
+            {
+                /// The fully written part is sealed before `M-INSERT` can reference it (design section 5.3).
+                part.getDataPartStorage().commitTransaction();
+            };
+            const auto make_written_version = [&](UnfinishedPart & unfinished_part) -> WrittenPart::Version
             {
                 auto & current = pending[unfinished_part.pending_index];
                 const UUID part_uuid = unfinished_part.part_uuid;
                 auto & temp_part = unfinished_part.temp_part;
                 auto & part = temp_part->part;
-                part->uuid = part_uuid;
-                temp_part->finalize();
-                /// Seals the manifest: it is complete before the commit can reference it (design section 5.3).
-                part->getDataPartStorage().commitTransaction();
 
                 WrittenPart::Version entry;
                 auto & record = entry.commit_part.record;
@@ -359,26 +366,12 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
                 entry.temp_part = std::move(temp_part);
                 return entry;
             };
-            const auto finish_unfinished_parts = [&]
-            {
-                for (auto & unfinished_part : unfinished)
-                {
-                    WrittenPart entry;
-                    entry.pending_index = unfinished_part.pending_index;
-                    entry.is_async_insert = pending[entry.pending_index].deduplication_info->isAsyncInsert();
-                    entry.versions.push_back(finish_part(unfinished_part));
-                    written.push_back(std::move(entry));
-                }
-                unfinished.clear();
-            };
-
             /// As in `MergeTreeSink`: the uploads of several parts go on at once, up to this number of open files.
             size_t max_delayed_streams = 0;
             if (settings[Setting::max_insert_delayed_streams_for_parallel_write].changed)
                 max_delayed_streams = settings[Setting::max_insert_delayed_streams_for_parallel_write];
             else if (storage.object_storage->supportParallelWrite())
                 max_delayed_streams = DEFAULT_DELAYED_STREAMS_FOR_PARALLEL_WRITE;
-            size_t delayed_streams = 0;
             const auto process_list_element = context->getProcessListElement();
 
             MergeTreeDataWriter writer(storage);
@@ -400,24 +393,70 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
                     temp_part->part->is_temp = false;
                 return temp_part;
             };
-            for (size_t i = begin; i < end; ++i)
             {
-                auto temp_part = write_part(i, part_uuids[i - begin]);
-                if (!temp_part->part)
-                    continue;
-
-                size_t streams = 0;
-                for (const auto & stream : temp_part->streams)
-                    streams += stream.stream->getNumberOfOpenStreams();
-                if (delayed_streams + streams > max_delayed_streams)
+                /// An explicit zero asks to finish each part before starting the next batch of uploads.
+                const size_t seal_threads = settings[Setting::max_insert_delayed_streams_for_parallel_write].changed && max_delayed_streams == 0
+                    ? 1 : std::min(end - begin, MAX_MANIFEST_SEAL_THREADS);
+                /// A manifest may itself wait for the object storage writer pool.
+                ThreadPool seal_pool(CurrentMetrics::end(), CurrentMetrics::end(), CurrentMetrics::end(), seal_threads);
+                ThreadPoolCallbackRunnerLocal<void> seals(seal_pool, ThreadName::REMOTE_FS_WRITE_THREAD_POOL);
+                size_t scheduled_seals = 0;
+                size_t next_upload = 0;
+                size_t delayed_streams = 0;
+                const auto finish_uploads = [&](size_t end_upload)
                 {
-                    finish_unfinished_parts();
-                    delayed_streams = 0;
+                    for (; next_upload < end_upload; ++next_upload)
+                    {
+                        auto & entry = unfinished[next_upload];
+                        finish_upload(entry);
+                        if (seal_threads == 1)
+                            seal_manifest(*entry.temp_part->part);
+                        else
+                        {
+                            seals.enqueueAndKeepTrack([seal_manifest, part = entry.temp_part->part] { seal_manifest(*part); });
+                            if (++scheduled_seals == seal_threads)
+                            {
+                                seals.waitForAllToFinishAndRethrowFirstError();
+                                scheduled_seals = 0;
+                            }
+                        }
+                    }
+                };
+
+                unfinished.reserve(end - begin);
+                for (size_t i = begin; i < end; ++i)
+                {
+                    auto temp_part = write_part(i, part_uuids[i - begin]);
+                    if (!temp_part->part)
+                        continue;
+
+                    size_t streams = 0;
+                    for (const auto & stream : temp_part->streams)
+                        streams += stream.stream->getNumberOfOpenStreams();
+                    /// Keep the new part in `unfinished` as well, so failure while finishing older uploads cancels it too.
+                    unfinished.push_back({.pending_index = i, .part_uuid = part_uuids[i - begin], .temp_part = std::move(temp_part)});
+                    if (delayed_streams + streams > max_delayed_streams)
+                    {
+                        finish_uploads(unfinished.size() - 1);
+                        delayed_streams = 0;
+                    }
+                    delayed_streams += streams;
                 }
-                unfinished.push_back({.pending_index = i, .part_uuid = part_uuids[i - begin], .temp_part = std::move(temp_part)});
-                delayed_streams += streams;
+                finish_uploads(unfinished.size());
+                seals.waitForAllToFinishAndRethrowFirstError();
+                /// On error the runner joins every started seal before any upload is cancelled or the blobset is abandoned.
             }
-            finish_unfinished_parts();
+
+            written.reserve(unfinished.size());
+            for (auto & unfinished_part : unfinished)
+            {
+                WrittenPart entry;
+                entry.pending_index = unfinished_part.pending_index;
+                entry.is_async_insert = pending[entry.pending_index].deduplication_info->isAsyncInsert();
+                entry.versions.push_back(make_written_version(unfinished_part));
+                written.push_back(std::move(entry));
+            }
+            unfinished.clear();
 
             if (written.empty())
             {
@@ -488,7 +527,9 @@ void SharedCatalogMergeTreeSink::writeAndCommit(Chunk & chunk, const Deduplicati
                     return std::nullopt;
                 /// In `unfinished`, so that its uploads are cancelled if it cannot be finished.
                 unfinished.push_back({.pending_index = entry.pending_index, .part_uuid = part_uuid, .temp_part = std::move(temp_part)});
-                entry.versions.push_back(finish_part(unfinished.back()));
+                finish_upload(unfinished.back());
+                seal_manifest(*unfinished.back().temp_part->part);
+                entry.versions.push_back(make_written_version(unfinished.back()));
                 unfinished.clear();
                 return entry.versions.back().commit_part;
             };
