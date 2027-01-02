@@ -335,7 +335,8 @@ Mitigations, in order of preference:
 1. Packed part storage (`DataPartStorageOnDiskPacked`, one `data.packed` archive per part,
    `max_bytes_to_buffer_for_packed_part`) for small and medium parts. Projections are stored outside the
    archive, so a part with projections has more objects.
-2. Compact parts for fresh inserts (`min_bytes_for_wide_part`, `min_rows_for_wide_part`).
+2. Compact parts for fresh inserts (`min_bytes_for_wide_part`, `min_rows_for_wide_part`). `SharedCatalogMergeTree` has no packed parts, so its
+   threshold is higher: `min_bytes_for_wide_part_in_shared_catalog`, 100 MiB by default (`P3.5`, [measurements](ceph-tuning/README.md)).
 3. Large wide parts keep one object per file; those files are large, so striping applies.
 
 Packed parts buffer the whole part in memory; the number of parts written concurrently by one insert is bounded
@@ -352,7 +353,9 @@ partition, so listing one namespace still walks every PG of the pool. Therefore:
   `rados_object_list_slice`, not a scan per table. (Verified in `P1R.4`: slicing honours `LIBRADOS_ALL_NSPACES`.) As done (`P3.2`): a
   walk is divided into slices of about `shared_catalog.gc.orphan_scan_objects_per_slice` objects (default 10,000), whatever is left of the
   budget of the round, and `orphan_scan_threads` slices (default 4) are listed at once. A scan walks the data pool once, and the meta pool
-  twice: for the orphans of all its directories, and, after they were recorded, for the tombstones that expired.
+  twice: for the orphans of all its directories, and, after they were recorded, for the tombstones that expired. A scan that the budget of a round
+  (`orphan_scan_objects_per_round`, default 100,000) did not finish goes on in the next round, which starts at once. Measured (`P3.5`): 98 s for
+  12.7 million objects on one OSD.
 - Metadata types that rely on listing (`plain`, `plain_rewritable`) are not supported with `rados`. Supported:
   `local` (for plain `MergeTree` / `ReplicatedMergeTree` on RADOS) and the shared catalog.
 - Implemented in `P1R.7`. `RadosObjectLister` lists every RADOS object of one of `M` PG slices (`rados_object_list_slice`,
@@ -556,7 +559,7 @@ one heartbeat per node, section 5.6).
 
 A **part manifest** is immutable once committed and contains everything needed to load a part: the file list with
 blob keys (including namespace) and sizes (what `DiskObjectStorageMetadata` stores per file today); the small part
-files `columns.txt`, `checksums.txt`, `count.txt`, `partition.dat`, the minmax index files, `ttl.txt`,
+files `columns.txt`, `columns_substreams.txt`, `checksums.txt`, `count.txt`, `partition.dat`, the minmax index files, `ttl.txt`,
 `serialization.json`, `metadata_version.txt`, `default_compression_codec.txt`, `uuid.txt`; and the list of
 projections with their own file lists. It does not contain the part name, so a part is named at commit time
 (section 5.4).
@@ -2233,7 +2236,7 @@ and risks are in `design/clickhouse-on-ceph-plan.md`.
 
 ## 12. Decisions requested from reviewers
 
-All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confirmed at the `P1R` exit on 2026-12-30, D3 was decided again at its gate on 2026-12-29, and D6 remains provisional until `P3.5`. Status and evidence of each: plan section 7, "Decision record".
+All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confirmed at the `P1R` exit on 2026-12-30, D3 was decided again at its gate on 2026-12-29, and D6 is final since `P3.5` (2027-01-02). Status and evidence of each: plan section 7, "Decision record".
 
 - D1: **accepted by the owner, 2026-12-04**: keep the in-process librados C API loaded with `dlopen` (section 4.2) and
   ship the `rados` disk only in a separate glibc build (`-DUSE_MUSL=OFF`). The default static musl binary does not get
@@ -2246,7 +2249,7 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
 - D4 (**accepted**): merge nodes as a `clickhouse-server` role (section 8.1).
 - D5 (**accepted**): blob sharing tracked by blobset references with rules R1–R3 (section 5.6), instead of forbidding sharing
   (which would make every mutation copy the whole part).
-- D6 (**accepted, provisional until `P3.5`**): on RADOS, part manifests and blobset journals use omap in the replicated meta pool (section 5.3), with a
+- D6 (**accepted**, final since `P3.5`, 2027-01-02: [omap per part and latency](ceph-tuning/README.md#omap)): on RADOS, part manifests and blobset journals use omap in the replicated meta pool (section 5.3), with a
   plain-object manifest layout for S3; large small-files go to the manifest payload instead of omap values.
 - D7 (**accepted**): default read consistency is a per-bucket snapshot; global snapshot reads are an option added in P5
   (section 5.10).
@@ -2258,6 +2261,23 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
   commit (sections 5.4, 9.3).
 
 ## 13. Changes
+
+### Small files and caches on Ceph (`P3.5`, 2027-01-02)
+
+Report: [`design/ceph-tuning`](ceph-tuning/README.md), measured on one machine with one OSD and no network in between.
+
+- **Fix: one object per column of statistics.** Every `SharedCatalogMergeTree` part had a file of statistics per column. They are one file now, and
+  `columns_substreams.txt` is in the manifest: a small compact part of 105 columns is 4 objects instead of 109, and takes 6.3 KB of omap on the OSD
+  instead of 20.0 KB. Parts written before are still read with their
+  statistics; a server of the older version reads the new parts without statistics.
+- **Fix: reads of compact parts.** A seek in a `rados` object is free, but readers took it for expensive and read the gaps between columns up to 4 MiB.
+  Merging 20 parts of 50,000 rows into a wide part read 11.7 GB, and now 0.22 GB.
+- **Fix: pauses of the orphan scan.** An unfinished scan waited for the next GC round (30 s) after every 100,000 objects. It goes on at once now. The grace
+  times, the two phases with tombstones, and the checks before a deletion are unchanged.
+- **New default:** `min_bytes_for_wide_part_in_shared_catalog` = 100 MiB (section 4.5). Inserts of 50,000 rows with merges write a sixth of the objects.
+- **D6 is final:** manifests stay in omap (section 12).
+- **Recommended cache:** the page cache of the server. No default changed.
+- **No check was weakened.** Commit checks, fences, the `refs` rule (R1), and the GC horizon protocol are unchanged.
 
 ### The multi-node tests on MinIO and on Ceph (`P3.4`, 2027-01-02)
 
