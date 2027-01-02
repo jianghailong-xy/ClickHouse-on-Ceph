@@ -3444,6 +3444,14 @@ Only for the `SharedCatalogMergeTree` family on a `rados` disk. The manifest of 
 the object. At most 4194304. The setting changes only the manifests that are written after the change.
 )", 0, \
         {"26.12", 64 * 1024, 64 * 1024, "New setting, only for the `SharedCatalogMergeTree` engines"}) \
+    DECLARE(UInt64, min_bytes_for_wide_part_in_shared_catalog, 100lu * 1024 * 1024, R"(
+Only for the `SharedCatalogMergeTree` family. The value of `min_bytes_for_wide_part` for such a table. Every file of its data parts is an
+object of its own, so a part in `Wide` format takes several objects per column, and a part in `Compact` format a few objects in total.
+
+`min_bytes_for_wide_part` is used instead if it is set explicitly (in the `SETTINGS` of the table or in the `merge_tree` section of the
+server configuration) and this setting is not. `0` means that these tables have no threshold of their own.
+)", 0, \
+        {"27.1", 0, 100lu * 1024 * 1024, "New setting, only for the `SharedCatalogMergeTree` engines: their parts smaller than 100 MiB are in `Compact` format. The previous value (0) keeps `min_bytes_for_wide_part` in effect."}) \
     DECLARE(String, merges_executor, "local", R"(
 Only for the `SharedCatalogMergeTree` family. Where the merges of the table run. `'local'`: the server that wins the table's scheduler
 election (`T/leaders/scheduler`) schedules merges as assignments in `T/merges/queue` and executes them itself, claiming each one.

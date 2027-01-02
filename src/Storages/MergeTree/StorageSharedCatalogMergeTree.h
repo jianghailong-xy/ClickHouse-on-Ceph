@@ -147,6 +147,8 @@ public:
 
     std::string getName() const override { return "SharedCatalog" + merging_params.getModeName() + "MergeTree"; }
 
+    bool keepsEveryPartFileAsObject() const override { return true; }
+
     void startup() override;
     void shutdown(bool is_drop) override;
 

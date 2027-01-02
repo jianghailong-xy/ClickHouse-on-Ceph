@@ -1,0 +1,6 @@
+default	1
+own threshold, insert	Compact
+own threshold, merge	Wide
+general threshold	Wide
+zero	Compact
+MergeTree	Wide

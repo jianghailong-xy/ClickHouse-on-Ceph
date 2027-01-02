@@ -404,6 +404,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 max_suspicious_broken_parts_bytes;
     extern const MergeTreeSettingsUInt64 max_suspicious_broken_parts;
     extern const MergeTreeSettingsUInt64 min_bytes_for_wide_part;
+    extern const MergeTreeSettingsUInt64 min_bytes_for_wide_part_in_shared_catalog;
     extern const MergeTreeSettingsUInt64 min_bytes_for_full_part_storage;
     extern const MergeTreeSettingsUInt64 min_bytes_for_full_part_storage_on_object_storage;
     extern const MergeTreeSettingsUInt64 min_rows_for_full_part_storage;
@@ -9658,6 +9659,21 @@ static UInt64 getMinBytesForFullPartStorage(const MergeTreeData & data, const Me
     return min_bytes.value;
 }
 
+/// The size below which a part is in `Compact` format. It follows the same rule as the threshold above, for the tables that always have an
+/// object per file.
+static UInt64 getMinBytesForWidePart(const MergeTreeData & data, const MergeTreeSettings & settings)
+{
+    const auto & min_bytes = settings[MergeTreeSetting::min_bytes_for_wide_part];
+    const auto & min_bytes_in_shared_catalog = settings[MergeTreeSetting::min_bytes_for_wide_part_in_shared_catalog];
+
+    if (min_bytes_in_shared_catalog.value != 0
+        && (min_bytes_in_shared_catalog.changed || !min_bytes.changed)
+        && data.keepsEveryPartFileAsObject())
+        return min_bytes_in_shared_catalog.value;
+
+    return min_bytes.value;
+}
+
 MergeTreeDataPartFormat MergeTreeData::choosePartFormat(
     size_t bytes_uncompressed, size_t rows_count, UInt32 part_level, ProjectionDescriptionRawPtr projection) const
 {
@@ -9675,7 +9691,7 @@ MergeTreeDataPartFormat MergeTreeData::choosePartFormat(
     };
 
     auto part_type = PartType::Wide;
-    if (satisfies((*settings)[MergeTreeSetting::min_bytes_for_wide_part], (*settings)[MergeTreeSetting::min_rows_for_wide_part], (*settings)[MergeTreeSetting::min_level_for_wide_part]))
+    if (satisfies(getMinBytesForWidePart(*this, *settings), (*settings)[MergeTreeSetting::min_rows_for_wide_part], (*settings)[MergeTreeSetting::min_level_for_wide_part]))
         part_type = PartType::Compact;
 
     /// TODO(unique-key): support Packed storage; SSTIndexWriter needs Full parts.

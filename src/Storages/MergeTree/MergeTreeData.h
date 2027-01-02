@@ -388,6 +388,9 @@ public:
     MergeTreeDataPartFormat
     choosePartFormat(size_t bytes_uncompressed, size_t rows_count, UInt32 part_level, ProjectionDescriptionRawPtr projection) const;
 
+    /// Whether every file of a part is an object of its own on object storage, whatever the size of the part, because the engine has no packed parts.
+    virtual bool keepsEveryPartFileAsObject() const { return false; }
+
     MergeTreeDataPartFormat choosePartFormatOnDisk(size_t bytes_uncompressed, size_t rows_count) const;
 
     /// Shared data serialization version of `JSON` columns for a part of the given expected size,

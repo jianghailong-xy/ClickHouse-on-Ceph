@@ -383,6 +383,7 @@ ProjectionDescription ProjectionDescription::getProjectionFromAST(
         "min_compress_block_size",
         "max_compress_block_size",
         "min_bytes_for_wide_part",
+        "min_bytes_for_wide_part_in_shared_catalog",
         "min_level_for_wide_part",
         "min_rows_for_wide_part",
         "ratio_of_defaults_for_sparse_serialization",
