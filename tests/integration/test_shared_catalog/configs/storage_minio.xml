@@ -1,0 +1,19 @@
+<clickhouse>
+    <!-- The data of `SharedCatalogMergeTree` tables is in object storage that every node reads: here in MinIO. -->
+    <storage_configuration>
+        <disks>
+            <shared>
+                <type>s3</type>
+                <endpoint>http://minio1:9001/root/data/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+            </shared>
+            <shared2>
+                <type>s3</type>
+                <endpoint>http://minio1:9001/root2/data/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+            </shared2>
+        </disks>
+    </storage_configuration>
+</clickhouse>

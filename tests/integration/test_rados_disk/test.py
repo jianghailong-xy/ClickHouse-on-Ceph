@@ -15,7 +15,7 @@ SYNC_INSERT = {"async_insert": 0}
 cluster = ClickHouseCluster(__file__)
 # ZooKeeper rather than ClickHouse Keeper: the glibc builds with the `rados` disk need not include Keeper (NuRaft).
 node = cluster.add_instance(
-    "node", with_ceph=True, with_zookeeper=True, use_keeper=False, main_configs=["configs/rados_disks.xml"]
+    "node", with_ceph=True, with_ceph_gateway=True, with_zookeeper=True, use_keeper=False, main_configs=["configs/rados_disks.xml"]
 )
 
 

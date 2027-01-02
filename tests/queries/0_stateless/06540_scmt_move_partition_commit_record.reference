@@ -1,0 +1,6 @@
+one disk: rows 10, record on the disk of the source 1, on the other disk 0
+another disk: rows 10, record on the disk of the source 0, on the other disk 1
+-- GC deletes the records with the blobsets
+0	0
+0	0
+blobsets 0, records 0 and 0

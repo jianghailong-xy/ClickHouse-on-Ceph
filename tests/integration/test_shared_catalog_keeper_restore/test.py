@@ -5,15 +5,20 @@
 # An insert that was in flight at the restore point, and acknowledged later, is protected by its commit record (section 8.11).
 #
 # The server runs its own Keeper, so that a restore is a copy of its directory while the server is stopped.
+#
+# P3.4: every test runs on a local object storage and on a `rados` disk in Ceph, whose meta store has another layout.
+
+import re
 
 import pytest
 
 import helpers.keeper_utils as keeper_utils
 from helpers.cluster import ClickHouseCluster
+from helpers.shared_catalog_storage import create_storage, storages
 from helpers.test_tools import assert_eq_with_retry
 
-cluster = ClickHouseCluster(__file__)
-node = cluster.add_instance("node", main_configs=["configs/config.xml"], stay_alive=True)
+# The cluster of the object storage that the tests run on now, set by `started_cluster`.
+cluster = node = storage = None
 
 DATA = "/var/lib/clickhouse"
 COORDINATION = f"{DATA}/coordination"
@@ -23,8 +28,27 @@ LOST = f"{DATA}/coordination_lost"
 LATCH = "/clickhouse/scmt/gc/latch"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def started_cluster():
+class LocalStorage:
+    instance_options = {}
+
+    def clear(self):
+        shell(f"rm -rf {DATA}/blobs/*")
+
+    def objects(self):
+        return shell(f"cd {DATA}/blobs && find . -type f ! -path './scmt/meta/gc_state/*'").split()
+
+
+@pytest.fixture(scope="module", autouse=True, params=storages("local", "rados"))
+def started_cluster(request):
+    global cluster, node, storage
+    cluster = ClickHouseCluster(__file__, name=request.param)
+    storage = LocalStorage() if request.param == "local" else create_storage("rados", cluster, {"blobs": {"rados": "scmt/blobs"}})
+    node = cluster.add_instance(
+        "node",
+        main_configs=["configs/config.xml", f"configs/storage_{request.param}.xml"],
+        stay_alive=True,
+        **storage.instance_options,
+    )
     try:
         cluster.start()
         yield cluster
@@ -44,7 +68,8 @@ def keeper(command):
 def table(started_cluster):
     """A table with one part of 100 rows, and a new Keeper and object storage for every test."""
     node.stop_clickhouse()
-    shell(f"rm -rf {COORDINATION} {BACKUP} {LOST} {DATA}/blobs/*")
+    shell(f"rm -rf {COORDINATION} {BACKUP} {LOST}")
+    storage.clear()
     node.start_clickhouse()
     # The part of the previous test is in no Keeper any more.
     node.query("DROP DATABASE IF EXISTS d SYNC")
@@ -87,11 +112,8 @@ def backup_running_keeper():
 
 def objects():
     """The blobs, manifests, journals and commit records of all blobsets."""
-    return set(
-        shell(
-            f"cd {DATA}/blobs && find . -type f \\( -path '*-*-*-*-*/*' -o -path './scmt/meta/commits/*' \\) ! -path './scmt/meta/snapshots/*'"
-        ).split()
-    )
+    blobset = re.compile(r"(^|[:/])([0-9a-f]+-){4}[0-9a-f]+/|meta/(journals|commits)/")
+    return {name for name in storage.objects() if blobset.search(name) and "meta/snapshots/" not in name}
 
 
 def test_restore_point_before_the_last_round():
