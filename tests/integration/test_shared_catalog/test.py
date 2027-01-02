@@ -2,6 +2,9 @@
 # ensemble of three, and one object storage. One module-scoped cluster for the multi-node tests of the engine (work items
 # `P1.24` and `P2.10` of `design/clickhouse-on-ceph-plan.md`).
 #
+# P3.4: every test runs on each object storage of `helpers/shared_catalog_storage.py`, in a cluster of its own: on MinIO, and on a `rados`
+# disk in Ceph, where no server has anything of S3.
+#
 # P1.24, the correctness of the engine on the three query nodes, which also merge (design sections 5.5, 5.6, 5.9 and 5.10).
 # Every node inserts, and reads what it can check exactly, all the time:
 # - `kill -9` of a node in the middle of an insert, of a merge, and of a GC round, with the retries of the clients;
@@ -14,6 +17,8 @@
 # - metadata-only and layout-changing `ALTER`s while a merge is in progress;
 # - a worker without work finds new assignments after its Keeper session expired, and after its watches were lost.
 #
+# P5.4, `MOVE PARTITION ... TO TABLE` under inserts and merges, also to another disk, with `kill -9` of the node that moves.
+#
 # What one server can show is in the stateless tests (`06254`, `06255`, `06304`, `06315`).
 
 import threading
@@ -22,36 +27,32 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
-from minio.error import S3Error
 
 from helpers.cluster import ClickHouseCluster
 from helpers.keeper_utils import send_4lw_cmd
 from helpers.network import PartitionManager
+from helpers.shared_catalog_storage import create_storage, storages
 
-cluster = ClickHouseCluster(__file__)
+# The cluster of the object storage that the tests run on now, set by `started_cluster`.
+cluster = storage = None
+node1 = node2 = node3 = worker1 = worker2 = zombie_node = None
+QUERY_NODES = []
+WORKERS = []
 
 
 def add_node(name, extra_configs):
     return cluster.add_instance(
         name,
-        main_configs=["configs/config.xml"] + extra_configs,
+        main_configs=["configs/config.xml", f"configs/storage_{storage.name}.xml"] + extra_configs,
         macros={"replica": name},
         with_zookeeper=True,
         # A catalog node refuses to start without these features, which the harness turns on and off at random.
         keeper_required_feature_flags=["create_if_not_exists", "check_not_exists", "check_stat"],
-        with_minio=True,
         stay_alive=True,
+        **storage.instance_options,
     )
 
 
-node1 = add_node("node1", [])
-node2 = add_node("node2", [])
-node3 = add_node("node3", [])
-worker1 = add_node("worker1", ["configs/merge_worker.xml"])
-worker2 = add_node("worker2", ["configs/merge_worker.xml"])
-zombie_node = add_node("zombie_node", ["configs/zombie_root.xml"])
-QUERY_NODES = [node1, node2, node3]
-WORKERS = [worker1, worker2]
 KEEPERS = ["zoo1", "zoo2", "zoo3"]
 
 CATALOG_ROOT = "/clickhouse/scmt"
@@ -65,12 +66,18 @@ GC_TIMEOUT = 900
 # What a scan needs with the settings `orphan_*` in `configs/config.xml`, with a large reserve.
 ORPHAN_TIMEOUT = 180
 
-# Where the disk `shared` has the objects of the meta store.
-META_PREFIX = "data/scmt/meta/"
+# `shared2` is the other disk of `test_move_partition`.
+DISKS = {"shared": {"minio": "root", "rados": "scmt/shared"}, "shared2": {"minio": "root2", "rados": "scmt/shared2"}}
 
 
-@pytest.fixture(scope="module")
-def started_cluster():
+@pytest.fixture(scope="module", params=storages("minio", "rados"))
+def started_cluster(request):
+    global cluster, storage, node1, node2, node3, worker1, worker2, zombie_node
+    cluster = ClickHouseCluster(__file__, name=request.param)
+    storage = create_storage(request.param, cluster, DISKS)
+    node1, node2, node3 = QUERY_NODES[:] = [add_node(name, []) for name in ["node1", "node2", "node3"]]
+    worker1, worker2 = WORKERS[:] = [add_node(name, ["configs/merge_worker.xml"]) for name in ["worker1", "worker2"]]
+    zombie_node = add_node("zombie_node", ["configs/zombie_root.xml", f"configs/zombie_storage_{storage.name}.xml"])
     try:
         cluster.start()
         yield cluster
@@ -105,7 +112,7 @@ def read_varints(data, position):
 class Table:
     """A table in a `Replicated` database of its own, on all nodes. By default its merges run in the merge service."""
 
-    def __init__(self, database, columns, settings="", merges_executor="service", partition_by="tuple()"):
+    def __init__(self, database, columns, settings="", merges_executor="service", partition_by="tuple()", disk="shared"):
         self.merges_executor = merges_executor
         self.database = database
         self.name = f"{database}.t"
@@ -116,7 +123,7 @@ class Table:
         )
         node1.query(
             f"CREATE TABLE {self.name} ({columns}) ENGINE = SharedCatalogMergeTree PARTITION BY {partition_by} ORDER BY k "
-            f"SETTINGS disk = 'shared', merges_executor = '{merges_executor}', min_bytes_for_wide_part = 0 {settings}"
+            f"SETTINGS disk = '{disk}', merges_executor = '{merges_executor}', min_bytes_for_wide_part = 0 {settings}"
         )
         for node in QUERY_NODES[1:] + WORKERS:
             node.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
@@ -217,7 +224,8 @@ class Table:
             # blobset: when the GC leader changes, the old and the new one can do this at the same time, and one finds it gone.
             assert not node.contains_in_log("LOGICAL_ERROR"), node.name
             missing = node.grep_in_log("SCMT_BLOB_MISSING").splitlines()
-            assert not [line for line in missing if f"{META_PREFIX}journals/" not in line], node.name
+            assert not [line for line in missing if "journals/" not in line], node.name
+            storage.check_requests(node)
         for node in QUERY_NODES if self.merges_executor == "service" else WORKERS:
             node.query("SYSTEM FLUSH LOGS part_log")
             assert (
@@ -229,12 +237,13 @@ class Table:
 
 
 class Inserts:
-    """Continuous inserts from all query nodes. Every row has its own `k`, and the last column is made from it."""
+    """Continuous inserts from the query nodes, or from some of them. Every row has its own `k`, and the last column is made from it."""
 
     ROWS = 100
 
-    def __init__(self, table, retry_on=None, exactly_once=False):
+    def __init__(self, table, retry_on=None, exactly_once=False, nodes=None):
         self.table = table
+        self.nodes = nodes or QUERY_NODES
         # As a client that must not lose or repeat a block: after any error, also with an unknown outcome, it sends the same
         # block to the next node, until one acknowledges it. The deduplication token makes this exactly-once.
         self.exactly_once = exactly_once
@@ -247,15 +256,15 @@ class Inserts:
         self.retries = 0
         self.errors = []
         self.threads = [
-            threading.Thread(target=self.run, args=(index, node)) for index, node in enumerate(QUERY_NODES)
+            threading.Thread(target=self.run, args=(index,)) for index in range(len(self.nodes))
         ]
 
-    def run(self, index, node):
+    def run(self, index):
         block = index
         attempt = 0
         # A block that was sent once is finished also after the stop.
         while not self.stop.wait(0.2) or attempt:
-            target = QUERY_NODES[(index + attempt) % len(QUERY_NODES)]
+            target = self.nodes[(index + attempt) % len(self.nodes)]
             query = (
                 f"INSERT INTO {self.table.name} (k, a) "
                 f"SELECT number AS k, k FROM numbers({block * self.ROWS}, {self.ROWS})"
@@ -297,16 +306,17 @@ class Inserts:
         wait_until(f"{blocks} more inserts", lambda: self.errors or self.blocks >= target)
         assert not self.errors, self.errors
 
-    def check_result(self, extra_rows=0):
-        """Every acknowledged row is there exactly once, on every query node."""
+    def check_result(self, extra_rows=0, source=None):
+        """Every acknowledged row is there exactly once, on every query node. `source`: where, if not only in the table of the inserts."""
+        source = source or self.table.name
         assert not self.errors, self.errors
         rows = self.blocks * self.ROWS + extra_rows
         for node in QUERY_NODES:
-            query = f"SELECT count(), uniqExact(k), countIf(toString(a) != toString(k)) FROM {self.table.name}"
+            query = f"SELECT count(), uniqExact(k), countIf(toString(a) != toString(k)) FROM {source}"
             # The other node may still have to apply the last inserts.
             wait_until(
                 f"{node.name} has {rows} rows",
-                lambda: int(node.query(f"SELECT count() FROM {self.table.name}")) >= rows,
+                lambda: int(node.query(f"SELECT count() FROM {source}")) >= rows,
             )
             assert node.query(query) == f"{rows}\t{rows}\t0\n", node.name
 
@@ -833,21 +843,82 @@ def test_long_query_under_gc(started_cluster):
     around.drop()
 
 
+def test_move_partition(started_cluster):
+    # `target` is on the disk of `source` and shares the objects of the moved parts; `other` is on another disk, where the data is copied.
+    # A move clears the deduplication hashes of the moved rows, so no insert is repeated, and the node that is killed inserts nothing.
+    source, target, other = tables = [
+        Table(f"moves_{name}", "k UInt64, a UInt64", partition_by=f"intDiv(k, {Inserts.ROWS}) % 4", disk=disk)
+        for name, disk in [("source", "shared"), ("target", "shared"), ("other", "shared2")]
+    ]
+    everywhere = "(" + " UNION ALL ".join(f"SELECT k, a FROM {table.name}" for table in tables) + ")"
+    mover, observer = node3, node1
+
+    def move(table, to, partition):
+        return f"ALTER TABLE {table.name} MOVE PARTITION {partition} TO TABLE {to.name}"
+
+    def rows(table, partition):
+        return int(observer.query(f"SELECT count() FROM {table.name} WHERE _partition_id = '{partition}'"))
+
+    with Inserts(source, nodes=[node1, node2]) as inserts:
+        for failpoint, committed in [("scmt_op_before_final_commit", False), ("scmt_op_after_final_commit", True)]:
+            # Each insert is one partition, and the partitions take turns: after this every table has rows in all of them.
+            for table, to in [(source, target), (target, other), (source, target)]:
+                inserts.wait_for_more(20)
+                for partition in range(4):
+                    mover.query(move(table, to, partition))
+            # Nothing is inserted into `target`, so its rows are moved as a whole, or stay.
+            for partition, table, to in [(0, target, other), (1, other, target)]:
+                observer.query(f"SYSTEM SYNC REPLICA {table.name}")
+                observer.query(f"SYSTEM SYNC REPLICA {to.name}")
+                moved, before = rows(table, partition), rows(to, partition)
+                assert moved > 0
+                mover.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+                with ThreadPoolExecutor() as executor:
+                    statement = executor.submit(mover.query_and_get_answer_with_error, move(table, to, partition))
+                    mover.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=120)
+                    assert table.catalog_children("/ops", observer)
+                    mover.stop_clickhouse(kill=True)
+                    assert statement.result(timeout=120)[1]
+
+                # The others clean up after the node while it is down.
+                inserts.wait_for_more(10)
+                unfinished = f"owner_node LIKE '%{mover.name}%' AND state != 'committed'"
+                wait_until(
+                    "GC ends the operation of the killed node, and deletes what it copied",
+                    lambda: not any(t.catalog_children("/ops", observer) or t.blobsets(unfinished, observer) for t in tables),
+                    timeout=GC_TIMEOUT,
+                )
+                observer.query(f"SYSTEM SYNC REPLICA {to.name}")
+                assert rows(to, partition) == before + (moved if committed else 0)
+                assert rows(table, partition) == (0 if committed else moved)
+                mover.start_clickhouse()
+                # The client sends the statement again: it moves what is still there.
+                mover.query(move(table, to, partition))
+                observer.query(f"SYSTEM SYNC REPLICA {to.name}")
+                assert rows(to, partition) == before + moved
+                assert rows(table, partition) == 0
+    inserts.check_result(source=everywhere)
+    for table in tables:
+        table.check()
+
+    # The rows do not depend on the tables and on the disk that they come from.
+    for partition in range(4):
+        for table in [source, target]:
+            mover.query(move(table, other, partition))
+    assert observer.query(f"SELECT DISTINCT disk_name FROM system.parts WHERE {other.filter} AND active") == "shared2\n"
+    for table in [source, target]:
+        table.drop()
+    wait_until("the other tables are purged", lambda: not any(t.blobsets(node=observer) for t in [source, target]), timeout=GC_TIMEOUT)
+    inserts.check_result(source=other.name)
+    other.check()
+    other.drop()
+
+
 def test_gc_after_last_table_drop(started_cluster):
     zk = started_cluster.get_kazoo_client("zoo1")
 
     def remaining_objects_for(uuids):
-        return [
-            obj.object_name
-            for obj in started_cluster.minio_client.list_objects(
-                started_cluster.minio_bucket, prefix="data/", recursive=True
-            )
-            if any(u in obj.object_name for u in uuids)
-            and not any(
-                meta in obj.object_name
-                for meta in ("scmt/meta/gc_state", "scmt/meta/tombstones", "scmt/meta/orphans")
-            )
-        ]
+        return [name for name in storage.objects() if any(uuid in name for uuid in uuids)]
 
     # Wait for any tables from earlier tests to be purged before testing the last-table-drop case.
     wait_until(
@@ -928,44 +999,6 @@ def test_gc_after_last_table_drop(started_cluster):
     )
 
 
-def bucket_objects():
-    """The keys of all objects in the bucket, except those that GC keeps for itself: its state, the tombstones, and the lists of
-    the orphan scan. The blobs are at the root of the bucket, and the objects of the meta store below `META_PREFIX`."""
-    keys = {
-        obj.object_name for obj in cluster.minio_client.list_objects(cluster.minio_bucket, prefix="", recursive=True)
-    }
-    return {
-        key
-        for key in keys
-        if not key.startswith(tuple(f"{META_PREFIX}{directory}/" for directory in ["gc_state", "tombstones", "orphans"]))
-    }
-
-
-def orphan_candidates():
-    """What each recorded orphan scan found (protocol specification, appendix A): scan -> keys of the objects in the bucket."""
-    scans = {}
-    for obj in cluster.minio_client.list_objects(cluster.minio_bucket, prefix=f"{META_PREFIX}orphans/", recursive=True):
-        directory, name = obj.object_name.rsplit("/", 1)
-        if name == "done":
-            continue
-        try:
-            data = cluster.minio_client.get_object(cluster.minio_bucket, obj.object_name).read()
-        except S3Error as e:
-            # The grace of this scan has passed, and its candidates are deleted.
-            assert e.code == "NoSuchKey", e
-            continue
-        keys = scans.setdefault(directory, set())
-        position = 1
-        while position < len(data):
-            # The place, the length of the key in one byte (all keys are shorter than 128), and the key.
-            place, length = data[position : position + 1], data[position + 1]
-            assert place in (b"B", b"M") and length < 128
-            key = data[position + 2 : position + 2 + length].decode()
-            keys.add(key if place == b"B" else META_PREFIX + key)
-            position += 2 + length
-    return scans
-
-
 def test_orphan_scan(started_cluster):
     """GC leaves only objects that no node in Keeper leads to, and the orphan scan deletes exactly those."""
     zk = started_cluster.get_kazoo_client("zoo1")
@@ -973,7 +1006,7 @@ def test_orphan_scan(started_cluster):
     table = Table("orphans", "k UInt64", merges_executor="local")
 
     def objects_without_table():
-        return {key for key in bucket_objects() if table.uuid not in key}
+        return {name for name in storage.objects() if table.uuid not in name}
 
     # The tests above killed servers in the middle of everything. All their tables are purged, and nothing is left of them.
     wait_until("nothing is left of the previous tests", lambda: not objects_without_table(), timeout=ORPHAN_TIMEOUT)
@@ -996,33 +1029,35 @@ def test_orphan_scan(started_cluster):
         assert insert.result(timeout=120) != ""
 
         # 2. A server is killed while it checks the storage with an object that it removes at once.
-        victim.query("SYSTEM ENABLE FAILPOINT scmt_meta_store_pause_after_probe")
-        create = executor.submit(
-            victim.query_and_get_answer_with_error,
-            "CREATE TABLE default.killed (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
-        )
-        victim.query("SYSTEM WAIT FAILPOINT scmt_meta_store_pause_after_probe PAUSE", timeout=120)
-        victim.stop_clickhouse(kill=True)
-        create.result(timeout=120)
+        if storage.has_probes:
+            victim.query("SYSTEM ENABLE FAILPOINT scmt_meta_store_pause_after_probe")
+            create = executor.submit(
+                victim.query_and_get_answer_with_error,
+                "CREATE TABLE default.killed (k UInt64) ENGINE = SharedCatalogMergeTree ORDER BY k SETTINGS disk = 'shared'",
+            )
+            victim.query("SYSTEM WAIT FAILPOINT scmt_meta_store_pause_after_probe PAUSE", timeout=120)
+            victim.stop_clickhouse(kill=True)
+            create.result(timeout=120)
         # Before the start of the server, whose disks check their storage with objects of their own.
         orphans = objects_without_table()
-        victim.start_clickhouse()
+        if storage.has_probes:
+            victim.start_clickhouse()
 
-    probes = {key for key in orphans if key.startswith(f"{META_PREFIX}probes/")}
-    assert len(probes) == 1, orphans
+    probes = {name for name in orphans if name.startswith("shared:meta/probes/")}
+    assert len(probes) == (1 if storage.has_probes else 0), orphans
     late = orphans - probes
-    assert any(key.startswith(f"{blobset}/") for key in late), orphans
-    assert all(blobset in key for key in late), orphans
+    assert any(name.startswith(f"shared:{blobset}/") for name in late), orphans
+    assert all(blobset in name for name in late), orphans
 
     zk.delete(latch)
     wait_until(
-        f"a scan finds exactly {orphans}", lambda: orphans in orphan_candidates().values(), timeout=ORPHAN_TIMEOUT
+        f"a scan finds exactly {orphans}", lambda: orphans in storage.orphan_candidates("shared").values(), timeout=ORPHAN_TIMEOUT
     )
     wait_until("the orphans are deleted", lambda: not objects_without_table(), timeout=ORPHAN_TIMEOUT)
     assert not zk.exists(latch)
     table.check()
     table.drop()
-    wait_until("the storage is empty", lambda: not bucket_objects(), timeout=ORPHAN_TIMEOUT)
+    wait_until("the storage is empty", lambda: not storage.objects(), timeout=ORPHAN_TIMEOUT)
 
 
 def test_zombie_node_after_last_table_drop(started_cluster):

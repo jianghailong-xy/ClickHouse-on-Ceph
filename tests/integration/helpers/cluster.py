@@ -959,14 +959,15 @@ class ClickHouseCluster:
         self.with_letsencrypt_pebble = False
 
         # available when with_ceph == True: a single-host Ceph cluster (`docker_compose_ceph.yml`) for the `rados` disk.
-        # Instances that ask for it see its `ceph.conf` and keyrings in `/etc/ceph`; its RADOS Gateway serves S3.
+        # Instances that ask for it see its `ceph.conf` and keyrings in `/etc/ceph`. Only with `with_ceph_gateway` it has a RADOS
+        # Gateway, which serves S3: the `rados` disk does not need one.
         self.with_ceph = False
         self.ceph_host = "ceph1"
         self.ceph_dir = p.join(self.instances_dir, "ceph")
         self.ceph_export_dir = p.join(self.ceph_dir, "export")
         self.ceph_data_pool = "clickhouse-data"
         self.ceph_meta_pool = "clickhouse-meta"
-        # Set by `wait_ceph_to_start` from the cluster's `rgw.env`.
+        # Set by `wait_ceph_to_start` from the cluster's `rgw.env`, None without the gateway.
         self.ceph_rgw_url = None
         self.ceph_rgw_bucket = None
         self.ceph_rgw_access_key = None
@@ -2216,8 +2217,10 @@ class ClickHouseCluster:
         )
         return self.base_minio_cmd
 
-    def setup_ceph_cmd(self, instance, env_variables, docker_compose_yml_dir):
+    def setup_ceph_cmd(self, instance, env_variables, docker_compose_yml_dir, with_gateway):
         self.with_ceph = True
+        # The port of the RADOS Gateway, 0 for none.
+        env_variables["CEPH_RGW_PORT"] = "8080" if with_gateway else "0"
         env_variables["CEPH_EXPORT_DIR"] = self.ceph_export_dir
         compose_file = p.join(docker_compose_yml_dir, "docker_compose_ceph.yml")
         self.base_cmd.extend(["--file", compose_file])
@@ -2574,8 +2577,9 @@ class ClickHouseCluster:
         with_elasticsearch=False,
         with_mssql=False,
         with_minio=False,
-        # A single-host Ceph cluster, see `setup_ceph_cmd`.
+        # A single-host Ceph cluster, see `setup_ceph_cmd`. The first instance that asks for it says if it has a RADOS Gateway.
         with_ceph=False,
+        with_ceph_gateway=False,
         # The config is defined in tests/integration/helpers/remote_database_disk.xml
         # However, some tests cannot use with_remote_database_disk by their configs: e.g using secure keeper
         # So, we set the default value of with_remote_database_disk to None and try to enable it if possible in ASAN build (i.e. if not explicitly set to false)
@@ -3006,7 +3010,7 @@ class ClickHouseCluster:
 
         if with_ceph and not self.with_ceph:
             cmds.append(
-                self.setup_ceph_cmd(instance, env_variables, docker_compose_yml_dir)
+                self.setup_ceph_cmd(instance, env_variables, docker_compose_yml_dir, with_ceph_gateway)
             )
 
         if with_iceberg_catalog and not self.with_iceberg_catalog:
@@ -4121,7 +4125,7 @@ class ClickHouseCluster:
         """Wait until the Ceph cluster has written `ready` into its export directory.
 
         `start_ceph.sh` writes it last, after a write through the `clickhouse-query` user succeeded and the RADOS
-        Gateway answered, and the container exits if any daemon does, so a stopped container fails at once.
+        Gateway, if there is one, answered. The container exits if any daemon does, so a stopped container fails at once.
         """
         ready_file = p.join(self.ceph_export_dir, "ready")
         start = time.time()
@@ -4136,7 +4140,7 @@ class ClickHouseCluster:
                 self.ceph_rgw_access_key = rgw.get("CEPH_RGW_ACCESS_KEY")
                 self.ceph_rgw_secret_key = rgw.get("CEPH_RGW_SECRET_KEY")
                 logging.info(
-                    "Ceph started in %.0f seconds, gateway at %s",
+                    "Ceph started in %.0f seconds, gateway: %s",
                     time.time() - start,
                     self.ceph_rgw_url,
                 )

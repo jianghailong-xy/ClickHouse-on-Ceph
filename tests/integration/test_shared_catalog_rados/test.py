@@ -8,6 +8,7 @@ import os
 import pytest
 
 from helpers.cluster import ClickHouseCluster
+from helpers.shared_catalog_storage import skip_without_rados
 from helpers.test_tools import wait_condition
 
 cluster = ClickHouseCluster(__file__)
@@ -69,11 +70,9 @@ def gc_candidates():
 
 @pytest.fixture(scope="module")
 def started_cluster():
+    skip_without_rados(cluster)
     try:
         cluster.start()
-        if query_node.query("SELECT value FROM system.build_options WHERE name = 'USE_RADOS'").strip() != "1":
-            pytest.skip("The server is built without the rados disk (USE_RADOS)")
-
         for tenant in TENANTS:
             keyring = f"/export/ceph.client.p32-{tenant}.keyring"
             caps = ", ".join(f'allow rwx pool=clickhouse-{pool} namespace="p32/{tenant}"' for pool in ("data", "meta"))
