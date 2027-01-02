@@ -5,6 +5,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+if [ "$($CLICKHOUSE_LOCAL -q "SELECT value IN ('1', 'ON') FROM system.build_options WHERE name = 'USE_MUSL'")" != 1 ]; then
+    echo "@@SKIP@@: not a build with musl"
+    exit 0
+fi
+
 # The bundled musl shifts the clocks by `MUSL_CLOCK_REALTIME_OFFSET` and `MUSL_CLOCK_MONOTONIC_OFFSET` seconds.
 # About 16 years ahead: past 2038-01-19, where a signed 32-bit `time_t` overflows.
 OFFSET=500000000

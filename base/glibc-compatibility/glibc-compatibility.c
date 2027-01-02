@@ -347,6 +347,10 @@ int __execvpe(const char *file, char *const argv[], char *const envp[])
 
 #include "spawn.h"
 
+/// In `musl/posix_spawn.c`.
+int __posix_spawn_compat(pid_t *restrict res, const char *restrict path, const posix_spawn_file_actions_t *fa,
+	const posix_spawnattr_t *restrict attr, char *const argv[restrict], char *const envp[restrict]);
+
 int posix_spawnp(pid_t *restrict res, const char *restrict file,
 	const posix_spawn_file_actions_t *fa,
 	const posix_spawnattr_t *restrict attr,
@@ -355,7 +359,7 @@ int posix_spawnp(pid_t *restrict res, const char *restrict file,
 	posix_spawnattr_t spawnp_attr = { 0 };
 	if (attr) spawnp_attr = *attr;
 	spawnp_attr.__fn = (void *)__execvpe;
-	return posix_spawn(res, file, fa, &spawnp_attr, argv, envp);
+	return __posix_spawn_compat(res, file, fa, &spawnp_attr, argv, envp);
 }
 
 #define FDOP_CLOSE 1

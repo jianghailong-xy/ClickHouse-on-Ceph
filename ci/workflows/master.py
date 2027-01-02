@@ -43,8 +43,10 @@ master_test_jobs = [
     *MASTER_FUNCTIONAL_TESTS_JOBS,
     *JobConfigs.functional_tests_jobs_azure,
     *JobConfigs.functional_tests_scmt_jobs,
+    *JobConfigs.functional_tests_rados_jobs,
     *JobConfigs.integration_test_jobs_required,
     *JobConfigs.integration_test_jobs_non_required,
+    *JobConfigs.integration_test_rados_jobs,
     *JobConfigs.integration_test_arm_release_coverage_replacement_pr_jobs,
     *JobConfigs.stress_test_jobs,
     *JobConfigs.stress_test_azure_jobs,
@@ -77,6 +79,7 @@ master_build_jobs = [
     *JobConfigs.build_jobs_with_examples,
     *JobConfigs.release_build_jobs,
     *JobConfigs.performance_reference_build_jobs,
+    *JobConfigs.rados_build_jobs,
     *[
         (
             job

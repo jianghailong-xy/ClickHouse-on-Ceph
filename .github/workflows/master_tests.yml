@@ -564,6 +564,86 @@ jobs:
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (arm_release)' --workflow "MasterTests" --ci --timestamp
 
+  build_amd_rados_release:
+    runs-on: [self-hosted, arm-medium-cpu]
+    needs:
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFtZF9yYWRvc19yZWxlYXNlKQ==') }}
+    name: "Build (amd_rados_release)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (amd_rados_release)' --workflow "MasterTests" --ci --timestamp
+
+  build_amd_rados_asan_ubsan:
+    runs-on: [self-hosted, arm-medium-cpu]
+    needs:
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFtZF9yYWRvc19hc2FuX3Vic2FuKQ==') }}
+    name: "Build (amd_rados_asan_ubsan)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (amd_rados_asan_ubsan)' --workflow "MasterTests" --ci --timestamp
+
   build_s390x:
     runs-on: [self-hosted, arm-medium-cpu]
     needs:
@@ -3351,6 +3431,252 @@ jobs:
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_asan_ubsan, SCMT, s3 storage, sequential)' --workflow "MasterTests" --ci --timestamp
 
+  stateless_tests_amd_rados_release_scmt_rados_parallel_1_2:
+    runs-on: [self-hosted, amd-medium-cpu]
+    needs:
+    - build_amd_rados_release
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfcmVsZWFzZSwgU0NNVCwgcmFkb3MsIHBhcmFsbGVsLCAxLzIp') }}
+    name: "Stateless tests (amd_rados_release, SCMT, rados, parallel, 1/2)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_release, SCMT, rados, parallel, 1/2)' --workflow "MasterTests" --ci --timestamp
+
+  stateless_tests_amd_rados_release_scmt_rados_parallel_2_2:
+    runs-on: [self-hosted, amd-medium-cpu]
+    needs:
+    - build_amd_rados_release
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfcmVsZWFzZSwgU0NNVCwgcmFkb3MsIHBhcmFsbGVsLCAyLzIp') }}
+    name: "Stateless tests (amd_rados_release, SCMT, rados, parallel, 2/2)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_release, SCMT, rados, parallel, 2/2)' --workflow "MasterTests" --ci --timestamp
+
+  stateless_tests_amd_rados_release_scmt_rados_sequential:
+    runs-on: [self-hosted, amd-small]
+    needs:
+    - build_amd_rados_release
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfcmVsZWFzZSwgU0NNVCwgcmFkb3MsIHNlcXVlbnRpYWwp') }}
+    name: "Stateless tests (amd_rados_release, SCMT, rados, sequential)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_release, SCMT, rados, sequential)' --workflow "MasterTests" --ci --timestamp
+
+  stateless_tests_amd_rados_asan_ubsan_scmt_rados_parallel_1_2:
+    runs-on: [self-hosted, amd-medium]
+    needs:
+    - build_amd_rados_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfYXNhbl91YnNhbiwgU0NNVCwgcmFkb3MsIHBhcmFsbGVsLCAxLzIp') }}
+    name: "Stateless tests (amd_rados_asan_ubsan, SCMT, rados, parallel, 1/2)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_asan_ubsan, SCMT, rados, parallel, 1/2)' --workflow "MasterTests" --ci --timestamp
+
+  stateless_tests_amd_rados_asan_ubsan_scmt_rados_parallel_2_2:
+    runs-on: [self-hosted, amd-medium]
+    needs:
+    - build_amd_rados_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfYXNhbl91YnNhbiwgU0NNVCwgcmFkb3MsIHBhcmFsbGVsLCAyLzIp') }}
+    name: "Stateless tests (amd_rados_asan_ubsan, SCMT, rados, parallel, 2/2)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_asan_ubsan, SCMT, rados, parallel, 2/2)' --workflow "MasterTests" --ci --timestamp
+
+  stateless_tests_amd_rados_asan_ubsan_scmt_rados_sequential:
+    runs-on: [self-hosted, amd-small-mem]
+    needs:
+    - build_amd_rados_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfcmFkb3NfYXNhbl91YnNhbiwgU0NNVCwgcmFkb3MsIHNlcXVlbnRpYWwp') }}
+    name: "Stateless tests (amd_rados_asan_ubsan, SCMT, rados, sequential)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_rados_asan_ubsan, SCMT, rados, sequential)' --workflow "MasterTests" --ci --timestamp
+
   integration_tests_amd_asan_ubsan_db_disk_1_8:
     runs-on: [self-hosted, amd-medium]
     needs:
@@ -4498,6 +4824,88 @@ jobs:
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 8/8)' --workflow "MasterTests" --ci --timestamp
+
+  integration_tests_amd_rados_release_rados:
+    runs-on: [self-hosted, amd-medium]
+    needs:
+    - build_amd_rados_release
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9yYWRvc19yZWxlYXNlLCByYWRvcyk=') }}
+    name: "Integration tests (amd_rados_release, rados)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_rados_release, rados)' --workflow "MasterTests" --ci --timestamp
+
+  integration_tests_amd_rados_asan_ubsan_rados:
+    runs-on: [self-hosted, amd-medium]
+    needs:
+    - build_amd_rados_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9yYWRvc19hc2FuX3Vic2FuLCByYWRvcyk=') }}
+    name: "Integration tests (amd_rados_asan_ubsan, rados)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_rados_asan_ubsan, rados)' --workflow "MasterTests" --ci --timestamp
 
   integration_tests_arm_release_1_5:
     runs-on: [self-hosted, arm-medium]
@@ -5824,6 +6232,8 @@ jobs:
     - build_amd_asan_ubsan
     - build_amd_debug
     - build_amd_msan
+    - build_amd_rados_asan_ubsan
+    - build_amd_rados_release
     - build_amd_release
     - build_amd_tsan
     - build_arm_asan_ubsan
@@ -5863,6 +6273,8 @@ jobs:
     - integration_tests_amd_msan_6_8
     - integration_tests_amd_msan_7_8
     - integration_tests_amd_msan_8_8
+    - integration_tests_amd_rados_asan_ubsan_rados
+    - integration_tests_amd_rados_release_rados
     - integration_tests_amd_tsan_1_8
     - integration_tests_amd_tsan_2_8
     - integration_tests_amd_tsan_3_8
@@ -5906,6 +6318,12 @@ jobs:
     - stateless_tests_amd_msan_parallel_4_4
     - stateless_tests_amd_msan_sequential_1_2
     - stateless_tests_amd_msan_sequential_2_2
+    - stateless_tests_amd_rados_asan_ubsan_scmt_rados_parallel_1_2
+    - stateless_tests_amd_rados_asan_ubsan_scmt_rados_parallel_2_2
+    - stateless_tests_amd_rados_asan_ubsan_scmt_rados_sequential
+    - stateless_tests_amd_rados_release_scmt_rados_parallel_1_2
+    - stateless_tests_amd_rados_release_scmt_rados_parallel_2_2
+    - stateless_tests_amd_rados_release_scmt_rados_sequential
     - stateless_tests_amd_release_parallel
     - stateless_tests_amd_release_scmt_s3_storage_parallel_1_2
     - stateless_tests_amd_release_scmt_s3_storage_parallel_2_2

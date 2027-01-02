@@ -7,6 +7,11 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# The test is about the disk, which also other engines use: the tables are `MergeTree` ones also where the test runner
+# replaces the engine in the statements. The disks here have no `meta_pool`, which `SharedCatalogMergeTree` needs.
+TABLE_ENGINE="MergeTree"
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --scmt_forbid_non_replaced_merge_tree=0"
+
 # The rest of the `IObjectStorage` surface of the `rados` disk (design/clickhouse-on-ceph.md sections 4.6 and 4.9,
 # plan item P1R.7): listing of the logical objects and of the raw RADOS objects, by PG slices, with a prefix, and over
 # all namespaces; `getObjectMetadata`; `copyObject`; the profile events `Rados*`; the remote read and write throttlers.
@@ -119,7 +124,7 @@ echo "after removal: logical $(disks "list-objects" | wc -l), raw $(disks "list-
 # Profile events and throttlers of the server's `rados_small_stripes` disk. The select must read the column from RADOS:
 # full part storage, a hash of every string (`length` may read only the sizes), and no columns cache.
 $CLICKHOUSE_CLIENT -q "
-    CREATE TABLE t (s String) ENGINE = MergeTree ORDER BY tuple()
+    CREATE TABLE t (s String) ENGINE = $TABLE_ENGINE ORDER BY tuple()
     SETTINGS storage_policy = 'rados_small_stripes', min_bytes_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
 # About 100 kB that does not compress. With a bandwidth setting the query has its own throttler, which counts every byte
 # passed to it; the bandwidth is high, so that it does not sleep: how long it sleeps is the throttler's own business.

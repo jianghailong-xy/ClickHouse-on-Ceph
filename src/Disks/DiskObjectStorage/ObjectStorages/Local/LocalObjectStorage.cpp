@@ -325,6 +325,22 @@ private:
     mutable std::atomic<bool> read_failed = false;
 };
 
+/// A part of a wide table has a buffer for every stream: with `use_adaptive_write_buffer` they start small, as on a local disk.
+std::unique_ptr<WriteBufferFromFile> createFileBuffer(
+    const String & path, size_t buf_size, int flags, const WriteSettings & write_settings)
+{
+    return std::make_unique<WriteBufferFromFile>(
+        path,
+        buf_size,
+        flags,
+        /*throttler_=*/ ThrottlerPtr{},
+        /*mode=*/ 0666,
+        /*existing_memory=*/ nullptr,
+        /*alignment=*/ 0,
+        write_settings.use_adaptive_write_buffer,
+        write_settings.adaptive_write_buffer_initial_size);
+}
+
 /// Wrapper around WriteBufferFromFile that adds blob storage logging on finalize.
 /// Inherits from WriteBufferFromFileDecorator to follow the established pattern.
 class WriteBufferFromFileWithLogging final : public WriteBufferFromFileDecorator
@@ -333,9 +349,10 @@ public:
     WriteBufferFromFileWithLogging(
         const String & file_path_,
         size_t buf_size,
+        const WriteSettings & write_settings,
         const String & bucket_,
         BlobStorageLogWriterPtr blob_log_)
-        : WriteBufferFromFileDecorator(std::make_unique<WriteBufferFromFile>(file_path_, buf_size))
+        : WriteBufferFromFileDecorator(createFileBuffer(file_path_, buf_size, /*flags=*/ -1, write_settings))
         , file_path(file_path_)
         , bucket(bucket_)
         , blob_log(std::move(blob_log_))
@@ -543,11 +560,12 @@ public:
         const String & target_path_,
         const String & temp_path_,
         size_t buf_size,
+        const WriteSettings & write_settings,
         PublishMode mode_,
         std::optional<String> if_match_etag_,
         const String & bucket_,
         BlobStorageLogWriterPtr blob_log_)
-        : WriteBufferFromFileDecorator(std::make_unique<WriteBufferFromFile>(temp_path_, buf_size, O_WRONLY | O_CREAT | O_EXCL))
+        : WriteBufferFromFileDecorator(createFileBuffer(temp_path_, buf_size, O_WRONLY | O_CREAT | O_EXCL, write_settings))
         , target_path(target_path_)
         , temp_path(temp_path_)
         , mode(mode_)
@@ -722,6 +740,7 @@ std::unique_ptr<WriteBufferFromFileBase> LocalObjectStorage::writeObject( /// NO
             resolved_path,
             pathToString(temp_path),
             buf_size,
+            write_settings,
             publish_mode,
             std::move(if_match_etag),
             settings.key_prefix,
@@ -732,6 +751,7 @@ std::unique_ptr<WriteBufferFromFileBase> LocalObjectStorage::writeObject( /// NO
     return std::make_unique<WriteBufferFromFileWithLogging>(
         resolved_path,
         buf_size,
+        write_settings,
         settings.key_prefix,
         std::move(blob_storage_log));
 }

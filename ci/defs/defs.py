@@ -181,6 +181,13 @@ DOCKERS = [
         depends_on=["clickhouse/test-base", "clickhouse/cctools"],
     ),
     Docker.Config(
+        # `clickhouse/stateless-test` with the Ceph daemons, for the stateless jobs on the `rados` disk.
+        name="clickhouse/stateless-test-ceph",
+        path="./ci/docker/stateless-test-ceph",
+        platforms=Docker.Platforms.arm_amd,
+        depends_on=["clickhouse/stateless-test"],
+    ),
+    Docker.Config(
         name="clickhouse/cctools",
         path="./ci/docker/cctools",
         platforms=Docker.Platforms.arm_amd,
@@ -394,6 +401,10 @@ class BuildTypes(metaclass=MetaClasses.WithIter):
     AMD_ASAN_UBSAN = "amd_asan_ubsan"
     AMD_TSAN = "amd_tsan"
     AMD_MSAN = "amd_msan"
+    # glibc builds with the `rados` disk (`-DUSE_MUSL=OFF -DENABLE_RADOS=1`, design/clickhouse-on-ceph.md section 4.2): the
+    # default static musl binary cannot load librados. Every job that tests the `rados` disk uses them.
+    AMD_RADOS_RELEASE = "amd_rados_release"
+    AMD_RADOS_ASAN_UBSAN = "amd_rados_asan_ubsan"
     ARM_RELEASE = "arm_release"
     ARM_RELEASE_PERFORMANCE_REFERENCE = "arm_release_performance_reference"
     ARM_DEBUG = "arm_debug"
@@ -539,6 +550,8 @@ class ArtifactNames:
     CH_AMD_ASAN_UBSAN = "CH_AMD_ASAN_UBSAN"
     CH_AMD_TSAN = "CH_AMD_TSAN"
     CH_AMD_MSAN = "CH_AMD_MSAN"
+    CH_AMD_RADOS_RELEASE = "CH_AMD_RADOS_RELEASE"
+    CH_AMD_RADOS_ASAN_UBSAN = "CH_AMD_RADOS_ASAN_UBSAN"
     CH_AMD_BINARY = "CH_AMD_BINARY"
     CH_ARM_RELEASE = "CH_ARM_RELEASE"
     CH_ARM_RELEASE_PERFORMANCE_REFERENCE = "CH_ARM_RELEASE_PERFORMANCE_REFERENCE"
@@ -727,6 +740,8 @@ class ArtifactConfigs:
             ArtifactNames.CH_AMD_ASAN_UBSAN,
             ArtifactNames.CH_AMD_TSAN,
             ArtifactNames.CH_AMD_MSAN,
+            ArtifactNames.CH_AMD_RADOS_RELEASE,
+            ArtifactNames.CH_AMD_RADOS_ASAN_UBSAN,
             ArtifactNames.CH_ARM_RELEASE,
             ArtifactNames.CH_ARM_DEBUG,
             ArtifactNames.CH_ARM_ASAN_UBSAN,

@@ -1811,6 +1811,9 @@ tar -czf ./ci/tmp/logs.tar.gz \
             use_distributed_plan = True
         elif to == "db disk":
             use_database_disk = True
+        elif to == "rados":
+            # Names the jobs of `integration_test_rados_jobs`; their command selects the tests.
+            pass
         elif to == "flaky":
             is_flaky_check = True
         elif to == "parallel":
