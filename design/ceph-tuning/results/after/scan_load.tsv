@@ -1,0 +1,7 @@
+threads	scan	operation	operations	p50_ms	p95_ms	scan_ms
+4	0	insert	296	98.000	122.000	0
+4	0	read	296	33.000	39.000	0
+4	1	insert	256	102.000	134.000	55455
+4	1	read	256	43.000	79.000	55455
+16	0	insert	302	95.000	116.000	0
+16	0	read	302	32.000	38.000	0

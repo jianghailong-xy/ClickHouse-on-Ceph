@@ -1,0 +1,2 @@
+label	parts	insert_s	omap_bytes_per_part	metadata_bytes_per_part	rep	load_s	read_requests	metadata_requests
+old	3000	60.586	20015.787	30403.243	1	1.511	12012	3003

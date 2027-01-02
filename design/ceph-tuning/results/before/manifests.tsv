@@ -1,0 +1,17 @@
+layout	form	operation	state	operations	p50_ms	p95_ms	operations_per_s
+scmt_compact	omap	create		1000	1.660	2.637	553.016
+scmt_compact	omap	read_all	cold	1000	0.849	1.336	1068.017
+scmt_compact	omap	read_all	warm	1000	0.390	0.500	2334.380
+scmt_compact	omap	read_small_files	cold	1000	0.232	0.305	3912.867
+scmt_compact	omap	read_small_files	warm	1000	0.206	0.285	4387.104
+scmt_compact	plain	create		1000	1.377	1.829	677.957
+scmt_compact	plain	read_all	cold	1000	0.571	0.676	1684.583
+scmt_compact	plain	read_all	warm	1000	0.170	0.226	5277.619
+scmt_wide	omap	create		1000	2.559	2.883	383.444
+scmt_wide	omap	read_all	cold	1000	0.853	0.930	1131.126
+scmt_wide	omap	read_all	warm	1000	0.796	0.887	1219.160
+scmt_wide	omap	read_small_files	cold	1000	0.271	0.386	3344.886
+scmt_wide	omap	read_small_files	warm	1000	0.215	0.282	4239.936
+scmt_wide	plain	create		1000	1.293	1.808	707.150
+scmt_wide	plain	read_all	cold	1000	0.698	0.843	1362.734
+scmt_wide	plain	read_all	warm	1000	0.247	0.279	3808.784
