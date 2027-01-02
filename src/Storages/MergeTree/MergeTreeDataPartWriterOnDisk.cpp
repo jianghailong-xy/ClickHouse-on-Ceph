@@ -164,9 +164,8 @@ void MergeTreeDataPartWriterOnDisk::initSkipIndices()
 {
     const size_t packed_spill_threshold = (*storage_settings)[MergeTreeSetting::packed_skip_index_max_bytes];
     /// packed_skip_index_max_bytes = 0 disables packing entirely (always per-file).
-    /// `DataPartStorageFromManifest` already packs part files into blobsets and serves
-    /// substreams directly from the manifest without `DataPartStorageOnDiskBase`'s
-    /// `skp_idx.packed` overlay, so do not pack skip indices into `skp_idx.packed` there.
+    /// `DataPartStorageFromManifest` does not have the `skp_idx.packed` overlay of `DataPartStorageOnDiskBase`,
+    /// so every file of a skip index is an object of its own there.
     const bool packing_enabled = packed_spill_threshold > 0
         && data_part_storage->getType() != MergeTreeDataPartStorageType::FromManifest;
 

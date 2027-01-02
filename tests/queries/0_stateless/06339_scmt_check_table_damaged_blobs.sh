@@ -150,8 +150,8 @@ damage "a changed byte of a data file" "$(object_of s.bin)" "" flip_byte
 damage "a truncated data file" "$(object_of s.bin)" "" truncate -s 100
 damage "an empty data file" "$(object_of s.bin)" "" truncate -s 0
 damage "a missing data file" "$(object_of s.bin)" "does not exist in the object storage" rm
-damage "a missing file without checksum" "$(object_of columns_substreams.txt)" "does not exist in the object storage" rm
-damage "a changed file without checksum" "$(object_of columns_substreams.txt)" "" flip_byte
+damage "a missing file without checksum" "$(object_of proj/columns_substreams.txt)" "does not exist in the object storage" rm
+damage "a changed file without checksum" "$(object_of proj/columns_substreams.txt)" "" flip_byte
 damage "a changed byte of a projection" "$(object_of proj/s.bin)" "broken projection" flip_byte
 damage "a missing file of a projection" "$(object_of proj/k.bin)" "broken projection" rm
 damage "a changed manifest" "$manifest" "Part manifest" flip_byte

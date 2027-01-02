@@ -1138,8 +1138,10 @@ private:
 
     /// Reads one statistics file of the part. `packed_reader` is nullptr if the part stores every
     /// statistics file separately instead of in the packed archive. A cell for the cache is `server_owned`.
+    /// `archive` keeps the opened archive of a part that is not on a disk between the calls.
     std::shared_ptr<StatisticsCacheCell> loadStatisticsFile(
-        const PackedFilesReader * packed_reader, const String & filename, const ColumnDescription & column_desc, bool server_owned) const;
+        const PackedFilesReader * packed_reader, const String & filename, const ColumnDescription & column_desc, bool server_owned,
+        std::unique_ptr<ReadBufferFromFileBase> & archive) const;
     PackedFilesReader * getStatisticsPackedReader() const;
 
     void writeColumns(const NamesAndTypesList & columns_, const WriteSettings & settings);

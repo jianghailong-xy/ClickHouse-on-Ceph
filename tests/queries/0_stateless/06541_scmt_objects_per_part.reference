@@ -1,0 +1,25 @@
+insert: 4 objects
+c1	['Basic','UniqV2']	1	10	10
+c20	['Basic','UniqV2']	20	29	10
+k	['Basic','UniqV2']	0	9	10
+s	['Basic','UniqV2']	\N	\N	10
+10	55	245
+merge: 4 objects
+c1	['Basic','UniqV2']	1	20	20
+c20	['Basic','UniqV2']	20	39	20
+k	['Basic','UniqV2']	0	19	20
+s	['Basic','UniqV2']	\N	\N	20
+20	210	590
+mutation of a compact part: 4 objects
+c1	['Basic','UniqV2']	100	100	1
+c20	['Basic','UniqV2']	20	39	20
+k	['Basic','UniqV2']	0	19	20
+s	['Basic','UniqV2']	\N	\N	20
+20	2000	590
+mutation of a wide part: 3 objects
+c1	['Basic','UniqV2']	100	100	1
+c20	['Basic','UniqV2']	7	7	1
+k	['Basic','UniqV2']	0	19	20
+s	['Basic','UniqV2']	\N	\N	20
+20	2000	140
+1

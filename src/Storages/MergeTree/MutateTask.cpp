@@ -3167,7 +3167,7 @@ static void finalizeMutatedPart(
 
     if (!statistics.empty())
     {
-        if (isFullPartStorage(new_data_part->getDataPartStorage()))
+        if (isPerFilePartStorage(new_data_part->getDataPartStorage()))
         {
             auto out = serializeStatisticsPacked(new_data_part->getDataPartStorage(), new_data_part->checksums, statistics, codec, context->getWriteSettings(), getStatisticsFileVersion(*new_data_part->storage.getSettings()));
             written_files.push_back(std::move(out));

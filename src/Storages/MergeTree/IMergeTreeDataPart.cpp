@@ -25,7 +25,9 @@
 #include <DataTypes/NestedUtils.h>
 #include <DataTypes/hasNullable.h>
 #include <IO/HashingWriteBuffer.h>
+#include <IO/LimitReadBuffer.h>
 #include <IO/PackedFilesReader.h>
+#include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
@@ -1597,7 +1599,12 @@ PackedFilesReader * IMergeTreeDataPart::getStatisticsPackedReader() const
     const auto * disk_storage = dynamic_cast<const DataPartStorageOnDiskBase *>(&getDataPartStorage());
 
     if (!disk_storage)
-        return nullptr;
+    {
+        /// The part has no path on a disk (`DataPartStorageFromManifest`).
+        statistics_reader = std::make_unique<PackedFilesReader>(PackedFilesReader::readIndex(*getDataPartStorage().readFile(
+            filename, storage.getContext()->getReadSettings(), checksums.files.at(filename).file_size)));
+        return statistics_reader.get();
+    }
 
     statistics_reader = std::make_unique<PackedFilesReader>(
         disk_storage->getDisk(),
@@ -1637,21 +1644,31 @@ static ColumnStatisticsPtr sharedStatistics(const std::shared_ptr<StatisticsCach
 }
 
 std::shared_ptr<StatisticsCacheCell> IMergeTreeDataPart::loadStatisticsFile(
-    const PackedFilesReader * packed_reader, const String & filename, const ColumnDescription & column_desc, bool server_owned) const
+    const PackedFilesReader * packed_reader, const String & filename, const ColumnDescription & column_desc, bool server_owned,
+    std::unique_ptr<ReadBufferFromFileBase> & archive) const
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::LoadedStatisticsMicroseconds);
     ProfileEventTimeIncrement<Microseconds> part_watch(ProfileEvents::LoadedPartStatisticsMicroseconds);
     ProfileEvents::increment(ProfileEvents::LoadedPartStatistics);
     auto read_settings = storage.getContext()->getReadSettings();
 
-    std::unique_ptr<ReadBufferFromFileBase> file_buf;
-    if (packed_reader)
+    const auto * disk_storage = dynamic_cast<const DataPartStorageOnDiskBase *>(&getDataPartStorage());
+    std::unique_ptr<ReadBuffer> file_buf;
+    if (packed_reader && !disk_storage)
+    {
+        /// The archive is one object, so the statistics of several columns are read with one request where they fit into the buffer.
+        const String archive_name(ColumnsStatistics::FILENAME);
+        if (!archive)
+            archive = getDataPartStorage().readFile(
+                archive_name, PackedFilesReader::disableDirectIOAndMmap(read_settings), checksums.files.at(archive_name).file_size);
+        const auto position = packed_reader->getFileOffsetAndSize(filename);
+        archive->seek(position.offset, SEEK_SET);
+        file_buf = std::make_unique<LimitReadBuffer>(*archive, LimitReadBuffer::Settings{.read_no_more = position.size});
+    }
+    else if (packed_reader)
     {
         /// The reader holds only the index; resolve the archive's current location here so a part
         /// that has since been renamed or moved still reads from the right place.
-        const auto * disk_storage = dynamic_cast<const DataPartStorageOnDiskBase *>(&getDataPartStorage());
-        if (!disk_storage)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Statistics packed reader requires on-disk part storage");
         const String packed_file = pathToGenericString(fs::path(getDataPartStorage().getRelativePath()) / String(ColumnsStatistics::FILENAME));
         file_buf = packed_reader->readFile(disk_storage->getDisk(), packed_file, filename, read_settings, packed_reader->getFileSize(filename));
     }
@@ -1756,6 +1773,8 @@ ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_co
     /// archive, which is read once per part, or the checksums of a part that stores every file separately.
     const PackedFilesReader * packed_reader = getStatisticsPackedReader();
     const auto files_to_load = getStatisticsFilesToLoad(required_columns, packed_reader);
+    /// Opened by the first `loadStatisticsFile` that needs it, and shared with the next ones.
+    std::unique_ptr<ReadBufferFromFileBase> archive;
 
     /// `clearCaches` is one-shot: once it has run, nothing evicts the entries of this part again,
     /// so a part whose caches are cleared must not fill the cache any more.
@@ -1773,7 +1792,7 @@ ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_co
     ColumnsStatistics result;
     for (const auto & [filename, column_desc] : files_to_load)
     {
-        auto load = [&] { return loadStatisticsFile(packed_reader, filename, *column_desc, /* server_owned */ cache != nullptr); };
+        auto load = [&] { return loadStatisticsFile(packed_reader, filename, *column_desc, /* server_owned */ cache != nullptr, archive); };
         StatisticsCache::MappedPtr cell;
         if (cache)
         {

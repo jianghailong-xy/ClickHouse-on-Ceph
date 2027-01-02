@@ -119,6 +119,7 @@ bool isInlinePartFile(const String & name)
     return name == "columns.txt" || name == "checksums.txt" || name == "count.txt" || name == "partition.dat"
         || name == "ttl.txt" || name == "serialization.json" || name == "metadata_version.txt"
         || name == "default_compression_codec.txt" || name == "uuid.txt"
+        || name == IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME || name == IMergeTreeDataPart::SECONDARY_INDEX_COLUMN_TYPES_FILE_NAME
         || name == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME || (name.starts_with("minmax_") && name.ends_with(".idx"));
 }
 

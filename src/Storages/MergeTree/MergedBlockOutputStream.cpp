@@ -561,7 +561,7 @@ MergedBlockOutputStream::WrittenFiles MergedBlockOutputStream::finalizePartOnDis
 
     if (!statistics.empty())
     {
-        if (isFullPartStorage(new_part->getDataPartStorage()))
+        if (isPerFilePartStorage(new_part->getDataPartStorage()))
         {
             auto out = serializeStatisticsPacked(new_part->getDataPartStorage(), checksums, statistics, default_codec, writer_settings.query_write_settings, getStatisticsFileVersion(*new_part->storage.getSettings()));
             written_files.emplace_back(std::move(out));
