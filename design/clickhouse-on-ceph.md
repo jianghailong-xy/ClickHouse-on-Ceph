@@ -2270,7 +2270,7 @@ All ten are recorded as accepted (`P0.10`, signed off 2026-12-20); D1 was confir
   section 8.11) to the disk of the source, but the blobset is on the disk of the target, where GC looks for the record and removes it. So the record
   stayed forever, and after a restore of Keeper to a point before the move, GC could have deleted acknowledged rows instead of setting the latch. Any
   storage was affected, and only moves between two disks. Records that such moves left are not deleted: the orphan scan cannot attribute them.
-  Found by `test_orphan_scan` after the new `test_move_partition`; `06539_scmt_move_partition_commit_record` fails without the fix.
+  Found by `test_orphan_scan` after the new `test_move_partition`; `06540_scmt_move_partition_commit_record` fails without the fix.
 - **New tests.** `test_move_partition`: moves on one disk and between two disks next to inserts, with a server killed before and after the commit, and the
   acknowledged rows counted over all tables. `test_merge_worker_executes_scmt_merges` also covers projections (a merge, a mutation, a deduplicating
   merge of more than 1.05 million rows).
