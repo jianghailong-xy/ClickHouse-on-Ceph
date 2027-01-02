@@ -767,7 +767,8 @@ void StorageSharedCatalogMergeTree::movePartitionToTable(const StoragePtr & dest
     /// What was in the partition at the first choice is moved, and what it was merged or mutated into since then. Later inserts stay.
     std::optional<UInt64> last_block;
     UInt64 position = 0;
-    CommitRecorder recorder(*meta_store, catalog_node->root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
+    /// In the meta store of the blobset, which is the one of the target: there GC looks for the record, and removes it.
+    CommitRecorder recorder(*target->meta_store, catalog_node->root(), get_zookeeper, max_retries, ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION);
 
     for (size_t new_bases = 0;; ++new_bases)
     {
