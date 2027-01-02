@@ -1051,9 +1051,11 @@ std::pair<size_t, size_t> MergeTreeReaderStreamAllOfMultipleColumns::estimateMar
 
                 if (columns_to_read.contains(column))
                 {
+                    /// Not up to `column_end`: the substreams of a column share a compressed block, so the mark of all but the first one is
+                    /// in the middle of a block in every stripe, and does not mean that the column continues to the next stripe.
                     if (!run_begin || (column_begin > run_end && column_begin - run_end > max_gap_bytes))
                         run_begin = column_begin;
-                    run_end = std::max(run_end, column_end);
+                    run_end = std::max(run_end, next_column_offset);
                     max_run_bytes = std::max(max_run_bytes, run_end - *run_begin);
                 }
 

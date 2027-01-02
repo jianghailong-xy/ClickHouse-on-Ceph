@@ -1,4 +1,7 @@
+Compact	9
 a, threadpool:	only the columns
 a, b, threadpool:	only the columns
+z, threadpool:	only the columns
 a, read:	only the columns
 a, b, read:	only the columns
+z, read:	only the columns
